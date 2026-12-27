@@ -83,7 +83,7 @@ The host must call `runHooksForTrigger` when it emits a lifecycle event. The sup
 
 Jobs receive `WERK_WORKSPACE_PATH`, `WERK_PROJECT_PATH`, an optional `WERK_WORKTREE_ID` and the corresponding `LOOP_` names. Before the base is registered, the checkout path is the fallback project path. Events add `WERK_HOOK_TRIGGER` and `LOOP_HOOK_TRIGGER`. Optional `extraEnv` is an object of strings. Only the `WERK_` and `LOOP_` prefixes with `THREAD_ID`, `COMMIT_HASH`, `COMMIT_BRANCH` or `COMMIT_SUBJECT` are allowed. The caller supplies each alias it wants to set.
 
-Call the archive hook before teardown. Teardown must run while the checkout exists. It releases worktree path bindings and preserves the base folder binding and saved definitions. Use the project folder for project-wide teardown. If only worktrees have been registered, a known checkout of that project is required.
+Call the archive hook before teardown. Teardown must run while the checkout exists. It releases worktree path bindings and preserves the base folder binding and saved definitions. It is safe to request teardown for a project with no terminalhost state. Use the project folder for project-wide teardown. If only worktrees have been registered, a known checkout of that project is required.
 
 ## Ports
 
@@ -134,7 +134,7 @@ Tickets stay `pending` until acknowledged as `succeeded` or `failed`, or until t
 
 ## Local appearance
 
-`terminalAppearance` reads visual and terminal behavior values from supported literal settings in Ghostty, kitty, Alacritty, WezTerm, Warp, Zed, VS Code, Cursor and, on macOS, Apple Terminal and iTerm2. The recommendation uses local terminal hints, explicit preferences and modification times. The parsers support 31 named palettes plus aliases. Config files are size limited. Relative includes must stay under their configuration root. The importer does not execute Lua, includes, profile commands or shell expansions. It excludes environment variables, launch settings and key bindings.
+`terminalAppearance` reads visual and terminal behavior values from supported literal settings in Ghostty, kitty, Alacritty, WezTerm, Warp, Zed, VS Code, Cursor and, on macOS, Apple Terminal and iTerm2. The recommendation uses local terminal hints, explicit preferences and modification times. The parsers support 31 named palettes plus aliases and the Apple Terminal Basic fallback. Config files are size limited. Relative includes must stay under their configuration root. The importer does not execute Lua, includes, profile commands or shell expansions. It excludes environment variables, launch settings and key bindings.
 
 This is a subset of the native applications' settings languages. Complex expressions, full TOML and Lua semantics, opaque Apple archives and non-sRGB iTerm colors can be omitted. Unsupported or absent settings may produce a partial profile or no profile. On macOS `listInstalledFonts` reads bounded SFNT metadata from standard system and user font directories. On Linux it uses `/usr/bin/fc-list`. Fixed-pitch classification falls back to name hints when metadata is absent.
 

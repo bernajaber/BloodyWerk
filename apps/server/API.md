@@ -1,6 +1,6 @@
 # Server HTTP API
 
-The server accepts origin-form HTTP/1 requests. Send one request per connection. All paths below require one `Authorization: Bearer <token>` header except the public health checks. For host calls and host events also send `X-N8N-Loop-API: 2`. A client below the minimum API version gets HTTP 426. The server returns the current version in the same header.
+The server accepts origin-form HTTP/1 requests. Send one request per connection. All paths below require one `Authorization: Bearer <token>` header except the public health checks. For host calls, host events, turns and cancellation also send `X-N8N-Loop-API: 2`. A client below the minimum API version gets HTTP 426. The server returns the current version in the same header.
 
 Send UTF-8 JSON objects with distinct keys unless a route specifies a form or binary body. Prefer `Content-Type: application/json`. The HTTP error shape is `{"error":"…" }`. A missing or invalid bearer gets 401 with `WWW-Authenticate: Bearer`. Host and storage invocations can return HTTP 200 with `{"ok":false,"error":"…" }`. Always check `ok` on RPC results. Treat credentials, authorization codes, conversation records and response bodies as sensitive.
 
@@ -8,8 +8,8 @@ Send UTF-8 JSON objects with distinct keys unless a route specifies a form or bi
 
 | Method and path | Response or effect |
 | --- | --- |
-| `GET /healthz`, `GET /api/health` | Reads and validates the registry. Returns `{"ok":true}` or 503 with `{"ok":false}`. Both paths support `HEAD`. A valid operator, device or session can add `?verbose=1` for `apiVersion`, `signIn` and `storage`. |
-| `GET /api/capabilities` | Returns `local:false`, `telemetryDisabled:true` and `signIn`. Pairing adds `ownMachine:true` and optionally `serverFolders`. Account modes add `storageRpc:true`. |
+| `GET /healthz`, `GET /api/health` | Reads and validates the registry. Returns `{"ok":true}` or 503 with `{"ok":false}`. Both paths support `HEAD`. A valid operator, device or session can add `?verbose=1` for `apiVersion`, `signIn` and `storage`. Storage is `local`, `postgres`, `gcs` or `postgres-gcs`. |
+| `GET /api/capabilities` | Returns `local:false`, `telemetryDisabled:true` and `signIn`. Pairing adds `ownMachine:true` and optionally `serverFolders`. Account modes add `storageRpc:true`. When the operator enables text-only turns the reply includes `serverTurns:true`. |
 | `GET /api/me` | Returns `{"paired":true}` in pairing mode or `{"account":{…},"session":{…}}` for a signed-in account. |
 | `POST /api/sign-out` | Revokes the calling device or session and closes its event streams. Operator rotation is a configuration change. |
 | `POST /api/pairings` | Pairing mode only. Issues `{"code":"012345","expiresAt":…}`. Up to 32 codes may be pending. Each expires after 10 minutes and works once. |
@@ -37,11 +37,27 @@ Use the operator bearer on the auth routes or the Google-only login bearer descr
 
 The server checks `protocol.names()`, rejects `protocol.local_only(name)`, enforces the per-mode method policy, validates `protocol.parse_args` and passes the encoded argument array to `host.call(name,args,root,cwd)`. A successful call returns `{"ok":true,"value":…}`. A binary value uses `{"$bytes":"AQID"}` with standard base64. Clients cannot set `root` or `cwd`. The account or owner determines both paths.
 
-The exact default list is in `portable` and `workspace_mutation` in [rpc.blood](rpc.blood). It covers workspace and thread management, settings and catalog reads, local file and preview operations, scratchpad, reviews and selected knowledge operations. Upstream desktop-only calls and private host operations such as `appendEvents`, `runTurn` and automatic dispatch are inaccessible even through `EXTRA_METHODS`. Sending messages and starting processes are outside the default list. The operator can explicitly extend the list in pairing mode. Folder sources and custom worktree locations must stay within `FOLDERS`. Repository sources must be HTTPS URLs without inline credentials.
+The exact default list is in `portable` and `workspace_mutation` in [rpc.blood](rpc.blood). It covers workspace and thread management, settings and catalog reads, local file and preview operations, scratchpad, reviews and selected knowledge operations. Upstream desktop-only calls and private host operations such as `appendEvents`, `runTurn` and automatic dispatch are inaccessible even through `EXTRA_METHODS`. Sending messages and starting processes are outside the default list. The operator can explicitly extend the list in pairing mode. An `mcp` grant allows global list, remove, disable and save operations only. A saved server must use a plain HTTPS URL without credentials, query, fragment, headers or templates. Local commands, project configuration and browser login are excluded. Folder sources and custom worktree locations must stay within `FOLDERS`. Repository sources must be HTTPS URLs without inline credentials.
 
 Subscribe to `GET /api/events` using a client that supports bearer headers. The server starts a `text/event-stream` with `: connected` and sends `data: {"name":"workspaceChanged","payload":…}` frames for native workspace changes. Other names include `sessionChanged` and `settingsChanged`. A nonempty session event history is replaced with `events:[]` and `eventsOmitted:true`. Use `threadEventsSince` or `getSession` to refresh it.
 
 In account modes, `GET /api/sync/events` carries change notices such as `data: {"scope":"thread","threadId":"t1","origin":"laptop"}`. Scopes include `workspace`, `thread`, `documents` and `all`. Send a stable non-secret `X-Loop-Origin` header on the stream and writes to suppress the writer’s own notices. Each account sees only its own changes. Streams emit comment heartbeats about every 25 seconds. Reconnect and refresh state or the manifest after a disconnect. There is no event replay cursor.
+
+## Text-only turns
+
+Check `GET /api/capabilities` for `serverTurns:true`. The default configuration returns HTTP 403 on both turn routes. In account modes use a session bearer. A pairing-mode operator or device can use the shared owner profile. Keep the bearer on every request, including a separate `GET /api/events` subscription. Include `X-N8N-Loop-API: 2` throughout.
+
+Send `POST /api/turn` to start or resume a conversation. The prompt must contain non-whitespace text and be at most 32,768 UTF-8 bytes. Only `prompt`, `threadId` and `projectId` are accepted. IDs use ASCII letters, digits, dots, underscores or hyphens and have a 200-byte limit. Omit the thread ID to start a new conversation. With no project ID the host selects an existing project or creates an isolated project when needed.
+
+```json
+{"prompt":"Summarize the last two messages.","threadId":"t1"}
+```
+
+The POST stays open while a worker runs the trusted operator-selected model for one text step with no tools. The server sends progress to the account’s host event stream as `data: {"name":"event","payload":…}`, including core events such as `turn.started` and `turn.finished`. A completed POST returns the host envelope. Check both `ok` and `value.status`. A successful result contains `threadId`, `status:"completed"` and `text`. Other statuses include `failed` and `cancelled`. On a lost response, refresh the session and thread before sending another prompt.
+
+Send `POST /api/turn/cancel` with `{}` using the exact bearer that started the turn. The reply is `{"ok":true,"value":true}` when a matching turn received the cancellation request. Otherwise `value` is false. A caller disconnect, session revocation, server shutdown or the 120-second deadline also requests cancellation. A provider may already have received the prompt.
+
+One turn can run at a time across the service. Overlapping turns and most writes to the active account return HTTP 409. Health checks and event subscriptions remain available. The service allows ten starts per rolling minute, then returns HTTP 429 with `Retry-After: 60`. In cloud mode a changed account revision during inference prevents publishing over the newer index and returns HTTP 409. Inspect the native conversation and sync manifest before retrying.
 
 ## Portable account sync
 
@@ -73,7 +89,7 @@ Merge is the default. Metadata updates compare `updatedAt` and respect tombstone
 
 Blob keys must be safe relative paths under `threads/`, `themes/`, `skills/`, `bots/` or `preview-assets/`. Hidden components, traversal, credential filenames, thread browser data, thumbnail caches and top-level thread JSON or journal files are refused. Documents such as `auth.json` and `mod-secrets.json` are rejected. The server cannot identify arbitrary secrets in free text. Exclude credentials and machine-specific data before uploading.
 
-The local index publishes immutable SHA-256 objects through an atomic metadata replacement. Each read checks the object’s size and digest. Local sync limits are 64 MiB of index data, 100,000 stored thread and blob references, 2 GiB of referenced payloads per account, 64 MiB per normalized thread, 25 MiB per blob or decoded blob batch and 16 MiB per document. Inline snapshot blobs are capped at 10 MiB each and 32 MiB combined. Disk quotas must also account for derived search data, interrupted writes and the native host profile.
+The server publishes immutable SHA-256 objects before replacing the index atomically. In cloud modes each registry and index write checks the previous revision. HTTP 409 indicates a concurrent update. A cold account cache downloads missing objects as needed. Each object read verifies the size and digest. Sync limits are 64 MiB of index data, 100,000 stored thread and blob references, 2 GiB of referenced payloads per account, 64 MiB per normalized thread, 25 MiB per blob or decoded blob batch and 16 MiB per document. Inline snapshot blobs are capped at 10 MiB each and 32 MiB combined. Disk quotas must also account for derived search data, interrupted writes and the native host profile.
 
 ### Native workspace integration
 
@@ -97,7 +113,7 @@ Send `POST /api/storage` with `{"op":"workspace.load","args":["projects"]}`. Arg
 | `threadLog.` leases | `acquireLease(id,owner,ttlMs)`, `releaseLease(id,owner)`, `releaseOwnerLeases(owner)`, `leaseOwner(id)`, `leaseInfo(id)`, `writtenElsewhere(id,now,excludeOwner)`. The server uses its own clock. TTL is 1–3,600,000 ms. Leases coordinate writers within an account. |
 | `threadLog.` search | `search({query,threadIds?,limit?})` and `backfillSearchText({threadIds?})` use persisted derived text. Search uses local substring matching with a 128 MiB scan budget and at most 50 results. |
 | `scratchpad.` | `listPads`, `getPad`, `upsertPad`, `deletePad`, `readEntries`, `upsertEntry`, `appendEntry` and `deleteEntry` map to the corresponding public host methods with the same arguments. The host prunes expired entries. Separate `pruneExpired` and `snapshot` operations are unavailable. |
-| Other | `tombstones(kind?)`, `pruneTombstones(beforeMs)`, `compact()`. Compaction removes unreferenced object and search files. |
+| Other | `tombstones(kind?)`, `pruneTombstones(beforeMs)`, `compact()`. Compaction removes unreferenced local object and search files. Remote immutable objects are retained. |
 
 A workspace write checks all `expectedRev` values before changing the index. A failed comparison returns `ok:false` with `code:"REV_CONFLICT"`, `kind`, `id`, `expected` and `actual`. A missing row has `actual:null`. Clients supply the new row revisions.
 
@@ -111,7 +127,7 @@ The MCP routes require a pairing-mode operator or device, or an account session.
 
 `GET` and `HEAD` serve files when `WEB_DIR` is set. Missing app routes fall back to `index.html` or `web.html`. Missing assets return 404. `/_preview/pending.attachments/<uuid>`, `/_preview/<thread-uuid>.attachments/<filename>` and `/_preview/<thread-uuid>.<preview-id>/<path>` serve staged files, allowed attachments and saved pages, with account-scoped blob fallback for saved content. Preview HTML has a sandbox CSP. `/_preview/kit/` maps `mermaid.js`, `elk.js` and `inter.woff2` to locally supplied `WEB_DIR/kit/mermaid.min.js`, `elk.bundled.js` and `inter-latin-wght-normal.woff2`, with the short names as fallbacks. No kit library is downloaded at runtime. Static files are limited to 50 MiB and support single byte ranges.
 
-`/api/cloud-provider` and its subpaths return 503 in account modes because this build has no managed sandbox provider.
+`/api/cloud-provider` and its subpaths return 503 in account modes because this build has no managed sandbox provider. These endpoints are independent of PostgreSQL and GCS account storage.
 
 The server accepts up to 64 concurrent sockets, a 16 KiB request head, a 128 MiB aggregate socket buffer budget and a 4 MiB pending queue per event stream. Ordinary requests and responses have a 30-second deadline. HTTP/1.1 requires `Host`. Repeated headers, ambiguous body lengths, chunk extensions and trailers are rejected. `Expect: 100-continue` is honored after header authorization. Request size limits also apply to chunked transfers.
 

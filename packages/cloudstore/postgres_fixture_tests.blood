@@ -1,9 +1,9 @@
-/// This opt-in test only uses a passwordless loopback fixture role in the
+/// This opt-in test only uses a loopback fixture role in the
 /// explicitly marked disposable database described in README.md. Production
 /// storage variables and unmarked PostgreSQL databases are never used here.
 namespace cloudstore
 
-priv fn test_postgres() -> Database needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.r#test.Asserts }
+priv fn test_postgres(hybrid: bool) -> Database needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.r#test.Asserts }
     fails { Error }
 {
     let path = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_PSQL") ?? ""
@@ -12,11 +12,36 @@ priv fn test_postgres() -> Database needs { std.sys.Fs, std.sys.Process, std.sys
     }
     if !path.starts_with("/") { fail invalid_config() }
     let port = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_PORT") ?? "5432"
-    let db = database("postgres://werk_fixture@127.0.0.1:$port/werk_cloudstore_fixture?sslmode=disable", "", path)?
-    if db.host != "127.0.0.1" || db.name != "werk_cloudstore_fixture" || db.user != "werk_fixture" { fail invalid_config() }
+    let name = "werk_cloudstore_fixture"
+    let user = "werk_fixture"
+    if hybrid {
+        let suffix = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_HYBRID") ?? ""
+        if suffix.is_empty() {
+            std.r#test.skip("Requires a second, fresh hybrid PostgreSQL fixture. See cloudstore/README.md.")
+        }
+        if suffix.len() != 8 || !std.enc.is_lower_hex(suffix) { fail invalid_config() }
+        name = "werk_cloudstore_hybrid_$suffix"
+        user = "werk.fixture@local.iam"
+    }
+    let login = component(user)
+    let ca = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_CA") ?? ""
+    let mode = if ca == "" { "disable" } else { "verify-full" }
+    let db = database("postgres://$login@127.0.0.1:$port/$name?sslmode=$mode", ca, path)?
+    db.password = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_PASSWORD") ?? ""
+    if db.host != "127.0.0.1" || db.name != name || db.user != user { fail invalid_config() }
     let probe = "SELECT current_user || '/' || current_database() FROM public.bloodywerk_fixture WHERE id = 17;\n"
     let reply = execute(pg_command(db), probe, "", "", 128)?
-    if (reply.to_str() ?? "") != "werk_fixture/werk_cloudstore_fixture\n" { fail invalid_config() }
+    if (reply.to_str() ?? "") != "$user/$name\n" { fail invalid_config() }
+    if db.tls {
+        let check_tls = "SELECT ssl AND version IN ('TLSv1.2','TLSv1.3') FROM pg_stat_ssl WHERE pid = pg_backend_pid();\n"
+        if (execute(pg_command(db), check_tls, "", "", 64)?.to_str() ?? "") != "t\n" { fail invalid_config() }
+        let wrong_host = db.clone()
+        wrong_host.host = "localhost"
+        assert (try execute(pg_command(wrong_host), probe, "", "", 128)).is_err()
+        let wrong_password = db.clone()
+        wrong_password.password = "incorrect-fixture-password"
+        assert (try execute(pg_command(wrong_password), probe, "", "", 128)).is_err()
+    }
     db
 }
 
@@ -27,7 +52,7 @@ priv fn contend(db: Database, account: str, revision: str, json: str) -> u64 nee
 
 test "disposable Postgres enforces RLS, atomic CAS, binary integrity and idempotent migration" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let db = test_postgres()?
+        let db = test_postgres(false)?
         let config = Config {
             kind: "postgres", identity: "", database_file: "", token_file: "", db: .Some(db.clone()),
             bucket: "", origin: GCS_ORIGIN, token: ""
@@ -78,5 +103,65 @@ test "disposable Postgres enforces RLS, atomic CAS, binary integrity and idempot
         large_round_trip(config, one, fixture_size())?
         assert latest == "2"
         assert bw.text(final_json.to_str()?, "writer") == (if left == 200 { "left" } else { "right" })
+    }
+}
+
+priv fn hybrid_round_trip(config: Config, db: Database)
+    needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { Error }
+{
+    init(config)?
+    let registry = r#"{"version":1,"accounts":[],"credentials":[]}"#
+    let registry_revision = save(config, "", "", registry)?
+    let bytes: Vec<u8> = [0, 13, 10, 0xee, 0x80, 0x80, 255]
+    let hash = digest(bytes)
+    let index = "{\"version\":1,\"blobs\":{\"threads/t/asset\":{\"sha256\":\"$hash\",\"size\":7}}}"
+    put(config, TEST_ACCOUNT, hash, bytes)?
+    let revision = save(config, TEST_ACCOUNT, "", index)?
+    let broken = config.clone()
+    broken.token = "revoked"
+    let .Err(failed) = (try put(broken, TEST_ACCOUNT, digest("new"), "new")) else { assert false; return }
+    assert failed.status == 503
+    let unchanged = load(broken, TEST_ACCOUNT)?
+    assert unchanged.revision == revision && unchanged.json == index
+    assert (try get(broken, TEST_ACCOUNT, hash, bytes.len())).is_err()
+    let sql = "SELECT count(*) FROM bloodywerk_store_v1.objects;"
+    assert pg_run(db, sql, bind_start(TEST_ACCOUNT, "", "")?, "", 64)? == "0\n"
+    init(config)?
+    let loaded = load(config, "")?
+    assert loaded.revision == registry_revision && loaded.json == registry
+    assert get(config, TEST_ACCOUNT, hash, bytes.len())? == bytes
+    let gcs_only = config.clone()
+    gcs_only.db = .None
+    gcs_only.kind = "gcs"
+    assert (try init(gcs_only)).is_err()
+    let mismatch = config.clone()
+    mismatch.bucket = ""
+    mismatch.kind = "postgres"
+    assert (try init(mismatch)).is_err()
+    assert load(config, TEST_ACCOUNT)?.json == index
+}
+
+test "disposable hybrid Postgres and GCS keep heads separate and preserve committed data across failed uploads" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = test_postgres(true)?
+        let dir = std.r#test.TempDir.with_prefix("bw-hybrid")?
+        defer dir.close_quiet()
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = config_at(std.sys.Net.local_port(listener)?)
+        config.staging = "${dir.path()}/upload"
+        config.db = .Some(db.clone())
+        config.kind = "postgres-gcs"
+        let stop = std.sync.Atomic.new<u32>(0)
+        let (result, bucket) = scope {
+            let server = fork { serve_bucket(listener, stop) }
+            let result = try hybrid_round_trip(config, db)
+            stop.store(1, std.sync.Ordering.Release)
+            (result, server.join_ok())
+        }
+        result?
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+        assert bucket.denied == 2 && bucket.writes == 2
+        assert !bucket.files.contains(head_key("")) && !bucket.files.contains(head_key(TEST_ACCOUNT))
     }
 }

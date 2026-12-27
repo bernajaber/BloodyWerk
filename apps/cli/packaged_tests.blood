@@ -1,0 +1,127 @@
+/// Shared model endpoint for the actual CLI, its detached worker and the
+/// server binary. Every child receives an explicit throwaway environment.
+namespace werkcli
+
+priv fn model_request(listener: std.os.Fd, stop: std.sync.Atomic<u32>, pid: std.sync.Atomic<u64>, interrupt: bool)
+    -> Observation needs { std.sys.Clock, std.sys.Net, std.sys.Process } {
+    let end = std.sys.Clock.now() + 15_000_000_000
+    let .Some(peer) = move accept_fixture(listener, stop, end) else { return Observation {} }
+    defer std.sys.Net.close_quiet(move peer)
+    let raw = read_http(peer, end)
+    if !raw.starts_with("POST /v1/chat/completions ") { return Observation {} }
+    let request = request_body(raw)
+    if interrupt {
+        let target = pid.load(.Acquire)
+        if target == 0 { return Observation {} }
+        let _ = try std.sys.Process.kill(target, std.sys.Signal.number(.Int))
+        return Observation { request, closed: peer_closed(peer, end) }
+    }
+    let (response, _) = smoke_reply(.Answer)
+    let _ = try std.sys.Net.send(peer, response)
+    Observation { request }
+}
+
+priv fn packaged_model(call: Invocation, provider: std.os.Fd, interrupt: bool)
+    -> (Run, Observation) needs { host.Services } fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new<u32>(0)
+    let pid = std.sync.Atomic.new<u64>(0)
+    scope {
+        let fixture = fork { model_request(provider, stop, pid, interrupt) }
+        let run = try invoke_fixture(call, stop, pid)
+        stop.store(2, .Release)
+        let observed = fixture.join_ok()
+        (run?, observed)
+    }
+}
+
+priv fn server_port(mut child: std.sys.PipeChild) -> u64 needs { std.sys.Process } {
+    let bytes = std.bytes.Bytes.new()
+    let prefix = "Bloodywerk listening on 127.0.0.1:"
+    while bytes.len() < 4096 {
+        let n = child.read_within(mut bytes, 5_000_000_000) ?? return 0
+        if n == 0 { break }
+        let line = bytes.to_str() ?? return 0
+        if !line.contains("\n") { continue }
+        if !line.starts_with(prefix) { return 0 }
+        let port = std.num.parse_u64(line[prefix.len()..].trim()) ?? return 0
+        if port <= 65535 { return port }
+        break
+    }
+    0
+}
+
+priv fn server_conversation(root: str, port: u64, provider: std.os.Fd, token: str)
+    needs { host.Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    assert port > 0
+    let origin = "http://127.0.0.1:$port"
+    let call = Invocation {
+        root: root.clone(), args: ["--server", origin.clone(), "--output=json"], input: "First request\n",
+        vars: ["BLOODYWERK_TOKEN_FILE=$root/operator", "WERK_MODEL=private/model"]
+    }
+    let (first, a) = packaged_model(call, provider, false)?
+    assert first.code == 0 && first.err.is_empty() && bw.text(first.out, "status") == "completed"
+    assert bw.text(first.out, "model") == "openai-chat/fixture" && bw.text(first.out, "text") == "Hello from localhost."
+    let thread = bw.text(first.out, "sessionId")
+    let project = bw.text(bw.at(bw.raw(first.out, "events"), 0), "projectId")
+    assert server_id(thread) && server_id(project)
+    call.args = ["resume", thread.clone(), "--server", origin.clone(), "--project-id", project, "--output=stream-json"]
+    call.input = "Second request\n"
+    let (second, b) = packaged_model(call, provider, false)?
+    assert second.code == 0 && second.err.is_empty()
+    let rows = second.out.trim().split("\n")
+    assert rows.len() >= 4 && bw.text(rows[0], "type") == "turn.started"
+    assert bw.text(rows[0], "text") == "Second request" && bw.num(rows[0], "seq") > 0
+    let receipt = rows[rows.len() - 1]
+    assert bw.text(receipt, "type") == "cli.result" && bw.text(receipt, "sessionId") == thread
+    assert bw.text(receipt, "status") == "completed" && bw.num(bw.raw(receipt, "usage"), "inputTokens") == 41
+    let history = bw.items(bw.raw(b.request, "messages"))
+    assert history.len() == 4 && bw.text(history[1], "content") == "First request"
+    assert bw.text(history[2], "content") == "Hello from localhost." && bw.text(history[3], "content") == "Second request"
+    call.args = ["--server", origin, "-p", "Stop this turn", "--output=json"]
+    call.input = ""
+    let (cancelled, c) = packaged_model(call, provider, true)?
+    assert cancelled.code == 130 && cancelled.err.is_empty() && c.closed
+    assert bw.text(cancelled.out, "status") == "cancelled" && bw.text(cancelled.out, "error").contains("requested")
+    for body in [a.request, b.request, c.request] {
+        assert bw.text(body, "model") == "fixture" && bw.items(bw.raw(body, "tools")).is_empty()
+        assert !body.contains(root) && !body.contains(token) && !body.contains("private/model")
+    }
+    assert !std.sys.Fs.exists("$root/profile")?
+}
+
+test "CLI end to end release binaries preserve conversation history through the server and cancel a live provider" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let binary = std.sys.Env.var_non_empty("BLOODYWERK_SERVER_TEST_BIN") ?? ""
+        assert binary.is_empty() || (std.path.is_abs(binary) && std.sys.Fs.exists(binary)?)
+        if binary.is_empty() || std.sys.Env.var_non_empty("BLOODYWERK_TEST_BIN").is_none() { return }
+        let tmp = std.r#test.TempDir.with_prefix("cli-two-binaries")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let token = std.enc.hex_str(std.sys.Random.bytes(32)?)
+        assert bw.save("$root/operator", token)
+        std.sys.Fs.make_dir_all("$root/service")?
+        let provider = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move provider)
+        std.sys.Net.set_nonblocking(provider, true)?
+        let port = std.sys.Net.local_port(provider)?
+        let cmd = std.sys.command(binary)
+        cmd.cwd = "$root/service"
+        cmd.env = .Some([
+            "HOME=$root/service", "TMPDIR=$root/temporary", "PATH=/usr/bin:/bin", "LC_ALL=C",
+            "BLOODYWERK_TOKEN_FILE=$root/operator", "BLOODYWERK_DATA_DIR=$root/service/state", "BLOODYWERK_PORT=0",
+            "BLOODYWERK_ENABLE_TURNS=1", "BLOODYWERK_TURN_MODEL=openai-chat/fixture",
+            "OPENAI_BASE_URL=http://127.0.0.1:$port/v1"
+        ])
+        cmd.timeout_ns = 35_000_000_000
+        let server = std.sys.spawn_stdin(cmd)?
+        server.close_stdin()
+        let service_port = server_port(mut server)
+        let outcome = try server_conversation(root, service_port, provider, token)
+        std.sys.Process.kill(server.pid().to_u64(), std.sys.Signal.number(.Term)) catch {
+            _ => { server.abort(); fail std.NotFound {} }
+        }
+        let result = server.close()?
+        outcome?
+        assert result.status == .Code(0) && !result.timed_out && result.stderr == "" && !result.stdout.contains(token)
+    }
+}

@@ -1,0 +1,100 @@
+#!/bin/sh
+# Offline integration gate. Provision postgres:17-alpine before invoking it.
+# Every run gets new databases, a private certificate and SCRAM credentials.
+set -eu
+umask 077
+cd "$(dirname "$0")/../../.."
+compiler=${BLOOD:-blood}
+if [ -z "${BLOOD:-}" ] && [ -x .local/toolchain/blood ]; then compiler=.local/toolchain/blood; fi
+command -v "$compiler" >/dev/null
+command -v openssl >/dev/null
+test -x /usr/bin/curl
+psql=$(command -v psql) || { printf '%s\n' 'Install postgresql-client first.' >&2; exit 2; }
+case "$psql" in /*) ;; *) exit 2 ;; esac
+
+endpoint=${DOCKER_HOST:-}
+if [ -z "$endpoint" ]; then endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}'); fi
+case "$endpoint" in
+    unix:///*) ;;
+    *) printf '%s\n' 'The fixture requires a local Docker socket.' >&2; exit 2 ;;
+esac
+unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+fixture_docker() { docker --host "$endpoint" "$@"; }
+image=postgres:17-alpine
+fixture_docker image inspect "$image" >/dev/null || {
+    printf '%s\n' 'Provision postgres:17-alpine in the local image cache first.' >&2
+    exit 2
+}
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/bloodywerk-pg.XXXXXXXX")
+cleanup_fixture() {
+    if [ -s "$scratch/id" ]; then
+        id=$(cat "$scratch/id")
+        fixture_docker rm --force "$id" >/dev/null 2>&1 || true
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup_fixture EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -sha256 -subj /CN=fixture.invalid \
+    -addext subjectAltName=IP:127.0.0.1 -keyout "$scratch/server.key" -out "$scratch/ca.crt" 2>/dev/null
+POSTGRES_PASSWORD=$(openssl rand -hex 32)
+export POSTGRES_PASSWORD
+fixture_docker run --detach --rm --pull=never --cidfile "$scratch/id" \
+    --label org.bloodywerk.fixture=cloudstore --publish 127.0.0.1::5432 \
+    --tmpfs /var/lib/postgresql/data:rw,nosuid,size=1g \
+    --env POSTGRES_PASSWORD --env POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
+    --env POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 "$image" >/dev/null
+unset POSTGRES_PASSWORD
+id=$(cat "$scratch/id")
+address=$(fixture_docker port "$id" 5432/tcp)
+case "$address" in 127.0.0.1:*) ;; *) exit 1 ;; esac
+port=${address#127.0.0.1:}
+case "$port" in ''|*[!0-9]*) exit 1 ;; esac
+
+db_exec() { fixture_docker exec --user postgres --interactive "$id" "$@"; }
+attempt=0
+until db_exec pg_isready -q -h 127.0.0.1 -U postgres </dev/null; do
+    attempt=$((attempt+1))
+    if [ "$attempt" -ge 60 ]; then printf '%s\n' 'PostgreSQL did not start.' >&2; exit 1; fi
+    sleep 1
+done
+db_exec sh -c 'umask 077; cat > "$PGDATA/server.key"' < "$scratch/server.key"
+db_exec sh -c 'umask 077; cat > "$PGDATA/server.crt"' < "$scratch/ca.crt"
+rm -f -- "$scratch/server.key"
+
+BLOODYWERK_CLOUDSTORE_TEST_PASSWORD=$(openssl rand -hex 32)
+BLOODYWERK_CLOUDSTORE_TEST_HYBRID=$(openssl rand -hex 4)
+export BLOODYWERK_CLOUDSTORE_TEST_PASSWORD BLOODYWERK_CLOUDSTORE_TEST_HYBRID
+hybrid="werk_cloudstore_hybrid_$BLOODYWERK_CLOUDSTORE_TEST_HYBRID"
+fixture_docker exec --user postgres --interactive --env BLOODYWERK_CLOUDSTORE_TEST_PASSWORD "$id" \
+    psql -X -qAt -w -U postgres -d postgres -v ON_ERROR_STOP=1 -v hybrid="$hybrid" <<'SQL'
+\getenv pwd BLOODYWERK_CLOUDSTORE_TEST_PASSWORD
+SET password_encryption = 'scram-sha-256';
+CREATE ROLE werk_fixture LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD :'pwd';
+CREATE ROLE "werk.fixture@local.iam" LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD :'pwd';
+CREATE DATABASE werk_cloudstore_fixture;
+CREATE DATABASE :"hybrid";
+GRANT CONNECT, TEMPORARY ON DATABASE werk_cloudstore_fixture TO werk_fixture;
+GRANT CONNECT, TEMPORARY, CREATE ON DATABASE :"hybrid" TO "werk.fixture@local.iam";
+ALTER SYSTEM SET ssl = on;
+SELECT pg_reload_conf();
+SQL
+db_exec psql -X -q -w -U postgres -d werk_cloudstore_fixture -v ON_ERROR_STOP=1 <<'SQL'
+CREATE SCHEMA bloodywerk_store_v1 AUTHORIZATION werk_fixture;
+CREATE TABLE public.bloodywerk_fixture (id int PRIMARY KEY);
+INSERT INTO public.bloodywerk_fixture VALUES (17);
+GRANT SELECT ON public.bloodywerk_fixture TO werk_fixture;
+SQL
+db_exec psql -X -q -w -U postgres -d "$hybrid" -v ON_ERROR_STOP=1 <<'SQL'
+CREATE TABLE public.bloodywerk_fixture (id int PRIMARY KEY);
+INSERT INTO public.bloodywerk_fixture VALUES (17);
+GRANT SELECT ON public.bloodywerk_fixture TO "werk.fixture@local.iam";
+SQL
+
+export BLOOD_NO_VERDICT_CACHE=1 BLOODYWERK_CLOUDSTORE_TEST_PSQL="$psql"
+export BLOODYWERK_CLOUDSTORE_TEST_PORT="$port" BLOODYWERK_CLOUDSTORE_TEST_CA="$scratch/ca.crt"
+"$compiler" --frozen test packages/cloudstore/postgres_fixture_tests.blood --engine native --timeout 180

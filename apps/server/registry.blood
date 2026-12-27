@@ -37,10 +37,17 @@ priv struct Credential {
 }
 
 @derive(std.Json)
+priv struct RegistryData {
+    version: u64
+    accounts: Vec<Registered>
+    credentials: Vec<Credential>
+}
+
 priv struct Registry {
     version: u64
     accounts: Vec<Registered>
     credentials: Vec<Credential>
+    revision: str = ""
 }
 
 priv struct Principal {
@@ -107,32 +114,83 @@ priv fn valid_registry(registry: Registry) -> bool {
     true
 }
 
-priv fn commit_registry(config: Config, mut current: Registry, move next: Registry) needs { std.sys.Fs } fails { Problem } {
+priv fn registry_text(data: Registry) -> str {
+    "{\"version\":${data.version},\"accounts\":${std.json.encode(data.accounts)},\"credentials\":${std.json.encode(data.credentials)}}"
+}
+
+priv fn registry_error() -> Problem {
+    problem(500, "Unable to load the registry. Check its format and permissions.")
+}
+
+priv fn registry_data(raw: str, revision: str) -> Registry fails { Problem } {
+    if raw.len() > REGISTRY_LIMIT || !bw.unique_json(raw) { fail registry_error() }
+    let stored = std.json.decode<RegistryData>(raw) catch { _ => fail registry_error() }
+    let registry = Registry {
+        version: stored.version, accounts: move stored.accounts, credentials: move stored.credentials,
+        revision: revision.clone()
+    }
+    if !valid_registry(registry) { fail registry_error() }
+    registry
+}
+
+priv fn commit_registry(config: Config, mut current: Registry, move next: Registry) needs { DataIO } fails { Problem } {
     if !valid_registry(next) { fail server_error() }
-    let encoded = std.json.encode(next)
-    if encoded.len() > REGISTRY_LIMIT { fail problem(507, "The local registry is full.") }
-    // bw.save replaces atomically. Only the service user can enter the parent (0700).
-    if !bw.save(registry_file(config), encoded) { fail server_error() }
+    let encoded = registry_text(next)
+    if encoded.len() > REGISTRY_LIMIT { fail problem(507, "The registry is full.") }
+    if config.storage == "local" {
+        // The containing directory is private and bw.save publishes atomically.
+        if !bw.save(registry_file(config), encoded) { fail server_error() }
+    } else {
+        next.revision = Durable.save("", current.revision, encoded)?
+    }
     current = move next
 }
 
-priv fn open_registry(config: Config) -> Registry needs { std.sys.Fs } fails { Problem } {
+priv fn read_registry(config: Config, create: bool) -> Registry needs { DataIO } fails { Problem } {
+    let path = registry_file(config)
+    if config.storage == "local" {
+        if std.sys.Fs.exists(path) ?? true {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, REGISTRY_LIMIT) catch { _ => fail registry_error() }
+            let raw = bytes.to_str() catch { _ => fail registry_error() }
+            return registry_data(raw, "")?
+        }
+    } else {
+        let saved = Durable.load("")?
+        if saved.revision != "" { return registry_data(saved.json, saved.revision)? }
+        if saved.json != "" { fail registry_error() }
+    }
+    if !create { fail registry_error() }
+    let empty = Registry { version: 1, accounts: [], credentials: [] }
+    let next = empty.clone()
+    commit_registry(config, mut empty, move next)?
+    empty
+}
+
+priv fn open_registry(config: Config) -> Registry needs { DataIO } fails { Problem } {
     std.sys.Fs.make_dir_all(config.data) catch { std.sys.IoError { .. } => fail server_error() }
     private_dir("${config.data}/server")?
     private_dir("${config.data}/server/accounts")?
     private_dir("${config.data}/server/working")?
-    let path = registry_file(config)
-    if !(std.sys.Fs.exists(path) ?? true) {
-        let empty = Registry { version: 1, accounts: [], credentials: [] }
-        if !bw.save(path, std.json.encode(empty)) { fail server_error() }
-        return empty
+    let marker = "${config.data}/server/registry-ready"
+    let initialized = std.sys.Fs.exists(marker) catch { _ => fail registry_error() }
+    let registry = read_registry(config, !initialized)?
+    if !initialized && !bw.save(marker, "1") { fail registry_error() }
+    registry
+}
+
+priv fn refresh_registry(config: Config, mut state: State, now: u64) needs { DataIO } fails { Problem } {
+    if config.storage == "local" { return }
+    state.checked_registry = now
+    let fresh = read_registry(config, false) catch {
+        e => {
+            // Losing the source of truth drops device/session authority. Live
+            // streams and account turns will close on their next validity check.
+            state.registry = Registry { version: 1, accounts: [], credentials: [] }
+            if state.active.ticket != "" { state.active.cancel = true }
+            fail e
+        }
     }
-    let error = problem(500, "Unable to load the local registry. Check its format and permissions.")
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, REGISTRY_LIMIT) catch { _ => fail error }
-    let raw = bytes.to_str() catch { std.Malformed { .. } => fail error }
-    let saved = std.json.decode<Registry>(raw) catch { std.json.Bad { .. } => fail error }
-    if !valid_registry(saved) { fail error }
-    saved
+    state.registry = move fresh
 }
 
 priv fn usable(config: Config, registry: Registry, token_hash: str) -> Option<Principal> {
@@ -152,7 +210,7 @@ priv fn usable(config: Config, registry: Registry, token_hash: str) -> Option<Pr
 }
 
 priv fn authenticate(config: Config, mut registry: Registry, request: Request, now: u64) -> Principal
-    needs { std.sys.Fs } fails { Problem }
+    needs { DataIO } fails { Problem }
 {
     let .Some(who) = usable(config, registry, request.bearer_hash) else {
         fail problem(401, if config.sign_in == "pairing" { "Pair this device first." } else { "Sign in first." })
@@ -204,7 +262,7 @@ priv fn who_am_i(registry: Registry, who: Principal) -> Response fails { Problem
 }
 
 priv fn revoke(config: Config, mut registry: Registry, account: str, id: str) -> Response
-    needs { std.sys.Fs } fails { Problem }
+    needs { DataIO } fails { Problem }
 {
     let next = registry.clone()
     next.credentials.retain { record => !(record.account_id == account && record.id == id) }
@@ -241,7 +299,7 @@ priv fn make_credential(account_id: str, name: str, now: u64, token: str) -> Cre
 }
 
 priv fn pair(config: Config, mut registry: Registry, mut codes: Vec<Pairing>, body: str, now: u64) -> Response
-    needs { std.sys.Fs, std.sys.Random } fails { Problem }
+    needs { DataIO, std.sys.Random } fails { Problem }
 {
     let code = bw.text(body, "code").trim()
     let error = problem(403, "That code is wrong or has expired.")
@@ -260,7 +318,7 @@ priv fn pair(config: Config, mut registry: Registry, mut codes: Vec<Pairing>, bo
 
 /// Commit the account update and its new session together.
 priv fn sign_in(config: Config, mut registry: Registry, login: Login, device: str, now: u64) -> Response
-    needs { std.sys.Fs, std.sys.Random } fails { Problem }
+    needs { DataIO, std.sys.Random } fails { Problem }
 {
     let next = registry.clone()
     let found = false

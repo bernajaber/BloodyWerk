@@ -1,0 +1,308 @@
+/// An isolated GCS media API for the server tests. Use our own HTTP framing,
+/// real curl, opaque generation strings and a separate in-memory object map.
+namespace server
+
+priv const BUCKET_TOKEN: str = "loopback-storage-test-credential-only-1234"
+
+priv struct FixtureFile {
+    generation: u64
+    body: Vec<u8>
+}
+
+priv struct FixtureBucket {
+    generation: u64 = 9007199254740992
+    files: Map<str, FixtureFile> = Map.new()
+    conflicts: u64 = 0
+}
+
+priv fn fixture_crc32c(bytes: [u8]) -> str {
+    let checksum = std.bytes.Bytes.new()
+    checksum.push_u32_be(std.hash.crc32c(bytes))
+    std.enc.base64_str(checksum.view_of(), .Standard)
+}
+
+priv fn bucket_request(mut bucket: FixtureBucket, req: Request, data: [u8], mode: u32) -> Response {
+    if req.bearer_hash != digest(BUCKET_TOKEN) { return json(401, "{}") }
+    if mode == 2 { return json(503, "{}") }
+    if mode == 3 { return json(404, "{}") }
+    let path = "/storage/v1/b/fixture-bucket/o"
+    if req.method == "GET" && req.path.starts_with("$path/") && req.query == "alt=media" {
+        let key = ""
+        std.url.decode_segment(req.path[path.len()+1..], mut key) catch { std.Malformed { .. } => return json(400, "{}") }
+        let .Some(file) = bucket.files.get_view(key) else { return json(404, "{}") }
+        let body = file.body.clone()
+        if mode == 4 && key.contains("/objects/") { body = Vec.filled<u8>(body.len(), 255) }
+        let headers = "X-Goog-Generation: ${file.generation}\r\nX-Goog-Hash: crc32c=${fixture_crc32c(body)}\r\n"
+        return Response { status: 200, headers, body }
+    }
+    if req.method != "POST" || req.path != "/upload$path" || param(req.query, "uploadType") != "media" { return json(400, "{}") }
+    let name = param(req.query, "name")
+    if !name.starts_with("bloodywerk/v1/") || name.contains("..") { return json(400, "{}") }
+    let current: u64 = if bucket.files.get_view(name) is .Some(old) { old.generation } else { 0 }
+    if param(req.query, "ifGenerationMatch") != "$current" {
+        bucket.conflicts += 1
+        return json(412, "{}")
+    }
+    bucket.generation += 1
+    let body: Vec<u8> = []
+    body.push_bytes(data)
+    bucket.files.insert(name.clone(), FixtureFile { generation: bucket.generation, body })
+    json(200, "{\"name\":${bw.q(name)},\"size\":\"${data.len()}\",\"crc32c\":\"${fixture_crc32c(data)}\",\"generation\":\"${bucket.generation}\"}")
+}
+
+priv fn bucket_connection(fd: std.os.Fd, mut bucket: FixtureBucket, mode: u32, deadline: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Problem }
+{
+    let bytes = std.bytes.Bytes.new()
+    let frame = Frame {}
+    while std.sys.Clock.now() < deadline && bytes.len() < MIB {
+        let n = std.sys.Net.recv_upto(fd, mut bytes, 65536) catch {
+            e => {
+                if e.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)); continue }
+                fail e
+            }
+        }
+        if n == 0 { return }
+        if frame.start == 0 {
+            let end = std.bytes.find(bytes.view_of(), 0, bytes.len(), b"\r\n\r\n")
+            if end == bytes.len() { continue }
+            frame = request_head(bytes.view_of()[0..end])?
+        }
+        if !complete_frame(mut frame, bytes.view_of())? { continue }
+        let reply = bucket_request(mut bucket, frame.request, bytes.view_of()[frame.start..frame.start+frame.length], mode)
+        let tx = std.bytes.Bytes.new()
+        serialize(mut tx, frame.request, move reply)
+        std.sys.Net.set_nonblocking(fd, false)?
+        std.sys.Net.send(fd, tx.view_of())?
+        return
+    }
+}
+
+priv fn bucket_fixture(listener: std.os.Fd, control: std.sync.Atomic<u32>) -> FixtureBucket
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let bucket = FixtureBucket {}
+    let deadline = std.sys.Clock.now() + 45_000_000_000
+    while std.sys.Clock.now() < deadline && control.load(.Acquire) != 1 {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        bucket_connection(fd, mut bucket, control.load(.Acquire), deadline) ?? ()
+    }
+    bucket
+}
+
+priv fn init_fixture_home(config: Config) -> Registry needs { DataIO } fails { Problem } {
+    std.sys.Fs.make_dir_all(config.data) catch { _ => fail server_error() }
+    private_dir("${config.data}/server")?
+    pin_backend(config)?
+    open_registry(config)?
+}
+
+/// Exercise the server's service boundary with two empty data directories
+/// pointing at the same loopback bucket. No personal environment is inherited.
+priv fn cloud_round_trip(config: Config, control: std.sync.Atomic<u32>)
+    needs { DataIO, std.sys.Clock, std.sys.Random, std.os.Libc, Dispatch, OAuthTransport, std.r#test.Asserts }
+    fails { Problem }
+{
+    let state = State { registry: init_fixture_home(config)? }
+    assert config.storage == "gcs" && state.registry.revision == "9007199254740994"
+    let check = Request { path: "/healthz", query: "verbose=1", bearer_hash: config.operator_hash.clone() }
+    let info = response_text(health(config, state, check)?)
+    assert bw.flag(info, "ok") && bw.text(info, "storage") == "gcs" && bw.text(info, "signIn") == "local"
+    let other = config.clone()
+    other.storage = "local"
+    assert (try pin_backend(other)).is_err()
+    other.storage = "gcs"
+    other.backend_id = digest("wrong bucket")
+    assert (try pin_backend(other)).is_err()
+
+    let login = Login { issuer: "local", subject: "case@example.test", email: "case@example.test", name: "Example" }
+    let issued = response_text(sign_in(config, mut state.registry, login, "First", 1000)?)
+    let token = bw.text(issued, "token")
+    let account = bw.text(bw.raw(issued, "account"), "id")
+    let session = bw.text(bw.raw(issued, "session"), "id")
+    assert valid_id(account) && valid_id(session) && bearer_text(token)
+    assert !Durable.load("")?.json.contains(token)
+    assert !(std.sys.Fs.exists(registry_file(config)) ?? true)
+    let req = Request { path: "/api/me", bearer_hash: digest(token) }
+    assert response_text(route(config, mut state, req, "", 1001)?).contains("case@example.test")
+
+    let meta = r#"{"version":1,"collections":{"projects":[{"id":"p1","name":"Permanent"}],"threads":[{"id":"t1","title":"Remote record","projectId":"p1","updatedAt":100}]},"documents":{},"logs":{}}"#
+    let threads = r#"{"version":1,"threads":{"t1":{"history":[{"role":"user","content":"Portable"}],"events":[{"seq":0,"type":"turn.started","text":"Restored"},{"seq":1,"type":"turn.finished","status":"completed"}]}}}"#
+    let blob = r#"{"version":1,"blobs":{"themes/one.bin":"AP8A"}}"#
+    req.method = "POST"
+    req.path = "/api/sync/meta"
+    let _ = route(config, mut state, req, meta, 1002)?
+    req.path = "/api/sync/threads"
+    let _ = route(config, mut state, req, threads, 1003)?
+    req.path = "/api/sync/blobs-batch"
+    let _ = route(config, mut state, req, blob, 1004)?
+    req.path = "/api/call"
+    req.version = "2"
+    let workspace = r#"{"name":"getWorkspace","args":[]}"#
+    let first = response_text(route(config, mut state, req, workspace, 1005)?)
+    assert bw.flag(first, "ok") && first.contains("Remote record")
+    let saved = open_store(config, account, 1005)?
+    assert !saved.db.pending_workspace && !(std.sys.Fs.exists("${saved.dir}/index.json") ?? true)
+
+    let fresh = config.clone()
+    fresh.data.push("-new")
+    let replica = State { registry: init_fixture_home(fresh)? }
+    assert usable(fresh, replica.registry, digest(token)).is_some()
+    let restored = response_text(route(fresh, mut replica, req, workspace, 1006)?)
+    assert bw.flag(restored, "ok") && restored.contains("Remote record")
+    assert Durable.load(account)?.revision == saved.revision
+    let output = response_text(sync_test(fresh, account, "GET", "/api/snapshot", "")?)
+    assert output.contains("Portable") && output.contains("Restored") && output.contains("AP8A")
+    let empty = response_text(sync_test(fresh, ACCOUNT_B, "GET", "/api/snapshot", "")?)
+    assert !empty.contains("Permanent") && !empty.contains("AP8A")
+
+    // A damaged local blob can be rehydrated. A corrupted cloud response with
+    // a valid transport CRC must still fail the SHA-256 content check.
+    let reloaded = open_store(fresh, account, 1007)?
+    let .Some(entry) = reloaded.db.blobs.lookup("themes/one.bin") else { fail server_error() }
+    let file = "${reloaded.dir}/objects/${entry.sha256}"
+    std.sys.write_text(file, "bad") catch { _ => fail server_error() }
+    control.store(4, .Release)
+    assert (try get_blob(reloaded, "themes/one.bin")).is_err()
+    control.store(0, .Release)
+    assert get_blob(reloaded, "themes/one.bin")? == [0, 255, 0]
+
+    let blocked = open_store(fresh, account, 1008)?
+    let job = PreparedTurn {
+        input: TurnInput { args: "[]", root: account_root(fresh, account), cwd: fresh.data.clone(), model: "fixture/model" },
+        revision: blocked.revision.clone(), before: "{}", origin: "fixture"
+    }
+    let other_blob = r#"{"version":1,"blobs":{"themes/two.bin":"AQID"}}"#
+    let _ = sync_test(config, account, "POST", "/api/sync/blobs-batch", other_blob)?
+    put_blob(mut blocked, "themes/conflict.bin", [3, 4])?
+    let .Err(cas) = (try commit_store(blocked)) else { fail server_error() }
+    assert cas.status == 409
+    let .Err(turn) = (try complete_turn(fresh, job, account, bw.ok("null"), 1009)) else { fail server_error() }
+    assert turn.status == 409
+    let current = open_store(fresh, account, 1010)?
+    assert !current.db.blobs.contains("themes/conflict.bin") && current.db.blobs.contains("themes/two.bin")
+
+    state.active = ActiveTurn { ticket: "busy", bearer_hash: digest(token), account: account.clone() }
+    control.store(2, .Release)
+    assert health(config, state, check)?.status == 503
+    assert (try route(config, mut state, req, workspace, 1011)).is_err()
+    assert state.active.cancel && usable(config, state.registry, digest(token)).is_none()
+    state.active = ActiveTurn {}
+    control.store(0, .Release)
+    assert route(config, mut state, req, workspace, 1011)?.status == 200
+
+    let _ = revoke(fresh, mut replica.registry, account, session)?
+    let .Err(stale) = (try sign_in(config, mut state.registry, login, "Stale write", 1012)) else { fail server_error() }
+    assert stale.status == 409
+    let .Err(denied) = (try route(config, mut state, req, workspace, 1013)) else { fail server_error() }
+    assert denied.status == 401 && state.registry.credentials.is_empty()
+    control.store(3, .Release)
+    assert (try open_registry(fresh)).is_err() && (try open_store(fresh, account, 1014)).is_err()
+    control.store(0, .Release)
+    assert open_registry(fresh)?.credentials.is_empty()
+}
+
+test "real GCS via loopback preserves sessions, account objects and workspace across cold caches and conflicts" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bloodywerk-server-cloud")?
+        defer temp.close_quiet()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let env = std.sys.EnvMap.from([
+            ("HOME", temp.path()), ("TMPDIR", temp.path()), ("BLOODYWERK_DATA_DIR", "${temp.path()}/home"),
+            ("BLOODYWERK_TOKEN", TEST_SECRET), ("BLOODYWERK_SIGN_IN", "local"),
+            ("BLOODYWERK_GCS_BUCKET", "fixture-bucket"), ("BLOODYWERK_GCS_ACCESS_TOKEN", BUCKET_TOKEN),
+            ("BLOODYWERK_GCS_API_BASE_URL", "http://127.0.0.1:$port")
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let config = read_config()?
+            let .Some(remote) = configured_storage(mut config)? else { fail server_error() }
+            provide { Cloud(remote), HostDispatch, TestOAuth } {
+                let control = std.sync.Atomic.new<u32>(0)
+                let (result, bucket) = scope {
+                    let worker = fork { bucket_fixture(listener, control) }
+                    let result = try cloud_round_trip(config, control)
+                    control.store(1, .Release)
+                    (result, worker.join_ok())
+                }
+                result?
+                assert bucket.conflicts >= 2 && bucket.files.contains("bloodywerk/v1/registry.json")
+            }
+        }
+    }
+}
+
+/// The separately compiled program must select Cloud at startup too. The
+/// second run sees only the remote bucket and the first run's session bearer.
+priv fn cloud_client(port: u16, operator: str, session: str) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { Problem }
+{
+    let health = reply_body(smoke_http(port, request_wire("GET", "/healthz?verbose=1", operator, ""), 200)?)
+    if bw.text(health, "storage") != "gcs" || bw.text(health, "signIn") != "local" {
+        fail smoke_failure("packaged cloud configuration")
+    }
+    if session.is_empty() {
+        let token = smoke_login(port, operator, "new-cloud")?
+        let meta = r#"{"version":1,"collections":{"projects":[{"id":"demo","name":"Restored project"}]}}"#
+        let blob = r#"{"version":1,"blobs":{"themes/first.bin":"AP8A"}}"#
+        let _ = smoke_http(port, request_wire("POST", "/api/sync/meta", token, meta), 200)?
+        let _ = smoke_http(port, request_wire("POST", "/api/sync/blobs-batch", token, blob), 200)?
+        return token
+    }
+    let snapshot = reply_body(smoke_http(port, request_wire("GET", "/api/snapshot", session, ""), 200)?)
+    if !snapshot.contains("Restored project") || !snapshot.contains("AP8A") { fail smoke_failure("packaged cloud restore") }
+    let call = r#"{"name":"getWorkspace","args":[]}"#
+    let workspace = reply_body(smoke_http(port, request_wire("POST", "/api/call", session, call), 200)?)
+    if !bw.flag(workspace, "ok") || !workspace.contains("Restored project") { fail smoke_failure("packaged cloud workspace") }
+    let _ = smoke_http(port, request_wire("POST", "/api/sign-out", session, ""), 200)?
+    let _ = smoke_http(port, request_wire("GET", "/api/me", session, ""), 401)?
+    ""
+}
+
+priv fn packaged_cloud_runs(binary: str, dir: str, secret: str, port: u16)
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { Problem }
+{
+    let session = ""
+    for home in ["first", "second"] {
+        let cmd = std.sys.command(binary)
+        cmd.cwd = dir.clone()
+        cmd.env = .Some([
+            "HOME=$dir", "TMPDIR=$dir", "PATH=/usr/bin:/bin", "BLOODYWERK_TOKEN_FILE=$dir/operator",
+            "BLOODYWERK_DATA_DIR=$dir/$home", "BLOODYWERK_SIGN_IN=local", "BLOODYWERK_PORT=0",
+            "BLOODYWERK_GCS_ACCESS_TOKEN=$BUCKET_TOKEN", "BLOODYWERK_GCS_BUCKET=fixture-bucket",
+            "BLOODYWERK_GCS_API_BASE_URL=http://127.0.0.1:$port"
+        ])
+        cmd.timeout_ns = 30_000_000_000
+        let child = std.sys.spawn_stdin(cmd) catch { _ => fail smoke_failure("packaged cloud process") }
+        child.close_stdin()
+        let listen = read_port(mut child) catch { e => { child.abort(); fail e } }
+        session = cloud_client(listen, secret, session) catch { e => { child.abort(); fail e } }
+        finish_packaged(move child, secret) catch {
+            std.sys.IoError { .. } => fail smoke_failure("packaged cloud shutdown")
+            Problem { .. } => fail smoke_failure("packaged cloud exit")
+        }
+    }
+}
+
+priv fn smoke_packaged_cloud(binary: str, dir: str, secret: str)
+    needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, Problem }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let control = std.sync.Atomic.new<u32>(0)
+    let (result, bucket) = scope {
+        let worker = fork { bucket_fixture(listener, control) }
+        let result = try packaged_cloud_runs(binary, dir, secret, port)
+        control.store(1, .Release)
+        (result, worker.join_ok())
+    }
+    result?
+    if bucket.files.len() < 4 { fail smoke_failure("packaged GCS registry, index and bytes") }
+}

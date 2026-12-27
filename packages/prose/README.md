@@ -19,7 +19,9 @@ prose.draw_artifact(mut v, "presentation", tool, input_json, dark, width, copy, 
 - `draw_markdown_file` accepts a project-relative Markdown file name. Links resolve against the file's directory. A leading slash means the project root in this context. `resolve_markdown_paths(raw, dir, folder)` returns ordered candidates including line suffixes. The current callback receives the first candidate, without a suffix. The host must still check file existence, authorization and symlink containment.
 - `draw_artifact` accepts the raw JSON object from a successful `show_page`, `show_canvas`, `show_preview`, `show_code_guide` or `show_view` call. A code-guide snapshot with indexed files shows saved source, two lines of context and the original highlighted range. A guide input without saved text links to the project file. Static views show every tab and let the reader copy a filled reply.
 
-Both `draw_artifact` and `draw_view` accept an optional final `binding: u64`. Set it when a callback captures a particular revision or tool call. Change it whenever those values change, even if the visible input and layout key stay the same. This refreshes cached actions while preserving form values. The desktop still checks each action against its current thread, transcript and selection.
+Both `draw_artifact` and `draw_view` accept an optional `binding: u64`. Set it when a callback captures a particular revision or tool call. Change it whenever those values change, even if the visible input and layout key stay the same. This refreshes cached actions while preserving form values. The desktop still checks each action against its current thread, transcript and selection.
+
+For a link context menu, pass a final `.Some(menu)` to `draw` after the phase, `draw_markdown_file` after the open handler, or `draw_artifact` and `draw_view` after the binding. The handler has type `fn(move str, f32, f32) -> Msg`. A right press or macOS Control-click supplies the validated target and the pointer position in window points. Only the ordinary open handler follows the link.
 
 ## Interactive views
 

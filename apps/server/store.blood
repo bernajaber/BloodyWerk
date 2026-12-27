@@ -46,6 +46,9 @@ priv struct SyncIndex {
 
 priv struct Store {
     dir: str
+    account: str = ""
+    workspace_stale: bool = false
+    revision: str = ""
     db: SyncIndex
     now: u64
     // Uploaded data is not persisted until all parts of a batch have been checked.
@@ -185,7 +188,7 @@ priv fn check_index(db: SyncIndex) -> Set<str> fails { Problem } {
     referenced
 }
 
-priv fn open_store(config: Config, account: str, now: u64) -> Store needs { std.sys.Fs } fails { Problem } {
+priv fn open_store(config: Config, account: str, now: u64) -> Store needs { DataIO } fails { Problem } {
     if !valid_id(account) { fail problem(403, "An account session is required.") }
     let parent = "${config.data}/server/sync"
     let dir = "$parent/$account"
@@ -193,15 +196,37 @@ priv fn open_store(config: Config, account: str, now: u64) -> Store needs { std.
     private_dir(dir)?
     private_dir("$dir/objects")?
     private_dir("$dir/search")?
-    let path = "$dir/index.json"
-    if !(std.sys.Fs.exists(path) ?? true) {
-        return Store { dir, db: SyncIndex {}, now }
+    let store = Store { dir, db: SyncIndex {}, now }
+    let text = ""
+    if config.storage == "local" {
+        let path = "${store.dir}/index.json"
+        if !(std.sys.Fs.exists(path) ?? true) { return store }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_INDEX_BYTES) catch { _ => fail corrupt_store() }
+        text = bytes.to_str() catch { _ => fail corrupt_store() }
+    } else {
+        store.account = account.clone()
+        let saved = Durable.load(account)?
+        if saved.revision == "" {
+            if saved.json != "" || (std.sys.Fs.exists("${store.dir}/published") ?? true) { fail corrupt_store() }
+            return store
+        }
+        store.revision = saved.revision.clone()
+        text = move saved.json
     }
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_INDEX_BYTES) catch { _ => fail corrupt_store() }
-    let text = bytes.to_str() catch { _ => fail corrupt_store() }
-    let db = std.json.decode<SyncIndex>(text) catch { _ => fail corrupt_store() }
-    let _ = check_index(db)?
-    Store { dir, db, now }
+    if text.len() > MAX_INDEX_BYTES || !bw.unique_json(text) { fail corrupt_store() }
+    store.db = std.json.decode<SyncIndex>(text) catch { _ => fail corrupt_store() }
+    let _ = check_index(store.db)?
+    if store.account != "" {
+        // A new machine must import a previously acknowledged workspace too.
+        // The marker is local and contains no client-supplied paths.
+        let revision = bw.load("${store.dir}/workspace-revision", "")
+        if !store.db.collections.is_empty() {
+            let native = "${account_root(config, account)}/workspace/index.json"
+            store.workspace_stale = revision != store.revision || !(std.sys.Fs.exists(native) ?? false)
+        }
+        if !(std.sys.Fs.exists("${store.dir}/published") ?? false) { let _ = bw.save("${store.dir}/published", "1") }
+    }
+    store
 }
 
 priv fn next_revision(mut store: Store) -> u64 fails { Problem } {
@@ -223,13 +248,25 @@ priv fn changed(mut store: Store, scope: str, thread: str) {
     }
 }
 
-priv fn object_bytes(store: Store, entry: StoredObject) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
-    if !object_key(entry.sha256) || entry.size > MAX_THREAD_BYTES { fail corrupt_store() }
-    if store.pending.get_view(entry.sha256) is .Some(bytes) { return bytes.to_owned() }
-    let path = "${store.dir}/objects/${entry.sha256}"
+priv fn cached_object(path: str, entry: StoredObject) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, entry.size) catch { _ => fail corrupt_store() }
     if bytes.len() != entry.size || std.enc.hex_32(std.crypto.sha256(bytes)) != entry.sha256 { fail corrupt_store() }
     std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn object_bytes(store: Store, entry: StoredObject) -> Vec<u8> needs { DataIO } fails { Problem } {
+    if !object_key(entry.sha256) || entry.size > MAX_THREAD_BYTES { fail corrupt_store() }
+    if store.pending.get_view(entry.sha256) is .Some(bytes) { return bytes.to_owned() }
+    let path = "${store.dir}/objects/${entry.sha256}"
+    cached_object(path, entry) catch {
+        e => {
+            if store.account == "" { fail e }
+            let bytes = Durable.get(store.account, entry.sha256, entry.size)?
+            if bytes.len() != entry.size || std.enc.hex_32(std.crypto.sha256(bytes)) != entry.sha256 { fail corrupt_store() }
+            std.sys.Fs.write_atomic(path, bytes.view_of()) ?? ()
+            bytes
+        }
+    }
 }
 
 priv fn stage(mut store: Store, move bytes: Vec<u8>, events: u64) -> StoredObject fails { Problem } {
@@ -248,19 +285,40 @@ priv fn forget_unreferenced(store: Store, keep: Set<str>) needs { std.sys.Fs } {
     }
 }
 
-priv fn commit_store(store: Store) needs { std.sys.Fs } fails { Problem } {
-    if !store.dirty { return }
+priv fn publish_store(store: Store) -> str needs { DataIO } fails { Problem } {
+    if !store.dirty { return store.revision.clone() }
     let keep = check_index(store.db)?
     let text = std.json.encode(store.db)
     if text.len() > MAX_INDEX_BYTES { fail quota_error() }
     for hash in store.pending.keys_view() {
         if !keep.contains(hash) { continue }
         let .Some(bytes) = store.pending.get_view(hash) else { fail server_error() }
-        std.sys.Fs.write_atomic("${store.dir}/objects/$hash", bytes.view_of()) catch { _ => fail server_error() }
+        let path = "${store.dir}/objects/$hash"
+        if store.account != "" {
+            Durable.put(store.account, hash, bytes.view_of())?
+            std.sys.Fs.write_atomic(path, bytes.view_of()) ?? ()
+        } else {
+            std.sys.Fs.write_atomic(path, bytes.view_of()) catch { _ => fail server_error() }
+        }
     }
-    // The registry lock serializes writers. A failed publish leaves the prior index readable.
-    if !bw.save("${store.dir}/index.json", text) { fail server_error() }
+    let revision = ""
+    if store.account == "" {
+        if !bw.save("${store.dir}/index.json", text) { fail server_error() }
+    } else {
+        // Publish only after all referenced bytes are durable. On conflict the
+        // other writer's head and objects remain intact.
+        revision = Durable.save(store.account, store.revision, text)?
+        let _ = bw.save("${store.dir}/published", "1")
+        if !store.db.pending_workspace && !store.workspace_stale {
+            let _ = bw.save("${store.dir}/workspace-revision", revision)
+        }
+    }
     forget_unreferenced(store, keep)
+    revision
+}
+
+priv fn commit_store(store: Store) needs { DataIO } fails { Problem } {
+    let _ = publish_store(store)?
 }
 
 priv fn sync_push(mut response: Response, account: str, origin: str, store: Store) {

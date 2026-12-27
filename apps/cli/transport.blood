@@ -1,0 +1,224 @@
+namespace werkcli
+
+priv const RESPONSE_LIMIT: u64 = 8388608
+priv const SERVER_UNREACHABLE: str = "No server response. Check the connection and TLS certificate before retrying."
+priv const BAD_RESPONSE: str = "The server sent an invalid turn response."
+
+priv fn bearer_token(value: str) -> bool {
+    if value.len() < 32 || value.len() > 512 { return false }
+    let padded = false
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '=' {
+            if i < 32 || i + 2 < value.len() { return false }
+            padded = true
+        } else if padded || !(std.text.is_ascii_alnum(b) || b == '-' || b == '.' ||
+            b == '_' || b == '+' || b == '/' || b == '~') { return false }
+    }
+    true
+}
+
+priv fn server_setting(name: str) -> str needs { std.sys.Env } {
+    first_env(["BLOODYWERK_$name", "N8N_WERK_$name", "N8N_LOOP_$name", "ROKURA_$name"])
+}
+
+priv fn server_token() -> str needs { std.sys.Fs, std.sys.Env } fails { Failure } {
+    let file = server_setting("TOKEN_FILE")
+    let token = server_setting("TOKEN")
+    if token.is_empty() { token = server_setting("SERVER_TOKEN") }
+    if !file.is_empty() {
+        if !token.is_empty() {
+            std.text.zeroize(mut token)
+            fail Failure { message: "Configure only one of BLOODYWERK_TOKEN_FILE and BLOODYWERK_TOKEN." }
+        }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(file, 1024) catch {
+            _ => fail Failure { message: "Cannot read the server token file. Use a regular file up to 1 KiB." }
+        }
+        defer { data.zeroize() }
+        let raw = data.to_str() ?? ""
+        defer { std.text.zeroize(mut raw) }
+        token = raw.trim()
+    }
+    if !bearer_token(token) {
+        std.text.zeroize(mut token)
+        fail Failure { message: "Set BLOODYWERK_TOKEN_FILE or BLOODYWERK_TOKEN to a valid server bearer." }
+    }
+    token
+}
+
+priv fn turn_json(turn: ServerTurn) -> str {
+    let json = "{\"prompt\":${bw.q(turn.prompt)}"
+    add_string(mut json, "threadId", turn.thread)
+    add_string(mut json, "projectId", turn.project)
+    json.push("}")
+    json
+}
+
+/// curl reads this single-use configuration through stdin. The only user text
+/// is already JSON-encoded, so escaping each quote and backslash keeps it on one
+/// physical config line. data-raw never treats an @ as a file reference.
+priv fn post_config(turn: ServerTurn, token: str, cancel: bool) -> str {
+    let path = if cancel { "/api/turn/cancel" } else { "/api/turn" }
+    let body = if cancel { "{}" } else { turn_json(turn) }
+    let escaped = body.replace("\\", "\\\\").replace("\"", "\\\"")
+    let config = "url = \"${turn.origin}$path\"\nrequest = POST\n"
+    config.push("header = \"Authorization: Bearer ")
+    config.push(token)
+    config.push("\"\nheader = \"X-N8N-Loop-API: 2\"\nheader = \"Content-Type: application/json\"\n")
+    config.push("header = \"Expect:\"\ndata-raw = \"$escaped\"\n")
+    config
+}
+
+priv fn post_command(origin: str, cancel: bool) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/curl")
+    let proto = if origin.starts_with("https://") { "=https" } else { "=http" }
+    let seconds: u64 = if cancel { 3 } else { 130 }
+    cmd.args = [
+        "-q", "--globoff", "--silent", "--noproxy", "*", "--proto", proto, "--tlsv1.2",
+        "--connect-timeout", "10", "--max-time", "$seconds", "--max-filesize", "$RESPONSE_LIMIT",
+        "--write-out", "\\n%{http_code}", "--config", "-"
+    ]
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.cwd = "/"
+    cmd.stderr = .Null
+    cmd.timeout_ns = (seconds + 1) * 1_000_000_000
+    cmd
+}
+
+priv struct ServerReply {
+    status: u64 = 0
+    body: str = ""
+    interrupted: bool = false
+}
+
+priv fn receive_reply(mut child: std.sys.PipeChild, watch: Option<std.sys.SignalWatcher>, deadline: u64, cancel: bool)
+    -> ServerReply needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let output = std.bytes.Bytes.new()
+    defer { output.zeroize() }
+    while std.sys.Clock.now() < deadline && output.len() <= RESPONSE_LIMIT + 4 {
+        if watch is .Some(w) {
+            if !cancel && (std.sys.Signals.try_recv(w) ?? .None).is_some() { return ServerReply { interrupted: true } }
+        }
+        let n = child.read_within(mut output, 50_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            std.sys.IoError { .. } => return ServerReply {}
+        }
+        if n != 0 { continue }
+        let size = output.len()
+        if size < 4 || output.view_of()[size - 4] != '\n' { return ServerReply {} }
+        let code = std.num.parse_u64(std.bytes.to_str(output.view_of()[size - 3..size]) ?? "") ?? 0
+        if code < 100 || code > 599 { return ServerReply {} }
+        output.truncate(size - 4)
+        return ServerReply { status: code, body: output.to_str() ?? "" }
+    }
+    ServerReply {}
+}
+
+priv fn post_turn(turn: ServerTurn, token: str, cancel: bool, watch: Option<std.sys.SignalWatcher>)
+    -> ServerReply needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let cmd = post_command(turn.origin, cancel)
+    let deadline = std.sys.Clock.now().saturating_add(cmd.timeout_ns)
+    let child = std.sys.spawn_stdin(cmd) ?? return ServerReply {}
+    let config = post_config(turn, token, cancel)
+    child.write_all(config) catch {
+        std.sys.IoError { .. } => {
+            std.text.zeroize(mut config)
+            child.abort()
+            return ServerReply {}
+        }
+    }
+    std.text.zeroize(mut config)
+    child.close_stdin()
+    let reply = receive_reply(mut child, watch, deadline, cancel)
+    if reply.status == 0 {
+        if reply.interrupted && !cancel {
+            // Keep the original request connected until the cancel endpoint has
+            // acknowledged it. A disconnected request is also stopped by the server.
+            let ack = post_turn(turn, token, true, watch)
+            let accepted = ack.status == 200 && bw.unique_json(ack.body) && bw.flag(ack.body, "ok") &&
+                bw.raw(ack.body, "value") == "true"
+            reply.body = if accepted { "Server cancellation requested." } else { "Server cancellation was not confirmed." }
+        }
+        child.abort()
+        return reply
+    }
+    let exit = child.close_exit() ?? return ServerReply {}
+    if exit != .Code(0) { return ServerReply {} }
+    reply
+}
+
+priv fn server_error(status: u64) -> str {
+    match status {
+        0 => SERVER_UNREACHABLE
+        400 => "The server rejected this prompt or thread selection."
+        401 => "The server rejected the bearer. Check the configured token."
+        403 => "Server turns are disabled or unavailable to this account."
+        409 => "The server is busy or the workspace has a conflict."
+        426 => "The server requires a different API version."
+        429 => "The server turn limit was reached. Try again later."
+        _ => if status >= 300 && status < 400 { "The server redirected the request. Redirects are disabled." }
+            else { "The server returned HTTP $status." }
+    }
+}
+
+/// Never print an authentication failure body. Also reject accidental echoes in
+/// otherwise successful responses, including Unicode-escaped JSON strings.
+priv fn echoes_token(value: std.json.Cursor, token: str) -> bool fails { std.json.Bad } {
+    let cursor = value
+    match cursor.kind()? {
+        .Object => {
+            loop {
+                let .Some(pair) = cursor.next_field()? else { break }
+                if pair.key_str()?.contains(token) || echoes_token(pair.value, token)? { return true }
+            }
+        }
+        .Array => {
+            loop {
+                let .Some(item) = cursor.next_elem()? else { break }
+                if echoes_token(item, token)? { return true }
+            }
+        }
+        .Str => return std.json.Cursor.decode<str>(cursor)?.contains(token)
+        _ => ()
+    }
+    false
+}
+
+priv fn server_result(reply: ServerReply, thread: str, token: str) -> str {
+    if reply.interrupted { return failed_result("cancelled", reply.body) }
+    if reply.status != 200 { return failed_result("failed", server_error(reply.status)) }
+    let invalid = failed_result("failed", BAD_RESPONSE)
+    if !bw.unique_json(reply.body) || reply.body.contains(token) ||
+        (echoes_token(std.json.Cursor.new(reply.body), token) ?? true) { return invalid }
+    if bw.raw(reply.body, "ok") == "false" {
+        return failed_result("failed", "The server could not start this turn. Check the thread, project and server configuration.")
+    }
+    if !bw.flag(reply.body, "ok") { return invalid }
+    let value = bw.raw(reply.body, "value")
+    let id = bw.text(value, "threadId")
+    let status = bw.text(value, "status")
+    let accepted: Vec<str> = ["completed", "cancelled", "interrupted", "step-limit", "context-full", "failed", "invalid-config"]
+    if !server_id(id) || (!thread.is_empty() && id != thread) ||
+        (bw.raw(value, "sessionId") != "null" && bw.text(value, "sessionId") != id) ||
+        !accepted.contains(status) || !bw.raw(value, "text").starts_with("\"") ||
+        !bw.raw(value, "usage").starts_with("{") { return invalid }
+    let events = bw.raw(value, "events")
+    if events != "null" && !events.starts_with("[") { return invalid }
+    for event in bw.items(events) {
+        if bw.text(event, "sessionId") != id || bw.text(event, "type").is_empty() ||
+            bw.text(event, "type") == "cli.result" { return invalid }
+    }
+    // Use only the receipt for this POST. The account's general event stream
+    // can contain unrelated turns from other clients.
+    bw.put(bw.put(value, "sessionId", bw.q(id)), "artifacts", "{}")
+}
+
+priv fn send_server_turn(turn: ServerTurn) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { Failure } {
+    let token = server_token()?
+    defer { std.text.zeroize(mut token) }
+    let watch = open_watcher()
+    defer close_watcher(move watch)
+    let response = post_turn(turn, token, false, watch)
+    server_result(response, turn.thread, token)
+}

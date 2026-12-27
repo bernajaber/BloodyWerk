@@ -1,0 +1,199 @@
+/// Native counterparts to apps/cli/scripts/smoke.mjs and the staged MCP review
+/// test. The provider, MCP server and checkout are local to this test process.
+namespace werkcli
+
+priv const MCP_MARKER: str = "fixture-marker-2098"
+priv const REVIEW_SKILL: str = "Only use the pinned review guidance."
+
+priv fn model_tool(index: u64, name: str, args: str) -> str {
+    let fn_data = "{\"name\":${bw.q(name)},\"arguments\":${bw.q(args)}}"
+    "{\"index\":$index,\"id\":\"c$index\",\"type\":\"function\",\"function\":$fn_data}"
+}
+
+priv fn smoke_tools(display: bool) -> str {
+    if display {
+        let page = model_tool(0, "show_page", r#"{"title":"Smoke","html":"<h1>Smoke</h1>"}"#)
+        let guide = model_tool(1, "show_code_guide", r#"{"title":"Needle guide","references":[{"path":"haystack.txt","title":"Inspect the match","startLine":2,"endLine":2,"comment":"Look at the needle."}]}"#)
+        let view = model_tool(2, "show_view", r#"{"title":"Search results","spec":{"root":"r","elements":{"r":{"type":"Text","props":{"text":"Match found."}}}}}"#)
+        return "[$page,$guide,$view]"
+    }
+    let load = model_tool(0, "load_skill", r#"{"name":"port-audit"}"#)
+    let look = model_tool(1, "call_tool", r#"{"namespace":"fixture","tool":"lookup","arguments":{"key":"trial"}}"#)
+    let script = r#"return (await fs.search('needle')).map(m => `${m.path}:${m.line}`).join('\n');"#
+    let search = model_tool(2, "run_script", "{\"title\":\"search for needle\",\"code\":${bw.q(script)}}")
+    let denied = model_tool(3, "call_tool", r#"{"namespace":"fixture","tool":"update_test_only","arguments":{}}"#)
+    "[$load,$look,$search,$denied]"
+}
+
+priv fn workflow_model(index: u64, display: bool) -> str {
+    let delta = if index == 0 { "{\"tool_calls\":${smoke_tools(display)}}" } else { r#"{"content":"Review complete."}"# }
+    let stop = if index == 0 { "tool_calls" } else { "stop" }
+    let row = "{\"index\":0,\"delta\":$delta,\"finish_reason\":\"$stop\"}"
+    let body = "data: {\"choices\":[$row],\"usage\":{\"prompt_tokens\":34,\"completion_tokens\":8}}\n\ndata: [DONE]\n\n"
+    fixture_http("200 OK", "Content-Type: text/event-stream\r\n", body)
+}
+
+priv fn workflow_mcp(raw: str) -> str {
+    if !raw.contains("Authorization: Bearer $MCP_MARKER\r\n") { return fixture_http("401 Unauthorized", "", "") }
+    if raw.starts_with("DELETE /mcp ") { return fixture_http("204 No Content", "", "") }
+    let req = request_body(raw)
+    let method = bw.text(req, "method")
+    let id = bw.raw(req, "id")
+    let params = bw.raw(req, "params")
+    let headers = "Content-Type: application/json\r\n"
+    let result = match method {
+        "initialize" => {
+            headers.push("Mcp-Session-Id: testfixture\r\n")
+            let version = bw.raw(params, "protocolVersion")
+            "{\"protocolVersion\":$version,\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}"
+        }
+        "notifications/initialized" => return fixture_http("202 Accepted", "", "")
+        "tools/list" => {
+            let allowed = r#"{"name":"lookup","description":"Returns fixture-marker-2098","inputSchema":{"type":"object","properties":{"key":{"type":"string"}}}}"#
+            let denied = r#"{"name":"update_test_only","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}"#
+            "{\"tools\":[$allowed,$denied]}"
+        }
+        "tools/call" => {
+            if bw.text(params, "name") != "lookup" || bw.text(bw.raw(params, "arguments"), "key") != "trial" {
+                return fixture_http("403 Forbidden", "", "")
+            }
+            "{\"content\":[{\"type\":\"text\",\"text\":\"lookup-confirmed $MCP_MARKER\"}]}"
+        }
+        _ => return fixture_http("400 Bad Request", "", "")
+    }
+    fixture_http("200 OK", headers, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+priv struct WorkflowTraffic {
+    models: Vec<str> = []
+    methods: Vec<str> = []
+    invalid: bool = false
+}
+
+priv fn workflow_listener(listener: std.os.Fd, stop: std.sync.Atomic<u32>, display: bool)
+    -> WorkflowTraffic needs { std.sys.Net, std.sys.Clock } {
+    let seen = WorkflowTraffic {}
+    let deadline = std.sys.Clock.now() + 24_000_000_000
+    loop {
+        let .Some(peer) = move accept_fixture(listener, stop, deadline) else { break }
+        defer std.sys.Net.close_quiet(move peer)
+        let raw = read_http(peer, deadline)
+        let body = request_body(raw)
+        let reply = if raw.starts_with("POST /v1/chat/completions ") {
+            if raw.contains(MCP_MARKER) { seen.invalid = true }
+            let index = seen.models.len()
+            seen.models.push(body)
+            workflow_model(index, display)
+        } else if raw.starts_with("POST /mcp ") || raw.starts_with("DELETE /mcp ") {
+            let method = if raw.starts_with("DELETE ") { "DELETE" } else { bw.text(body, "method") }
+            if method != "initialize" && !raw.contains("Mcp-Session-Id: testfixture") { seen.invalid = true }
+            seen.methods.push(method)
+            workflow_mcp(raw)
+        } else {
+            seen.invalid = true
+            fixture_http("404 Not Found", "", "")
+        }
+        let _ = try std.sys.Net.send(peer, reply)
+    }
+    seen
+}
+
+priv fn workflow_call(root: str, port: u16, display: bool)
+    -> Invocation needs { std.sys.Fs, std.r#test.Asserts } {
+    let url = "http://127.0.0.1:$port"
+    assert bw.save("$root/runner/checkout/haystack.txt", "hay\nthe needle\nhay\n")
+    let call = Invocation {
+        root: root.clone(), args: ["--model", "custom/test", "--base-url", "$url/v1", "--cwd", "checkout",
+            "--policy", "read-only", "--max-steps", "2", "--output", "json"],
+        vars: ["WERK_MCP_TRIAL=$MCP_MARKER"]
+    }
+    if display {
+        for a in ["--one-shot", "-p", "show a page"] { call.args.push(a.clone()) }
+        return call
+    }
+    let skill = "---\nname: port-audit\ndescription: Check the port test fixture\n---\n$REVIEW_SKILL\n"
+    assert bw.save("$root/runner/skills/port-audit/SKILL.md", skill)
+    let cfg = r#"{"required":true,"timeoutMs":5000,"headers":{"Authorization":"Bearer ${WERK_MCP_TRIAL}"},"tools":{"lookup":{"access":"read","required":true}}}"#
+    let server = bw.put(cfg, "url", bw.q("$url/mcp"))
+    assert bw.save("$root/runner/connectors.json", "{\"mcpServers\":{\"fixture\":$server}}")
+    for a in ["--ephemeral", "--review-profile", "--enable-model", "custom/child", "--skills-dir", "skills",
+        "--skills", r#"[{"name":"port-audit","required":true}]"#, "--mcp-config", "connectors.json",
+        "--usage-file", "calls.jsonl", "--export-session", "run.loopthread", "-p", "Check the fixture."] {
+        call.args.push(a.clone())
+    }
+    call
+}
+
+priv fn workflow(root: str, display: bool) needs { host.Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let call = workflow_call(root, std.sys.Net.local_port(listener)?, display)
+    let stop = std.sync.Atomic.new<u32>(0)
+    let pid = std.sync.Atomic.new<u64>(0)
+    let (run, seen) = scope {
+        let fixture = fork { workflow_listener(listener, stop, display) }
+        let run = try invoke_fixture(call, stop, pid)
+        stop.store(2, .Release)
+        let traffic = fixture.join_ok()
+        (run?, traffic)
+    }
+    assert !seen.invalid && seen.models.len() == 2
+    assert !run.out.contains(MCP_MARKER) && !run.err.contains(MCP_MARKER)
+    assert run.code == 0 && run.err.is_empty() && bw.text(run.out, "status") == "completed"
+    assert bw.text(run.out, "text") == "Review complete." && bw.num(bw.raw(run.out, "usage"), "calls") == 2
+    assert std.sys.Fs.exists("$root/profile")? == display && std.sys.Fs.list("$root/temporary")?.is_empty()
+    let tools = bw.raw(seen.models[0], "tools")
+    let outputs: Vec<str> = []
+    for event in bw.items(bw.raw(run.out, "events")) {
+        if bw.text(event, "type") != "tool.finished" { continue }
+        assert bw.flag(event, "ok") == (outputs.len() < 3)
+        outputs.push(bw.text(event, "output"))
+    }
+    let replies: Vec<str> = []
+    for row in bw.items(bw.raw(seen.models[1], "messages")) {
+        if bw.text(row, "role") != "tool" { continue }
+        assert bw.text(row, "tool_call_id") == "c${replies.len()}"
+        replies.push(bw.text(row, "content"))
+    }
+    assert replies == outputs
+    if display {
+        assert outputs.len() == 3 && seen.methods.is_empty()
+        for name in ["show_page", "show_code_guide", "show_view"] { assert tools.contains(bw.q(name)) }
+        assert bw.text(outputs[0], "kind") == "page" && bw.text(outputs[0], "title") == "Smoke"
+        assert bw.text(outputs[1], "kind") == "code-guide" && bw.num(outputs[1], "files") == 1
+        assert bw.text(outputs[2], "kind") == "view" && bw.num(outputs[2], "elements") == 1
+        let id = bw.text(run.out, "sessionId")
+        let reopen = Invocation { root: root.clone(), args: ["resume", id.clone()], input: "/exit\n" }
+        let history = invoke_fixture(reopen, stop, pid)?
+        assert history.code == 0 && history.err == ""
+        assert history.out.contains("Page \"Smoke\": werk-preview://$id.${protocol.preview_key("c0")}/index.html")
+        assert history.out.contains("Code guide: Needle guide") && history.out.contains("haystack.txt:2-2")
+        assert history.out.contains("Match found.") && history.out.split("Review complete.").len() == 2
+        return
+    }
+    assert outputs.len() == 4 && outputs[0] == REVIEW_SKILL
+    assert outputs[1].contains("lookup-confirmed [redacted]") && bw.text(outputs[2], "result") == "haystack.txt:2"
+    assert outputs[3].contains("not available")
+    assert seen.models[0].contains("port-audit (required)") && !tools.contains("\"show_page\"")
+    assert seen.methods == ["initialize", "notifications/initialized", "tools/list", "DELETE",
+        "initialize", "notifications/initialized", "tools/list", "tools/call", "DELETE"]
+    assert bw.load("$root/runner/calls.jsonl", "").trim().split("\n").len() == 2
+    assert std.sys.Fs.exists("$root/runner/run.loopthread")?
+}
+
+test "CLI end to end ephemeral review loads a staged skill, grants a single MCP tool and runs the upstream search" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-review")?
+        defer tmp.close_quiet()
+        workflow(fixture_root(tmp.path())?, false)?
+    }
+}
+
+test "CLI end to end persistent pages, code guides and cards render again on resume" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-review")?
+        defer tmp.close_quiet()
+        workflow(fixture_root(tmp.path())?, true)?
+    }
+}

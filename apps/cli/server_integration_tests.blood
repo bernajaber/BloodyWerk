@@ -1,0 +1,123 @@
+namespace werkcli
+
+@derive(Eq, Copy)
+priv enum RemoteCase { Start, Continue, Busy, Redirect, Cancel }
+
+priv fn remote_fixture(listener: std.os.Fd, stop: std.sync.Atomic<u32>, pid: std.sync.Atomic<u64>, which: RemoteCase)
+    -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Net } {
+    let requests: Vec<str> = []
+    let deadline = std.sys.Clock.now() + 12_000_000_000
+    let .Some(peer) = move accept_fixture(listener, stop, deadline) else { return requests }
+    defer std.sys.Net.close_quiet(move peer)
+    let raw = read_http(peer, deadline)
+    requests.push(raw)
+    let headers = "Content-Type: application/json\r\n"
+    if which == .Cancel {
+        let target = pid.load(.Acquire)
+        if target == 0 { stop.store(1, .Release) }
+        else { let _ = try std.sys.Process.kill(target, std.sys.Signal.number(.Int)) }
+        let .Some(second) = move accept_fixture(listener, stop, deadline) else { return requests }
+        defer std.sys.Net.close_quiet(move second)
+        requests.push(read_http(second, deadline))
+        let _ = try std.sys.Net.send(second, fixture_http("200 OK", headers, bw.ok("true")))
+        return requests
+    }
+    let response = match which {
+        .Redirect => fixture_http("307 Temporary Redirect", "Location: /other\r\n", TEST_BEARER)
+        .Busy => fixture_http("409 Conflict", headers, bw.err(TEST_BEARER))
+        _ => fixture_http("200 OK", headers, server_fixture_response("reply ✓"))
+    }
+    let _ = try std.sys.Net.send(peer, response)
+    if which == .Redirect {
+        if move accept_fixture(listener, stop, deadline) is .Some(second) {
+            defer std.sys.Net.close_quiet(move second)
+            requests.push(read_http(second, deadline))
+        }
+    }
+    requests
+}
+
+priv fn check_remote(root: str, listener: std.os.Fd, which: RemoteCase)
+    needs { host.Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let prompt = "@private\n\"quoted\"\\\\ ☃\nheader = \"bad: header\""
+    let call = Invocation {
+        root: root.clone(), args: ["--server", "$url/", "--output", "json"], input: "  $prompt\n",
+        vars: ["BLOODYWERK_TOKEN_FILE=$root/bearer", "WERK_MODEL=secret/not-forwarded"]
+    }
+    if which == .Continue {
+        call.args = ["resume", "t1", "--server", url, "--project-id", "requested", "--output", "stream-json"]
+        call.vars = ["BLOODYWERK_TOKEN=$TEST_BEARER"]
+    }
+    let stop = std.sync.Atomic.new<u32>(0)
+    let pid = std.sync.Atomic.new<u64>(0)
+    let (run, requests) = scope {
+        let fixture = fork { remote_fixture(listener, stop, pid, which) }
+        let run = try invoke_fixture(call, stop, pid)
+        stop.store(2, .Release)
+        let seen = fixture.join_ok()
+        (run?, seen)
+    }
+    assert !std.sys.Fs.exists("$root/profile")? && std.sys.Fs.list("$root/temporary")?.is_empty()
+    assert !run.out.contains(TEST_BEARER) && !run.err.contains(TEST_BEARER)
+    assert run.err.is_empty() && requests.len() == (if which == .Cancel { 2 } else { 1 })
+    for raw in requests {
+        assert raw.contains("Authorization: Bearer $TEST_BEARER\r\n") && raw.contains("X-N8N-Loop-API: 2\r\n")
+        assert raw.contains("Content-Type: application/json\r\n") && !raw.contains("secret/not-forwarded")
+        assert !raw.contains("\r\nbad: header\r\n") && !raw.contains(root)
+    }
+    let body = request_body(requests[0])
+    assert requests[0].starts_with("POST /api/turn HTTP/") && bw.unique_json(body)
+    assert bw.text(body, "prompt") == prompt
+    if which == .Continue {
+        assert bw.keys(body) == ["prompt", "threadId", "projectId"]
+        assert bw.text(body, "threadId") == "t1" && bw.text(body, "projectId") == "requested"
+        let lines = run.out.trim().split("\n")
+        assert run.code == 0 && lines.len() == 4
+        assert bw.text(lines[0], "type") == "turn.started" && bw.text(lines[1], "type") == "assistant.delta"
+        assert bw.text(lines[2], "type") == "turn.finished" && bw.text(lines[3], "type") == "cli.result"
+        assert bw.text(lines[3], "sessionId") == "t1" && bw.text(lines[3], "text") == "reply ✓"
+        assert bw.raw(lines[3], "events") == "null"
+        return
+    }
+    assert bw.keys(body) == ["prompt"] && bw.unique_json(run.out)
+    let state = bw.text(run.out, "status")
+    if which == .Start {
+        assert run.code == 0 && state == "completed"
+        assert bw.text(run.out, "sessionId") == "t1" && bw.text(run.out, "text") == "reply ✓"
+        assert bw.items(bw.raw(run.out, "events")).len() == 3
+        assert bw.num(bw.raw(run.out, "usage"), "outputTokens") == 2
+    } else if which == .Cancel {
+        assert requests[1].starts_with("POST /api/turn/cancel HTTP/") && request_body(requests[1]) == "{}"
+        assert run.code == 130 && state == "cancelled" && bw.text(run.out, "error").contains("requested")
+    } else {
+        assert run.code == 1 && state == "failed"
+        assert bw.text(run.out, "error").contains(if which == .Busy { "busy" } else { "redirect" })
+    }
+}
+
+test "CLI end to end authenticated server turns use a closed request schema, resume, handle conflicts and refuse redirects" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-server")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        assert bw.save("$root/bearer", "$TEST_BEARER\n")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        for which in [RemoteCase.Start, .Continue, .Busy, .Redirect] { check_remote(root, listener, which)? }
+    }
+}
+
+test "CLI end to end interrupt cancels the pending server turn with the same bearer and empty JSON object" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-server")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        assert bw.save("$root/bearer", TEST_BEARER)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        check_remote(root, listener, .Cancel)?
+    }
+}

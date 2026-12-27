@@ -1,0 +1,121 @@
+#!/bin/bash
+# Root-only bootstrapping. Do not enable xtrace or echo credential responses.
+set -euo pipefail
+
+if ! test -f /etc/bloodywerk/packages-ready; then
+  # Mask the package's default HTTP listener before installation.
+  systemctl mask nginx.service
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get -o Acquire::Retries=3 update
+  apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+    ca-certificates curl docker.io e2fsprogs iptables jq nginx openssl tini
+  systemctl daemon-reload
+  touch /etc/bloodywerk/packages-ready
+fi
+systemctl start docker.service
+umask 077
+
+# Keep the app's unprivileged UID away from Compute Engine metadata. Allow DNS.
+for rules in iptables ip6tables; do
+  address=169.254.169.254
+  if [ "$rules" = ip6tables ]; then address=fd20:ce::254; fi
+  rule=(-m owner --uid-owner 10001 -d "$address" -p tcp '!' --dport 53 -j REJECT)
+  "$rules" -w -C OUTPUT "$${rule[@]}" 2>/dev/null || "$rules" -w -I OUTPUT 1 "$${rule[@]}"
+done
+
+disk=/dev/disk/by-id/google-bloodywerk-state
+data=/mnt/bloodywerk
+fresh=false
+test -b "$disk"
+if ! mountpoint -q "$data"; then
+  install -d -m 0700 "$data"
+  if fs=$(blkid -p -s TYPE -o value "$disk"); then
+    test "$fs" = ext4
+  else
+%{ if restoring ~}
+    echo 'A restored state disk must already contain an ext4 filesystem' >&2
+    exit 1
+%{ else ~}
+    # No signature alone is insufficient. A damaged disk must never be reformatted.
+    test "$?" = 2
+    size=$(blockdev --getsize64 "$disk")
+    test "$size" -ge 10737418240
+    cmp -n "$size" "$disk" /dev/zero
+    mkfs.ext4 -q -F -m 1 -L bloodywerk "$disk"
+    fresh=true
+%{ endif ~}
+  fi
+  mount -t ext4 -o nodev,nosuid,noexec "$disk" "$data"
+fi
+test "$(findmnt -n -o SOURCE "$data")" = "$(readlink -e "$disk")"
+if "$fresh"; then
+  install -d -m 0700 -o 10001 -g 10001 "$data/state"
+  printf '%s\n' '${layout}' > "$data/layout"
+  sync -f "$data"
+fi
+# Refuse a missing tree or an implicit switch of sign-in or storage backend.
+test -d "$data/state"
+test ! -L "$data/state"
+test "$(cat "$data/layout")" = '${layout}'
+test "$(stat -c '%u:%g:%a' "$data/state")" = 10001:10001:700
+# Online ext4 growth is idempotent after increasing the Persistent Disk size.
+resize2fs "$disk"
+
+# Debian mounts /run as tmpfs. Keep all secret bytes off the two disks.
+test "$(findmnt -n -o FSTYPE -T /run)" = tmpfs
+install -d -m 0700 /run/bloodywerk
+install -d -m 0700 -o 10001 -g 10001 /run/bloodywerk/app
+install -d -m 0700 -o www-data -g www-data /run/bloodywerk-nginx
+cd /run/bloodywerk
+access=$(curl --disable --fail --silent --noproxy '*' --max-time 10 \
+  -H 'Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token |
+  jq -er '.access_token | select(type == "string" and length > 0)')
+docker_config=$(mktemp -d /run/bloodywerk/registry.XXXXXXXX)
+trap 'rm -rf "$docker_config"' EXIT
+printf '%s' "$access" | docker --config "$docker_config" login --username oauth2accesstoken --password-stdin '${registry}' >/dev/null
+docker --config "$docker_config" pull '${image}'
+%{ if postgres ~}
+docker --config "$docker_config" pull '${proxy_image}'
+%{ endif ~}
+
+fetch_secret() {
+  printf 'Authorization: Bearer %s\n' "$access" |
+    curl --disable --fail --silent --noproxy '*' --max-time 30 --proto '=https' --tlsv1.2 --header @- \
+      "https://secretmanager.googleapis.com/v1/projects/${project}/secrets/${name}-$1/versions/$2:access" |
+    jq -er '.payload.data | select(type == "string" and length > 0)' | base64 --decode > "$1"
+}
+%{ for key, version in versions ~}
+fetch_secret '${key}' '${version}'
+%{ endfor ~}
+unset access
+openssl x509 -noout -checkend 0 -in tls-cert >/dev/null
+openssl x509 -noout -checkhost '${host}' -in tls-cert | grep -q 'does match certificate'
+[[ "$(cat operator)" =~ ^[a-f0-9]{64}$ ]]
+mv -f operator app/operator
+%{ if google_login ~}
+login=$(cat login)
+[[ "$login" =~ ^[a-f0-9]{64}$ ]]
+test "$login" != "$(cat app/operator)"
+# The regex is anchored on the original method and URI, including the path boundary.
+{
+  printf '~^GET:/auth/start([?]|$) "Bearer %s";\n' "$login"
+  printf '~^GET:/auth/google/callback([?]|$) "Bearer %s";\n' "$login"
+  printf '~^POST:/auth/token([?]|$) "Bearer %s";\n' "$login"
+} > login.map
+unset login
+mv -f login google-client-id google-client-secret app/
+%{ endif ~}
+%{ if mcp_oauth ~}
+mv -f mcp-oauth-clients app/
+%{ endif ~}
+%{ if postgres ~}
+printf '%s\n' 'postgres://${database_user}@127.0.0.1:5432/bloodywerk?sslmode=disable' > app/db
+%{ endif ~}
+%{ if gcs ~}
+/bin/bash /etc/bloodywerk/refresh
+%{ endif ~}
+chmod 0400 app/*
+chown 10001:10001 app/*
+# Check key/certificate compatibility before exposing the proxy. Error output can
+# include the login map, so only send an unprivileged diagnostic to the journal.
+nginx -tq -c /etc/bloodywerk/nginx.conf 2>/dev/null || { echo 'TLS proxy configuration failed' >&2; exit 1; }
