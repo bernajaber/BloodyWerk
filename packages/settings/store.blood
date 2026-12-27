@@ -1,0 +1,241 @@
+/// A read-modify-write transaction holds a sibling sentinel across the atomic
+/// rename. The raw wire JSON stays confined to validated records.
+namespace settings
+
+priv struct Pending {
+    slot: str,
+    value: str,
+}
+
+priv struct Store {
+    host: str,
+    catalog: Map<str, Refreshed> = Map.new(),
+    prefs: str = DEFAULTS,
+    cloud: str = CLOUD,
+    theme: str = "n8n",
+    icons: str = "default",
+    credentials: Vec<str> = [],
+    models: Vec<str> = [],
+    rules: Vec<str> = [],
+    sessions: Vec<str> = [],
+    retired: Vec<str> = [],
+    staged: Vec<Pending> = [],
+}
+
+priv fn store_path(root: str) -> str { std.path.join(root, "settings/settings.json") }
+
+priv fn storage_error() -> Error { problem("Could not open the private settings store.") }
+
+priv fn corrupt() -> Error {
+    problem("The settings file is invalid or unreadable. Repair it before saving changes.")
+}
+
+priv fn lock_store(root: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Error } {
+    if !std.path.is_abs(root) || has_control(root) { fail storage_error() }
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail storage_error() }
+    let dir = std.path.join(root, "settings")
+    let created = try std.sys.Fs.create_dir_mode(dir, 0o700)
+    if created is .Err(e) {
+        if !(e.kind is .Exists) { fail storage_error() }
+    }
+    let info = std.sys.Fs.stat(dir) catch { std.sys.IoError { .. } => fail storage_error() }
+    if !(info.kind is .Dir) || (info.mode & 0o077) != 0 { fail storage_error() }
+    std.sys.Fs.lock_path(store_path(root)) catch { std.sys.IoError { .. } => fail storage_error() }
+}
+
+/// bw.save stages atomically inside the private directory. Set permissions
+/// and flush before exposing the new name. A pre-rename failure leaves the
+/// previous file intact, so staged vault slots may still be rolled back.
+priv fn publish_metadata(staging: str, path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    errdefer { std.sys.Fs.remove(staging) ?? () }
+    {
+        let file = std.sys.Fs.open(staging, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.set_file_mode(file, 0o600)?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    std.sys.Fs.rename(staging, path)?
+}
+
+priv fn save_document(path: str, contents: str) -> bool needs { std.sys.Fs } {
+    let staging = "$path.pending"
+    if !bw.save(staging, contents) { return false }
+    (try publish_metadata(staging, path)).is_ok()
+}
+
+priv fn flush_metadata(root: str) needs { std.sys.Fs } fails { Error } {
+    let dir = std.path.OsPath.from_str(std.path.join(root, "settings"))
+    // The rename has already happened. A failed directory sync must keep
+    // both generations of secrets and leave the retirement list intact.
+    std.sys.Fs.sync_dir_os(dir) catch {
+        std.sys.IoError { .. } => fail problem("Settings were written but could not be synchronized with storage.")
+    }
+}
+
+priv fn document(store: Store) -> str {
+    let body = bw.put("{\"version\":1}", "hostId", bw.q(store.host))
+    body = bw.put(body, "preferences", store.prefs)
+    body = bw.put(body, "daytona", store.cloud)
+    body = bw.put(body, "theme", bw.q(store.theme))
+    body = bw.put(body, "iconTheme", bw.q(store.icons))
+    body = bw.put(body, "rules", array(store.rules))
+    body = bw.put(body, "sessions", array(store.sessions))
+    body = bw.put(body, "retired", std.json.encode(store.retired))
+    body = bw.put(body, "credentials", array(store.credentials))
+    bw.put(body, "models", array(store.models))
+}
+
+priv fn read_document(raw: str) -> Store fails { Error } {
+    if !bw.unique_json(raw) || bw.num(raw, "version") != 1 { fail corrupt() }
+    let _ = fields(raw, ["version", "hostId", "preferences", "daytona", "theme", "iconTheme", "credentials", "models", "rules", "retired", "sessions"])?
+    let host = identifier(bw.raw(raw, "hostId"))?
+    if !host.starts_with("host_") || host.len() != 41 || (try std.Uuid.parse(host[5..])).is_err() { fail corrupt() }
+    let prefs = bw.raw(raw, "preferences")
+    let result = Store { host }
+    for key in fields(prefs, bw.keys(DEFAULTS))? {
+        let value = bw.raw(prefs, key)
+        if key == "defaultModelId" && value == "null" { continue }
+        validate_preference(key, value)?
+        if key == "featureFlags" {
+            result.prefs = bw.put(result.prefs, key, merge(bw.raw(DEFAULTS, key), value))
+        } else {
+            result.prefs = bw.put(result.prefs, key, value)
+        }
+    }
+    let cloud = bw.raw(raw, "daytona")
+    for key in fields(cloud, ["apiUrl", "defaultPlacement", "machineSize", "managed", "apiSlot", "gitSlot"])? {
+        let value = bw.raw(cloud, key)
+        if key == "apiSlot" || key == "gitSlot" {
+            if slot_size(bw.unquote(value)) == 0 { fail corrupt() }
+        } else if key == "managed" {
+            if value != "false" { fail corrupt() }
+        } else if key == "apiUrl" {
+            validate_preference("daytonaApiUrl", value)?
+        } else {
+            validate_preference(key, value)?
+        }
+    }
+    result.cloud = merge(CLOUD, cloud)
+    result.theme = theme_name(bw.raw(raw, "theme"))?
+    result.icons = theme_name(bw.raw(raw, "iconTheme"))?
+    for item in entries(bw.raw(raw, "rules"), 100_000)? {
+        // Invalid hand-edited rules confer no access.
+        if (try rule(item)) is .Ok(parsed) { result.rules.push(parsed.clone()) }
+    }
+    for item in entries(bw.raw(raw, "retired"), 100_000)? {
+        if slot_size(bw.unquote(item)) == 0 { fail corrupt() }
+        result.retired.push(bw.unquote(item))
+    }
+    if has(raw, "sessions") {
+        result.sessions = entries(bw.raw(raw, "sessions"), 18)?
+        for session in result.sessions { validate_session(session)? }
+    }
+    result.credentials = entries(bw.raw(raw, "credentials"), 10_000)?
+    result.models = entries(bw.raw(raw, "models"), 100_000)?
+    validate_records(result)?
+    result
+}
+
+/// Earlier builds duplicated account hints into settings.json and sometimes
+/// used the address in a generated name. Never rely on those hints for identity.
+priv fn clear_account_hints(mut store: Store) -> bool {
+    let changed = false
+    for i in 0..store.credentials.len() {
+        let c = store.credentials[i].clone()
+        if !has(c, "accountEmail") && !has(c, "accountPlan") { continue }
+        let email = bw.text(c, "accountEmail")
+        if email != "" && bw.text(c, "name").contains(email) {
+            c = bw.put(c, "name", bw.q("Connection ${i + 1}"))
+        }
+        store.credentials[i] = omit(omit(c, "accountEmail"), "accountPlan")
+        changed = true
+    }
+    changed
+}
+
+priv fn load_store(root: str) -> Store
+    needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let path = store_path(root)
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail storage_error() }
+    if !exists {
+        let id = new_id()?
+        let store = Store { host: "host_$id", catalog: read_catalog(models.catalog(root)) }
+        if !save_document(path, document(store)) { fail storage_error() }
+        flush_metadata(root)?
+        return store
+    }
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail corrupt() }
+    if !(info.kind is .File) || info.len > 16_777_216 { fail corrupt() }
+    let store = read_document(bw.load(path, "").trim()) catch { Error { .. } => fail corrupt() }
+    if clear_account_hints(mut store) {
+        if !save_document(path, document(store)) { fail storage_error() }
+        flush_metadata(root)?
+    }
+    store.catalog = read_catalog(models.catalog(root))
+    store
+}
+
+/// Tie an entry to its original endpoint as well as the store root. Changing a
+/// URL by hand in the settings file cannot silently move the associated key.
+priv fn seal(purpose: str, value: str) -> str {
+    let binding = sha_hex(purpose)
+    "$binding:$value"
+}
+
+priv fn unseal(purpose: str, payload: str) -> str {
+    let binding = sha_hex(purpose)
+    if !payload.starts_with("$binding:") { return "" }
+    payload[65..].clone()
+}
+
+priv fn read_secret(root: str, slot: str, purpose: str) -> str needs { Runner } {
+    if slot == "" { return "" }
+    unseal(purpose, secret(root, slot))
+}
+
+priv fn stage(mut store: Store, previous: str, purpose: str, value: str) -> str
+    needs { std.sys.Random } fails { Error } {
+    if previous != "" { store.retired.push(previous.clone()) }
+    if value == "" { return "" }
+    let payload = seal(purpose, value)
+    let slot = slot_id(payload)?
+    store.staged.push(Pending { slot: slot.clone(), value: payload })
+    slot
+}
+
+/// Publish the document only after all new OS secrets were written and read
+/// back. Remember obsolete slots across a crash, or a locked OS keychain.
+priv fn commit(root: str, mut store: Store) needs { std.sys.Fs, Runner } fails { Error } {
+    let _ = clear_account_hints(mut store)
+    let body = document(store)
+    if body.len() > 16_777_216 { fail problem("Settings exceed the storage limit.") }
+    // Never replace a readable document with one this version would reject.
+    let _ = read_document(body)?
+    let created: Vec<str> = []
+    let path = store_path(root)
+    for pending in store.staged {
+        if !deposit(root, pending.slot, pending.value) {
+            for slot in created { let _ = forget(root, slot) }
+            fail vault_error()
+        }
+        created.push(pending.slot.clone())
+    }
+    if !save_document(path, body) {
+        for slot in created { let _ = forget(root, slot) }
+        fail problem("Could not save settings.")
+    }
+    store.staged.clear()
+    flush_metadata(root)?
+    if !store.retired.is_empty() {
+        let retry: Vec<str> = []
+        for slot in store.retired {
+            if !forget(root, slot) { retry.push(slot.clone()) }
+        }
+        store.retired = move retry
+        if save_document(path, document(store)) { flush_metadata(root)? }
+        if !store.retired.is_empty() {
+            fail problem("Settings were saved, but the OS could not remove an obsolete secret. Unlock the keychain and retry.")
+        }
+    }
+}

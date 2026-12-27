@@ -1,0 +1,147 @@
+namespace models
+
+/// Host-supplied cancellation for prompts, retry delays and in-flight HTTP.
+pub service Cancellation {
+    fn cancelled() -> bool
+}
+
+/// Only user-visible text is emitted here. Usage, finish status, validated
+/// tool calls and the full answer arrive together in the returned envelope.
+pub service Deltas {
+    fn text(value: str)
+}
+
+priv layer Quiet: Deltas {
+    fn text(_value: str) {}
+}
+
+priv layer NeverCancelled: Cancellation {
+    fn cancelled() -> bool { false }
+}
+
+priv fn checkpoint() needs { Cancellation } fails { Error } {
+    if Cancellation.cancelled() { fail problem("Cancelled") }
+}
+
+priv fn pause_retry(delay: u64) needs { std.sys.Clock, Cancellation } fails { Error } {
+    let remaining = delay
+    while remaining != 0 {
+        checkpoint()?
+        let slice = std.num.min<u64>(remaining, 50)
+        std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+        remaining -= slice
+    }
+}
+
+/// One logical request gets a total time budget, including backoff and the
+/// one-time max_tokens compatibility correction. A timed-out, interrupted or
+/// invalid response is never replayed: it may already have incurred charges.
+priv fn perform(request: str, t: Target, probe: bool) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env, Cancellation, Deltas } fails { Error } {
+    let started = std.sys.Clock.now()
+    let seconds: u64 = if probe { 30 } else { 120 }
+    let url = completion_url(t)
+    let body = request_body_for(request, t, false)?
+    let authenticated = t.clone()
+    authorize_vertex(mut authenticated)?
+    let headers = auth_headers(authenticated)
+    let changed = false
+    let retries: u64 = 0
+    loop {
+        checkpoint()?
+        let elapsed = (std.sys.Clock.now() - started) / 1_000_000_000
+        if elapsed >= seconds { fail problem("The provider request timed out.") }
+        let live = Live { enabled: t.stream, protocol: t.protocol }
+        let response = send_cancellable(url, headers, body, seconds - elapsed, mut live)?
+        checkpoint()?
+        if success(response) {
+            let result = finish_turn(t, response.body, mut live)?
+            checkpoint()?
+            return result
+        }
+        if response.status == 400 && t.protocol == .Chat && !changed && bw.num(request, "maxTokens") > 0 &&
+            std.text.ascii_lower_str(response.body).contains("max_completion_tokens") {
+            body = request_body_for(request, t, true)?
+            changed = true
+            continue
+        }
+        if probe || retries >= 2 || !transient(response) || response.retry_after > 5 { fail failure_for(response) }
+        let backoff: u64 = if retries == 0 { 250 } else { 750 }
+        let delay = std.num.max(backoff, response.retry_after * 1000)
+        pause_retry(delay)?
+        retries += 1
+        continue
+    }
+}
+
+priv fn string_field(config: str, key: str) -> str fails { Error } {
+    let raw = bw.raw(config, key)
+    if raw == "null" { return "" }
+    if !raw.starts_with("\"") { fail problem("Expected a string for $key.") }
+    bw.unquote(raw)
+}
+
+priv fn validate_config(config: str) fails { Error } {
+    if !config.trim().starts_with("{") || !bw.valid(config) { fail problem("Expected a valid JSON object.") }
+    let seen: Set<str> = Set.new()
+    let cursor = std.json.Cursor.new(config)
+    while (cursor.next_field() ?? .None) is .Some(pair) {
+        let name = pair.key_str() ?? ""
+        if name.is_empty() || name.len() > 128 || seen.len() >= 128 || !seen.insert(name) {
+            fail problem("Duplicate, invalid or excessive request fields.")
+        }
+    }
+    for field in ["baseUrl", "baseURL", "adapter", "apiKey"] { let _ = string_field(config, field)? }
+    let keyless = bw.raw(config, "keyless")
+    if keyless != "null" && keyless != "false" && keyless != "true" { fail problem("keyless must be a boolean.") }
+    if bw.raw(config, "baseUrl") != "null" && bw.raw(config, "baseURL") != "null" &&
+        bw.text(config, "baseUrl") != bw.text(config, "baseURL") { fail problem("Conflicting provider endpoints.") }
+    if bw.text(config, "authKind").contains("subscription") || bw.raw(config, "subscription") != "null" {
+        fail problem("Subscription connections require a separate sign-in transport.")
+    }
+}
+
+priv fn run_completion(request: str) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Process, Cancellation, Deltas } fails { Error } {
+    checkpoint()?
+    if request.len() > MAX_REQUEST { fail problem("The request exceeded 64 MiB.") }
+    validate_config(request)?
+    if bw.raw(request, "usable") == "false" { fail problem("Credential unavailable on this device.") }
+    let id = split_model(bw.text(request, "model"))?
+    let target = resolved_target(request, id, bw.text(request, "apiKey"))?
+    target.speed = requested_speed(request, id, target.protocol)?
+    perform(request, target, false)?
+}
+
+/// Run one model turn. Streaming responses are assembled into one RPC result.
+pub fn complete(request: str) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+    provide { NeverCancelled } { complete_cancellable(request) }
+}
+
+/// Returns bw.err("Cancelled") if the caller stops the turn.
+pub fn complete_cancellable(request: str) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Process, Cancellation } {
+    provide { Quiet } { complete_streaming(request) }
+}
+
+/// With stream=true, publish visible text as the provider sends complete
+/// events. The final result is identical to the non-callback entry points.
+pub fn complete_streaming(request: str) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Process, Cancellation, Deltas } {
+    let value = run_completion(request) catch { Error { message } => return bw.err(message) }
+    bw.ok(value)
+}
+
+/// The dispatcher owns the saved connection and any compare-and-save operation.
+/// Probe one candidate key with a fixed, bounded turn and no automatic retries.
+priv fn test_key(config: str, candidate: str) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { Error } {
+    validate_config(config)?
+    if candidate.is_empty() || !valid_key(candidate) { fail problem("Invalid replacement API key.") }
+    let provider = bw.text(config, "providerId")
+    let model = bw.text(config, "modelId")
+    let id = if provider.is_empty() || model.is_empty() {
+        split_model(first(bw.text(config, "model"), bw.text(config, "id")))?
+    } else { ModelId { provider, model } }
+    let target = resolved_target(config, id, candidate)?
+    target.stream = false
+    let request = r#"{"messages":[{"role":"user","content":"Reply with OK."}],"maxTokens":32}"#
+    let _ = provide { NeverCancelled, Quiet } { perform(request, target, true)? }
+    "true"
+}

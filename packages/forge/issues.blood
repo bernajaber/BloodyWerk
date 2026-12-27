@@ -1,0 +1,205 @@
+/// Automatic issue links are verified before persistence. Only a definitive
+/// provider miss clears an existing automatic link. Offline, authorization,
+/// parse and timeout failures leave previous associations intact.
+namespace forge
+
+priv bundle IssueIO = { Reader, std.sys.Fs, std.sys.Clock }
+
+priv struct Poll {
+    account: str,
+    now: u64,
+    teams: Vec<str> = [],
+    tickets: Map<str, str>,
+    plain: Map<str, str>,
+}
+
+priv fn poll_path(ctx: Context, account: str, kind: str, id: str) -> str {
+    let hash = digest("1\0${ctx.cwd}\0$account\0$kind\0$id")
+    std.path.join(ctx.root, "forge/issues/$hash.json")
+}
+
+priv fn poll_hit(path: str, now: u64, ttl: u64) -> str needs { std.sys.Fs } {
+    let doc = bw.load(path, "")
+    let at = bw.num(doc, "at")
+    if at == 0 || at > now || !bw.valid(doc) { return "null" }
+    let value = bw.raw(doc, "value")
+    let limit = if value == "\"missing\"" { 1800000 } else { ttl }
+    if now - at < limit { value } else { "null" }
+}
+
+priv fn save_poll(path: str, now: u64, value: str) needs { std.sys.Fs } {
+    if value != "null" && bw.valid(value) { let _ = bw.save(path, "{\"at\":$now,\"value\":$value}") }
+}
+
+priv fn poll_teams(ctx: Context, poll: Poll) -> str needs { Reader, std.sys.Fs } {
+    let file = poll_path(ctx, poll.account, "teams", "me")
+    if !poll.account.is_empty() {
+        let value = poll_hit(file, poll.now, 600000)
+        if value.starts_with("[") { return value }
+    }
+    let user = linear(ctx, "get_user", r#"{"query":"me"}"#) ?? "null"
+    let teams = bw.raw(user, "teams")
+    if !teams.starts_with("[") && !bw.raw(teams, "nodes").starts_with("[") { return "null" }
+    let keys = std.json.encode(team_keys(user))
+    if !poll.account.is_empty() { save_poll(file, poll.now, keys) }
+    keys
+}
+
+priv fn poll_statuses(ctx: Context, poll: Poll, team: str) -> str needs { Reader, std.sys.Fs } {
+    let file = poll_path(ctx, poll.account, "statuses", team)
+    if !poll.account.is_empty() {
+        let value = poll_hit(file, poll.now, 600000)
+        if value.starts_with("[") { return value }
+    }
+    let data = linear(ctx, "list_issue_statuses", bw.put("{}", "team", bw.q(team))) ?? "null"
+    let result = parse_statuses(data) ?? "null"
+    if !poll.account.is_empty() { save_poll(file, poll.now, result) }
+    result
+}
+
+priv fn poll_issue(ctx: Context, id: str, mut poll: Poll) -> str needs { Reader, std.sys.Fs } {
+    if id.is_empty() || bare_issue(id) != id { return "null" }
+    if poll.tickets.lookup(id) is .Some(saved) { return saved }
+    let file = poll_path(ctx, poll.account, "ticket", id)
+    let result = "null"
+    if !poll.account.is_empty() { result = poll_hit(file, poll.now, 120000) }
+    if result == "null" {
+        let raw = fetch_issue(ctx, id) ?? "null"
+        if raw == "\"missing\"" { result = raw.clone() }
+        else { result = parse_issue(raw, id) ?? "null" }
+        if !poll.account.is_empty() { save_poll(file, poll.now, result) }
+    }
+    poll.tickets.insert(id.clone(), result.clone())
+    result
+}
+
+priv fn confirmed_id(ctx: Context, text: str, mut poll: Poll) -> str needs { Reader, std.sys.Fs } {
+    let ids = issue_ids(text, poll.teams)
+    for id in ids {
+        if poll_issue(ctx, id, mut poll).starts_with("{") { return id.clone() }
+    }
+    ""
+}
+
+priv fn first_message(ctx: Context, thread: str, now: u64) -> str needs { Local } {
+    let at = bw.num(thread, "updatedAt")
+    if at > 0 && at < now && now - at > 1209600000 { return "" }
+    let events = events_for(ctx, bw.text(thread, "id")) ?? []
+    for e in events {
+        if bw.text(e, "type") == "turn.started" { return bw.text(e, "text") }
+    }
+    ""
+}
+
+priv fn pr_text(root: str, tree: str, repo: str) -> str needs { std.sys.Fs } {
+    let branch = bw.text(repo, "branch")
+    if branch.is_empty() || branch == bw.text(repo, "baseBranch") { return "" }
+    let pr = bw.raw(cached_pr(root, bw.text(repo, "path"), branch), "pr")
+    if pr == "null" || !matches_checkout(pr, "", 0, bw.num(tree, "createdAt")) { return "" }
+    "${bw.text(pr, "title")}\n${bw.text(pr, "body")}"
+}
+
+priv fn reconcile(ctx: Context, thread: str, tree: str, row: str, todos: Vec<str>, mut poll: Poll) -> Vec<LinkEdit>
+    needs { Reader, std.sys.Fs } {
+    let changes: Vec<LinkEdit> = []
+    let current = bw.raw(row, "issue")
+    let old = bw.text(current, "id")
+    let from = bw.text(current, "source")
+    if !poll.teams.is_empty() && link_rank(from) >= 2 && !old.is_empty() && poll_issue(ctx, old, mut poll) == "\"missing\"" {
+        changes.push(LinkEdit { thread: thread.clone(), source: "linear", id: "", clear_if: current.clone() })
+        current = "null"
+    }
+    let repo = bw.at(bw.raw(tree, "repos"), 0)
+    let id = ""
+    let origin = "branch"
+    if !poll.teams.is_empty() && can_replace(current, origin) {
+        id = confirmed_id(ctx, bw.text(repo, "branch"), mut poll)
+        if id.is_empty() && can_replace(current, "pr") {
+            origin = "pr"
+            id = confirmed_id(ctx, pr_text(ctx.root, tree, repo), mut poll)
+        }
+    }
+    let scan = id.is_empty() && !poll.teams.is_empty() && can_replace(current, "message")
+    let check_plain = !plain_server().is_empty() && bw.num(thread, "updatedAt") > 0
+    if scan || check_plain {
+        let text = first_message(ctx, thread, poll.now)
+        if scan { origin = "message"; id = confirmed_id(ctx, text, mut poll) }
+        if check_plain {
+            for key in plain_refs(text) {
+                let edit = LinkEdit { thread: thread.clone(), source: "plain", id: key.clone(), origin: "message", key: plain_key(key) }
+                let matches = false
+                for item in bw.items(bw.raw(row, "links")) { if task_matches(item, edit) { matches = true } }
+                if matches { continue }
+                let task = plain_task(ctx, todos, key, mut poll.plain)
+                if task == "null" { continue }
+                edit.id = bw.text(task, "id")
+                edit.key = bw.text(task, "key")
+                changes.push(edit)
+            }
+        }
+    }
+    if !id.is_empty() && (old != id || from != origin) {
+        changes.push(LinkEdit { thread: thread.clone(), source: "linear", id: id.clone(), key: id.clone(), origin })
+    }
+    changes
+}
+
+priv fn get_issues(ctx: Context, pid: str, where: str, include: Vec<str>) -> str needs { IssueIO } fails { Problem } {
+    let ws = workspace_view(ctx)?
+    let project = find_project(ws, pid)?
+    let trees = bw.items(bw.raw(project, "worktrees"))
+    let path = links_file(ctx.root, pid)
+    let book = read_links(path)?
+    let todos = todo_list(ctx)
+    let poll = Poll { account: account_scope(), now: bw.now(), tickets: Map.new(), plain: Map.new() }
+    let keys = poll_teams(ctx, poll)
+    let connected = keys != "null"
+    poll.teams = std.json.decode<Vec<str>>(keys) ?? []
+    let threads: Vec<str> = []
+    let changes: Vec<LinkEdit> = []
+    for t in all_threads(ctx, ws, pid)? {
+        let id = bw.text(t, "id")
+        if !visible(t, pid, where, include.contains("thread:$id")) { continue }
+        threads.push(t.clone())
+        if bw.num(t, "archivedAt") != 0 { continue }
+        let tree = by_id(trees, bw.text(t, "worktreeId"))
+        let row = link_row(book, t)
+        for edit in reconcile(ctx, t, tree, row, todos, mut poll) { changes.push(edit.clone()) }
+    }
+    book = apply_links(path, changes)?
+    let links: Vec<str> = []
+    let ids: Vec<str> = []
+    for t in threads {
+        let row = link_row(book, t)
+        let id = bw.text(bw.raw(row, "issue"), "id")
+        if !id.is_empty() && !ids.contains(id) { ids.push(id) }
+        if bw.raw(row, "issue") != "null" || !bw.items(bw.raw(row, "links")).is_empty() {
+            links.push("${bw.raw(t, "id")}:$row")
+        }
+    }
+    for ref in include {
+        let id = issue_ref(ref)
+        if !id.is_empty() && !ids.contains(id) { ids.push(id) }
+    }
+    let issues: Vec<str> = []
+    let statuses: Vec<str> = []
+    if connected {
+        let teams: Vec<str> = []
+        for id in ids {
+            let issue = poll_issue(ctx, id, mut poll)
+            if !issue.starts_with("{") { continue }
+            issues.push("${bw.q(id)}:$issue")
+            let team = bw.text(bw.raw(issue, "team"), "key")
+            if !team.is_empty() && !teams.contains(team) { teams.push(team) }
+        }
+        for team in teams {
+            let rows = poll_statuses(ctx, poll, team)
+            if rows != "null" { statuses.push("${bw.q(team)}:$rows") }
+        }
+    }
+    let tasks = linked_tasks(ctx, threads, book, todos, mut poll.plain)
+    let out = "{\"issues\":{${std.text.join(issues, ",")}},\"statuses\":{${std.text.join(statuses, ",")}},\"connected\":$connected}"
+    if tasks != "{}" { out = bw.put(out, "linkedTasks", tasks) }
+    if !links.is_empty() { out = bw.put(out, "threadLinks", "{${std.text.join(links, ",")}}") }
+    out
+}

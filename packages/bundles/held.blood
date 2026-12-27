@@ -1,0 +1,138 @@
+/// Unlike the long-lived desktop process, the host can serve successive
+/// calls in different processes. Keep four short-lived snapshots per kind
+/// in its private state directory. All callers hold the bundles lock.
+namespace bundles
+
+priv bundle Access = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net }
+
+priv const HELD: u64 = 4
+priv const TTL: u64 = 30 * 60 * 1000
+
+@derive(std.Json)
+priv struct Receipt {
+    token: str,
+    created: u64,
+    digest: str,
+    devhub: bool = false,
+    projects: Vec<str> = [],
+}
+
+priv struct ExportTarget { path: str = "", note: str = "" }
+
+priv fn digest(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+priv fn bucket(root: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !absolute(root) { fail problem(INVALID_PATH) }
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail problem(IO) }
+    let dir = "$root/bundles"
+    if !confined(root, dir) { fail problem(INVALID_PATH) }
+    if !(std.sys.Fs.exists(dir) ?? true) {
+        std.sys.Fs.create_dir_mode(dir, 448) catch {
+            std.sys.IoError { .. } => if !is_folder(dir) { fail problem(IO) },
+        }
+    }
+    if !is_folder(dir) { fail problem(INVALID_PATH) }
+    dir
+}
+
+priv fn read_receipts(dir: str, kind: str) -> Vec<Receipt> needs { std.sys.Fs } fails { Problem } {
+    let path = "$dir/$kind.json"
+    if !(std.sys.Fs.exists(path) ?? true) { return [] }
+    let raw = read_text(dir, path, 2_500_000)?
+    let entries = std.json.decode<Vec<Receipt>>(raw) catch { std.json.Bad { .. } => fail problem(IO) }
+    if entries.len() > HELD { fail problem(IO) }
+    let names: Set<str> = Set.new()
+    for entry in entries {
+        if !valid_id(entry.token) || entry.token.len() != 36 || !names.insert(entry.token.clone()) ||
+            entry.projects.len() > 128 || entry.digest.len() != 64 { fail problem(IO) }
+        for folder in entry.projects { if !absolute(folder) { fail problem(IO) } }
+    }
+    entries
+}
+
+priv fn trim_receipts(dir: str, kind: str, drop: str, added: Option<Receipt>) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let now = bw.now()
+    let entries = read_receipts(dir, kind)?
+    let keep: Vec<Receipt> = []
+    let remove: Vec<str> = []
+    if added is .Some(item) { keep.push(item.clone()) }
+    for entry in entries {
+        if entry.created > now || now - entry.created > TTL || keep.len() >= HELD || entry.token == drop {
+            remove.push(entry.token.clone())
+        } else { keep.push(entry.clone()) }
+    }
+    if remove.is_empty() && added.is_none() { return }
+    if !bw.save("$dir/$kind.json", std.json.encode(keep)) { fail problem(IO) }
+    for token in remove {
+        let path = "$dir/$kind-$token.zip"
+        std.sys.Fs.remove(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => fail problem("Could not remove a cached bundle."),
+        }
+    }
+}
+
+priv fn hold(dir: str, kind: str, bytes: [u8], devhub: bool, projects: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let token = random_id()?
+    let path = "$dir/$kind-$token.zip"
+    let receipt = Receipt { token: token.clone(), created: bw.now(), digest: digest(bytes), devhub, projects: projects.clone() }
+    write_bytes(path, bytes)?
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    trim_receipts(dir, kind, "", .Some(receipt))?
+    token
+}
+
+priv fn held(dir: str, kind: str, token: str) -> (Receipt, Vec<u8>) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if !valid_id(token) || token.len() != 36 { fail problem(EXPIRED) }
+    let now = bw.now()
+    for item in read_receipts(dir, kind)? {
+        if item.token != token { continue }
+        if item.created > now || now - item.created > TTL {
+            trim_receipts(dir, kind, token, .None)?
+            fail problem(EXPIRED)
+        }
+        let bytes = read_bytes("$dir/$kind-$token.zip", MAX_ZIP)?
+        if digest(bytes) != item.digest {
+            trim_receipts(dir, kind, token, .None)?
+            fail problem("The prepared file changed. Start again.")
+        }
+        return (item.clone(), bytes)
+    }
+    fail problem(EXPIRED)
+}
+
+priv fn finish(dir: str, token: str, target: ExportTarget) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    let (receipt, wire) = held(dir, "export", token)?
+    let path = target.path
+    let note = target.note
+    if path.is_empty() {
+        // JSON representation of Uint8Array. Build directly to avoid
+        // materializing a JSON tree per byte.
+        let out = std.bytes.Bytes.new()
+        out.push_byte('[')
+        for i in 0..wire.len() {
+            if i != 0 { out.push_byte(',') }
+            out.push_u64(wire[i].to_u64())
+        }
+        out.push_byte(']')
+        let result = out.to_str() catch { std.Malformed { .. } => fail problem(IO) }
+        trim_receipts(dir, "export", token, .None)?
+        return result
+    }
+    if !bundle_path(path) { fail problem(INVALID_PATH) }
+    if note.trim().is_empty() { write_bytes(path, wire)? }
+    else {
+        let files = unzip(wire)?
+        let raw = content(files, "manifest.json")
+        let ctx = Scrub { folders: Folders { home: home_folder(), projects: receipt.projects.clone() }, secrets: bw.num(raw, "secretsRedacted") }
+        let updated = add_note(raw, note, mut ctx)?
+        for f in mut files {
+            if f.name == "manifest.json" { f.bytes = std.bytes.of_str(updated) }
+        }
+        write_bytes(path, zip(files)?)?
+    }
+    trim_receipts(dir, "export", token, .None)?
+    bw.q(path)
+}

@@ -1,0 +1,150 @@
+namespace settings
+
+priv const ISSUER: str = "https://auth.openai.com"
+priv const RESOURCE: str = "https://api.openai.com/v1"
+priv const REGISTRATION_ID: str = "dynamic_agent_client"
+priv const PLAN_SCOPE: str = "chatgpt.tokens.use.direct"
+priv const MANUAL_URI: str = "http://127.0.0.1:1455/auth/callback"
+
+priv struct Grant {
+    client: str,
+    code: str,
+}
+
+priv fn random_token() -> str needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail problem("Could not start a secure sign-in.") }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+priv fn proof(client: str, redirect: str, retry: bool) -> str needs { std.sys.Random } fails { Error } {
+    let out = bw.put("{}", "state", bw.q(random_token()?))
+    out = bw.put(out, "nonce", bw.q(random_token()?))
+    out = bw.put(out, "verifier", bw.q(random_token()?))
+    out = bw.put(out, "redirect", bw.q(redirect))
+    out = bw.put(out, "retry", flag(retry))
+    set_text(out, "clientId", client)
+}
+
+priv fn authorization(host: str, material: str) -> str {
+    let client = bw.text(material, "clientId")
+    let uuid = host[5..].clone()
+    let verifier = bw.text(material, "verifier")
+    let challenge = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+    let options: Vec<(str,str)> = [
+        ("client_id", if client == "" { REGISTRATION_ID } else { client.clone() }),
+        ("ext_agent_host_id", "urn:uuid:$uuid"),
+        ("response_type", "code"),
+        ("redirect_uri", bw.text(material, "redirect")),
+        ("scope", "openid profile email offline_access resource.invoke $PLAN_SCOPE"),
+        ("resource", RESOURCE),
+        ("state", bw.text(material, "state")),
+        ("nonce", bw.text(material, "nonce")),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+    ]
+    // No id_token_hint or login_hint. Authorization URLs are returned to the renderer.
+    if client == "" { options.push(("agent_name_hint", "BloodyWerk")) }
+    if client != "" && bw.flag(material, "consent") { options.push(("prompt", "consent")) }
+    "$ISSUER/api/accounts/authorize?${form(options)}"
+}
+
+priv fn authorization_result(host: str, id: str, material: str) -> str {
+    let out = bw.put("{}", "sessionId", bw.q(id))
+    out = bw.put(out, "authorizeUrl", bw.q(authorization(host, material)))
+    if bw.flag(material, "retry") { out = bw.put(out, "status", bw.q("retry")) }
+    out
+}
+
+priv fn issued_client(client: str) -> bool {
+    if client == "" || client.len() > 1000 || client == REGISTRATION_ID { return false }
+    for c in client.chars() { if c < 33 || c > 126 { return false } }
+    true
+}
+
+priv fn bad_callback() -> Error { problem("This sign-in callback is invalid.") }
+
+priv fn params(query: str) -> Map<str,Vec<str>> fails { Error } {
+    let result = Map.new<str,Vec<str>>()
+    let offset: u64 = 0
+    while offset < query.len() {
+        let item = std.url.next_param(query, mut offset) catch {
+            NotFound { .. } => break,
+            std.Malformed { .. } => fail bad_callback(),
+        }
+        if item.key == "code" || item.key == "state" || item.key == "error" || item.key == "client_id" {
+            let found = result.remove(item.key) ?? []
+            found.push(item.value.clone())
+            result.insert(item.key.clone(), found)
+        }
+    }
+    result
+}
+
+/// Unknown origin or state means the user can paste another URL. Once the
+/// state matches, every callback is terminal except the single grant retry.
+priv fn parse_callback(material: str, raw: str, mut matched: bool) -> Grant fails { Error } {
+    let input = raw.trim()
+    let redirect = bw.text(material, "redirect")
+    if redirect == "" || !input.starts_with("$redirect?") || input.contains("#") || has_control(input) {
+        fail problem("Paste the full callback URL from your browser address bar.")
+    }
+    let query = params(input[redirect.len() + 1..].clone())?
+    let states = query.get("state") ?? []
+    if states.len() != 1 || states[0] == "" || states[0] != bw.text(material, "state") {
+        fail problem("This callback URL does not match the current sign-in session.")
+    }
+    matched = true
+    let codes = query.get("code") ?? []
+    let clients = query.get("client_id") ?? []
+    let errors = query.get("error") ?? []
+    if !errors.is_empty() {
+        if errors.len() != 1 || !codes.is_empty() { fail bad_callback() }
+        if errors[0] == "access_denied" { fail problem("ChatGPT sign-in was canceled.") }
+        if errors[0] == "invalid_client" { fail problem("This ChatGPT connection is no longer valid. Remove it and sign in again.") }
+        fail problem("ChatGPT sign-in failed. Try again.")
+    }
+    let client = bw.text(material, "clientId")
+    if client == "" {
+        if clients.len() != 1 || clients[0] == REGISTRATION_ID { fail bad_callback() }
+        client = clients[0].clone()
+    } else if !clients.is_empty() && (clients.len() != 1 || clients[0] != client) { fail bad_callback() }
+    if !issued_client(client) || codes.len() != 1 ||
+        codes[0] == "" || has_control(codes[0]) { fail bad_callback() }
+    Grant { client, code: codes[0].clone() }
+}
+
+priv fn bad_token() -> Error { problem("ChatGPT returned an unexpected sign-in response. Try again.") }
+
+priv fn token_request(params: Vec<(str, str)>, allow_retry: bool, refresh: bool)
+    -> str needs { Runner } fails { Error } {
+    let post = form(params)
+    post.push("&resource=${form_value(RESOURCE)}")
+    let result = http_request("$ISSUER/api/accounts/oauth/token", ["Content-Type: application/x-www-form-urlencoded"], post)?
+    let raw = result.body.clone()
+    if result.status < 200 || result.status >= 300 {
+        if result.status == 400 && allow_retry && bw.valid(raw) && bw.text(raw, "error") == "invalid_grant" { return "retry" }
+        if refresh { fail problem("Reconnect your ChatGPT subscription in Settings → Models.") }
+        fail problem("The ChatGPT token request was rejected (HTTP ${result.status}).")
+    }
+    if !bw.unique_json(raw) || !raw.starts_with("{") { fail bad_token() }
+    for key in ["access_token", "refresh_token", "id_token"] {
+        if refresh && key != "access_token" && !has(raw, key) { continue }
+        let token = bw.text(raw, key)
+        if token == "" || token.len() > 32_000 || has_control(token) { fail bad_token() }
+    }
+    let seconds = bw.num(raw, "expires_in")
+    if seconds == 0 || seconds > 31_536_000 { fail bad_token() }
+    if !refresh || has(raw, "scope") {
+        let scope = bw.text(raw, "scope").replace("\t", " ").replace("\n", " ")
+        if !scope.split(" ").contains(PLAN_SCOPE) {
+            fail problem("Allow n8n Werk to use your ChatGPT plan, then try again.")
+        }
+    }
+    raw
+}
+
+priv fn form_value(value: str) -> str {
+    let encoded = ""
+    std.enc.push_percent(mut encoded, value, .Form)
+    encoded
+}

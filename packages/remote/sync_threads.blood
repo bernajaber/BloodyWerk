@@ -1,0 +1,170 @@
+namespace remote
+
+priv const FETCH_THREADS: u64 = 40
+priv const CHANGED: str = "The cloud workspace changed during sync. Retry to refresh the manifest."
+
+/// Wire thread logs use history while the workspace API uses messages.
+/// Select individual fields so unrelated settings can never hitch a ride
+/// in an outer log envelope.
+priv fn portable_log(raw: str, for_upload: bool) -> str fails { Error } {
+    let histories = field_count(raw, "history")
+    let messages = field_count(raw, "messages")
+    if histories + messages != 1 || field_count(raw, "events") != 1 { fail problem(SNAPSHOT_ERROR) }
+    let history = bw.raw(raw, if histories == 1 { "history" } else { "messages" })
+    let events = bw.raw(raw, "events")
+    if !array(history) || !array(events) { fail problem(SNAPSHOT_ERROR) }
+    if for_upload { return "{\"history\":$history,\"events\":$events}" }
+    "{\"version\":1,\"messages\":$history,\"events\":$events}"
+}
+
+priv fn host_id(dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let path = std.path.join(dir, "host-id")
+    if maybe_stat(path)?.is_some() {
+        let id = private_text(path)?
+        if id.starts_with("host_") && valid_slot(id[5..].clone()) { return id }
+        fail problem(INVALID_STATE)
+    }
+    let id = bw.id()
+    if !valid_slot(id) { fail problem("Secure random data is unavailable.") }
+    if !bw.save(path, "host_$id") { fail problem(STORAGE_ERROR) }
+    "host_$id"
+}
+
+priv fn push_threads(c: Client, local: Snapshot, plan: UploadPlan, mut op: Operation)
+    needs { Desktop, Http, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error }
+{
+    let n = plan.send.len()
+    let done: u64 = 0
+    while done < n {
+        set_progress(c, mut op, "threads", done, n, 0, 0)?
+        let size: u64 = 0
+        let batch: Vec<str> = []
+        while done + batch.len() < n && batch.len() < 500 {
+            checkpoint(c.marker)?
+            let id = plan.send[done + batch.len()]
+            let .Some(log) = local.logs.get_view(id) else { fail problem(SNAPSHOT_ERROR) }
+            if !batch.is_empty() && size + log.len() + id.len() + 4 > THREAD_BATCH { break }
+            let entry = "${bw.q(id)}:${portable_log(log, true)?}"
+            size += entry.len() + 1
+            batch.push(entry)
+        }
+        let payload = "{\"version\":1,\"mode\":\"merge\",\"threads\":${members(batch)}}"
+        let reply = checked_json(send_gzip(c, "/api/sync/threads", payload)?)?
+        let written = acknowledge(reply, "written")?
+        if written > batch.len() || acknowledge(reply, "skipped")? != batch.len() - written {
+            fail problem(BAD_ACK)
+        }
+        done += batch.len()
+    }
+    set_progress(c, mut op, "threads", done, n, 0, 0)?
+}
+
+priv fn project_data(projects: Vec<str>, threads: Vec<str>) -> str {
+    "{\"projects\":${joined(projects)},\"threads\":${joined(threads)}}"
+}
+
+priv fn push_meta(c: Client, plan: UploadPlan, mut op: Operation)
+    needs { Desktop, Http, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error }
+{
+    set_progress(c, mut op, "meta", 0, 1, 0, 0)?
+    let collections = project_data(plan.projects, plan.threads)
+    let host = host_id(c.dir)?
+    let body = "{\"version\":1,\"mode\":\"merge\",\"collections\":$collections,\"documents\":{},\"logs\":{},\"hostId\":${bw.q(host)}}"
+    let ack = checked_json(send_gzip(c, "/api/sync/meta", body)?)?
+    // Existing records can be skipped under merge semantics, so only the
+    // upper bound is known. We did not submit any documents or log streams.
+    if acknowledge(ack, "records")? > plan.projects.len() + plan.threads.len() ||
+        acknowledge(ack, "documents")? != 0 || acknowledge(ack, "logEntries")? != 0 {
+        fail problem(BAD_ACK)
+    }
+    set_progress(c, mut op, "meta", 1, 1, 0, 0)?
+}
+
+priv fn thread_page(raw: str, ids: Vec<str>, remote: Manifest) -> Vec<str>
+    needs { std.sys.Random } fails { Error }
+{
+    if !object(raw) || bw.num(raw, "version") != 1 || field_count(raw, "version") != 1 ||
+        field_count(raw, "threads") != 1 { fail problem(SNAPSHOT_ERROR) }
+    let logs = log_entries(bw.raw(raw, "threads"))?
+    if logs.len() != ids.len() { fail problem(CHANGED) }
+    let entries: Vec<str> = []
+    for id in ids {
+        let .Some(log) = logs.get_view(id) else { fail problem(CHANGED) }
+        let .Some(info) = remote.threads.get_view(id) else { fail problem(CHANGED) }
+        if event_count(log)? != info.events { fail problem(CHANGED) }
+        entries.push("${bw.q(id)}:${portable_log(log, false)?}")
+    }
+    entries
+}
+
+/// Read only missing/newer logs. A server can impose a lower page limit
+/// than ours. A response can also cross our local cap before the server's
+/// limit. Reduce the batch in either case, without retrying the same page.
+priv fn pull_threads(c: Client, ids: Vec<str>, remote: Manifest, mut op: Operation) -> str
+    needs { Desktop, Http, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error }
+{
+    let entries: Vec<str> = []
+    let size: u64 = 0
+    let page = FETCH_THREADS
+    while entries.len() < ids.len() {
+        set_progress(c, mut op, "threads", entries.len(), ids.len(), 0, 0)?
+        let batch: Vec<str> = []
+        let end = std.num.min(entries.len() + page, ids.len())
+        for i in entries.len()..end { batch.push(ids[i].clone()) }
+        let req = signed_request(c, "/api/sync/threads/fetch")
+        req.limit = MAX_RESPONSE
+        req.method = "POST"
+        req.json = "{\"ids\":${std.json.encode(batch)}}"
+        let result = sync_request(c, req) catch {
+            Error { message } => {
+                if message == TOO_LARGE && batch.len() > 1 {
+                    page = batch.len() / 2
+                    continue
+                }
+                fail problem(message)
+            }
+        }
+        if result.status == 413 && batch.len() > 1 {
+            page = batch.len() / 2
+            continue
+        }
+        let logs = thread_page(checked_json(result)?, batch, remote)?
+        for entry in move logs {
+            size += entry.len() + 1
+            if size > SNAPSHOT_LIMIT { fail problem(SYNC_SIZE_ERROR) }
+            entries.push(entry)
+        }
+    }
+    set_progress(c, mut op, "threads", entries.len(), ids.len(), 0, 0)?
+    members(entries)
+}
+
+priv fn workspace_data(meta: str, logs: str, remote: Manifest, ids: Vec<str>) -> str
+    needs { std.sys.Random } fails { Error }
+{
+    if !object(meta) || bw.num(meta, "version") != 1 || field_count(meta, "version") != 1 ||
+        field_count(meta, "collections") != 1 { fail problem(SNAPSHOT_ERROR) }
+    let data = bw.raw(meta, "collections")
+    let projects = rows(data, "projects")?
+    let threads = rows(data, "threads")?
+    let project_ids = secure_map<bool>()?
+    let thread_ids = secure_map<bool>()?
+    for p in projects {
+        if deleted_record(p, remote.projects_deleted) { fail problem(CHANGED) }
+        project_ids.insert(bw.text(p, "id"), true)
+    }
+    for t in threads {
+        let id = bw.text(t, "id")
+        if !project_ids.contains(bw.text(t, "projectId")) ||
+            (!remote.threads.contains(id) && deleted_record(t, remote.deleted)) {
+            fail problem(CHANGED)
+        }
+        thread_ids.insert(id, true)
+    }
+    for id in ids {
+        if !thread_ids.contains(id) { fail problem(CHANGED) }
+    }
+    let collections = project_data(projects, threads)
+    if collections.len() + logs.len() + 64 > SNAPSHOT_LIMIT { fail problem(SYNC_SIZE_ERROR) }
+    "{\"version\":1,\"collections\":$collections,\"threads\":$logs}"
+}

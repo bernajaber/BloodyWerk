@@ -1,0 +1,122 @@
+namespace server
+
+priv const ACCOUNT_A: str = "0123456789abcdef"
+priv const ACCOUNT_B: str = "123456789abcdef0"
+
+priv fn sync_test(config: Config, account: str, method: str, path: str, data: str) -> Response
+    needs { std.sys.Fs } fails { Problem }
+{
+    let req = Request { path: path.clone(), method: method.clone(), origin: "client-a" }
+    sync_route(config, Principal { account: account.clone() }, req, data, 1700000000000)?
+}
+
+test "account metadata, thread batches, blob bytes and resumable snapshots round trip after restart" {
+    provide { std.sys.MemFs } {
+        let config = test_config("local")
+        let _ = open_registry(config)?
+        let meta = r#"{"version":1,"collections":{"projects":[{"id":"p","name":"One","updatedAt":10}],"threads":[{"id":"t","projectId":"p"}]},"documents":{"settings.json":"{}"},"logs":{"usage/year":[{"n":5}]}}"#
+        let reply = sync_test(config, ACCOUNT_A, "POST", "/api/sync/meta", meta)?
+        assert response_text(reply) == r#"{"records":2,"documents":1,"logEntries":1}"#
+        assert reply.pushes.len() == 1 && reply.pushes[0].account == ACCOUNT_A && reply.pushes[0].origin == "client-a"
+        let repeat = sync_test(config, ACCOUNT_A, "POST", "/api/sync/meta", meta)?
+        assert repeat.pushes.is_empty()
+        assert response_text(repeat) == r#"{"records":0,"documents":0,"logEntries":0}"#
+        let stale = meta.replace("One", "Older").replace("10", "8")
+        assert bw.num(response_text(sync_test(config, ACCOUNT_A, "POST", "/api/sync/meta", stale)?), "records") == 0
+        let fresh = meta.replace("One", "Newer").replace("10", "12")
+        assert bw.num(response_text(sync_test(config, ACCOUNT_A, "POST", "/api/sync/meta", fresh)?), "records") == 1
+        let saved = response_text(sync_test(config, ACCOUNT_A, "GET", "/api/sync/meta", "")?)
+        assert saved.contains("Newer") && !saved.contains("Older")
+        let batch = r#"{"version":1,"threads":{"t":{"messages":[{"role":"user","content":"Hello"}],"events":[{"seq":1}]}}}"#
+        let sent = sync_test(config, ACCOUNT_A, "POST", "/api/sync/threads", batch)?
+        assert response_text(sent) == r#"{"written":1,"skipped":0}"#
+        assert bw.text(sent.pushes[0].payload, "threadId") == "t"
+        assert response_text(sync_test(config, ACCOUNT_A, "POST", "/api/sync/threads", batch)?) == r#"{"written":0,"skipped":1}"#
+        let fetch = r#"{"ids":["missing","t","t"]}"#
+        let loaded = response_text(sync_test(config, ACCOUNT_A, "POST", "/api/sync/threads/fetch", fetch)?)
+        assert !loaded.contains("missing") && loaded.contains("Hello") && loaded.contains("\"history\"")
+        let b64 = r#"{"version":1,"blobs":{"threads/t/one.bin":"AP8A","themes/a.txt":"SGVsbG8="}}"#
+        let upload = sync_test(config, ACCOUNT_A, "POST", "/api/sync/blobs-batch", b64)?
+        assert response_text(upload) == r#"{"written":2,"bytes":8}"#
+        let manifest = response_text(sync_test(config, ACCOUNT_A, "GET", "/api/sync/manifest", "")?)
+        assert bw.num(bw.raw(bw.raw(manifest, "threads"), "t"), "events") == 1
+        assert bw.text(bw.raw(bw.raw(manifest, "blobs"), "themes/a.txt"), "sha256") == digest("Hello")
+        let snapshot = response_text(sync_test(config, ACCOUNT_A, "GET", "/api/snapshot", "")?)
+        assert bw.valid(snapshot) && snapshot.contains("AP8A")
+        let blank = response_text(sync_test(config, ACCOUNT_B, "GET", "/api/snapshot", "")?)
+        assert !blank.contains("Hello") && !blank.contains("Newer")
+        let restored = sync_test(config, ACCOUNT_B, "POST", "/api/snapshot", snapshot)?
+        assert response_text(restored) == r#"{"records":2,"documents":1,"logEntries":1,"threads":1,"blobs":2}"#
+        assert response_text(sync_test(config, ACCOUNT_B, "GET", "/api/snapshot", "")?) == snapshot
+        assert (try sync_test(config, "", "GET", "/api/snapshot", "")).is_err()
+    }
+}
+
+test "bad imports leave existing metadata and objects intact, and opaque blobs cannot become host files" {
+    provide { std.sys.MemFs } {
+        let config = test_config("local")
+        let _ = open_registry(config)?
+        let ok = r#"{"version":1,"collections":{"projects":[{"id":"p","updatedAt":1}]},"documents":{}}"#
+        let _ = sync_test(config, ACCOUNT_A, "POST", "/api/sync/meta", ok)?
+        let before = response_text(sync_test(config, ACCOUNT_A, "GET", "/api/snapshot", "")?)
+        for invalid in [
+            r#"{"version":1,"collections":{"threads":[{"id":"t"}]},"documents":{"auth.json":"invalid"}}"#,
+            r#"{"version":1,"collections":{},"documents":{"mod-secrets.json":"invalid"}}"#,
+            r#"{"version":1,"collections":{"threads":[{"id":"t"},{"id":"t"}]}}"#,
+            r#"{"version":1,"collections":{"threads":[{"id":"../a"}]}}"#
+        ] {
+            assert (try sync_test(config, ACCOUNT_A, "POST", "/api/sync/meta", invalid)).is_err()
+        }
+        let invalid = r#"{"version":1,"blobs":{"themes/a.txt":"SGVsbG8=","bots/test":"!"}}"#
+        assert (try sync_test(config, ACCOUNT_A, "POST", "/api/sync/blobs-batch", invalid)).is_err()
+        assert response_text(sync_test(config, ACCOUNT_A, "GET", "/api/snapshot", "")?) == before
+        for key in ["/abs", "../here", "outside/k", "threads/a.json", "threads/a.journal.jsonl", "threads/a/browser/test.png", "threads/a/previews/x.thumbs/j.png", "themes/.env", "themes/foo\\bar", "skills/foo//bar", "bots/../secret", "threads/constructor/x", "themes/auth.json", "bots/key.pem", "skills/secrets.yaml"] {
+            assert !safe_blob_key(key)
+        }
+        let req = Request { method: "PUT", path: "/api/sync/blob", query: "key=threads%2Ft%2Fa.bin" }
+        let who = Principal { account: ACCOUNT_A }
+        let data: Vec<u8> = [0, 255, 0, 1, 2, 3]
+        let result = sync_route(config, who, req, data, 1)?
+        assert response_text(result) == r#"{"ok":true,"bytes":6}"#
+        req.method = "GET"
+        assert sync_route(config, who, req, b"", 2)?.body == data
+        assert (try sync_route(config, Principal { account: ACCOUNT_B }, req, b"", 3)).is_err()
+        assert !std.sys.Fs.exists("${account_root(config, ACCOUNT_A)}/threads/t/a.bin")?
+    }
+}
+
+test "manifest supports a thousand histories, incremental resume, large binary and bounded fetch" {
+    provide { std.sys.MemFs } {
+        let config = test_config("local")
+        let _ = open_registry(config)?
+        let batch = "{"
+        let ids: Vec<str> = []
+        for i in 0..1000 {
+            let id = "thread-$i"
+            ids.push(id.clone())
+            json_field(mut batch, id, "{\"history\":[{\"role\":\"user\",\"content\":\"prompt $i\"}],\"events\":[{\"seq\":$i}]}")
+        }
+        batch.push("}")
+        let payload = "{\"version\":1,\"threads\":$batch}"
+        let first = sync_test(config, ACCOUNT_A, "POST", "/api/sync/threads", payload)?
+        assert bw.num(response_text(first), "written") == 1000
+        let again = sync_test(config, ACCOUNT_A, "POST", "/api/sync/threads", payload)?
+        assert bw.num(response_text(again), "skipped") == 1000
+        let latest = r#"{"version":1,"threads":{"thread-5":{"events":[{"seq":5},{"seq":6}],"history":[]}}}"#
+        assert bw.num(response_text(sync_test(config, ACCOUNT_A, "POST", "/api/sync/threads", latest)?), "written") == 1
+        let info = response_text(sync_test(config, ACCOUNT_A, "GET", "/api/sync/manifest", "")?)
+        assert bw.keys(bw.raw(info, "threads")).len() == 1000
+        assert bw.num(bw.raw(bw.raw(info, "threads"), "thread-5"), "events") == 2
+        let fetch = "{\"ids\":${std.json.encode(ids.slice(0, 500))}}"
+        let page = response_text(sync_test(config, ACCOUNT_A, "POST", "/api/sync/threads/fetch", fetch)?)
+        assert bw.keys(bw.raw(page, "threads")).len() == 500
+        let over = "{\"ids\":${std.json.encode(ids.slice(0, 501))}}"
+        assert (try sync_test(config, ACCOUNT_A, "POST", "/api/sync/threads/fetch", over)).is_err()
+        let req = Request { method: "PUT", path: "/api/sync/blob", query: "key=threads/t/test.bin" }
+        let who = Principal { account: ACCOUNT_A }
+        let bytes = Vec.filled<u8>(MIB + MIB / 2, 217)
+        let _ = sync_route(config, who, req, bytes, 1)?
+        req.method = "GET"
+        assert sync_route(config, who, req, b"", 2)?.body == bytes
+    }
+}

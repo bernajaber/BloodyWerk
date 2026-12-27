@@ -1,0 +1,196 @@
+namespace sandbox
+
+priv const SEARCH_BYTES: u64 = 33554432
+
+priv struct SearchState {
+    pattern: Pattern,
+    started: u64,
+    limit: u64,
+    context: u64,
+    files_only: bool,
+    budget: u64 = 100000000,
+    read: u64 = 0,
+    count: u64 = 0,
+    skipped: u64 = 0,
+    capped: bool = false,
+    full: bool = false,
+    scanned_limit: bool = false,
+    out: str = "",
+    records: str = "",
+    line_clipped: bool = false,
+}
+
+// Keep the data alongside the preview so scripts never split on colons in
+// names or context. Only complete records count towards the match limit.
+priv fn record_match(mut state: SearchState, path: str, number: u64, line: view str) -> bool {
+    let rel = path.strip_prefix("./") ?? path.clone()
+    let item = if state.files_only {
+        bw.q(rel)
+    } else {
+        let text = clip(line, 2000)
+        "{\"path\":${bw.q(rel)},\"line\":$number,\"text\":${bw.q(text)}}"
+    }
+    if state.records.len() + item.len() + 1 > 131072 {
+        state.full = true
+        return false
+    }
+    if !state.records.is_empty() { state.records.push(",") }
+    state.records.push(item)
+    if !state.files_only && line.len() > 2000 { state.line_clipped = true }
+    true
+}
+
+priv fn append_row(mut state: SearchState, row: str) -> bool {
+    if state.out.len() + row.len() + 1 > 39400 {
+        state.full = true
+        return false
+    }
+    if !state.out.is_empty() { state.out.push("\n") }
+    state.out.push(row)
+    true
+}
+
+priv fn show_line(mut state: SearchState, path: str, text: str, pos: u64, line: u64, hit: bool) -> bool {
+    let end = line_end(text, pos)
+    let preview = clip(text[pos..end], 300)
+    if end - pos > 300 { preview.push(" [remainder omitted]") }
+    let separator = if hit { ":" } else { "-" }
+    append_row(mut state, "$path$separator$line$separator$preview")
+}
+
+priv fn show_group(mut state: SearchState, path: str, text: str, recent: [u64; 21], number: u64, last: u64) -> bool {
+    let first: u64 = if number > state.context { number - state.context } else { 1 }
+    if state.context > 0 && !state.out.is_empty() && (last == 0 || first > last + 1) {
+        if !append_row(mut state, "--") { return false }
+    }
+    for previous in first..number {
+        if previous <= last { continue }
+        if !show_line(mut state, path, text, recent[previous % 21], previous, false) { return false }
+    }
+    let at = recent[number % 21]
+    if !show_line(mut state, path, text, at, number, true) { return false }
+    record_match(mut state, path, number, text[at..line_end(text, at)])
+}
+
+// Positions of the previous 20 lines are enough for context. Count only real
+// matches, never parse our own rendered output to infer whether a line matched.
+priv fn scan_text(mut state: SearchState, path: str, text: str) needs { std.sys.Clock } fails { Refusal } {
+    let recent: [u64; 21] = [0; 21]
+    let at: u64 = 0
+    let number: u64 = 1
+    let last: u64 = 0
+    let after: u64 = 0
+    while at < text.len() {
+        if number % 1024 == 0 { check_time(state.started)? }
+        let end = line_end(text, at)
+        recent[number % 21] = at
+        let hit = matches(mut state.pattern, text[at..end], mut state.budget)?
+        if hit {
+            if state.count == state.limit { state.capped = true; return }
+            if state.files_only {
+                if state.out.len() + path.len() + 1 > 39400 { state.full = true; return }
+                if !record_match(mut state, path, number, "") { return }
+                if append_row(mut state, path) { state.count += 1 }
+                return
+            }
+            let before = state.out.len()
+            if !show_group(mut state, path, text, recent, number, last) {
+                // Do not leave a separator or orphaned lead-in lines when
+                // either the preview or the structured record fails to fit.
+                state.out = state.out[0..before].clone()
+                return
+            }
+            state.count += 1
+            after = number + state.context
+            last = number
+        } else if number <= after {
+            if !show_line(mut state, path, text, at, number, false) { return }
+            last = number
+        }
+        number += 1
+        at = end + 1
+    }
+}
+
+priv fn scan_file(mut state: SearchState, dir: std.os.DirFd, leaf: str, path: str, st: std.sys.Stat, single: bool)
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Refusal } {
+    regular(dir, st)?
+    if st.len > MAX_FILE {
+        if single { fail refused("Search target exceeds 4 MiB") }
+        state.skipped += 1
+        return
+    }
+    if state.read + st.len > SEARCH_BYTES { state.scanned_limit = true; return }
+    state.read += st.len
+    let bytes = read_bytes(dir, leaf, st, MAX_FILE)?
+    let text = as_text(bytes) catch {
+        Refusal { message } => {
+            if single { fail refused(message) }
+            state.skipped += 1
+            return
+        },
+    }
+    scan_text(mut state, path, text)?
+}
+
+priv fn scan_directory(mut state: SearchState, root: std.os.DirFd, path: str, glob: str)
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Refusal } {
+    let dir = directory(root, path, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let names = collect(dir, path, glob, state.started)?
+    for rel in names {
+        check_time(state.started)?
+        let parent = directory(dir, parent_path(rel), false)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let leaf = file_leaf(rel)?
+        let .Some(st) = entry(parent, leaf)? else { fail refused("File disappeared during search") }
+        scan_file(mut state, parent, leaf, "$path/$rel", st, false)?
+        if state.capped || state.full || state.scanned_limit { break }
+    }
+}
+
+priv fn search_result(state: SearchState, requested: u64) -> str {
+    let what = if state.files_only { "files" } else { "matches" }
+    let text = ""
+    if requested > 20 { text.push("[Clamped context from $requested to 20.]\n") }
+    if state.capped { text.push("[Truncated at ${state.limit} $what. Narrow the path or glob.]\n") }
+    if state.full { text.push("[Output truncated. Narrow the path or glob.]\n") }
+    if state.scanned_limit { text.push("[Search stopped at 32 MiB. Narrow the path or glob.]\n") }
+    if state.skipped > 0 { text.push("[Skipped ${state.skipped} binary or oversized files.]\n") }
+    if state.out == "" { text.push("(no matches)") } else { text.push(state.out) }
+    let truncated = state.capped || state.full || state.scanned_limit
+    let field = if state.files_only { "files" } else { "matches" }
+    let meta = "{\"count\":${state.count},\"truncated\":$truncated,\"lineClipped\":${state.line_clipped},\"skipped\":${state.skipped},\"${field}\":[${state.records}]}"
+    let noun = if state.count != 1 { what } else if state.files_only { "file" } else { "match" }
+    response(text, "Found ${state.count} $noun", meta)
+}
+
+priv fn search(root: std.os.DirFd, path: str, req: Request, review: bool) -> str
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Refusal } {
+    let limit: u64 = if req.limit == 0 { 2000 } else { req.limit }
+    if review && limit > 30 { limit = 30 }
+    let state = SearchState {
+        pattern: compile_pattern(req.pattern, req.literal, req.ignore_case)?,
+        started: std.sys.Clock.now(),
+        limit,
+        context: std.num.min<u64>(20, req.context),
+        files_only: req.files_only,
+    }
+    if path != "." {
+        let dir = directory(root, parent_path(path), false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let leaf = file_leaf(path)?
+        let .Some(st) = entry(dir, leaf)? else { fail refused("Search path not found") }
+        if !(st.kind is .Dir) {
+            regular(dir, st)?
+            if req.glob != "" {
+                let glob = glob_pattern(req.glob, false)?
+                if !accepts(mut glob, path, mut state.budget)? { return search_result(state, req.context) }
+            }
+            scan_file(mut state, dir, leaf, path, st, true)?
+            return search_result(state, req.context)
+        }
+    }
+    scan_directory(mut state, root, path, req.glob)?
+    search_result(state, req.context)
+}

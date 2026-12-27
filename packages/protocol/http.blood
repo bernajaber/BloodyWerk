@@ -1,0 +1,188 @@
+// Pure framing for callers that own a socket, credentials and reconnect loop.
+// All payloads use JSON with the same recursive byte tags as /api/call.
+namespace protocol
+
+pub fn http_body(name: str, args: str) -> Result<str, str> {
+    match decode_wire(args) {
+        .Ok(.Array(items)) => .Ok("{\"name\":${bw.q(name)},\"args\":${encode_wire(.Array(items))}}"),
+        .Ok(_) => .Err("Expected a JSON array of arguments"),
+        .Err(message) => .Err(message),
+    }
+}
+
+/// Return a wire JSON value, using null for an omitted or void result.
+pub fn http_response(status: u64, body: str) -> Result<str, HostError> {
+    if status == 401 { return .Err(HostError { message: "Account session expired. Please sign in again." }) }
+    if status == 426 { return .Err(HostError { message: OUTDATED_CLIENT_MESSAGE }) }
+    let valid = bw.valid(body)
+    if status < 200 || status >= 300 {
+        let text = if valid { bw.text(body, "error") } else { "" }
+        return .Err(HostError { message: with_default(text, "Remote host error ($status).") })
+    }
+    if !valid { return .Ok("null") }
+    if bw.raw(body, "ok") == "false" { return .Err(envelope_error(body)) }
+    match decode_wire(bw.raw(body, "value")) {
+        .Ok(value) => .Ok(encode_wire(value)),
+        .Err(message) => .Err(HostError { message }),
+    }
+}
+
+pub struct SseDecoder {
+    priv carry: Vec<u8> = []
+    priv started: bool = false
+    priv partial: str = ""
+    priv event: str = ""
+    priv lines: Vec<str> = []
+}
+
+pub fn SseDecoder.new() -> SseDecoder { SseDecoder {} }
+
+priv fn sse_frame(name: str, lines: Vec<str>, mut pushes_out: Vec<Push>) {
+    if lines.is_empty() { return }
+    let raw = std.text.join(lines, "\n")
+    if !bw.valid(raw) || raw == "null" { return }
+    let wrapped = bw.raw(raw, "name").starts_with("\"")
+    let key = if wrapped { bw.text(raw, "name") } else { with_default(name, "message") }
+    let data = if wrapped { bw.raw(raw, "payload") } else { raw.clone() }
+    let .Ok(decoded) = decode_wire(data) else { return }
+    if wrapped && key == "event" && decoded is .Array(events) {
+        for event in events { pushes_out.push(Push { name: "event", payload: encode_wire(event) }) }
+    } else {
+        pushes_out.push(Push { name: key, payload: encode_wire(decoded) })
+    }
+}
+
+/// Feed decoded UTF-8 chunks. A blank line terminates a frame. Recreate the
+/// decoder for a new connection so a truncated frame cannot span two streams.
+pub fn SseDecoder.feed(mut decoder: SseDecoder, chunk: str) -> Vec<Push> {
+    let out: Vec<Push> = []
+    let start: u64 = 0
+    for i in 0..chunk.len() {
+        if chunk.byte(i) != '\n' { continue }
+        decoder.partial.push(chunk[start..i])
+        start = i + 1
+        let line = decoder.partial.strip_suffix("\r") ?? decoder.partial
+        if line.is_empty() {
+            sse_frame(decoder.event, decoder.lines, mut out)
+            decoder.event = ""
+            decoder.lines.clear()
+        } else if line.starts_with("event:") {
+            decoder.event = trimmed(line[6..line.len()]).to_owned()
+        } else if line.starts_with("data:") {
+            let data = line[5..line.len()]
+            decoder.lines.push(trim_start(data).to_owned())
+        }
+        decoder.partial = ""
+    }
+    decoder.partial.push(chunk[start..chunk.len()])
+    out
+}
+
+/// Decode a byte stream like TextDecoder with stream:true, including a BOM
+/// and UTF-8 code points split across transport chunks.
+pub fn SseDecoder.feed_bytes(mut decoder: SseDecoder, bytes: [u8]) -> Vec<Push> {
+    let chunk = std.bytes.Bytes.new()
+    chunk.push_bytes(decoder.carry)
+    chunk.push_bytes(bytes)
+    let end = std.bytes.utf8_safe_prefix_len(chunk.view_of(), chunk.len())
+    decoder.carry = chunk.view_range(end, chunk.len()).to_vec()
+    if end == 0 { return [] }
+    chunk.truncate(end)
+    let text = chunk.into_str_lossy()
+    if !decoder.started {
+        decoder.started = true
+        if text.starts_with("\u{feff}") { return decoder.feed(text[3..text.len()]) }
+    }
+    decoder.feed(text)
+}
+
+/// Actions for the owning transport. Retry means to close this attempt and
+/// call tick again after delay_ms. A reconnect tells consumers to resync.
+@derive(Copy)
+pub enum SseAction {
+    Idle
+    Connect
+    Connected { reconnect: bool }
+    Retry { delay_ms: u64, stalled: bool }
+    Unauthorized
+    Outdated
+}
+
+@derive(Copy)
+priv enum StreamPhase { Stopped, Opening, Streaming, Waiting }
+
+pub struct EventStream {
+    priv phase: StreamPhase = .Stopped
+    priv decoder: SseDecoder = SseDecoder.new()
+    priv initial: u64 = 500
+    priv maximum: u64 = SSE_MAX_RETRY_MS
+    priv stall: u64 = SSE_STALL_MS
+    priv retry: u64 = 500
+    priv deadline: u64 = 0
+    priv connected: bool = false
+}
+
+pub fn EventStream.new() -> EventStream { EventStream {} }
+pub fn EventStream.with_options(initial: u64, maximum: u64, stall: u64) -> EventStream {
+    EventStream { initial, maximum, stall }
+}
+
+pub fn EventStream.start(mut stream: EventStream) -> SseAction {
+    stream.retry = stream.initial
+    stream.connected = false
+    stream.phase = .Opening
+    stream.decoder = SseDecoder.new()
+    .Connect
+}
+
+pub fn EventStream.stop(mut stream: EventStream) {
+    stream.phase = .Stopped
+    stream.decoder = SseDecoder.new()
+}
+
+priv fn wait_retry(mut stream: EventStream, now: u64, stalled: bool) -> SseAction {
+    if !(stream.phase is .Opening | .Streaming) { return .Idle }
+    let delay_ms = stream.retry
+    stream.retry = std.num.min(delay_ms.saturating_add(delay_ms), stream.maximum)
+    stream.deadline = now.saturating_add(delay_ms)
+    stream.phase = .Waiting
+    stream.decoder = SseDecoder.new()
+    .Retry { delay_ms, stalled }
+}
+
+pub fn EventStream.response(mut stream: EventStream, status: u64, body_available: bool, now: u64) -> SseAction {
+    if !(stream.phase is .Opening) { return .Idle }
+    if status == 401 || status == 426 {
+        stream.stop()
+        return if status == 401 { .Unauthorized } else { .Outdated }
+    }
+    if status < 200 || status >= 300 || !body_available { return wait_retry(mut stream, now, false) }
+    let reconnect = stream.connected
+    stream.connected = true
+    stream.retry = stream.initial
+    stream.phase = .Streaming
+    stream.deadline = now.saturating_add(stream.stall)
+    .Connected { reconnect }
+}
+
+pub fn EventStream.feed(mut stream: EventStream, bytes: [u8], now: u64) -> Vec<Push> {
+    if !(stream.phase is .Streaming) || bytes.len == 0 { return [] }
+    stream.deadline = now.saturating_add(stream.stall)
+    stream.decoder.feed_bytes(bytes)
+}
+
+pub fn EventStream.dropped(mut stream: EventStream, now: u64) -> SseAction {
+    wait_retry(mut stream, now, false)
+}
+
+pub fn EventStream.tick(mut stream: EventStream, now: u64) -> SseAction {
+    if now < stream.deadline { return .Idle }
+    match stream.phase {
+        .Waiting => {
+            stream.phase = .Opening
+            .Connect
+        },
+        .Streaming => wait_retry(mut stream, now, true),
+        _ => .Idle,
+    }
+}

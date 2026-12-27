@@ -1,0 +1,166 @@
+/// Civil-time scheduling. All public times are integral epoch milliseconds.
+/// Clocks supply offsets for the instant in question, including DST changes.
+namespace tasks
+
+priv const DAY_MS: i64 = 86_400_000
+priv const MINUTE_MS: i64 = 60_000
+priv const LAST_MS: u64 = 253_402_300_799_999
+
+priv fn day_number(day: i64) -> u64 {
+    ((day % 7 + 11) % 7).to_u64()
+}
+
+/// An i64 nanosecond Timestamp ends in 2262. For farther-future civil dates,
+/// use a modern year with the same weekday alignment and leap rule for TZ only.
+priv fn zone_probe(ms: i64) -> i64 {
+    if ms >= -9_223_372_036_854 && ms <= 9_223_372_036_854 { return ms }
+    let day = std.i64.div_floor(ms, DAY_MS)
+    let date = std.time.civil_from_days(day)
+    let first = std.time.days_from_civil(std.time.Date { year: date.year, month: 1, day: 1 })
+    for y: i32 in 2040..2068 {
+        if std.time.is_leap(y) != std.time.is_leap(date.year) { continue }
+        let probe = std.time.days_from_civil(std.time.Date { year: y, month: 1, day: 1 })
+        if day_number(probe) == day_number(first) { return ms + (probe - first) * DAY_MS }
+    }
+    0
+}
+
+priv fn zone_at(ms: i64) -> i64 needs { std.sys.Clock } fails { Error } {
+    let t = std.time.Timestamp { ns: zone_probe(ms) * 1_000_000 }
+    let offset = std.sys.Clock.zone_offset(t) catch { std.sys.IoError { .. } => fail bad("Local time zone unavailable.") }
+    if offset < -86400 || offset > 86400 { fail bad("Invalid local clock offset.") }
+    offset * 1000
+}
+
+priv fn local_ms(ms: u64) -> i64 needs { std.sys.Clock } fails { Error } {
+    if ms > LAST_MS { fail bad("Timestamp is outside the supported calendar.") }
+    ms.to_i64() + zone_at(ms.to_i64())?
+}
+
+priv fn digits2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn as_once(ms: u64) -> str needs { std.sys.Clock } fails { Error } {
+    let local = local_ms(ms)?
+    let day = std.i64.div_floor(local, DAY_MS)
+    let date = std.time.format_date(std.time.civil_from_days(day))
+    let hm = ((local - day * DAY_MS) / MINUTE_MS).to_u64()
+    let time = "${digits2(hm / 60)}:${digits2(hm % 60)}"
+    "{\"kind\":\"once\",\"date\":${bw.q(date)},\"time\":${bw.q(time)}}"
+}
+
+priv fn minute_of_day(value: str) -> u64 fails { Error } {
+    if value.len() != 5 || value.byte(2) != ':' { fail bad("Time must use HH:MM.") }
+    for i in 0..5 {
+        if i != 2 && (value.byte(i) < '0' || value.byte(i) > '9') {
+            fail bad("Time must use HH:MM.")
+        }
+    }
+    let hour = (value.byte(0) - '0').to_u64() * 10 + (value.byte(1) - '0').to_u64()
+    let minute = (value.byte(3) - '0').to_u64() * 10 + (value.byte(4) - '0').to_u64()
+    if hour > 23 || minute > 59 { fail bad("Time must use HH:MM.") }
+    hour * 60 + minute
+}
+
+priv fn parse_day(value: str) -> i64 fails { Error } {
+    let date = std.time.parse_date(value) catch { std.Malformed { .. } => fail bad("Invalid calendar date.") }
+    if date.year < 100 { fail bad("Invalid calendar date.") }
+    std.time.days_from_civil(date)
+}
+
+/// Canonical field order makes a prompt-only edit keep a pending run even when
+/// a caller serializes the same schedule with keys in a different order.
+priv fn normalize_schedule(input: str, now: u64) -> str needs { std.sys.Clock } fails { Error } {
+    object(input, "Schedule")?
+    let kind = one_of(input, "kind", ["once", "hourly", "daily", "weekdays", "weekly", "cron"])?
+    let out = "{\"kind\":${bw.q(kind)}"
+    if kind == "cron" {
+        let expr = string_arg(get_or(input, "expression", bw.raw(input, "cron")), "expression", 1, 1024, true)?
+        let _ = parse_cron(expr)?
+        return "$out,\"expression\":${bw.q(expr)}}"
+    }
+    if kind == "hourly" {
+        let minute = number(bw.raw(input, "minute"), "minute", 0, 59)?
+        return "$out,\"minute\":$minute}"
+    }
+    if kind == "once" && has(input, "inMinutes") && !has(input, "date") {
+        let minutes = number(bw.raw(input, "inMinutes"), "inMinutes", 1, 525600)?
+        if now > LAST_MS { fail bad("Timestamp is outside the supported calendar.") }
+        return as_once(((now + 59999) / 60000 + minutes) * 60000)?
+    }
+    let time = bw.text(input, "time")
+    let _ = minute_of_day(time)?
+    if kind == "once" {
+        let date = bw.text(input, "date")
+        let _ = parse_day(date)?
+        out.push(",\"date\":${bw.q(date)}")
+    }
+    if kind == "weekly" {
+        let day = number(bw.raw(input, "day"), "day", 0, 6)?
+        out.push(",\"day\":$day")
+    }
+    "$out,\"time\":${bw.q(time)}}"
+}
+
+/// Resolve a local clock reading against both offsets around a possible
+/// transition. For spring gaps Werk advances by the gap. A one-off may still
+/// use the second occurrence of a repeated wall minute after the first passed.
+priv fn resolve_minute(wall: i64, after: u64, second: bool, skip_gap: bool) -> u64
+    needs { std.sys.Clock } fails { Error } {
+    if wall + DAY_MS <= after.to_i64() { return 0 }
+    let before = zone_at(wall - 2 * DAY_MS)?
+    let later = zone_at(wall + 2 * DAY_MS)?
+    let left = wall - before
+    let right = wall - later
+    let candidate = left
+    if before != later {
+        let left_ok = zone_at(left)? == before
+        let right_ok = zone_at(right)? == later
+        if !left_ok && !right_ok {
+            if skip_gap { return 0 }
+            candidate = std.num.max(left, right)
+        } else if !left_ok {
+            candidate = right
+        } else if right_ok {
+            candidate = std.num.min(left, right)
+            if second && candidate <= after.to_i64() { candidate = std.num.max(left, right) }
+        }
+    }
+    if candidate <= after.to_i64() || candidate > LAST_MS.to_i64() { 0 } else { candidate.to_u64() }
+}
+
+/// The next instant strictly after the given time. Zero denotes a past one-off.
+priv fn next_run(schedule: str, after: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    if after > LAST_MS { fail bad("Timestamp is outside the supported calendar.") }
+    let kind = bw.text(schedule, "kind")
+    if kind == "once" {
+        let day = parse_day(bw.text(schedule, "date"))?
+        let minute = minute_of_day(bw.text(schedule, "time"))?
+        return resolve_minute(day * DAY_MS + minute.to_i64() * MINUTE_MS, after, true, false)?
+    }
+    let local = local_ms(after)?
+    if kind == "hourly" {
+        let minute = number(bw.raw(schedule, "minute"), "minute", 0, 59)?
+        let hour = std.i64.div_floor(local, 3_600_000)
+        for i: i64 in 0..4 {
+            let wall = (hour + i) * 3_600_000 + minute.to_i64() * MINUTE_MS
+            let at = resolve_minute(wall, after, false, false)?
+            if at != 0 { return at }
+        }
+        fail bad("No next run for this hourly schedule.")
+    }
+    if kind == "cron" {
+        let spec = parse_cron(bw.text(schedule, "expression"))?
+        return next_cron(spec, local, after)?
+    }
+    let minute = minute_of_day(bw.text(schedule, "time"))?
+    let today = std.i64.div_floor(local, DAY_MS)
+    for i: i64 in 0..9 {
+        let day = today + i
+        let dow = day_number(day)
+        if kind == "weekdays" && (dow == 0 || dow == 6) { continue }
+        if kind == "weekly" && dow != bw.num(schedule, "day") { continue }
+        let at = resolve_minute(day * DAY_MS + minute.to_i64() * MINUTE_MS, after, false, false)?
+        if at != 0 { return at }
+    }
+    fail bad("No next run for this schedule.")
+}

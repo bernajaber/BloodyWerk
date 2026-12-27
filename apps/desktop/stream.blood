@@ -1,0 +1,171 @@
+/// The worker writes UTF-8 JSON lines. A pipe read may end inside an emoji,
+/// inside an escape, or halfway through the final transcript. Decode only
+/// complete lines and never print a malformed frame (it may contain secrets).
+namespace desktop
+
+priv const MAX_STREAM: u64 = 128 * 1024 * 1024
+priv const MAX_FRAME: u64 = 64 * 1024 * 1024
+priv const CANCEL_GRACE: u64 = 8000
+
+priv struct Stream {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    total: u64 = 0
+    rows: u64 = 0
+    checked: u64 = 0
+    eof: bool = false
+    failure: str = ""
+    final: str = ""
+    thread: str = ""
+    sequence: Option<u64> = .None
+}
+
+priv fn stream_line(mut stream: Stream, raw: str, mut out: Vec<str>) {
+    let row = raw.trim()
+    if row.is_empty() { return }
+    if !stream.final.is_empty() || !row.starts_with("{") || !bw.valid(row) {
+        stream.failure = "Invalid data in turn stream."
+        return
+    }
+    let kind = bw.text(row, "type")
+    if kind.is_empty() {
+        let ok = bw.raw(row, "ok")
+        if ok != "true" && ok != "false" { stream.failure = "Missing final turn result."; return }
+        stream.final = row
+        return
+    }
+    let thread = bw.text(row, "sessionId")
+    let sequence: Option<u64> = try std.num.parse_u64(bw.raw(row, "seq"))
+    let .Some(seq) = sequence else {
+        stream.failure = "Invalid event sequence."
+        return
+    }
+    if thread.is_empty() || (!stream.thread.is_empty() && thread != stream.thread) {
+        stream.failure = "The worker changed threads during a run."
+        return
+    }
+    if stream.sequence is .Some(last) && seq <= last { return }
+    stream.thread = thread
+    stream.sequence = .Some(seq)
+    stream.rows += 1
+    if stream.rows > 250000 { stream.failure = "The turn produced too many events."; return }
+    out.push(row)
+}
+
+priv fn stream_bytes(mut stream: Stream, chunk: [u8], eof: bool, mut out: Vec<str>) {
+    if !stream.failure.is_empty() || stream.eof { return }
+    if chunk.len > MAX_STREAM - stream.total { stream.failure = "Turn output exceeded 128 MiB."; return }
+    stream.total += chunk.len
+    stream.bytes.push_bytes(chunk)
+    let start: u64 = 0
+    let end = stream.bytes.len()
+    for i in stream.checked..end {
+        if stream.bytes.view_of()[i] != 10 { continue }
+        if i - start > MAX_FRAME { stream.failure = "A turn message exceeded 64 MiB."; return }
+        let raw = stream.bytes.to_str_range(start, i) catch { std.Malformed { .. } => {
+            stream.failure = "Invalid text in turn stream."
+            return
+        } }
+        stream_line(mut stream, raw, mut out)
+        if !stream.failure.is_empty() { return }
+        start = i + 1
+    }
+    if end - start > MAX_FRAME { stream.failure = "A turn message exceeded 64 MiB."; return }
+    if start > 0 {
+        if start < end { stream.bytes.copy_within(0, start, end - start) }
+        stream.bytes.truncate(end - start)
+    }
+    stream.checked = end - start
+    if eof {
+        stream.eof = true
+        if stream.checked > 0 {
+            let raw = stream.bytes.to_str() catch { std.Malformed { .. } => {
+                stream.failure = "Invalid text in turn stream."
+                return
+            } }
+            stream_line(mut stream, raw, mut out)
+            stream.bytes.clear()
+        }
+        if stream.final.is_empty() { stream.failure = "The worker exited before returning a turn result." }
+    }
+}
+
+/// A bounded number of non-blocking reads per UI frame prevents a busy writer
+/// from starving input. read_stdout_within drains the sibling stderr pipe too.
+priv fn read_events(mut job: Process, wait_ns: u64) -> Vec<str> {
+    let incoming: Vec<str> = []
+    let chunk = std.bytes.Bytes.new()
+    for _i in 0..32u64 {
+        if !job.stream.failure.is_empty() || job.stream.eof { break }
+        chunk.clear()
+        let n = job.child.read_stdout_within(mut chunk, if _i == 0 { wait_ns } else { 0 }) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break
+            std.sys.IoError { .. } => { job.stream.failure = "The worker stream closed unexpectedly."; break }
+        }
+        stream_bytes(mut job.stream, chunk.view_of(), n == 0, mut incoming)
+        if incoming.len() >= 256 { break }
+    }
+    incoming
+}
+
+priv fn start_stream(mut s: State, id: str) {
+    if !s.run_thread.is_empty() || id.is_empty() { return }
+    let visible = in_run(s)
+    s.run_thread = id.clone()
+    if visible {
+        s.thread_id = id.clone()
+        // A prompt typed during the initial run belongs to its new thread.
+        let _ = s.drafts.remove(s.project_id)
+    }
+    queue(mut s, .Workspace, "getWorkspace", "[]", "", true)
+}
+
+priv fn stream_events(mut s: State, request: Request, incoming: Vec<str>) {
+    if !s.running || request.run != s.run_number || incoming.is_empty() { return }
+    let thread = bw.text(incoming[0], "sessionId")
+    if thread.is_empty() || (!s.run_thread.is_empty() && s.run_thread != thread) { return }
+    start_stream(mut s, thread)
+    let visible = in_run(s)
+    let rebuild = false
+    for event in incoming {
+        let seq = bw.num(event, "seq")
+        if !s.live_events.is_empty() && seq <= bw.num(s.live_events[s.live_events.len() - 1], "seq") { continue }
+        s.live_events.push(event.clone())
+        if !visible { continue }
+        if !s.events.is_empty() && seq <= bw.num(s.events[s.events.len() - 1], "seq") { continue }
+        s.events.push(event.clone())
+        let kind = bw.text(event, "type")
+        if kind != "assistant.delta" { rebuild = true; continue }
+        if rebuild { continue }
+        let text = bw.text(event, "text")
+        if !s.messages.is_empty() && s.messages[s.messages.len() - 1].role == .Assistant {
+            s.messages[s.messages.len() - 1].body.push(text)
+        } else { message(mut s.messages, .Assistant, text) }
+    }
+    if rebuild { s.messages = transcript_rows(s.events); index_artifacts(mut s) }
+}
+
+priv fn cancellation_request(s: State) -> Request {
+    Request {
+        purpose: .Cancel, method: "cancelTurn", args: "[${bw.q(s.run_thread)}]",
+        cwd: s.run_cwd.clone(), context: s.run_thread.clone(), run: s.run_number,
+        revision: s.revision
+    }
+}
+
+priv fn request_stop(mut s: State, mut jobs: Vec<Process>, worker: Worker) needs { std.sys.Process } {
+    if !s.cancel || !s.running || s.cancel_sent || s.run_thread.is_empty() { return }
+    if s.live_events.is_empty() && s.now < s.started.saturating_add(200) { return }
+    let req = cancellation_request(s)
+    s.cancel_sent = true
+    match try launch(worker, req) {
+        .Ok(child) => {
+            s.cancel_pending = true
+            jobs.push_linear(Process { request: req, child: move child })
+        }
+        .Err(_) => s.error = "Could not deliver the stop request. Waiting for the worker to exit."
+    }
+}
+
+priv fn cancellation_expired(s: State) -> bool {
+    s.cancel && s.now >= s.cancel_started.saturating_add(CANCEL_GRACE)
+}

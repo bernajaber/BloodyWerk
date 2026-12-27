@@ -1,0 +1,129 @@
+/// A turn boundary is the terminal event, never a tool result, approval or
+/// steering message. The same cut is used for a fork and for an in-place edit.
+namespace workspace
+
+priv struct Cut {
+    events: Vec<str> = [],
+    replay: Vec<std.json.Value> = [],
+    runtime: Option<std.json.Value> = .None,
+    last_status: Option<str> = .None,
+}
+
+priv fn cut_turns(dir: str, source: Thread, turns: u64, editing: bool) -> Cut needs { std.sys.Fs } fails { Error } {
+    let finished: u64 = 0
+    let cut = Cut {}
+    for block in source.log {
+        for row in read_segment(dir, source.meta.id, block)? {
+            let kind = bw.text(row, "type")
+            if finished == turns {
+                if kind != "turn.started" { continue }
+                if has(row, "attachments") { cut.replay = decode<Vec<std.json.Value>>(bw.raw(row, "attachments"), "attachments")? }
+                return cut
+            }
+            if kind == "turn.started" && has(row, "runtime") {
+                cut.runtime = decode<Option<std.json.Value>>(bw.raw(row, "runtime"), "runtime stamp")?
+            }
+            if kind == "turn.finished" {
+                finished += 1
+                cut.last_status = .Some(bw.text(row, "status"))
+            }
+            cut.events.push(row.clone())
+            if !editing && finished == turns { return cut }
+        }
+    }
+    if editing { fail problem("That message was not found.") }
+    fail problem("That message hasn't finished yet.")
+}
+
+priv fn remember_files(mut files: Set<str>, items: Vec<str>) {
+    for item in items {
+        let name = bw.text(item, "id")
+        if attachment_name(name) { let _ = files.insert(name) }
+    }
+}
+
+priv fn referenced_files(events: Vec<str>) -> Set<str> {
+    let names: Set<str> = Set.new()
+    for row in events {
+        if has(row, "attachments") { remember_files(mut names, bw.items(bw.raw(row, "attachments"))) }
+    }
+    names
+}
+
+/// Defer the binary read until commit so a large fork does not accumulate
+/// the bytes of every attachment in memory at once.
+priv fn fork_files(mut journal: Journal, source: Thread, mut dest: Thread, events: Vec<str>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let names = referenced_files(events)
+    if names.is_empty() { return }
+    let folder = attachment_dir(journal.dir, source.meta.id, false) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if !source.blobs.is_empty() { fail problem("A stored attachment is missing.") }
+            return
+        },
+        std.sys.IoError { .. } | Error { .. } => fail problem("Could not open the attachment directory."),
+    }
+    for name in names.items_view() {
+        if !std.sys.Fs.exists(std.path.join(folder, name))? {
+            if source.blobs.contains(name) { fail problem("A stored attachment is missing.") }
+            continue
+        }
+        journal.attachments.push(AttachmentFile {
+            thread: dest.meta.id.clone(), name: name.clone(), data: [], from_thread: .Some(source.meta.id.clone()),
+        })
+        dest.blobs.push(name.clone())
+    }
+}
+
+priv fn fork_thread(mut db: Store, mut journal: Journal, args: Vec<str>) -> str needs { StateIO } fails { Error, std.sys.IoError } {
+    let index = thread_index(db, identifier(args[0])?)?
+    let turns = int_arg(args[1], 1, 100000, "fork length")?
+    let cut = cut_turns(journal.dir, db.threads[index], turns, false)?
+    let source = db.threads[index].meta.clone()
+    let next = insert_thread(mut db, source.project_id, source.worktree_id, source.workspace_group_id, .None, source.title, false)?
+    let id = db.threads[next].meta.id.clone()
+    db.threads[next].meta.forked_from = .Some(source.id.clone())
+    db.threads[next].meta.inherited_turns = .Some(turns)
+    db.threads[next].meta.settings = source.settings.clone()
+    db.threads[next].meta.last_turn_status = cut.last_status.clone()
+    db.threads[next].runtime = cut.runtime.clone()
+    for row in mut cut.events { row = bw.put(row, "sessionId", bw.q(id)) }
+    db.threads[next].next_seq = bw.num(cut.events[cut.events.len() - 1], "seq") + 1
+    stage_log(mut journal, mut db.threads[next].log, cut.events)?
+    let parent = db.threads[index].clone()
+    fork_files(mut journal, parent, mut db.threads[next], cut.events)?
+    activate(mut db, next)
+    thread_result(db.threads[next].meta)
+}
+
+priv fn rewind_thread(mut db: Store, mut journal: Journal, args: Vec<str>) -> str needs { StateIO } fails { Error } {
+    let i = thread_index(db, identifier(args[0])?)?
+    let turns = int_arg(args[1], 0, 100000, "rewind length")?
+    let text = string_arg(args[2], 1, 200000, "edited message")?.trim()
+    if text.is_empty() { fail problem("Enter a message to resend.") }
+    if db.threads[i].meta.status != "idle" { fail problem("Wait for the agent to finish before editing.") }
+    if db.threads[i].meta.archived_at.is_some() { fail problem("Restore the thread before editing.") }
+    let cut = cut_turns(journal.dir, db.threads[i], turns, true)?
+    let names = referenced_files(cut.events)
+    remember_files(mut names, bw.items(std.json.encode(cut.replay)))
+    db.threads[i].blobs.retain { name => names.contains(name) }
+    db.threads[i].log.clear()
+    stage_log(mut journal, mut db.threads[i].log, cut.events)?
+    // next_seq deliberately stays above the removed events. This prevents
+    // an obsolete cursor from silently resuming into a different turn.
+    let now = new_time(db)
+    db.threads[i].meta.updated_at = now
+    db.threads[i].meta.last_turn_status = cut.last_status.clone()
+    db.threads[i].runtime = cut.runtime.clone()
+    db.threads[i].approvals.clear()
+    seen(mut db.threads[i].meta)
+    if db.threads[i].meta.inherited_turns is .Some(n) && turns < n {
+        db.threads[i].meta.inherited_turns = if turns == 0 { .None } else { .Some(turns) }
+        if turns == 0 { db.threads[i].meta.forked_from = .None }
+    }
+    let item = Message { id: uuid()?, text, queued_at: now, attachments: cut.replay.clone(), typed: .Some(true), edited: .Some(true) }
+    let answer = std.json.encode(item)
+    db.threads[i].queue = Queue { items: [item], last_activity: .Some(now) }
+    queue_summary(mut db.threads[i])
+    answer
+}

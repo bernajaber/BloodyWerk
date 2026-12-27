@@ -1,0 +1,267 @@
+/// One nonblocking poll loop owns the registry and all client sockets. A slow reader
+/// never holds the accept loop waiting on a send, and streams receive only their account's changes.
+namespace server
+
+priv const LISTENER: u64 = std.u64.MAX
+priv const MAX_PEERS: u64 = 64
+priv const BUFFER_LIMIT: u64 = 128 * MIB
+priv const STREAM_LIMIT: u64 = 4 * MIB
+priv const HEARTBEAT_MS: u64 = 25000
+priv const TIMEOUT_MS: u64 = 30000
+
+priv struct Peer {
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    frame: Frame = Frame {}
+    sent: u64 = 0
+    deadline: u64 = 0
+    done: bool = false
+    stream: bool = false
+    blocked: bool = false
+    turn_ticket: str = ""
+    closing: bool = false
+}
+
+priv fn address(config: Config) -> std.sys.SocketAddr {
+    match config.bind {
+        "0.0.0.0" => std.sys.SocketAddr.unspecified(config.port)
+        "::1" | "[::1]" => std.sys.SocketAddr.localhost_v6(config.port)
+        _ => std.sys.SocketAddr.localhost(config.port)
+    }
+}
+
+priv fn read_frame(config: Config, mut state: State, mut peer: Peer, now: u64) -> Option<Response>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, Dispatch, OAuthTransport } fails { Problem }
+{
+    let raw = peer.rx.view_of()
+    if peer.frame.start == 0 {
+        let end = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
+        if end == raw.len() {
+            if raw.len() > HEAD_LIMIT + 3 { fail problem(431, "Request headers too large.") }
+            return .None
+        }
+        peer.frame = request_head(raw[0..end])?
+        if !health_path(peer.frame.request.path) && !login_access(config, peer.frame.request) && usable(config, state.registry, peer.frame.request.bearer_hash).is_none() {
+            fail problem(401, "A valid bearer token is required.")
+        }
+    }
+    if !complete_frame(mut peer.frame, raw)? {
+        if peer.frame.expect_continue {
+            peer.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+            peer.frame.expect_continue = false
+        }
+        return .None
+    }
+    if peer.frame.chunked {
+        return .Some(route(config, mut state, peer.frame.request, peer.frame.decoded, now)?)
+    }
+    let first = peer.frame.start
+    .Some(route(config, mut state, peer.frame.request, raw[first..first + peer.frame.length], now)?)
+}
+
+priv fn response_ready(mut peer: Peer, move reply: Response, now: u64, mut pushes: Vec<Push>) {
+    peer.done = true
+    peer.stream = reply.stream
+    peer.turn_ticket = reply.deferred.clone()
+    peer.deadline = now + if reply.stream { HEARTBEAT_MS } else { TIMEOUT_MS }
+    peer.rx = std.bytes.Bytes.new()
+    peer.frame.decoded = []
+    if peer.turn_ticket != "" {
+        peer.deadline = now + TURN_TIMEOUT_MS + TIMEOUT_MS
+        return
+    }
+    for event in move reply.pushes { pushes.push(move event) }
+    reply.pushes = []
+    serialize(mut peer.tx, peer.frame.request, move reply)
+}
+
+priv fn receive(config: Config, mut state: State, fd: std.os.Fd, mut peer: Peer, now: u64, mut pushes: Vec<Push>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc, Dispatch, OAuthTransport }
+{
+    if peer.done && !peer.stream && peer.turn_ticket == "" { return }
+    let n = std.sys.Net.recv_upto(fd, mut peer.rx, 65536) catch {
+        e => {
+            if !(e.kind is .WouldBlock) && !e.is_interrupted() { peer.closing = true }
+            return
+        }
+    }
+    if n == 0 || peer.stream || peer.turn_ticket != "" { peer.closing = true; return }
+    let answer = read_frame(config, mut state, mut peer, now) catch { e => .Some(answer_error(e)) }
+    if move answer is .Some(reply) { response_ready(mut peer, move reply, now, mut pushes) }
+}
+
+priv fn deliver(config: Config, registry: Registry, mut peer: Peer, pushes: Vec<Push>, now: u64) {
+    let req = peer.frame.request
+    let .Some(who) = usable(config, registry, req.bearer_hash) else { peer.closing = true; return }
+    let sync_stream = req.path == "/api/sync/events"
+    for event in pushes {
+        if event.sync != sync_stream || event.account != who.account { continue }
+        if sync_stream && req.origin != "" && event.origin == req.origin { continue }
+        if peer.tx.len() + event.payload.len() + 8 > STREAM_LIMIT {
+            // A reconnecting client asks for its missed changes with the last applied cursor.
+            peer.closing = true
+            return
+        }
+        peer.tx.push_str("data: ${event.payload}\n\n")
+    }
+    if now >= peer.deadline {
+        if peer.blocked { peer.closing = true; return }
+        peer.tx.push_str(if sync_stream { ": ping\n\n" } else { ": beat\n\n" })
+        peer.deadline = now + HEARTBEAT_MS
+    }
+}
+
+priv fn flush_peer(fd: std.os.Fd, mut peer: Peer) needs { std.sys.Net } {
+    if peer.sent < peer.tx.len() {
+        let n = std.sys.Net.send_from(fd, peer.tx, peer.sent) catch {
+            e => {
+                if !(e.kind is .WouldBlock) && !e.is_interrupted() { peer.closing = true }
+                return
+            }
+        }
+        if n == 0 { peer.closing = true; return }
+        peer.sent += n
+    }
+    if peer.sent == peer.tx.len() {
+        peer.tx = std.bytes.Bytes.new()
+        peer.sent = 0
+        if peer.done && !peer.stream && peer.turn_ticket == "" { peer.closing = true }
+    }
+}
+
+priv fn close_peers(move sockets: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
+    Vec.drain_with<Option<std.os.Fd>>(move sockets) { move held =>
+        if move held is .Some(socket) { std.sys.Net.close_quiet(move socket) }
+    }
+}
+
+priv fn drop_peer(index: u64, mut sockets: Vec<Option<std.os.Fd>>, mut peers: Vec<Peer>, mut poller: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let held = std.mem.replace<Option<std.os.Fd>>(mut sockets[index], .None)
+    if move held is .Some(fd) {
+        std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+    peers[index] = Peer {}
+}
+
+priv fn accept_peers(listener: std.os.Fd, mut sockets: Vec<Option<std.os.Fd>>, mut peers: Vec<Peer>, mut poller: std.sys.Poller, now: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    for _ in 0..16 {
+        let fd: std.os.Fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(accepted) => move accepted
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.is_interrupted() { return }
+                fail e
+            }
+        }
+        let slot = sockets.len_linear()
+        for i in 0..sockets.len_linear() {
+            if sockets[i] is .None { slot = i; break }
+        }
+        if slot >= MAX_PEERS { std.sys.Net.close_quiet(move fd); continue }
+        let interest = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, interest) catch {
+            e => { std.sys.Net.close_quiet(move fd); fail e }
+        }
+        if slot == sockets.len_linear() {
+            sockets.push_linear(.Some(move fd))
+            peers.push(Peer { deadline: now + TIMEOUT_MS })
+        } else {
+            let old = std.mem.replace<Option<std.os.Fd>>(mut sockets[slot], .Some(move fd))
+            if move old is .Some(previous) { std.sys.Net.close_quiet(move previous) }
+            peers[slot] = Peer { deadline: now + TIMEOUT_MS }
+        }
+    }
+}
+
+priv fn buffered(peers: Vec<Peer>) -> u64 {
+    let total: u64 = 0
+    for peer in peers { total += peer.rx.len() + peer.frame.decoded.len() + peer.tx.len() }
+    total
+}
+
+priv fn poll_once(
+    config: Config, mut state: State, listener: std.os.Fd, mut poller: std.sys.Poller,
+    mut sockets: Vec<Option<std.os.Fd>>, mut peers: Vec<Peer>, timeout_ns: u64
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, Dispatch, OAuthTransport }
+    fails { std.sys.IoError }
+{
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
+        e => { if e.is_interrupted() { return }; fail e }
+    }
+    let now = bw.now()
+    let pushes = std.mem.replace<Vec<Push>>(mut state.notices, [])
+    let ready = false
+    for event in events {
+        let i = event.token.raw
+        if i == LISTENER { ready = true; continue }
+        if i >= peers.len() || peers[i].closing { continue }
+        if sockets[i] is .Some(fd) {
+            if event.readable {
+                receive(config, mut state, fd, mut peers[i], now, mut pushes)
+                if buffered(peers) > BUFFER_LIMIT { peers[i].closing = true }
+            } else if event.error || (event.hangup && !peers[i].done) {
+                peers[i].closing = true
+            }
+        }
+    }
+    for i in 0..peers.len() {
+        if sockets[i] is .None { continue }
+        if peers[i].stream {
+            if !pushes.is_empty() || now >= peers[i].deadline || !events.is_empty() {
+                deliver(config, state.registry, mut peers[i], pushes, now)
+            }
+        } else if now >= peers[i].deadline { peers[i].closing = true }
+        if !peers[i].closing && sockets[i] is .Some(fd) {
+            if peers[i].tx.len() > 0 { flush_peer(fd, mut peers[i]) }
+            let blocked = peers[i].tx.len() > peers[i].sent
+            if !peers[i].closing && blocked != peers[i].blocked {
+                let interest = std.sys.Interest.of(.Readable)
+                if blocked { interest = interest.with(.Writable) }
+                std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, interest)?
+                peers[i].blocked = blocked
+            }
+        }
+        if peers[i].closing { drop_peer(i, mut sockets, mut peers, mut poller) }
+    }
+    // Reuse slots only after processing the complete batch of ready descriptors.
+    if ready { accept_peers(listener, mut sockets, mut peers, mut poller, now)? }
+}
+
+priv fn register_listener(listener: std.os.Fd, mut poller: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+}
+
+priv fn serve(config: Config, mut state: State)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc,
+        std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, Dispatch, OAuthTransport, TurnRunner
+    } fails { std.sys.IoError }
+{
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let listener = std.sys.Net.listen(address(config), std.sys.ListenOptions { backlog: 64 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    register_listener(listener, mut poller)?
+    let sockets = Vec.new_linear<Option<std.os.Fd>>()
+    defer close_peers(move sockets)
+    let peers: Vec<Peer> = []
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("Bloodywerk listening on ${config.bind}:$port\n")?
+    while std.sys.Signals.try_recv(signals)?.is_none() {
+        let timeout: u64 = if state.notices.is_empty() { 250000000 } else { 0 }
+        poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, timeout)?
+        if state.active.queued.is_some() {
+            if run_queued_turn(config, mut state, listener, mut poller, mut sockets, mut peers, signals)? { return }
+        }
+    }
+}

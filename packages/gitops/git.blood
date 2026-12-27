@@ -1,0 +1,215 @@
+/// Git subprocess boundary. No process-wide chdir, shell, or inherited Git routing variables.
+namespace gitops
+
+priv bundle GitIO = { std.sys.Env, std.sys.Process }
+priv bundle Disk = { GitIO, std.sys.Fs }
+priv bundle Access = { Disk, std.sys.Random, std.sys.Clock }
+
+@derive(Show)
+priv struct Problem {
+    message: str
+}
+
+priv fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+priv struct Repo {
+    dir: str
+    index: str = ""
+}
+
+priv fn repo(dir: str) -> Repo { Repo { dir: dir.clone() } }
+
+priv fn command(r: Repo, argv: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = r.dir.clone()
+    cmd.timeout_ns = 120_000_000_000
+    cmd.args = [
+        "--no-pager",
+        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+        "-c", "color.ui=false", "-c", "log.showSignature=false",
+        "-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false",
+    ]
+    // stash push -u internally uses magic pathspecs to clean untracked files (Git 2.56).
+    // No stash call takes paths from a caller. Other verbs use literal filenames throughout.
+    if (argv.get(0) ?? "") != "stash" { cmd.args.push("--literal-pathspecs") }
+    for a in argv { cmd.args.push(a.clone()) }
+    let env: Vec<str> = [
+        "PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "LC_ALL=C",
+        "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=true",
+        "GIT_MERGE_AUTOEDIT=no", "GIT_NO_LAZY_FETCH=1", "GIT_OPTIONAL_LOCKS=0",
+    ]
+    // An empty Env is the hermetic, local-files-only mode used by every fixture.
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        env.push("HOME=$home")
+        env.push("GIT_ALLOW_PROTOCOL=file:https:http:ssh:git")
+        for key in ["XDG_CONFIG_HOME", "SSH_AUTH_SOCK"] {
+            if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+        }
+    } else {
+        env.push("GIT_ALLOW_PROTOCOL=file")
+        env.push("GIT_CONFIG_GLOBAL=/dev/null")
+        env.push("GIT_CONFIG_NOSYSTEM=1")
+        env.push("GIT_ATTR_NOSYSTEM=1")
+    }
+    if r.index != "" { env.push("GIT_INDEX_FILE=${r.index}") }
+    cmd.env = .Some(env)
+    cmd
+}
+
+priv fn io_problem(e: std.sys.IoError) -> Problem {
+    if e.kind is .TimedOut { return problem("Git timed out. Check the checkout before retrying.") }
+    if e.kind is .NotFound { return problem("Git or the checkout directory was not found.") }
+    problem("Could not run Git or read its output.")
+}
+
+// Never echo stderr or a complete command. A remote can print arbitrary data, including a credentialed URL.
+priv fn git_problem(verb: str, message: str) -> Problem {
+    let m = std.text.ascii_lower_str(message)
+    if m.contains("not a git repository") { return problem("This folder is not a Git repository.") }
+    if m.contains("would be overwritten") || m.contains("local changes") {
+        return problem("Git would overwrite local changes. Commit or move them first.")
+    }
+    if m.contains("nothing to commit") || m.contains("no changes added") { return problem("There is nothing to commit.") }
+    if m.contains("identity unknown") || m.contains("auto-detect email") {
+        return problem("Configure user.name and user.email in Git before committing.")
+    }
+    if m.contains("not fully merged") { return problem("The branch still has unmerged commits.") }
+    if m.contains("already checked out") || m.contains("already used by worktree") {
+        return problem("Another checkout already has that branch.")
+    }
+    if m.contains("cannot lock ref") || m.contains("index.lock") {
+        return problem("Another Git operation is updating the repository. Try again when it finishes.")
+    }
+    if m.contains("non-fast-forward") || m.contains("fetch first") || m.contains("not possible to fast-forward") {
+        return problem("The branches have diverged. Fetch and integrate the other commits first.")
+    }
+    if m.contains("authentication") || m.contains("permission denied") || m.contains("could not read username") {
+        return problem("Git could not authenticate. Check access to the repository.")
+    }
+    if m.contains("pathspec") { return problem("A requested path or branch is unknown to Git.") }
+    if m.contains("ignored by") { return problem("Git ignores a requested file.") }
+    problem("Git $verb failed. Check the repository and its configuration.")
+}
+
+priv fn run(r: Repo, argv: Vec<str>) -> std.sys.BytesOutput needs { GitIO } fails { Problem } {
+    let result = std.sys.run_bytes(command(r, argv), 67_108_864) catch { e => fail io_problem(e) }
+    if result.truncated { fail problem("Git output exceeds 64 MiB.") }
+    result
+}
+
+priv fn git(r: Repo, argv: Vec<str>) -> str needs { GitIO } fails { Problem } {
+    let out = run(r, argv)?
+    if out.status != .Code(0) {
+        fail git_problem(argv.get(0) ?? "command", std.sys.decode_utf8_lossy(out.stderr))
+    }
+    std.text.from_utf8(out.stdout) catch { std.Malformed { .. } => fail problem("Git returned non-UTF-8 data.") }
+}
+
+// Messages, path lists and blob content go over stdin. No command line length limit or secrets in argv.
+priv fn feed(r: Repo, argv: Vec<str>, input: str) -> str needs { GitIO } fails { Problem } {
+    let child = std.sys.spawn_stdin(command(r, argv)) catch { e => fail io_problem(e) }
+    child.write_all(input) catch {
+        e => {
+            std.sys.PipeChild.abort(move child)
+            fail io_problem(e)
+        }
+    }
+    let out = std.sys.PipeChild.close(move child) catch { e => fail io_problem(e) }
+    if out.status != .Code(0) { fail git_problem(argv.get(0) ?? "command", out.stderr) }
+    out.stdout
+}
+
+priv fn path_command(r: Repo, args: Vec<str>, files: Vec<str>) needs { GitIO } fails { Problem } {
+    if files.is_empty() { return }
+    let argv = args.clone()
+    argv.push("--pathspec-from-file=-")
+    argv.push("--pathspec-file-nul")
+    let _ = feed(r, argv, "${std.text.join(files, "\0")}\0")?
+}
+
+priv fn line(s: str) -> str { std.text.strip_suffix(s, "\n") ?? s.clone() }
+priv fn optional(r: Repo, argv: Vec<str>) -> str needs { GitIO } {
+    line(git(r, argv) ?? "")
+}
+priv fn succeeds(r: Repo, argv: Vec<str>) -> bool needs { GitIO } {
+    (try git(r, argv)).is_ok()
+}
+priv fn digest(s: str) -> str { std.enc.hex_32(std.crypto.sha256(s)) }
+priv fn short_id(s: str) -> str { digest(s)[0..16].clone() }
+priv fn leaf(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+priv fn nullable(s: str) -> str { if s == "" { "null" } else { bw.q(s) } }
+priv fn array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+priv fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+priv fn qlist(items: Vec<str>) -> str { std.json.encode(items) }
+priv fn records(s: str) -> Vec<str> { s.split("\0").filter { p => p != "" } }
+
+priv fn valid_sha(value: str) -> bool {
+    (value.len() == 40 || value.len() == 64) && std.enc.is_lower_hex(value)
+}
+
+priv fn validate_ref(value: str) fails { Problem } {
+    if value == "" || value.len() > 1200 || value.starts_with("-") || value.contains("..")
+        || value.contains("@{") || value == "@" || value.ends_with("/") {
+        fail problem("Invalid Git reference.")
+    }
+    for c in value.chars() {
+        if c <= 32 || c == 127 || c == ':' || c == '^' || c == '~' || c == '\\'
+            || c == '?' || c == '*' || c == '[' {
+            fail problem("Invalid Git reference.")
+        }
+    }
+}
+
+priv fn check_branch(r: Repo, name: str, fresh: bool) needs { GitIO } fails { Problem } {
+    validate_ref(name)?
+    if fresh {
+        if name.len() > 200 { fail problem("A new branch name can have at most 200 characters.") }
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if std.text.is_ascii_alnum(b) || b == '_' { continue }
+            if i > 0 && (b == '.' || b == '/' || b == '-') { continue }
+            fail problem("Invalid character in the new branch name.")
+        }
+    }
+    if name == "HEAD" || !succeeds(r, ["check-ref-format", "--branch", name.clone()]) {
+        fail problem("Invalid Git branch name.")
+    }
+}
+
+priv fn tip(r: Repo, reference: str) -> str needs { GitIO } {
+    if reference == "" { return "" }
+    let sha = optional(r, ["rev-parse", "--verify", "-q", "--end-of-options", "$reference^{commit}"])
+    if valid_sha(sha) { sha } else { "" }
+}
+
+priv fn branch(r: Repo) -> str needs { GitIO } {
+    let full = optional(r, ["symbolic-ref", "-q", "HEAD"])
+    std.text.strip_prefix(full, "refs/heads/") ?? ""
+}
+
+priv fn is_branch(r: Repo, name: str) -> bool needs { GitIO } {
+    !name.is_empty() && succeeds(r, ["show-ref", "--verify", "--quiet", "refs/heads/$name"])
+}
+
+priv fn is_remote(r: Repo, name: str) -> bool needs { GitIO } {
+    !name.is_empty() && succeeds(r, ["show-ref", "--verify", "--quiet", "refs/remotes/$name"])
+}
+
+priv fn default_branch(r: Repo) -> str needs { GitIO } {
+    let remote = optional(r, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+    let candidate = std.text.strip_prefix(remote, "refs/remotes/origin/") ?? ""
+    if is_branch(r, candidate) { return candidate }
+    if is_branch(r, "main") { return "main" }
+    if is_branch(r, "master") { return "master" }
+    ""
+}
+
+priv fn repo_top(r: Repo) -> str needs { GitIO } { optional(r, ["rev-parse", "--show-toplevel"]) }
+
+priv fn canonical(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !std.path.is_abs(path) || path.contains("\0") { fail problem("Expected an absolute local folder path.") }
+    std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => fail problem("Could not resolve the local path.") }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }

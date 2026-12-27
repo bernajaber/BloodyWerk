@@ -1,0 +1,127 @@
+namespace server
+
+/// A scoped worker waits for the provider. Only the owning poll loop touches
+/// sockets, credentials, or the account sync index.
+priv struct TurnBuffer {
+    events: Vec<str> = []
+    bytes: u64 = 0
+    cancelled: bool = false
+    done: bool = false
+}
+
+priv layer TurnProgress(buffer: std.sync.Mutex<TurnBuffer>): host.Progress {
+    fn event(json: str) {
+        buffer.with { state =>
+            if json.len() > STREAM_LIMIT || state.bytes + json.len() > STREAM_LIMIT || state.events.len() >= 16384 {
+                state.cancelled = true
+            } else if !state.cancelled {
+                state.events.push(json.clone())
+                state.bytes += json.len()
+            }
+        }
+    }
+    fn cancelled() -> bool { buffer.with { state => state.cancelled } }
+}
+
+priv service TurnRunner {
+    fn execute(input: TurnInput, buffer: std.sync.Mutex<TurnBuffer>) -> str from {}
+}
+
+priv layer HostTurns: TurnRunner needs { host.Services } {
+    fn execute(input: TurnInput, buffer: std.sync.Mutex<TurnBuffer>) -> str {
+        provide { TurnProgress(buffer) } {
+            host.stream_server_turn(input.args, input.root, input.cwd, input.model)
+        }
+    }
+}
+
+priv fn stream_notices(mut state: State, buffer: std.sync.Mutex<TurnBuffer>) {
+    let batch = buffer.with { feed =>
+        feed.bytes = 0
+        std.mem.replace<Vec<str>>(mut feed.events, [])
+    }
+    for row in batch {
+        if !bw.unique_json(row) || !row.starts_with("{") || bw.text(row, "type").is_empty() { continue }
+        let compact = row.replace("\n", " ").replace("\r", " ")
+        state.notices.push(Push { account: state.active.account.clone(), payload: "{\"name\":\"event\",\"payload\":$compact}" })
+    }
+}
+
+priv fn turn_requester(active: ActiveTurn, peers: Vec<Peer>) -> Option<u64> {
+    if active.ticket == "" { return .None }
+    for i in 0..peers.len() {
+        if !peers[i].closing && peers[i].turn_ticket == active.ticket { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cancelled_request(config: Config, state: State, peers: Vec<Peer>) -> bool {
+    state.active.cancel || turn_requester(state.active, peers).is_none() ||
+        usable(config, state.registry, state.active.bearer_hash).is_none()
+}
+
+priv fn finish_request(config: Config, mut state: State, mut peers: Vec<Peer>, job: PreparedTurn, result: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Dispatch }
+{
+    let now = bw.now()
+    let reply = complete_turn(config, job, state.active.account, result, now) catch { err => answer_error(err) }
+    if turn_requester(state.active, peers) is .Some(index) {
+        if usable(config, state.registry, state.active.bearer_hash).is_none() {
+            peers[index].closing = true
+        } else {
+            response_ready(mut peers[index], move reply, now, mut state.notices)
+            state.active = ActiveTurn {}
+            return
+        }
+    }
+    // A disconnected caller must not suppress publication to other sessions.
+    for notice in move reply.pushes { state.notices.push(move notice) }
+    state.active = ActiveTurn {}
+}
+
+priv fn run_queued_turn(
+    config: Config, mut state: State, listener: std.os.Fd, mut poller: std.sys.Poller,
+    mut sockets: Vec<Option<std.os.Fd>>, mut peers: Vec<Peer>, signals: std.sys.SignalWatcher
+) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc,
+    std.sys.Signals, std.tasks.Tasks, Dispatch, OAuthTransport, TurnRunner
+} fails { std.sys.IoError }
+{
+    let queued = std.mem.replace<Option<PreparedTurn>>(mut state.active.queued, .None)
+    let .Some(job) = move queued else { return false }
+    if cancelled_request(config, state, peers) {
+        finish_request(config, mut state, mut peers, job, bw.err("Cancelled"))
+        return false
+    }
+    let buffer = std.sync.Mutex.new<TurnBuffer>(TurnBuffer {})
+    let deadline = std.sys.Clock.now() + TURN_TIMEOUT_MS * 1000000
+    let stopped = false
+    let failure: Option<std.sys.IoError> = .None
+    let result = scope {
+        let worker = fork {
+            let answer = TurnRunner.execute(job.input, buffer)
+            buffer.with { feed => feed.done = true }
+            answer
+        }
+        while !(buffer.with { feed => feed.done }) {
+            stream_notices(mut state, buffer)
+            let signal = std.sys.Signals.try_recv(signals) catch {
+                e => { failure = .Some(e); .None }
+            }
+            if signal.is_some() { stopped = true }
+            if failure.is_some() || stopped || std.sys.Clock.now() >= deadline || cancelled_request(config, state, peers) {
+                buffer.with { feed => feed.cancelled = true }
+                break
+            }
+            poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 15000000) catch {
+                e => { failure = .Some(e); buffer.with { feed => feed.cancelled = true }; break }
+            }
+        }
+        worker.join_ok()
+    }
+    stream_notices(mut state, buffer)
+    let _ = buffer.into_inner()
+    finish_request(config, mut state, mut peers, job, result)
+    if failure is .Some(e) { fail e }
+    stopped
+}

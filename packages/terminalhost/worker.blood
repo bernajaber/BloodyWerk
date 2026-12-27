@@ -1,0 +1,302 @@
+/// One detached supervisor per active terminal or script. The supervisor
+/// exclusively owns the child session, its descriptors, and its wait status.
+namespace terminalhost
+
+priv struct JobFiles {
+    dir: str
+    directory_id: Option<std.sys.FileId>
+    lease_id: Option<std.sys.FileId>
+    fifo_id: Option<std.sys.FileId>
+}
+
+/// Recheck both the directory and its live descriptors before publishing.
+/// Losing any of these ends the session instead of recreating deleted state.
+priv fn guarded(files: JobFiles) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let dir = files.dir
+    if !private_dir(dir) { return false }
+    let directory = std.sys.Fs.stat(dir) catch { std.sys.IoError { .. } => return false }
+    let lease = std.sys.Fs.stat("$dir/lease") catch { std.sys.IoError { .. } => return false }
+    let control = std.sys.Fs.stat("$dir/control") catch { std.sys.IoError { .. } => return false }
+    files.directory_id.is_some() && files.directory_id == directory.file_id() &&
+        files.lease_id.is_some() && files.lease_id == lease.file_id() &&
+        files.fifo_id.is_some() && files.fifo_id == control.file_id()
+}
+
+priv fn reply(files: JobFiles, leaf: str, ticket: str, response: str)
+    needs { std.sys.Fs, std.os.Libc } fails { Problem } {
+    if !guarded(files) { fail problem("Job directory changed.") }
+    save_file("${files.dir}/$leaf", bw.put(response, "ticket", bw.q(ticket)))?
+}
+
+priv struct Worker {
+    files: JobFiles
+    child: Child = Child {}
+    out: Capture
+    state: Report
+    deadline: u64
+    queue: std.VecDeque<Program> = std.VecDeque.new()
+    dirty: bool = false
+    stop: bool = false
+    stop_ticket: str = ""
+    failure: str = ""
+}
+
+priv fn write_snapshot(mut w: Worker) needs { std.sys.Fs, std.os.Libc } fails { Problem } {
+    if !guarded(w.files) { fail problem("Job directory changed.") }
+    if w.out.tty {
+        w.state.data = w.out.data.clone()
+        w.state.end = w.out.end
+    } else {
+        w.state.output = captured_lines(w.out)
+    }
+    save_report(w.files.dir, w.state)?
+    w.dirty = false
+}
+
+priv fn validate_program(program: Program, kind: str) fails { Problem } {
+    if program.timeout < 50 || program.timeout > 86_400_000 || (kind == "hook" && program.timeout > 60_000) {
+        fail problem("Invalid job timeout.")
+    }
+    if kind == "terminal" {
+        if program.argv.is_empty() || !program.argv[0].starts_with("/") ||
+            !bounded(program.startup, 0, 2000) || !program.command.is_empty() {
+            fail problem("Invalid shell launch options.")
+        }
+        for word in program.argv {
+            if !bounded(word, 0, 1000) { fail problem("Invalid shell argument.") }
+        }
+    } else if (kind != "script" && kind != "hook") || !bounded(program.command, 1, 4000) {
+        fail problem("Invalid saved command.")
+    }
+    for entry in program.env {
+        let at = entry.find("=") ?? 0
+        if at == 0 || !env_key(entry[0..at]) || entry.contains("\u{0}") { fail problem("Invalid task environment.") }
+    }
+}
+
+priv fn begin_script(mut w: Worker, program: Program)
+    needs { std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Problem } {
+    w.state.status = "running"
+    w.state.started = bw.now()
+    w.state.finished = 0
+    w.state.code = .None
+    w.state.reason = ""
+    w.failure = ""
+    w.out = Capture { tty: false }
+    w.deadline = now_ms() + program.timeout
+    w.child = start_command(program, "") catch { std.os.Errno { .. } => fail problem("Cannot start the saved command.") }
+    write_pending(mut w.child)?
+    w.dirty = true
+}
+
+priv fn resize_terminal(mut w: Worker, spec: Program, cols: u64, rows: u64)
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { Problem } {
+    if cols < 1 || cols > 2000 || rows < 1 || rows > 1000 { fail problem("Invalid terminal size.") }
+    if w.child.pid == 0 {
+        let term = start_shell(spec, "", cols, rows) catch {
+            std.os.Errno { .. } => {
+                w.failure = "Could not open the configured terminal shell."
+                fail problem(w.failure)
+            }
+        }
+        let startup = spec.startup.trim()
+        if !startup.is_empty() { term.pending.push_str(startup); term.pending.push_byte('\r') }
+        term.pending.push_bytes(w.child.pending.view_of())
+        w.child = move term
+        w.state.status = "running"
+        w.deadline = now_ms() + spec.timeout
+        w.dirty = true
+        write_pending(mut w.child)?
+    } else {
+        set_size(w.child.stream, cols, rows) catch { std.os.Errno { .. } => fail problem("Could not resize the terminal.") }
+    }
+}
+
+priv fn handle_request(launch: Launch, mut w: Worker, r: Request) -> str
+    needs { std.sys.Clock, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process, Native } fails { Problem } {
+    if r.op == "stop" {
+        if w.queue.is_empty() && exited(w.child)? { return "false" }
+        w.stop = true
+        w.stop_ticket = r.ticket.clone()
+        w.queue.clear()
+        return "true"
+    }
+    if r.op == "ports" || r.op == "stopPort" { return port_request(launch.job, mut w, r)? }
+    if r.op == "enqueue" && launch.job.kind == "hook" {
+        let .Some(next) = r.next else { fail problem("Missing queued hook.") }
+        validate_program(next, "hook")?
+        if w.queue.len() >= 32 { let _ = w.queue.pop_front() }
+        w.queue.push_back(next.clone())
+        return "true"
+    }
+    if launch.job.kind != "terminal" { fail problem("Control operation does not match job.") }
+    if r.op == "write" {
+        if r.data.len() > 4_000_000 || utf16_size(r.data) > 1_000_000 { fail problem("Terminal input too long.") }
+        queue_input(mut w.child, r.data)?
+        write_pending(mut w.child)?
+    } else if r.op == "resize" {
+        resize_terminal(mut w, launch.program, r.cols, r.rows)?
+    } else if r.op == "clear" {
+        w.out.data = clear_screen(w.out.data)
+        w.out.retained = utf16_size(w.out.data)
+        w.dirty = true
+    } else { fail problem("Unsupported terminal operation.") }
+    "null"
+}
+
+priv fn complete(mut w: Worker) needs { std.sys.Clock, std.os.Libc, std.sys.ProcSys, Native } {
+    let forced = w.stop || !w.failure.is_empty()
+    let had_child = w.child.pid > 1
+    if forced { finish_foreground(w.child) }
+    let code = finish_child(mut w.child, mut w.out, forced)
+    if had_child && code == .Unknown {
+        w.failure = "Could not confirm termination of the child process."
+    }
+    w.state.finished = bw.now()
+    if w.stop && w.failure.is_empty() {
+        w.state.status = "stopped"
+    } else if !w.failure.is_empty() {
+        w.state.status = "failed"
+        w.state.reason = w.failure.clone()
+        let message = if w.out.tty { "\r\n[${w.failure}]\r\n" } else { "Error: ${w.failure}\n" }
+        capture(mut w.out, message, true)
+    } else {
+        w.state.status = if code == .Code(0) { "succeeded" } else { "failed" }
+        if code is .Code(value) { w.state.code = .Some(value) }
+    }
+    w.dirty = true
+}
+
+priv fn supervise(launch: Launch, fifo: i32, mut w: Worker)
+    needs { std.sys.Clock, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process, Native }
+    fails { Problem } {
+    let inbox = Inbox {}
+    let last_write = now_ms()
+    let next_check = now_ms() + 500
+    let interval: u64 = if w.out.tty { 20 } else { 80 }
+    loop {
+        let now = now_ms()
+        if now >= next_check {
+            if !guarded(w.files) {
+                fail problem("Job directory changed.")
+            }
+            next_check = now + 500
+        }
+        if drain(mut w.child, mut w.out)? { w.dirty = true }
+        if receive(fifo, mut inbox)? is .Some(r) {
+            if r.session == launch.job.key && uuid(r.ticket) && now_ms() < r.expires {
+                if !guarded(w.files) { fail problem("Job directory changed.") }
+                let response = try { bw.ok(handle_request(launch, mut w, r)?) }
+                    catch { Problem { message } => bw.err(message) }
+                if w.dirty && (r.op == "clear" || r.op == "resize") {
+                    write_snapshot(mut w)?
+                    last_write = now_ms()
+                }
+                if !w.stop { reply(w.files, "reply.json", r.ticket, response)? }
+            }
+        }
+        let ended = exited(w.child)?
+        if !ended && !w.stop && now_ms() >= w.deadline { w.failure = "Job timed out." }
+        if w.stop || ended || !w.failure.is_empty() {
+            complete(mut w)
+            if !w.stop && !w.queue.is_empty() {
+                let .Some(next) = w.queue.pop_front() else { fail problem("Invalid hook queue.") }
+                begin_script(mut w, next)?
+                write_snapshot(mut w)?
+                last_write = now_ms()
+                continue
+            }
+            write_snapshot(mut w)?
+            if w.stop {
+                let answer = if w.failure.is_empty() { bw.ok("true") } else { bw.err(w.failure) }
+                reply(w.files, "reply.json", w.stop_ticket, answer)?
+            }
+            return
+        }
+        write_pending(mut w.child) catch { Problem { message } => { w.failure = message; continue } }
+        if w.dirty && now_ms() >= last_write + interval {
+            write_snapshot(mut w)?
+            last_write = now_ms()
+        }
+        let current = now_ms()
+        let remaining = if current >= w.deadline { 0 } else { w.deadline - current }
+        let delay: u64 = if !inbox.ready.is_empty() { 0 } else if w.dirty { interval } else { 100 }
+        if !wait_activity(w.child, fifo, std.num.min(remaining, delay).to_i32()) {
+            fail problem("Could not wait for job input or output.")
+        }
+    }
+}
+
+priv fn worker_loop(launch: Launch)
+    needs { std.sys.Clock, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process, Native }
+    fails { Problem, std.sys.IoError } {
+    let dir = launch.dir
+    let job = launch.job
+    if !uuid(job.key) || !uuid(job.id) || !dir.ends_with("/job-${job.key}") ||
+        !dir.starts_with("/") || !private_dir(dir) || absolute_dir(job.scope.cwd)? != std.sys.Fs.resolve(".")? {
+        fail problem("Invalid worker context.")
+    }
+    let lease = lock_file("$dir/lease")?
+    defer std.sys.Fs.close_quiet(move lease)
+    if !try_lock(lease)? || std.sys.Fs.exists("$dir/ready.json")? { fail problem("Job already started.") }
+    validate_program(launch.program, job.kind)?
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str("$dir/control") catch { std.Malformed { .. } => fail problem("Invalid control pipe path.") }
+        let _ = Native.mkfifo(name, 0o600) catch { std.os.Errno { .. } => fail problem("Could not open private control pipe.") }
+    }
+    let fifo = open_fifo(dir)?
+    defer std.os.close_quiet(move fifo)
+    let files = JobFiles {
+        dir: dir.clone(), directory_id: std.sys.Fs.stat(dir)?.file_id(),
+        lease_id: std.sys.Fs.stat_fd(lease)?.file_id(), fifo_id: std.sys.Fs.stat_fd(fifo)?.file_id(),
+    }
+    defer {
+        if guarded(files) { let _ = try std.sys.Fs.remove("$dir/control") }
+    }
+    let tty = job.kind == "terminal"
+    let state = Report {
+        key: job.key.clone(), scope: job.scope.clone(), id: job.id.clone(),
+        status: "waiting", started: bw.now(),
+    }
+    let w = Worker { files: files.clone(), state: move state, out: Capture { tty }, deadline: now_ms() + launch.program.timeout }
+    defer {
+        finish_foreground(w.child)
+        let _ = finish_child(mut w.child, mut w.out, true)
+    }
+    if !tty { begin_script(mut w, launch.program)? }
+    write_snapshot(mut w)?
+    reply(w.files, "ready.json", job.key, bw.ok("${w.state.started}"))?
+    supervise(launch, fifo.borrow().raw_fd(), mut w)?
+}
+
+/// A one-shot JSON transport for callers embedding only this package.
+/// The regular CLI links call directly. Both clients use the same worker.
+priv fn one_shot(input: str) -> u8 needs { Access, std.sys.Stdio } {
+    let response = if bw.unique_json(input) && input.starts_with("{") {
+        call(bw.text(input, "method"), bw.raw(input, "args"), bw.text(input, "root"), bw.text(input, "cwd"))
+    } else { bw.err("Expected an RPC object on standard input.") }
+    std.sys.Stdio.write_out("$response\n") catch { std.sys.IoError { .. } => return 74 }
+    if bw.flag(response, "ok") { 0 } else { 1 }
+}
+
+/// Standalone native entry. No paths, arguments or user input on argv.
+pub fn terminalhost.worker.main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let args = std.os.args()
+        if args != ["--supervise"] && args != ["--launch"] && args != ["--rpc"] { return 64 }
+        std.sys.Process.ignore_sigpipe()
+        let bytes = std.sys.Stdio.read_all_bytes(MAX_FRAME) catch { std.sys.IoError { .. } => return 65 }
+        if args == ["--rpc"] { return one_shot((bytes.to_str() ?? "").trim()) }
+        let launch = parse<Launch>(bytes.to_str() ?? "") catch { Problem { .. } => return 65 }
+        if args == ["--launch"] {
+            let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return 74 }
+            start_worker(launch, own, .Supervisor) catch { Problem { .. } => return 70 }
+            return 0
+        }
+        worker_loop(launch) catch {
+            Problem { .. } => return 70,
+            std.sys.IoError { .. } => return 74,
+        }
+        0
+    }
+}

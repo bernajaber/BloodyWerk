@@ -1,0 +1,110 @@
+namespace host
+
+/// The current, running CLI is the only worker entry. Pass job data through
+/// a private pipe, never a shell, command-line argument or project script.
+priv fn launch_worker(home: Home, payload: str) needs { Services } fails { Problem } {
+    let binary = std.sys.Process.self_path() ?? ""
+    if !std.path.is_abs(binary) { fail problem("The command-line executable is unavailable.") }
+    let input = bw.put(bw.put(payload,"root",bw.q(home.root)),"cwd",bw.q(home.cwd))
+    if input.len() > 262144 { fail problem("The background request is too large.") }
+    let cmd = std.sys.command(binary)
+    cmd.args = ["--host-worker"]
+    cmd.cwd = home.cwd.clone()
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, detached: true, reset_sigpipe: true,
+    }) catch { std.sys.IoError { .. } => fail problem("Could not start the host worker.") }
+    child.write_all(input) catch {
+        std.sys.IoError { .. } => {
+            child.abort()
+            fail problem("The host worker did not accept the request.")
+        }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => ()
+        .Err(std.sys.IoDetachError { child: worker, .. }) => {
+            worker.abort()
+            fail problem("Could not detach the host worker.")
+        }
+    }
+}
+
+priv layer AsideCancellation(path: str, id: str): models.Cancellation needs { std.sys.Clock, std.sys.Fs } {
+    fn cancelled() -> bool { !active_aside(path,id) }
+}
+
+priv struct Answer {
+    text: str = ""
+    last: u64 = 0
+}
+
+priv layer AsideText(path: str, id: str, buffer: std.sync.Mutex<Answer>): models.Deltas needs { std.sys.Fs, std.sys.Clock } {
+    fn text(value: str) {
+        if value.is_empty() { return }
+        let now = bw.now()
+        let delta = buffer.with { current =>
+            if current.text.len() <= ASIDE_LIMIT { current.text.push(value) }
+            if current.last == 0 || std.u64.saturating_sub(now,current.last) >= 50 {
+                current.last = now
+                current.text.clone()
+            } else { "" }
+        }
+        if !delta.is_empty() { let _ = save_aside(path,id,"running",delta,"") }
+    }
+}
+
+priv fn resolve_aside(path: str, id: str, request: str, buffer: std.sync.Mutex<Answer>) -> str needs { Services } {
+    provide { AsideCancellation(path,id), AsideText(path,id,buffer) } {
+        models.complete_streaming(request)
+    }
+}
+
+priv fn reply_aside(home: Home, input: str, thread: str, id: str, path: str) -> str needs { Services } fails { Problem } {
+    let session = selected_session(home,thread)?
+    let question = bw.text(input,"question").trim()
+    if question.is_empty() || question.len() > 40000 { fail problem("Invalid side question.") }
+    // Never forward request options to the provider resolver. Only an
+    // already selected model can serve a side question.
+    let selected = effective_options(home,"{}",session)?
+    if bw.text(input,"model") != bw.text(selected,"model") || bw.text(input,"modelSpec") != bw.text(selected,"modelSpec") ||
+        bw.text(input,"connectionId") != bw.text(selected,"connectionId") {
+        fail problem("The selected model changed.")
+    }
+    let config = checked_connection(home,selected)?
+    let messages = bw.items(context.thread_history(session_events(home,thread,session)?,home.root,thread))
+    messages.push(core.role_message("user",question))
+    let system = "Answer a side question using the conversation for context. Focus on the new question. Do not continue the main task. You have no tools."
+    let fitted = unwrap(context.fit(system,core.array(messages),"[]",input_budget(selected,config)))?
+    let prompt: Vec<str> = [core.role_message("system",system)]
+    for m in bw.items(bw.raw(fitted,"messages")) { prompt.push(m.clone()) }
+    let request = bw.put(bw.put(config,"messages",core.array(prompt)),"stream","true")
+    request = bw.put(request,"cacheKey",bw.q(thread))
+    let start = bw.now()
+    let buffer = std.sync.Mutex.new(Answer {})
+    let result = resolve_aside(path,id,request,buffer)
+    let answer = buffer.into_inner()
+    let _ = record_side_usage(home,session,config,"btw",result,elapsed(start))?
+    let value = unwrap(result)?
+    let content = bw.text(value,"text")
+    if content.trim().is_empty() || !content.starts_with(answer.text) || !bw.items(bw.raw(value,"toolCalls")).is_empty() {
+        fail problem("The provider did not return a text answer.")
+    }
+    content
+}
+
+pub fn worker(request: str) -> u8 needs { Services } {
+    if request.len() > 262144 || !bw.unique_json(request) || !request.starts_with("{") { return 2 }
+    let home = at_home(bw.text(request,"root"),bw.text(request,"cwd"))
+    let id = bw.text(request,"id")
+    let thread = bw.text(request,"threadId")
+    if !std.path.is_abs(home.root) || !std.path.is_abs(home.cwd) || !identifier(thread) || !identifier(id) { return 2 }
+    if bw.text(request,"kind") != "btw" { return 2 }
+    let path = aside_path(home.root,thread)
+    if !active_aside(path,id) { return 1 }
+    let answer = reply_aside(home,request,thread,id,path) catch {
+        Problem { message } => {
+            let _ = save_aside(path,id,"error","",message)
+            return 1
+        }
+    }
+    if save_aside(path,id,"done",answer,"") { 0 } else { 1 }
+}

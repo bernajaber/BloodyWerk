@@ -1,0 +1,257 @@
+/// Document-backed scratchpads. The version check, implicit pad creation, TTL
+/// pruning and entry write happen while holding one lock on the v1 snapshot.
+namespace tasks
+
+priv const WEEK_MS: u64 = 604_800_000
+priv const EMPTY_PADS: str = "{\"v\":1,\"pads\":[],\"entries\":[]}"
+
+priv struct Pads {
+    priv pads: Vec<str>,
+    priv entries: Vec<str>,
+}
+
+priv fn slug(raw: str) -> str fails { Error } {
+    let id = string_arg(raw, "Pad ID", 1, 80, true)?
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { continue }
+        if i > 0 && (b == '.' || b == '_' || b == '-') { continue }
+        fail bad("Pad ID must start with a lowercase letter or digit and use only a-z, 0-9, ., _, or -.")
+    }
+    id
+}
+
+priv fn pad_title(id: str) -> str {
+    let words: Vec<str> = []
+    for word in id.replace(".", "-").replace("_", "-").split("-") {
+        if word.is_empty() { continue }
+        words.push("${std.text.upper(word[0..1])}${word[1..word.len()]}")
+    }
+    std.text.join(words, " ")
+}
+
+priv fn pad_defaults(id: str, now: u64) -> str {
+    let description = match id {
+        "status-ledger" => "Shared daily team status entries (shipped, at risk, blocked, decisions needed) replacing multi-hop bot relays.",
+        "trace-audit" => "Shared trace-audit summaries so auditing bots share a single pass without reading logs twice.",
+        _ => "",
+    }
+    let kind = if description.is_empty() { "general" } else { id.clone() }
+    "{\"id\":${bw.q(id)},\"title\":${bw.q(pad_title(id))},\"description\":${bw.q(description)},\"kind\":${bw.q(kind)},\"ttlMs\":$WEEK_MS,\"createdAt\":$now,\"updatedAt\":$now}"
+}
+
+priv fn pad_view(pad: str, entries: Vec<str>) -> str {
+    if pad == "null" { return "null" }
+    let id = bw.text(pad, "id")
+    let count: u64 = 0
+    for entry in entries {
+        if bw.text(entry, "padId") == id { count += 1 }
+    }
+    bw.put(pad, "entryCount", "$count")
+}
+
+priv fn save_pad(mut db: Pads, input: str, now: u64, implicit: bool) -> str fails { Error } {
+    let id = slug(bw.raw(input, if implicit { "padId" } else { "id" }))?
+    let old = by_id(db.pads, id)
+    let pad = if old == "null" { pad_defaults(id, now) } else { old.clone() }
+    let allow_title = !implicit || old == "null"
+    let title_key = if implicit { "padTitle" } else { "title" }
+    let kind_key = if implicit { "padKind" } else { "kind" }
+    let desc_key = if implicit { "padDescription" } else { "description" }
+    let ttl_key = if implicit { "padTtlMs" } else { "ttlMs" }
+    if has(input, title_key) {
+        let title = field(input, title_key, 1, 160, true)?
+        if allow_title { pad = bw.put(pad, "title", bw.q(title)) }
+    }
+    if has(input, desc_key) {
+        let desc = field(input, desc_key, 0, 1000)?
+        if allow_title { pad = bw.put(pad, "description", bw.q(desc)) }
+    }
+    if has(input, kind_key) {
+        let kind = one_of(input, kind_key, ["general", "status-ledger", "trace-audit"])?
+        if allow_title { pad = bw.put(pad, "kind", bw.q(kind)) }
+    }
+    if has(input, ttl_key) {
+        let ttl = number(bw.raw(input, ttl_key), ttl_key, 1, WEEK_MS)?
+        pad = bw.put(pad, "ttlMs", "$ttl")
+    }
+    let updated = std.num.max(bw.num(pad, "updatedAt"), now)
+    pad = bw.put(pad, "updatedAt", "$updated")
+    upsert(mut db.pads, pad)
+    pad
+}
+
+/// JSON.stringify measures the compact representation and uses decoded strings.
+priv fn compact(raw: str, depth: u64 = 0) -> str fails { Error } {
+    if depth > 96 { fail bad("JSON value nested too deeply.") }
+    if raw.starts_with("\"") { return bw.q(bw.unquote(raw)) }
+    let parts: Vec<str> = []
+    if raw.starts_with("{") {
+        object(raw, "data")?
+        for key in bw.keys(raw) {
+            let value = compact(bw.raw(raw, key), depth + 1)?
+            parts.push("${bw.q(key)}:$value")
+        }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    if raw.starts_with("[") {
+        for item in bw.items(raw) { parts.push(compact(item, depth + 1)?) }
+        return array(parts)
+    }
+    raw.clone()
+}
+
+priv fn stamp(ms: u64) -> str {
+    let t = std.time.Timestamp { ns: (ms / 1000).to_i64() * 1_000_000_000 }
+    let iso = std.time.format_rfc3339(t)
+    let digits = "${1000 + ms % 1000}"
+    "${iso[0..19]}.${digits[1..4]}Z"
+}
+
+priv fn append_key(prefix: str, now: u64) -> str needs { std.sys.Random } fails { Error } {
+    let id = uid()?
+    let base = if prefix.is_empty() { "" } else { "$prefix:" }
+    "$base${stamp(now)}-${id[0..8]}"
+}
+
+priv fn entry_for(entries: Vec<str>, pad: str, key: str) -> str {
+    for entry in entries {
+        if bw.text(entry, "padId") == pad && bw.text(entry, "key") == key { return entry.clone() }
+    }
+    "null"
+}
+
+priv fn save_entry(mut db: Pads, input: str, now: u64, append: bool) -> str
+    needs { std.sys.Random } fails { Error } {
+    let pad_id = slug(bw.raw(input, "padId"))?
+    let key = if append {
+        let prefix = string_arg(get_or(input, "keyPrefix", "\"\""), "keyPrefix", 0, 120, true)?
+        append_key(prefix, now)?
+    } else { field(input, "key", 1, 200, true)? }
+    let old = entry_for(db.entries, pad_id, key)
+    let version = bw.num(old, "version")
+    if append || has(input, "expectedVersion") {
+        let expected = if append { 0 } else { number(bw.raw(input, "expectedVersion"), "expectedVersion", 0, 9_007_199_254_740_991)? }
+        if expected != version {
+            let reason = if version == 0 { "entry does not exist (version 0)" } else { "current version is $version" }
+            fail bad("Version conflict for \"$pad_id/$key\": expected version $expected, but $reason.")
+        }
+    }
+    if version >= 2_147_483_646 { fail bad("Entry version limit reached.") }
+    let actor = string_arg(get_or(input, "actor", "\"user\""), "actor", 1, 120, true)?
+    let content = if has(input, "content") { field(input, "content", 0, 16000)? } else { bw.text(old, "content") }
+    if content.contains("\u{0}") { fail bad("Entry content cannot contain NUL.") }
+    let data = get_or(input, "data", bw.raw(old, "data"))
+    if data != "null" {
+        object(data, "data")?
+        data = compact(data)?
+        if units(data) > 16000 { fail bad("Entry structured data JSON cannot exceed 16,000 characters.") }
+    }
+    let pad = save_pad(mut db, input, now, true)?
+    let ttl = number(get_or(input, "ttlMs", bw.raw(pad, "ttlMs")), "ttlMs", 1, WEEK_MS)?
+    let created = if old == "null" { now } else { bw.num(old, "createdAt") }
+    let author = if old == "null" { actor.clone() } else { bw.text(old, "createdBy") }
+    let id = if old == "null" { let uuid = uid()?; "sp_$uuid" } else { bw.text(old, "id") }
+    let row = "{\"id\":${bw.q(id)},\"padId\":${bw.q(pad_id)},\"key\":${bw.q(key)},\"content\":${bw.q(content)},\"data\":$data,\"version\":${version + 1},\"createdBy\":${bw.q(author)},\"updatedBy\":${bw.q(actor)},\"createdAt\":$created,\"updatedAt\":$now,\"expiresAt\":${now + ttl}}"
+    upsert(mut db.entries, row)
+    row
+}
+
+priv fn contains_entry(entry: str, search: str) -> bool {
+    if search.is_empty() { return true }
+    let keys: Vec<str> = ["key", "content", "createdBy", "updatedBy"]
+    for key in keys {
+        if std.text.lower(bw.text(entry, key)).contains(search) { return true }
+    }
+    let data = bw.raw(entry, "data")
+    data != "null" && std.text.lower(data).contains(search)
+}
+
+priv fn read_entries(db: Pads, query: str) -> str fails { Error } {
+    let id = slug(bw.raw(query, "padId"))?
+    let key = if has(query, "key") { field(query, "key", 1, 200, true)? } else { "" }
+    optional_string(query, "prefix", 0, 200)?
+    optional_string(query, "search", 0, 500)?
+    let prefix = bw.text(query, "prefix")
+    let search = std.text.lower(bw.text(query, "search").trim())
+    let since = number(get_or(query, "since", "0"), "since", 0, 9_007_199_254_740_991)?
+    let limit = number(get_or(query, "limit", "100"), "limit", 1, 100)?
+    let hits: Vec<str> = []
+    for row in db.entries {
+        if bw.text(row, "padId") != id || bw.num(row, "updatedAt") < since { continue }
+        let entry_key = bw.text(row, "key")
+        if (!key.is_empty() && key != entry_key) || !entry_key.starts_with(prefix) { continue }
+        if contains_entry(row, search) { hits.push(row.clone()) }
+    }
+    hits.sort_by { a, b =>
+        bw.num(b, "updatedAt").cmp(bw.num(a, "updatedAt"))
+            .then(bw.num(b, "createdAt").cmp(bw.num(a, "createdAt")))
+            .then(bw.text(b, "id").cmp(bw.text(a, "id")))
+    }
+    array(hits.slice(0, std.num.min(hits.len(), limit)))
+}
+
+priv fn delete_entry(mut db: Pads, id: str, key: str, now: u64) -> bool {
+    let old = entry_for(db.entries, id, key)
+    if old == "null" { old = by_id(db.entries, key) }
+    if bw.text(old, "padId") != id { return false }
+    let _ = drop_row(mut db.entries, bw.text(old, "id"))
+    let pad = by_id(db.pads, id)
+    if pad != "null" {
+        let updated = std.num.max(bw.num(pad, "updatedAt"), now)
+        upsert(mut db.pads, bw.put(pad, "updatedAt", "$updated"))
+    }
+    true
+}
+
+priv fn scratch_action(mut db: Pads, method: str, args: Vec<str>, now: u64) -> str
+    needs { std.sys.Random } fails { Error } {
+    db.entries.retain { entry => bw.num(entry, "expiresAt") > now }
+    if method == "listScratchpadPads" {
+        arity(args, 0, 0)?
+        let views: Vec<str> = []
+        for pad in db.pads { views.push(pad_view(pad, db.entries)) }
+        views.sort_by { a, b =>
+            bw.num(b, "updatedAt").cmp(bw.num(a, "updatedAt")).then(bw.text(a, "id").cmp(bw.text(b, "id")))
+        }
+        return array(views)
+    }
+    if method == "deleteScratchpadEntry" {
+        arity(args, 2, 2)?
+        let id = slug(args[0])?
+        let key = string_arg(args[1], "Key", 1, 200, true)?
+        return std.json.encode(delete_entry(mut db, id, key, now))
+    }
+    arity(args, 1, 1)?
+    let input = args[0]
+    if method == "getScratchpadPad" { return pad_view(by_id(db.pads, slug(input)?), db.entries) }
+    if method == "deleteScratchpadPad" {
+        let id = slug(input)?
+        db.entries.retain { row => bw.text(row, "padId") != id }
+        return std.json.encode(drop_row(mut db.pads, id))
+    }
+    object(input, "Scratchpad input")?
+    match method {
+        "upsertScratchpadPad" => {
+            let pad = save_pad(mut db, input, now, false)?
+            pad_view(pad, db.entries)
+        },
+        "readScratchpadEntries" => read_entries(db, input)?,
+        "upsertScratchpadEntry" => save_entry(mut db, input, now, false)?,
+        "appendScratchpadEntry" => save_entry(mut db, input, now, true)?,
+        _ => fail bad("Unknown method"),
+    }
+}
+
+priv fn scratch_call(method: str, args: Vec<str>, root: str, now: u64) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let path = std.path.join(root, "scratchpad.json")
+    let lock = acquire(root, path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let raw = read_document(path, EMPTY_PADS, true)?
+    let db = decode_pads(raw, now)?
+    let value = scratch_action(mut db, method, args, now)?
+    let next = "{\"v\":1,\"pads\":${array(db.pads)},\"entries\":${array(db.entries)}}"
+    persist(path, raw, next)?
+    value
+}

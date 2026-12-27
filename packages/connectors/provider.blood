@@ -1,0 +1,269 @@
+/// Stateless host integration. A successful preflight records only digests of
+/// discovered grants. Re-read trust on every call, and refuse changed sources,
+/// undiscovered names, or a different policy before touching the transport.
+namespace connectors
+
+priv struct Sources {
+    launches: Vec<Launch>,
+    fingerprint: str
+}
+
+priv fn run_path(cwd: str, path: str) -> str {
+    if path.is_empty() { return "" }
+    if std.path.is_abs(path) { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+priv fn persistent(root: str, cwd: str, writes: bool) -> Sources needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Keyring } fails { Problem } {
+    let files = files_for(root, [std.path.normalize(cwd)])
+    let index = credential_index(root)?
+    let seen: Vec<str> = []
+    let launches: Vec<Launch> = []
+    let fingerprint = digest(index)
+    for file in files {
+        if file.trusted { fingerprint.push("${digest(file.path)}${file.hash}") }
+        let dir = std.path.parent(file.path) ?? cwd
+        for entry in file.entries {
+            let name = entry.server.name
+            if seen.contains(name) { continue }
+            seen.push(name.clone())
+            if !file.trusted || entry.disabled || entry.server.grants.is_empty() || reserved_server(name) { continue }
+            let server = parse_server(name, entry.config, false, writes)?
+            if server.grants.is_empty() { continue }
+            let launch = resolve_saved(server, dir, root, index) catch {
+                Problem { .. } => {
+                    if server.required { fail invalid() }
+                    continue
+                }
+            }
+            let _ = attach_grant(mut launch, root, index) catch {
+                Problem { message, .. } => {
+                    if server.required { fail Problem { message } }
+                    continue
+                }
+            }
+            locate(mut launch) catch {
+                Problem { .. } => {
+                    if server.required { fail transport_error() }
+                    continue
+                }
+            }
+            launches.push(move launch)
+        }
+    }
+    Sources { launches, fingerprint: digest(fingerprint) }
+}
+
+priv fn sources(root: str, cwd: str, path: str, ephemeral: bool, policy: str) -> Sources
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Keyring } fails { Problem } {
+    let writes = policy == "yolo"
+    if !ephemeral {
+        if !path.is_empty() { fail Problem { message: "--mcp-config requires --ephemeral." } }
+        return persistent(root, cwd, writes)?
+    }
+    if path.is_empty() { return Sources { launches: [], fingerprint: "" } }
+    let text = document(path, MAX_CONFIG, false) catch { Problem { .. } => fail invalid() }
+    let dir = std.path.parent(path) ?? cwd
+    let launches = resolve_run(text, dir, writes)?
+    Sources { launches, fingerprint: digest(text) }
+}
+
+priv fn receipt_path(root: str, cwd: str, path: str, ephemeral: bool) -> str {
+    let id = digest("${bw.q(cwd)}:${bw.q(path)}:$ephemeral")
+    std.path.join(root, "mcp-verified-$id.json")
+}
+
+@derive(std.Json)
+priv struct Verified {
+    server: str,
+    grant: str,
+    definition: str
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    issued: str,
+    entries: Vec<Verified>
+}
+
+/// Include the resolved process path, URL and credential bindings so switching
+/// accounts or executables requires a fresh preflight, even for identical files.
+priv fn server_id(source: Sources, policy: str, launch: Launch) -> str {
+    let command = digest(launch.server.command)
+    let url = digest(launch.url)
+    let headers = digest(std.json.encode(launch.headers))
+    let env = digest(std.json.encode(launch.env))
+    digest("${source.fingerprint}:${bw.q(policy)}:${launch.server.name}:$command:$url:$headers:$env")
+}
+
+priv fn grant_id(id: str, tool: str, access: str) -> str {
+    digest("$id:$tool:$access")
+}
+
+priv fn read_receipt(file: str) -> Receipt needs { std.sys.Fs } fails { Problem } {
+    let raw = document(file, MAX_SETTINGS, false) catch { Problem { .. } => fail denied() }
+    let receipt = std.json.decode<Receipt>(raw) catch { std.json.Bad { .. } => fail denied() }
+    if receipt.issued.len() != 36 { fail denied() }
+    receipt
+}
+
+/// Reserve the slot before discovery with an empty grant set. An older, slow
+/// startup cannot republish permissions over a more recent failed preflight.
+priv fn publish_receipt(root: str, file: str, receipt: Receipt, starting: bool)
+    needs { std.sys.Fs } fails { Problem } {
+    if receipt.issued.len() != 36 || (starting && !receipt.entries.is_empty()) { fail denied() }
+    let lock = std.path.join(root, "mcp.lock")
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail settings_error() }
+    std.sys.Fs.with_lock(lock, .Exclusive, || -> () {
+        if !starting && read_receipt(file)?.issued != receipt.issued {
+            fail Problem { message: "A newer MCP preflight replaced this one." }
+        }
+        write_settings(file, std.json.encode(receipt))?
+    }) catch {
+        std.sys.IoError { .. } => fail settings_error(),
+        e => fail e
+    }
+}
+
+/// Remove a failed ephemeral connection without revoking unrelated peers. A
+/// newer preflight has its own identifier and must retain its own grants.
+priv fn revoke(root: str, file: str, issued: str, server: str) needs { std.sys.Fs } fails { Problem } {
+    let lock = std.path.join(root, "mcp.lock")
+    std.sys.Fs.with_lock(lock, .Exclusive, || -> () {
+        let receipt = read_receipt(file)?
+        if receipt.issued != issued { return }
+        let entries: Vec<Verified> = []
+        for row in receipt.entries {
+            if row.server != server { entries.push(row.clone()) }
+        }
+        write_settings(file, std.json.encode(Receipt { issued: issued.clone(), entries }))?
+    }) catch {
+        std.sys.IoError { .. } => fail settings_error(),
+        e => fail e
+    }
+}
+
+priv fn exchange(launch: Launch, tool: str, input: str, secrets: Vec<str>, expected: str = "") -> str
+    needs { std.sys.Clock, std.sys.Process } fails { Problem } {
+    if !ready(launch, secrets) { fail Problem { message: "Configuration unavailable." } }
+    if launch.url.is_empty() { exchange_stdio(launch, tool, input, secrets, expected)? }
+    else { exchange_http(launch, tool, input, secrets, expected)? }
+}
+
+priv fn discover(launch: Launch, secrets: Vec<str>) -> str needs { std.sys.Clock, std.sys.Process } {
+    let value = exchange(launch, "", "{}", secrets) catch {
+        Problem { message, .. } => return bw.err(scrub("MCP server \"${launch.server.name}\": $message", secrets))
+    }
+    bw.ok(value)
+}
+
+priv fn discover_all(launches: Vec<Launch>, secrets: Vec<str>) -> Vec<str> needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    if launches.is_empty() { return [] }
+    if launches.len() == 1 { return [discover(launches[0], secrets)] }
+    std.tasks.for_n_bounded<str>(launches.len(), 32, |i: u64| -> str {
+        discover(launches[i], secrets)
+    })
+}
+
+priv fn preflight(root: str, cwd: str, path: str, ephemeral: bool, policy: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks, Keyring } fails { Problem } {
+    if ephemeral && path.is_empty() { return "[]" }
+    if !std.path.is_abs(root) || !std.path.is_abs(cwd) { fail invalid() }
+    let file = receipt_path(root, cwd, path, ephemeral)
+    if !ephemeral && path.is_empty() && !(std.sys.Fs.exists(file) ?? false) &&
+        !(std.sys.Fs.exists(global_path(root)) ?? false) && !(std.sys.Fs.exists(std.path.join(cwd, ".mcp.json")) ?? false) {
+        return "[]"
+    }
+    let issued = bw.id()
+    publish_receipt(root, file, Receipt { issued: issued.clone(), entries: [] }, true)?
+    if !ephemeral && path.is_empty() { renew_for_start(root, cwd, policy == "yolo")? }
+    let source = sources(root, cwd, path, ephemeral, policy)?
+    let secrets = all_secrets(source.launches)
+    for launch in source.launches {
+        if launch.server.required && !ready(launch, secrets) { fail invalid() }
+    }
+    let replies = discover_all(source.launches, secrets)
+    let tools: Vec<str> = []
+    let entries: Vec<Verified> = []
+    let bytes: u64 = 2
+    for i in 0..replies.len() {
+        let reply = replies[i]
+        let server = source.launches[i].server
+        if !bw.flag(reply, "ok") {
+            let message = bw.text(reply, "error")
+            if server.required { fail Problem { message } }
+            std.os.eprint("$message\n") catch { std.os.Errno { .. } => continue }
+            continue
+        }
+        let id = server_id(source, policy, source.launches[i])
+        for item in bw.items(bw.raw(reply, "value")) {
+            bytes += item.len() + 1
+            if bytes > MAX_MESSAGE { fail Problem { message: "MCP tool catalog too large." } }
+            let grant = grant_id(id, bw.text(item, "tool"), bw.text(item, "access"))
+            entries.push(Verified { server: id.clone(), grant, definition: digest(item) })
+            tools.push(item.clone())
+        }
+    }
+    if !entries.is_empty() {
+        publish_receipt(root, file, Receipt { issued, entries }, false)?
+    }
+    "[${std.text.join(tools, ",")}]"
+}
+
+/// Return a JSON RPC envelope containing only verified native descriptors.
+/// The host passes its own private state directory, including for ephemeral runs.
+pub fn prepare(root: str, cwd: str, config_path: str, ephemeral: bool, policy: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks } {
+    let path = run_path(cwd, config_path)
+    let tools = provide { SystemKeyring } {
+        preflight(root, cwd, path, ephemeral, policy) catch { Problem { message, .. } => return bw.err(message) }
+    }
+    bw.ok(tools)
+}
+
+priv fn call_granted(root: str, cwd: str, path: str, ephemeral: bool, policy: str, server: str, tool: str, input: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, Keyring } fails { Problem } {
+    if !std.path.is_abs(root) || !std.path.is_abs(cwd) || !valid_name(server, false) || !valid_name(tool, true) { fail denied() }
+    let body = checked(input, false)?
+    if !is_object(body) { fail Problem { message: "MCP arguments must be a JSON object." } }
+    let file = receipt_path(root, cwd, path, ephemeral)
+    let receipt = read_receipt(file)?
+    if receipt.entries.is_empty() { fail denied() }
+    let source = sources(root, cwd, path, ephemeral, policy)?
+    let secrets = all_secrets(source.launches)
+    for launch in source.launches {
+        if launch.server.name != server { continue }
+        let access = access_for(launch.server, tool)
+        if access.is_empty() { fail denied() }
+        let id = server_id(source, policy, launch)
+        let grant = grant_id(id, tool, access)
+        for entry in receipt.entries {
+            if entry.server != id || entry.grant != grant || entry.definition.len() != 64 { continue }
+            return exchange(launch, tool, body, secrets, entry.definition) catch {
+                error => {
+                    // A returned application error is a completed MCP reply.
+                    // Never reconnect a failed run transport or replay a call.
+                    if ephemeral && !error.completed_call {
+                        revoke(root, file, receipt.issued, id)?
+                    }
+                    fail error
+                }
+            }
+        }
+        fail denied()
+    }
+    fail denied()
+}
+
+/// The host supplies policy, namespace and tool separately. Raw MCP methods and
+/// model-provided approvals never cross this boundary.
+pub fn invoke(root: str, cwd: str, config_path: str, ephemeral: bool, policy: str, server: str, tool: str, input: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let path = run_path(cwd, config_path)
+    let result = provide { SystemKeyring } {
+        call_granted(root, cwd, path, ephemeral, policy, server, tool, input) catch {
+            Problem { message, .. } => return bw.err(message)
+        }
+    }
+    bw.ok(result)
+}

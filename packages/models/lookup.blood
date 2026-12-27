@@ -1,0 +1,193 @@
+namespace models
+
+priv fn leaf(id: str) -> str {
+    let parts = id.split("/")
+    if parts.is_empty() { return id.clone() }
+    first(parts[parts.len() - 1], id)
+}
+
+priv fn infer_lab(id: str) -> str {
+    let lookup = labs()
+    for part in std.text.ascii_lower_str(id).split("/") {
+        let token = if part.starts_with("~") { part[1..part.len()].clone() } else { part.clone() }
+        if lookup.contains(token) { return token }
+        if token == "vertex" || token == "google-vertex" || token == "gemini" { return "google" }
+        if token == "qwen" { return "alibaba" }
+    }
+    let name = std.text.ascii_lower_str(leaf(id))
+    if name.starts_with("claude") { return "anthropic" }
+    if openai_id(name) { return "openai" }
+    if name.starts_with("gemini") { return "google" }
+    ""
+}
+
+priv fn provider_match(catalog: Catalog, provider: str, id: str, loose: bool) -> Option<Model> {
+    for source in catalog.providers {
+        if source.id != provider { continue }
+        for item in source.models { if item.id == id { return .Some(item.clone()) } }
+        let alias = undated(id)
+        if alias != id {
+            for item in source.models { if item.id == alias { return .Some(item.clone()) } }
+        }
+        if loose {
+            let tail = leaf(id)
+            for item in source.models {
+                if std.text.eq_ignore_ascii_case(item.id, id) { return .Some(item.clone()) }
+            }
+            for item in source.models {
+                if std.text.eq_ignore_ascii_case(leaf(item.id), tail) { return .Some(item.clone()) }
+            }
+        }
+        break
+    }
+    .None
+}
+
+priv fn gateway_match(catalog: Catalog, id: str) -> Option<Model> {
+    let rest = id.clone()
+    for _ in 0..2 {
+        let slash = rest.find("/") ?? 0
+        if slash == 0 { break }
+        let prefix = rest[0..slash].clone()
+        let sub = rest[slash + 1..rest.len()].clone()
+        if provider_match(catalog, prefix, sub, false) is .Some(item) { return .Some(item) }
+        rest = sub
+    }
+    let tail = leaf(id)
+    for lab in ["anthropic", "openai", "google", "openrouter"] {
+        if provider_match(catalog, lab, tail, false) is .Some(model) {
+            if id.starts_with("vertex/") && model.fast_mode == "null" {
+                let vertex = provider_match(catalog, "google-vertex", tail, false)
+                if vertex.is_none() { vertex = provider_match(catalog, "google-vertex", "$tail@default", false) }
+                if vertex is .Some(v) { model.fast_mode = v.fast_mode }
+            }
+            return .Some(model)
+        }
+    }
+    .None
+}
+
+priv fn match_model(catalog: Catalog, provider: str, id: str) -> Option<Model> {
+    if provider_match(catalog, provider, id, true) is .Some(item) { return .Some(item) }
+    if gateway_match(catalog, id) is .Some(item) { return .Some(item) }
+    let colon = id.find(":") ?? 0
+    if colon > 0 && colon + 1 < id.len() {
+        let base = id[0..colon].clone()
+        let variant = id[colon + 1..id.len()].clone()
+        if gateway_match(catalog, base) is .Some(item) {
+            item.name = "${item.name} ($variant)"
+            item.cost = "null"
+            item.fast_mode = "null"
+            return .Some(item)
+        }
+    }
+    .None
+}
+
+priv fn is_chat_model(id: str) -> bool {
+    if !valid_id(id) { return false }
+    let lower = std.text.ascii_lower_str(id)
+    if lower.ends_with(":batch") { return false }
+    let key = "-${lower.replace("/", "-")}-"
+    for word in ["embedding", "embeddings", "text-embedding", "whisper", "tts", "dall-e", "moderation",
+        "omni-moderation", "rerank", "babbage", "davinci", "audio-preview", "realtime", "transcribe", "image-gen", "imagen"] {
+        if key.contains("-$word-") { return false }
+    }
+    true
+}
+
+priv fn reasoning_name(id: str) -> bool {
+    let name = std.text.ascii_lower_str(id).replace("/", "-").replace(":", "-").replace("_", "-").replace(".", "-")
+    let padded = "-$name-"
+    for word in ["r1", "qwq", "thinking", "reasoner", "gpt-oss"] {
+        if padded.contains("-$word-") { return true }
+    }
+    false
+}
+
+/// The common offline path reads one model without sorting and materializing
+/// all providers. Bifrost requires the cross-provider matching rules.
+priv fn bundled_entry(provider: str, name: str) -> Option<Model> {
+    let records = bw.raw(bw.raw(snapshot_source(), provider), "models")
+    if records == "null" { return .None }
+    let alias = undated(name)
+    let key = if alias != name && bw.raw(records, alias) != "null" { alias } else { name.clone() }
+    let value = bw.raw(records, key)
+    if value == "null" { return .None }
+    catalog_entry(Field { key, value }, provider, Map.new())
+}
+
+priv fn priced_model(catalog: Catalog, label: ModelId) -> Option<Model> {
+    if label.provider == "bifrost" {
+        if catalog.providers.is_empty() {
+            return match_model(parse_catalog(snapshot_source()), label.provider, label.model)
+        }
+        return match_model(catalog, label.provider, label.model)
+    }
+    let provider = match label.provider {
+        "openai-chat" | "openai-responses" => "openai",
+        "gemini" => "google",
+        _ => label.provider.clone(),
+    }
+    if catalog.providers.is_empty() { return bundled_entry(provider, label.model) }
+    provider_match(catalog, provider, label.model, false)
+}
+
+/// No network or app-state dependency at the completion boundary. Only known
+/// wire fields from the bundled catalog can affect a request, and only after
+/// the caller explicitly selects fast mode. Ignore arbitrary mode headers.
+priv fn requested_speed(request: str, id: ModelId, protocol: Protocol) -> Speed fails { Error } {
+    let flag = bw.raw(request, "fast")
+    if flag == "null" || flag == "false" { return .Default }
+    if flag != "true" { fail problem("fast must be a boolean.") }
+    let .Some(model) = priced_model(Catalog {}, id) else {
+        fail problem("No fast mode is known for this model.")
+    }
+    let body = bw.raw(model.fast_mode, "body")
+    if (protocol == .Responses || protocol == .Chat) && bw.text(body, "service_tier") == "priority" {
+        return .Priority
+    }
+    if (protocol == .Messages || (protocol == .Chat && id.provider == "bifrost")) && bw.text(body, "speed") == "fast" {
+        let beta = bw.text(bw.raw(model.fast_mode, "headers"), "anthropic-beta")
+        return if beta == "fast-mode-2026-02-01" { .FastBeta } else { .Fast }
+    }
+    fail problem("Fast mode is unavailable for this model and adapter.")
+}
+
+priv fn model_rates(catalog: Catalog, spec: str) -> str {
+    let config = spec.starts_with("{")
+    if config {
+        if !bw.valid(spec) { return "null" }
+        if bw.flag(spec, "fast") && bw.raw(spec, "fastPrice") != "null" { return parse_price(bw.raw(spec, "fastPrice")) }
+        let custom = if bw.raw(spec, "price") != "null" { bw.raw(spec, "price") } else { bw.raw(spec, "cost") }
+        // Select only numeric ModelPrice fields from the resolved connection.
+        if custom != "null" && !bw.flag(spec, "fast") { return parse_price(custom) }
+    }
+    let id = if config {
+        let provider = bw.text(spec, "providerId")
+        let name = bw.text(spec, "modelId")
+        if provider.is_empty() || name.is_empty() { first(bw.text(spec, "model"), bw.text(spec, "id")) } else { "$provider/$name" }
+    } else { spec.clone() }
+    let label = split_model(id) catch { Error { .. } => return "null" }
+    let .Some(item) = priced_model(catalog, label) else { return "null" }
+    if config && bw.flag(spec, "fast") { return parse_price(bw.raw(item.fast_mode, "cost")) }
+    parse_price(item.cost)
+}
+
+/// Raw per-million USD rates for the usage ledger. Never contacts a provider.
+pub fn rates(root: str, model: str) -> str needs { std.sys.Fs } {
+    model_rates(cached_catalog(root) ?? Catalog {}, model)
+}
+
+priv fn price_usage(catalog: Catalog, model: str, raw: str) -> str fails { Error } {
+    let spec = if model.starts_with("{") { model.clone() } else { bw.unquote(model) }
+    if !spec.starts_with("{") { let _ = split_model(spec)? }
+    if raw == "null" { return "null" }
+    let usage = parse_usage(raw)?
+    let reported = for field in ["input", "output", "noCache", "cacheRead", "cacheWrite", "reasoning",
+        "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens"] {
+        if bw.raw(raw, field) != "null" { break true }
+    } else { false }
+    if !reported { return "null" }
+    price_call(model_rates(catalog, spec), usage)
+}

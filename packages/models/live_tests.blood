@@ -1,0 +1,142 @@
+namespace models
+
+priv service Received {
+    fn pieces() -> Vec<str>
+}
+
+priv layer RecordDeltas(): Deltas, Received {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn text(value: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(state, |mut items: Vec<str>| { items.push(value.clone()) })
+    }
+    fn pieces() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(state, |mut items: Vec<str>| { items.clone() })
+    }
+}
+
+/// Never send the second chunk until the application has observed the first.
+/// A decoder that buffers through EOF will time out even on a fast machine.
+priv fn gated_response(listener: std.os.Fd, first_chunk: str, last_chunk: str) -> bool
+    needs { std.sys.Net, std.sys.Clock, Received } {
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            },
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let request = read_fixture(fd, deadline)
+        if !bw.flag(request_body(request), "stream") && !request.contains(":streamGenerateContent?alt=sse ") { return false }
+        std.sys.Net.set_nonblocking(fd, false) catch { std.sys.IoError { .. } => return false }
+        let size = first_chunk.len() + last_chunk.len()
+        let mime = if first_chunk.starts_with("{") { "application/x-ndjson" } else { "text/event-stream" }
+        let headers = "HTTP/1.1 200 OK\r\nContent-Length: $size\r\nContent-Type: $mime\r\nConnection: close\r\n\r\n"
+        std.sys.Net.send(fd, "$headers$first_chunk") catch { std.sys.IoError { .. } => return false }
+        while std.sys.Clock.now() < deadline {
+            if Received.pieces() == ["Olá"] {
+                std.sys.Net.send(fd, last_chunk) catch { std.sys.IoError { .. } => return false }
+                return true
+            }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        return false
+    }
+    false
+}
+
+priv fn gated_turn(id: str, first_chunk: str, last_chunk: str)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { NeverCancelled, RecordDeltas() } {
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let request = "{\"model\":${bw.q(id)},\"baseUrl\":\"http://127.0.0.1:$port/v1\",\"apiKey\":\"fixture\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"
+        let (result, sent) = scope {
+            let server = fork { gated_response(listener, first_chunk, last_chunk) }
+            let reply = complete_streaming(request)
+            (reply, server.join_ok())
+        }
+        assert sent && bw.flag(result, "ok")
+        assert Received.pieces() == ["Olá", " world"]
+        let value = bw.raw(result, "value")
+        assert bw.text(value, "text") == "Olá world"
+        assert bw.num(bw.raw(value, "usage"), "input") == 17
+    }
+}
+
+test "Actual curl delivers Chat SSE and Ollama NDJSON before the server releases the final bytes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        gated_turn("custom/test", events([r#"{"choices":[{"delta":{"content":"Olá","reasoning_content":"private"}}]}"#]),
+            events([r#"{"choices":[{"delta":{"content":" world"},"finish_reason":"stop"}],"usage":{"prompt_tokens":17}}"#, "[DONE]"]))?
+        gated_turn("ollama-native/test", "{\"message\":{\"content\":\"Olá\"},\"done\":false}\n",
+            "{\"message\":{\"content\":\" world\"},\"done\":true,\"prompt_eval_count\":17}\n")?
+    }
+}
+
+test "Responses, Messages and Gemini emit only answer text before completion and preserve final usage" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        gated_turn("openai/test", events([
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"private"}"#,
+            r#"{"type":"response.output_text.delta","delta":"Olá"}"#,
+        ]), events([
+            r#"{"type":"response.output_text.delta","delta":" world"}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","output_text":"Olá world","usage":{"input_tokens":17}}}"#,
+        ]))?
+        gated_turn("anthropic/test", events([
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":17}}}"#,
+            r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"private"}}"#,
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"Olá"}}"#,
+        ]), events([
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":" world"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]))?
+        gated_turn("google/test", events([
+            r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"private"},{"text":"Olá"}]}}]}"#,
+        ]), events([
+            r#"{"candidates":[{"content":{"parts":[{"text":" world"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":17}}"#,
+        ]))?
+    }
+}
+
+test "Streaming clients never receive text from a 503, duplicate snapshots, or partial tool data" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, RecordDeltas() } {
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let request = "{\"model\":\"openai/test\",\"baseUrl\":\"http://127.0.0.1:$port/v1\",\"apiKey\":\"fixture\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"
+        let replies: Vec<str> = [
+            fixture_reply(503, events([r#"{"type":"response.output_text.delta","delta":"failure body"}"#])),
+            fixture_reply(200, events([
+                r#"{"type":"response.output_text.delta","delta":"Answer"}"#,
+                r#"{"type":"response.output_text.done","text":"Answer"}"#,
+                r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"id","name":"read","arguments":""}}"#,
+                r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"path\":\"demo\"}"}"#,
+                r#"{"type":"response.completed","response":{"status":"completed","output_text":"Answer"}}"#,
+            ])),
+        ]
+        let (result, seen) = scope {
+            let server = fork { serve(listener, replies) }
+            let reply = complete_streaming(request)
+            (reply, server.join_ok())
+        }
+        assert seen.len() == 2 && Received.pieces() == ["Answer"]
+        let call = bw.at(bw.raw(bw.raw(result, "value"), "toolCalls"), 0)
+        assert bw.text(call, "arguments") == r#"{"path":"demo"}"#
+    }
+}
+
+test "The live decoder accepts split UTF-8, CRLF and multiline SSE, then rejects missing terminal events" {
+    provide { NeverCancelled, RecordDeltas() } {
+        let t = fixture_target(.Chat, "custom", "demo")
+        let body = "data: {\"choices\": [\r\ndata: {\"delta\":{\"content\":\"🌎\"}}]}\r\n\r\n"
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(body)
+        let live = Live { enabled: true }
+        for i in 0..bytes.len() { decode_chunk(mut live, bytes.view_range(0, i + 1))? }
+        assert Received.pieces() == ["🌎"]
+        assert (try finish_turn(t, body, mut live)).is_err()
+    }
+}

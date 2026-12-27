@@ -1,0 +1,90 @@
+# ledger
+
+Pure Blood 0.0.25 implementation of Werk's usage ledger, pricing, local telemetry and feedback diagnostics. It depends on `bw` and the standard library. No networking, delivery adapters, subprocesses, external libraries or account identifiers are needed.
+
+## Record one provider attempt
+
+The API accepts JSON text for usage and price. The first three arguments are plain strings. The example runs inside a function with `needs { std.sys.Fs, std.sys.Clock }`.
+
+```blood
+let usage = r#"{"input":1000000,"output":100000,"cacheRead":0,"cacheWrite":0,"reasoning":0}"#
+let price = r#"{"input":3,"output":15}"#
+let attempt = ledger.row("t1", "example/model", "agent", usage, price, 250)
+let saved = ledger.record(root, attempt)
+let calls = ledger.rows(root, "t1")
+let result_usage = ledger.total(calls)
+```
+
+A single such attempt costs $4.50. Check `saved` before assuming it reached disk. The internal API returns plain JSON, separate from the host RPC envelope.
+
+| Function | Result | Services |
+| --- | --- | --- |
+| `row(thread_id, model, feature, usage, price, duration_ms)` | One v1 `UsageRecord` with captured rates, cost, start and end times | Clock |
+| `record(root, row)` | Boolean indicating successful validation and append | Fs, Clock |
+| `rows(root, thread_id)` | Array of v1 records for that thread, in month and append order. An empty ID selects unowned calls | Fs |
+| `total(rows_json)` | CLI result v1 usage object | None |
+| `spend(root, thread_id)` | Host `ThreadSpend` or JSON `null` | Fs |
+| `call_usage(report)` | AI SDK v4 token report converted to `CallUsage` or `null` | None |
+| `model_price(catalog, config)` | Validated current `ModelPrice` or `null` | None |
+
+`input` includes both kinds of cached tokens. `output` includes reasoning. Optional `noCache`, `cacheWrite1h` and `reasoning` carry the provider's breakdown. A missing report is `null`, while an explicit zero is a real count. Prices use USD per million tokens. `input` and `output` rates are required. `cacheRead`, `cacheWrite`, `reasoning` and partial `tiers` are optional. Only the highest threshold strictly below the input count overrides the base rates. Missing cache rates use the input rate. Hour-long cache writes use the listed short-write rate. Both fallbacks mark the cost estimated.
+
+The model ID is split at the first slash to retain nested routes. With no slash the provider is `unknown`. `row` defaults to `status: "ok"` and the full ID as `modelName`. The caller can set `projectId`, `agentId`, `botId`, `subscription`, a display name or a streaming `firstTokenAt` with `bw.put` before recording. Use a null usage report and set the status to `error` or `aborted` when the attempt ended before reporting. Unknown feature names passed to `row` become `other`. Each call to `record` is one append, even for identical calls.
+
+`total` reports `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, optional `reasoningTokens`, `calls`, `costUnknown`, `costEstimated`, `knownCostUsd` and `costUsd`. If any attempt was unreported or unpriced, or there are no calls, `costUsd` is null. The known subtotal includes plan calls at API rates. A nonzero plan portion also appears as `planCostUsd`. Bad rows in a supplied array mark the total unknown. The ledger never reprices an existing row.
+
+## Host methods
+
+`call(name, args, root, cwd)` requires Fs, Clock and Random. `args` is a JSON array. `root` is the trusted absolute app state directory. `cwd` is unused. `methods()` returns the following names. Success envelopes carry `ok` and `value`. Argument errors and unknown methods return `ok: false` and `error`.
+
+| Name | Arguments | Result |
+| --- | --- | --- |
+| `getUsage` | `[]` | `{"entries":[...]}` grouped by local `day` for all history |
+| `getUsageHourly` | `[]` | Same shape with epoch `hourStartMs`, including the bucket exactly 72 hours before the current hour |
+| `previewFeedbackReport` | `[]` | Restricted local diagnostic snapshot with a new `reportId` |
+| `submitFeedback` | `[{category, feedback, submissionId?, includeReport?, reportId?}]` | Validated, rejected receipt with `disabled` or `report_expired` |
+| `requestInterview` | `[{name, email, submissionId}]` | Validated, rejected receipt with `disabled` |
+
+Both reports separate thread, project, bot, feature, model, subscription and approximate calls. Each entry includes token counts, number of calls, unreported count and a nullable cost breakdown. Unowned `skills` and `memory.dream` calls do not inherit the project whose model was used.
+
+### Storage and migration
+
+- `usage/YYYY-MM.jsonl` holds canonical, single-line records. Writers take an exclusive file lock, append without truncating, and flush the descriptor. Readers take a shared lock and scan in 64 KiB blocks. Invalid, unsupported or oversized lines are skipped independently. An interrupted final line is separated before the next append. Rows are limited to 1 MiB. Reader APIs return readable history if an individual file cannot be opened.
+- `usage-cache/YYYY-MM.json` is a disposable monthly summary. It is written atomically with `bw.save` and invalidated by stream metadata changes, local offset changes or a backwards clock jump beyond its retained hours. The historical source remains the JSONL file. A thread's detailed spend is computed directly from matching records.
+- Dates use the supplied clock's historical zone offset, with UTC as fallback when the clock cannot resolve a zone. Millisecond timestamps must fit Blood's nonnegative signed-nanosecond range. Counters saturate at `u64` limits. Costs use IEEE-754 doubles, as in Werk.
+- `thread_usage(meta, events)` reconstructs turn-day groups from supplied snapshots, excluding inherited turns. `legacy_rows(meta, events, models)` and `dream_rows(dreams, models)` produce approximate v1 rows at base rates. The models object maps each settings ID to `{modelId, modelName, apiModel, providerId, price}`. Missing descriptors keep the original IDs and unknown rates. The host supplies these snapshots explicitly.
+- Pass the combined array once to `import_legacy(root, records_json)`. It groups writes by month and publishes `usage/imported.json` after success. A retry with the same snapshot subtracts already persisted occurrences and preserves legitimate duplicates. `stamp_bot(row, bots, thread)` optionally applies project, conversation or `privateTo` ownership before recording. The host controls migration, bot lookup and live event delivery.
+
+## Privacy boundaries
+
+Usage accounting is local and independent of analytics consent. Ledger rows and caches contain operational identifiers, rates and token counts, so keep the app state directory private. The package never sends them anywhere.
+
+Local telemetry starts **off**. `set_telemetry(root, true)` opts one root in. Alternatively `WERK_LOCAL_TELEMETRY=1` enables counting for the process when no stored preference exists. `set_telemetry(root, false)` clears counters and opts out. `DO_NOT_TRACK`, `TELEMETRY_DISABLED`, CI/test flags and explicit legacy Werk or Loop opt-outs override consent. No upstream ingestion key, URL or remote telemetry setting can activate delivery.
+
+`telemetry_enabled(root)` and `telemetry_counts(root)` inspect this state. `track(root, event, properties)` accepts the upstream event catalogue. `capture_error(root, error, context)` and `observe_model(root, observation)` count unexpected errors by source, filtering expected provider, network, authentication, cancellation and quota failures. Only recognized counter names and integer totals are retained in `telemetry/local.json`, with an optional consent flag. No free text, event times, IDs, paths, prompts, arguments, replies or stack traces are stored. Disabled or rejected events return false.
+
+`scrub_string`, `scrub_properties`, `scrub_error` and `unlink_properties` are pure inspection helpers. They redact recognizable secrets and addresses, filter sensitive keys recursively, and restrict anonymous interview properties. String matching is best effort. The counter store and feedback preview independently restrict what can be retained. `linux_release` and `os_info` derive coarse OS and distribution hints from supplied data without reading system configuration.
+
+`diagnostics(root, context)` accepts optional host-supplied runtime fields, counts, `providers`, `mcpServers` and an `events` array. It retains at most 60 recognized operational events, generalizes MCP tool names, drops free-form errors, and summarizes the last 16 KiB of `startup.log` by level. `redactedSecretsCount` counts recognized secret substitutions. The no-argument RPC has no attached workspace snapshot, so unavailable counts and lists default to zero and empty, nullable fields to null and `nodeVersion` to `n/a`. The generic source defaults to `web`. No settings or thread files are opened to infer these values.
+
+The local review window keeps up to five random IDs and one-hour expiry times in `feedback/reviews.json`. The report contents, feedback text and contact details are never persisted. Feedback and interview delivery are deliberately disabled. A valid request receives a rejection, never a synthetic success.
+
+## Source mapping and verification
+
+| Upstream | Blood implementation |
+| --- | --- |
+| `packages/core/src/intelligence/models/usage/{price,meter}.ts` and `packages/host/src/model-price.ts` | `price.blood`, `catalog.blood`, `record.blood` |
+| `packages/host/src/{usage,usage-ledger,composition/usage}.ts` | `legacy.blood`, `import.blood`, `store.blood`, `report.blood`, `observer.blood` |
+| `apps/cli/src/commands/print.ts` and `docs/cli-ci-contract.md` | `summary.blood` |
+| Host usage and feedback handlers and `protocol/src/host-api/feedback.ts` | `rpc.blood`, `feedback.blood` |
+| `packages/telemetry/src/{config,client,events,scrub,os-info}.ts` and host `pii-scan.ts` | `telemetry.blood`, `scrub.blood`, `properties.blood`, `os_info.blood` |
+
+Run the following from the port workspace root when the isolated verification helper is present.
+
+```sh
+.local/verify ledger test packages/ledger --engine native --release
+.local/verify ledger check
+.local/verify ledger lint
+```
+
+The tests adapt Werk's pricing, usage ledger, thread migration, AI telemetry, feedback, scrubber and OS-info cases. They use synthetic fixtures, controlled clocks, in-memory filesystems and an isolated real-directory test with concurrent writers.

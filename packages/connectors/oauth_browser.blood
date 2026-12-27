@@ -1,0 +1,150 @@
+/// RFC 8252 loopback receiver. Launch a fixed local URL, so the OS process
+/// table never contains authorization parameters or a client credential.
+namespace connectors
+
+priv service Browser {
+    fn open(port: u16) -> bool
+}
+
+priv fn start_page(port: u16) -> str { "http://127.0.0.1:$port/oauth/start" }
+priv fn redirect_uri(port: u16) -> str { "http://127.0.0.1:$port/oauth/callback" }
+
+priv layer SystemBrowser: Browser needs { std.sys.Env, std.sys.Process } {
+    fn open(port: u16) -> bool {
+        if !std.os.macos() && !std.os.linux() { return false }
+        let program = if std.os.macos() { "/usr/bin/open" } else { "/usr/bin/xdg-open" }
+        let cmd = std.sys.command(program)
+        cmd.args = [start_page(port)]
+        cmd.cwd = "/"
+        cmd.stderr = .Null
+        cmd.timeout_ns = 5_000_000_000
+        let env: Vec<str> = ["PATH=/usr/bin:/bin"]
+        for key in ["HOME", "USER", "LOGNAME", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+            "XDG_CURRENT_DESKTOP", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY"] {
+            if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+        }
+        cmd.env = .Some(move env)
+        let reply = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+        !reply.timed_out && reply.status is .Code { code: 0 }
+    }
+}
+
+priv fn local_request(peer: std.os.Fd, limit: u64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < limit && buf.len() < 16_384 {
+        let n = std.sys.Net.recv_upto(peer, mut buf, 16_384 - buf.len()) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    continue
+                }
+                return ""
+            }
+        }
+        if n == 0 { break }
+        let raw = buf.to_str() ?? ""
+        if raw.contains("\r\n\r\n") { return raw }
+    }
+    ""
+}
+
+priv fn request_target(raw: str, port: u16) -> str {
+    if raw.len() > 16_384 || !raw.ends_with("\r\n\r\n") || raw.contains("\0") { return "" }
+    let lines = raw.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || first[0] != "GET" || first[2] != "HTTP/1.1" || controls(first[1]) { return "" }
+    let host = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { break }
+        if line.starts_with(" ") || line.starts_with("\t") { return "" }
+        let colon = line.find(":") catch { NotFound { .. } => return "" }
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        let value = line[(colon + 1)..line.len()].trim()
+        if name == "host" {
+            if host || value != "127.0.0.1:$port" { return "" }
+            host = true
+        }
+        if name == "transfer-encoding" || (name == "content-length" && value != "0") { return "" }
+    }
+    if !host { return "" }
+    first[1].clone()
+}
+
+priv fn response_page(peer: std.os.Fd, status: str, location: str, message: str) needs { std.sys.Net } {
+    let head = "HTTP/1.1 $status\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n"
+    head.push("Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n")
+    head.push("Content-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n")
+    if !location.is_empty() { head.push("Location: $location\r\n") }
+    head.push("Content-Length: ${message.len()}\r\nConnection: close\r\n\r\n$message")
+    std.sys.Net.send(peer, head) catch { std.sys.IoError { .. } => return }
+}
+
+/// Unrelated requests cannot consume a pending sign-in. A matching denial
+/// completes it without displaying the provider's raw callback or message.
+priv fn callback_code(login: Login, target: str) -> str fails { Problem } {
+    let prefix = "/oauth/callback?"
+    if !target.starts_with(prefix) || target.contains("#") || target.len() > 12_288 { return "" }
+    let query = target[prefix.len()..target.len()]
+    let at: u64 = 0
+    let fields = "{}"
+    while at < query.len() {
+        let pair = std.url.next_param(query, mut at) catch {
+            NotFound { .. } => break,
+            std.Malformed { .. } => return ""
+        }
+        if pair.key != "code" && pair.key != "state" && pair.key != "iss" && pair.key != "error" { continue }
+        if has(fields, pair.key) || controls(pair.value) { return "" }
+        fields = bw.put(fields, pair.key, bw.q(pair.value))
+    }
+    if login.state.is_empty() || bw.text(fields, "state") != login.state { return "" }
+    if (login.authority.check_issuer || has(fields, "iss")) && bw.text(fields, "iss") != login.authority.issuer {
+        return ""
+    }
+    if has(fields, "error") { fail Problem { message: "MCP sign-in declined." } }
+    let code = bw.text(fields, "code")
+    if code.is_empty() || code.len() > 8192 { return "" }
+    code
+}
+
+priv fn wait_for_code(listener: std.os.Fd, port: u16, login: Login, attempt: Attempt, limit: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net } fails { Problem } {
+    let location = authorization_url(login)
+    if location.len() > 16_384 || controls(location) { fail oauth_failure() }
+    let started = false
+    let next_check: u64 = 0
+    while std.sys.Clock.now() < limit {
+        if std.sys.Clock.now() >= next_check {
+            verify_attempt(attempt)?
+            next_check = deadline(150)
+        }
+        let peer = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { fail oauth_failure() }
+                std.sys.Clock.sleep(std.time.millis(10))
+                continue
+            }
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        let raw = local_request(peer, std.num.min(deadline(1000), limit))
+        let target = request_target(raw, port)
+        if !started && target == "/oauth/start" {
+            started = true
+            response_page(peer, "302 Found", location, "Opening the sign-in page.")
+            continue
+        }
+        let code = callback_code(login, target) catch {
+            e => {
+                response_page(peer, "400 Bad Request", "", "Sign-in declined. You may close this tab.")
+                fail e
+            }
+        }
+        if code.is_empty() || !started {
+            response_page(peer, "400 Bad Request", "", "This is not the expected sign-in response.")
+            continue
+        }
+        response_page(peer, "200 OK", "", "Response received. Return to Bloodywerk to finish signing in.")
+        return code
+    }
+    fail Problem { message: "MCP sign-in timed out." }
+}

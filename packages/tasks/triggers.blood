@@ -1,0 +1,257 @@
+/// Loop and mod events enter through the host or a task-owned board transition.
+/// App subscriptions require a verified MCP connection and are never guessed.
+namespace tasks
+
+priv fn loop_types() -> Vec<str> {
+    ["thread.created", "thread.finished", "thread.needs-you", "thread.archived",
+     "git.finished", "git.committed", "board.stage.entered", "board.stage.finished",
+     "board.stage.left", "board.sent_back"]
+}
+
+priv fn mod_id(obj: str, key: str, event: bool) -> str fails { Error } {
+    let id = field(obj, key, 1, 64)?
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { continue }
+        if i > 0 && (b == '-' || (event && (b == '.' || b == '_'))) { continue }
+        fail bad("Invalid $key.")
+    }
+    id
+}
+
+priv fn trigger_when(input: str, enabled: bool, servers: Vec<str>) -> str fails { Error } {
+    object(input, "Trigger condition")?
+    let source = one_of(input, "source", ["loop", "mod", "mcp"])?
+    if source == "mcp" {
+        let server = field(input, "name", 1, 200)?
+        let _ = field(input, "account", 1, 200)?
+        let _ = field(input, "event", 1, 200)?
+        object(bw.raw(input, "arguments"), "MCP arguments")?
+        if enabled && !servers.contains(server) { fail bad("Give the bot access to the connected app first.") }
+        if enabled { fail bad("Live MCP subscriptions require a connected event provider.") }
+        return copy_fields("{}", input, ["source", "name", "event", "account", "arguments", "recovery"])
+    }
+    if source == "loop" { let _ = one_of(input, "event", loop_types())? }
+    else {
+        let _ = mod_id(input, "modId", false)?
+        let _ = mod_id(input, "event", true)?
+    }
+    if has(input, "match") {
+        let filters = bw.raw(input, "match")
+        object(filters, "Trigger filters")?
+        for key in bw.keys(filters) {
+            if key.is_empty() || units(key) > 60 { fail bad("Invalid trigger filter name.") }
+            let _ = strings(bw.raw(filters, key), key, 50, 200, 0)?
+        }
+    }
+    let out = copy_fields("{}", input, ["source", "event", "match"])
+    if source == "mod" { bw.put(out, "modId", bw.raw(input, "modId")) } else { out }
+}
+
+priv fn trigger_input(input: str, old: str, servers: Vec<str>) -> str needs { std.sys.Random } fails { Error } {
+    object(input, "Trigger")?
+    let enabled = boolean(bw.raw(input, "enabled"), "enabled")?
+    let condition = trigger_when(bw.raw(input, "when"), enabled, servers)?
+    let prompt = field(input, "prompt", 1, 20000, true)?
+    let gather = number(get_or(input, "gather", "0"), "gather", 0, 1440)?
+    let previous = bw.raw(old, "when")
+    let reset = (bw.text(previous, "source") == "mcp" || bw.text(condition, "source") == "mcp") && previous != condition
+    let had = if reset { "null" } else { old.clone() }
+    let id = if had == "null" { uid()? } else { bw.text(had, "id") }
+    let out = "{\"id\":${bw.q(id)},\"when\":$condition,\"prompt\":${bw.q(prompt)},\"enabled\":$enabled,\"lastFiredAt\":${bw.raw(had, "lastFiredAt")},\"fired\":${bw.num(had, "fired")}}"
+    if gather > 0 { out = bw.put(out, "gather", "$gather") }
+    if enabled && has(had, "gathered") { out = bw.put(out, "gathered", bw.raw(had, "gathered")) }
+    out
+}
+
+priv fn matches_event(condition: str, event: str) -> bool {
+    let source = bw.text(condition, "source")
+    if source == "mcp" || source != bw.text(event, "source") || bw.text(condition, "event") != bw.text(event, "type") {
+        return false
+    }
+    if source == "mod" && bw.text(condition, "modId") != bw.text(event, "modId") { return false }
+    let filters = bw.raw(condition, "match")
+    let fields = bw.raw(event, "fields")
+    for key in bw.keys(filters) {
+        let values = bw.items(bw.raw(filters, key))
+        if values.is_empty() { continue }
+        if !has(fields, key) { return false }
+        let value = bw.text(fields, key)
+        let found = for option in values {
+            if bw.unquote(option) == value { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn trigger_text(prompt: str, events: Vec<str>, dropped: u64) -> str {
+    let many = events.len() > 1 || dropped > 0
+    let out = prompt.trim()
+    if many { out.push("\n\nWhat happened, ${events.len() + dropped} times:") }
+    else { out.push("\n\nWhat happened: ") }
+    for i in 0..events.len() {
+        let event = events[i]
+        if many { out.push("\n${i + 1}. ") }
+        out.push(bw.text(event, "summary"))
+        for detail in bw.items(bw.raw(event, "details")) {
+            let indent = if many { "\n   " } else { "\n" }
+            out.push("$indent- ${bw.text(detail, "label")}: ${bw.text(detail, "value")}")
+        }
+    }
+    if dropped > 0 { out.push("\n…and $dropped more, not listed.") }
+    out
+}
+
+priv fn trigger_backlog(db: State, bot_id: str) -> u64 {
+    let waiting: u64 = 0
+    for job in db.queue {
+        if bw.text(job, "botId") == bot_id && bw.text(job, "kind") == "trigger" && bw.text(job, "status") == "queued" {
+            waiting += 1
+        }
+    }
+    waiting
+}
+
+priv fn post_trigger(mut db: State, bot: str, trigger: str, events: Vec<str>, dropped: u64, at: u64) -> str
+    needs { std.sys.Random } fails { Error } {
+    if events.is_empty() { return trigger.clone() }
+    let bot_id = bw.text(bot, "id")
+    if trigger_backlog(db, bot_id) >= 5 { return trigger.clone() }
+    let prompt = trigger_text(bw.text(trigger, "prompt"), events, dropped)
+    let summary = bw.text(events[0], "summary")
+    if events.len() + dropped > 1 { summary.push(" and ${events.len() + dropped - 1} more") }
+    let event_type = bw.raw(events[0], "type")
+    let id = bw.raw(trigger, "id")
+    let intent = "{\"kind\":\"trigger\",\"triggerId\":$id,\"event\":$event_type,\"summary\":${bw.q(clip(summary, 500))}}"
+    let params = "{\"botId\":${bw.q(bot_id)},\"triggerId\":$id,\"event\":$event_type,\"intent\":$intent}"
+    if has(events[0], "threadId") { params = bw.put(params, "originThreadId", bw.raw(events[0], "threadId")) }
+    let targets: Vec<str> = []
+    for event in events {
+        if bw.text(event, "type") == "board.stage.finished" && has(event, "reviewRound") {
+            targets.push(copy_fields("{}", event, ["threadId", "reviewRound"]))
+        }
+    }
+    if !targets.is_empty() { params = bw.put(params, "reviewTargets", array(targets)) }
+    if targets.len() > 1 { params = bw.put(params, "reviewEvents", array(events)) }
+    let _ = enqueue(mut db, bw.text(bot, "threadId"), "trigger", prompt, params, at)?
+    let count = bw.num(trigger, "fired").saturating_add(1)
+    bw.put(bw.put(trigger, "fired", "$count"), "lastFiredAt", "$at")
+}
+
+priv fn gather_event(trigger: str, event: str, at: u64) -> str {
+    let pending = get_or(trigger, "gathered", "{\"since\":$at,\"events\":[]}")
+    let rows = bw.items(bw.raw(pending, "events"))
+    if rows.len() < 30 {
+        rows.push(event.clone())
+        pending = bw.put(pending, "events", array(rows))
+    } else {
+        let dropped = bw.num(pending, "dropped").saturating_add(1)
+        pending = bw.put(pending, "dropped", "$dropped")
+    }
+    bw.put(trigger, "gathered", pending)
+}
+
+/// A resume continues the most recent non-resume turn. A subsequent
+/// user-initiated turn ends the suppression of the bot that handed work off.
+priv fn task_asker(meta: str) -> str {
+    let events = bw.items(bw.raw(meta, "events"))
+    let i = events.len()
+    while i > 0 {
+        i -= 1
+        let event = events[i]
+        if bw.text(event, "type") != "turn.started" { continue }
+        let intent = bw.raw(event, "intent")
+        let kind = bw.text(intent, "kind")
+        if kind == "resume" { continue }
+        return if kind == "task" { bw.text(intent, "fromId") } else { "" }
+    }
+    bw.text(meta, "startedBy")
+}
+
+/// A host-supplied mod event is accepted only for an enabled mod. Reject
+/// events from review or bot threads and suppress a task's own asking bot.
+priv fn fire_event(mut db: State, event: str) -> u64 needs { std.sys.Random } fails { Error } {
+    if bw.text(event, "source") == "loop" && bw.text(event, "type").starts_with("board.") && bw.raw(db.config, "boardEnabled") == "false" { return 0 }
+    let thread = thread_key(db, bw.text(event, "threadId"))
+    let meta = thread_meta(db, thread)
+    if bw.text(meta, "origin") == "bot" || !bw.text(meta, "reviewOf").is_empty() { return 0 }
+    let asker = task_asker(meta)
+    let at = bw.num(event, "at")
+    let count: u64 = 0
+    for i in 0..db.bots.len() {
+        let bot = db.bots[i].clone()
+        if bw.text(bot, "threadId") == thread || asker == bw.text(bot, "id") { continue }
+        if has(event, "reviewRound") && !review_outstanding(db, event, bw.text(bot, "id")) { continue }
+        if bw.text(event, "source") == "mod" {
+            let enabled = bw.items(bw.raw(db.config, "enabledMods"))
+            if !enabled.contains(bw.raw(event, "modId")) { continue }
+        }
+        let triggers = bw.items(bw.raw(bot, "triggers"))
+        let changed = false
+        for j in 0..triggers.len() {
+            let t = triggers[j].clone()
+            if !bw.flag(t, "enabled") || !matches_event(bw.raw(t, "when"), event) { continue }
+            let next = if bw.num(t, "gather") == 0 {
+                post_trigger(mut db, bot, t, [event.clone()], 0, at)?
+            } else { gather_event(t, event, at) }
+            if next != t {
+                count += 1
+                triggers[j] = next
+                changed = true
+            }
+        }
+        if changed { db.bots[i] = bw.put(bot, "triggers", array(triggers)) }
+    }
+    count
+}
+
+priv fn flush_gathered(mut db: State, now: u64) needs { std.sys.Random } fails { Error } {
+    for i in 0..db.bots.len() {
+        let bot = db.bots[i].clone()
+        let triggers = bw.items(bw.raw(bot, "triggers"))
+        let changed = false
+        for j in 0..triggers.len() {
+            let t = triggers[j].clone()
+            let pending = bw.raw(t, "gathered")
+            if pending == "null" { continue }
+            let window = bw.num(t, "gather").saturating_mul(60_000)
+            if now < bw.num(pending, "since").saturating_add(window) { continue }
+            let events = bw.items(bw.raw(pending, "events"))
+            let bot_id = bw.text(bot, "id")
+            events.retain { event => !has(event, "reviewRound") || review_outstanding(db, event, bot_id) }
+            if !events.is_empty() && trigger_backlog(db, bot_id) >= 5 { continue }
+            let next = without(t, ["gathered"])
+            if bw.flag(t, "enabled") {
+                next = post_trigger(mut db, bot, next, events, bw.num(pending, "dropped"), now)?
+            }
+            triggers[j] = next
+            changed = true
+        }
+        if changed { db.bots[i] = bw.put(bot, "triggers", array(triggers)) }
+    }
+}
+
+priv fn accept_event(mut db: State, raw: str, now: u64) -> str needs { std.sys.Random } fails { Error } {
+    object(raw, "Event")?
+    let source = one_of(raw, "source", ["loop", "mod"])?
+    if source == "loop" { let _ = one_of(raw, "type", loop_types())? }
+    else {
+        let _ = mod_id(raw, "modId", false)?
+        let _ = mod_id(raw, "type", true)?
+    }
+    let _ = field(raw, "summary", 1, 4000)?
+    optional_string(raw, "threadId", 1, 200)?
+    let fields = bw.raw(raw, "fields")
+    object(fields, "Event fields")?
+    for key in bw.keys(fields) { let _ = field(fields, key, 0, 4096)? }
+    let details = list(get_or(raw, "details", "[]"), "details", 100)?
+    for detail in details {
+        let _ = field(detail, "label", 1, 200)?
+        let _ = field(detail, "value", 0, 20000)?
+    }
+    let at = number(get_or(raw, "at", "$now"), "at", 0, LAST_MS)?
+    let event = copy_fields("{\"at\":$at}", raw, ["source", "type", "modId", "fields", "summary", "details", "threadId"])
+    let count = fire_event(mut db, event)?
+    "{\"matched\":$count}"
+}

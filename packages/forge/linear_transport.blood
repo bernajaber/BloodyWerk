@@ -1,0 +1,142 @@
+/// Read-only Linear access. A personal key, when explicitly configured, goes
+/// only to Linear's HTTPS endpoint via a private curl config pipe. Otherwise
+/// the host's verified read-only MCP grant is required.
+namespace forge
+
+priv bundle Reader = { Commands, Local, std.sys.Env }
+
+priv const ISSUE_FIELDS: str = "identifier title description url state { name type } team { key name } assignee { name } priority priorityLabel labels(first:100) { nodes { name } }"
+priv const EXTRA_FIELDS: str = "updatedAt startedAt completedAt canceledAt archivedAt attachments(first:50) { nodes { title url } } inverseRelations(first:100) { nodes { type issue { identifier } } pageInfo { hasNextPage } } relations(first:100) { nodes { type relatedIssue { identifier } } pageInfo { hasNextPage } }"
+priv const PROJECT_FIELDS: str = "id name description"
+priv const PAGE_INFO: str = "pageInfo { hasNextPage endCursor }"
+
+priv fn linear_key() -> str needs { std.sys.Env } { std.sys.Env.var("BLOODYWERK_LINEAR_KEY") ?? "" }
+priv fn linear_server() -> str needs { std.sys.Env } { first(std.sys.Env.var("BLOODYWERK_LINEAR_MCP") ?? "", "linear") }
+
+priv fn mcp_data(result: str) -> str fails { Problem } {
+    if !bw.unique_json(result) || bw.flag(result, "isError") { fail problem("Linear request failed.") }
+    let structured = bw.raw(result, "structuredContent")
+    if structured.starts_with("{") || structured.starts_with("[") { return structured }
+    for part in bw.items(bw.raw(result, "content")) {
+        if bw.text(part, "type") != "text" { continue }
+        let value = bw.text(part, "text").trim()
+        if bw.unique_json(value) && (value.starts_with("{") || value.starts_with("[")) { return value }
+    }
+    fail problem("Could not parse Linear's response.")
+}
+
+priv fn linear_query(tool: str, input: str) -> str fails { Problem } {
+    let search = !bw.text(input, "query").is_empty()
+    let query = match tool {
+        "get_user" => "query { viewer { id teams(first:100) { nodes { key } } } }",
+        "get_issue" => {
+            let extra = if bw.flag(input, "includeRelations") { EXTRA_FIELDS } else { "attachments(first:50) { nodes { title url } }" }
+            r"query($id:String!) { issue(id:$id) { FIELDS EXTRA } }".replace("FIELDS", ISSUE_FIELDS).replace("EXTRA", extra)
+        },
+        "get_project" => r"query($query:String!) { project(id:$query) { FIELDS } }".replace("FIELDS", PROJECT_FIELDS),
+        "list_projects" => {
+            let text = if search {
+                r"query($query:String!) { projects(first:20,filter:{name:{containsIgnoreCase:$query}}) { nodes { FIELDS } } }"
+            } else { "query { projects(first:20) { nodes { FIELDS } } }" }
+            text.replace("FIELDS", PROJECT_FIELDS)
+        },
+        "list_issues" => {
+            let text = if !bw.text(input, "project").is_empty() {
+                r"query($project:String!, $cursor:String) { project(id:$project) { issues(first:100, after:$cursor) { nodes { FIELDS } PAGE } } }"
+            } else if search {
+                r"query($query:String!) { searchIssues(term:$query,first:20) { nodes { FIELDS } } }"
+            } else if bw.text(input, "assignee") == "me" {
+                "query { viewer { assignedIssues(first:20,orderBy:updatedAt) { nodes { FIELDS } } } }"
+            } else { "query { issues(first:20,orderBy:updatedAt) { nodes { FIELDS } } }" }
+            text.replace("FIELDS", ISSUE_FIELDS).replace("PAGE", PAGE_INFO)
+        },
+        "list_issue_statuses" => r"query($team:String!) { workflowStates(first:100,filter:{team:{key:{eq:$team}}}) { nodes { name type position } } }",
+        _ => fail problem("Unsupported Linear read."),
+    }
+    let variables = pick(input, ["id", "query", "project", "cursor", "team"])
+    "{\"query\":${bw.q(query)},\"variables\":$variables}"
+}
+
+priv fn linear_http(key: str, body: str) -> Request fails { Problem } {
+    if key.len() < 8 || key.len() > 1024 || !word(key, false) { fail problem("Invalid Linear API key.") }
+    if !bw.valid(body) || body.len() > 65536 { fail problem("Invalid Linear request.") }
+    let encoded = body.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    let config = "header = \"Authorization: $key\"\nheader = \"Content-Type: application/json\"\ndata-raw = \"$encoded\"\n"
+    Request {
+        program: .Curl, cwd: "/", seconds: 23, input: config,
+        args: ["-q", "--silent", "--fail", "--globoff", "--proto", "=https", "--noproxy", "*",
+            "--connect-timeout", "5", "--max-time", "20", "--max-filesize", "10485760",
+            "--config", "-", "https://api.linear.app/graphql"],
+    }
+}
+
+// Normalize the direct API to the shapes returned by Linear MCP. A
+// truncated set of inverse relations cannot prove an issue is unblocked.
+priv fn direct_issue(issue: str, relations: bool) -> str {
+    if !relations || issue == "null" { return issue.clone() }
+    let inverse = bw.raw(issue, "inverseRelations")
+    let outgoing = bw.raw(issue, "relations")
+    let links = "{\"inverse\":$inverse,\"outgoing\":$outgoing}"
+    let nodes = bw.raw(inverse, "nodes")
+    if nodes.starts_with("[") && bw.raw(bw.raw(inverse, "pageInfo"), "hasNextPage") == "false" &&
+        bw.raw(outgoing, "nodes").starts_with("[") && bw.raw(bw.raw(outgoing, "pageInfo"), "hasNextPage") == "false" {
+        let blocked: Vec<str> = []
+        let readable = true
+        for row in bw.items(nodes) {
+            let relation = bw.text(row, "type")
+            if relation.is_empty() { readable = false }
+            if relation == "blocks" { blocked.push(bw.raw(row, "issue")) }
+        }
+        if readable { links = bw.put(links, "blockedBy", array(blocked)) }
+    }
+    bw.put(issue, "relations", links)
+}
+
+priv fn direct_result(tool: str, input: str, response: str) -> str fails { Problem } {
+    if !bw.unique_json(response) { fail problem("Invalid Linear response.") }
+    let data = bw.raw(response, "data")
+    let raw_errors = bw.raw(response, "errors")
+    let errors = bw.items(raw_errors)
+    if tool == "get_issue" && errors.len() == 1 && has(data, "issue") && bw.raw(data, "issue") == "null" {
+        let code = bw.text(bw.raw(errors[0], "extensions"), "code")
+        if code == "NOT_FOUND" || code == "ENTITY_NOT_FOUND" { return "\"missing\"" }
+    }
+    if !data.starts_with("{") || (has(response, "errors") && (!raw_errors.starts_with("[") || !errors.is_empty())) {
+        fail problem("Linear returned an error or unreadable data.")
+    }
+    let raw = match tool {
+        "get_user" => bw.raw(data, "viewer"),
+        "get_issue" => direct_issue(bw.raw(data, "issue"), bw.flag(input, "includeRelations")),
+        "get_project" => bw.raw(data, "project"),
+        "list_projects" => bw.raw(data, "projects"),
+        "list_issue_statuses" => bw.raw(data, "workflowStates"),
+        "list_issues" => {
+            if !bw.text(input, "project").is_empty() { bw.raw(bw.raw(data, "project"), "issues") }
+            else if !bw.text(input, "query").is_empty() { bw.raw(data, "searchIssues") }
+            else if bw.text(input, "assignee") == "me" { bw.raw(bw.raw(data, "viewer"), "assignedIssues") }
+            else { bw.raw(data, "issues") }
+        },
+        _ => "null",
+    }
+    if raw == "null" { fail problem("The requested Linear record is unavailable.") }
+    raw
+}
+
+priv fn linear(ctx: Context, tool: str, input: str) -> str needs { Reader } fails { Problem } {
+    let key = linear_key()
+    let query = linear_query(tool, input)?
+    if !key.is_empty() {
+        let reply = Commands.run(linear_http(key, query)?)
+        if !reply.ok { fail problem("Could not reach Linear. Check your connection and API key.") }
+        return direct_result(tool, input, reply.output)?
+    }
+    let result = local(ctx, "linear", "[${bw.q(linear_server())},${bw.q(tool)},$input]") catch {
+        Problem { .. } => fail problem("Connect to Linear and grant read access to load issues and projects."),
+    }
+    let value = mcp_data(result)?
+    if includes_key(value) { fail problem("Linear returned sensitive data.") }
+    if tool == "get_issue" && bw.text(value, "code") == "NOT_FOUND" && !has(value, "title") {
+        return "\"missing\""
+    }
+    value
+}

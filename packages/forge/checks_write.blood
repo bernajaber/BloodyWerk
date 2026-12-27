@@ -1,0 +1,162 @@
+/// Mutations are fully validated before any subprocess call, and always use
+/// the verified repository name. Input text is sent in the request body.
+namespace forge
+
+priv const THREAD_REPO: str = r"query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { id isResolved viewerCanResolve pullRequest { repository { nameWithOwner } } } } }"
+priv const RESOLVE: str = r"mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id isResolved } } }"
+
+@derive(Copy, Eq)
+priv enum Change { Create, Reply, Resolve, Post, Edit, Delete }
+
+priv struct Action {
+    kind: Change,
+    number: u64 = 0,
+    comment_id: u64 = 0,
+    thread: str = "",
+    url: str = "",
+    title: str = "",
+    body: str = "",
+    base: str = "",
+}
+
+priv fn base_input(input: str) -> str fails { Problem } {
+    if !has(input, "base") { return "" }
+    let base = string_arg(bw.raw(input, "base"), 1, 255, true)?
+    if !branch_name(base, 255) { fail problem("Invalid base branch.") }
+    base
+}
+
+priv fn comment_text(raw: str) -> str fails { Problem } {
+    let body = string_arg(raw, 1, 65536)?
+    if body.trim().is_empty() { fail problem("Enter a comment.") }
+    body
+}
+
+priv fn parse_action(method: str, args: Vec<str>) -> Action fails { Problem } {
+    match method {
+        "createPullRequest" => {
+            require_arity(args, 2, 2)?
+            let input = args[1]
+            shape(input, ["title", "body", "base"])?
+            let title = string_arg(bw.raw(input, "title"), 1, 256, true)?
+            if title.contains("\n") || title.contains("\r") { fail problem("Use a single-line pull request title.") }
+            Action {
+                kind: .Create, title, body: string_arg(bw.raw(input, "body"), 0, 65536)?,
+                base: base_input(input)?,
+            }
+        },
+        "replyToPrComment" => {
+            require_arity(args, 4, 4)?
+            Action { kind: .Reply, number: positive(args[1])?, comment_id: positive(args[2])?, body: comment_text(args[3])? }
+        },
+        "resolvePrThread" => {
+            require_arity(args, 2, 2)?
+            let thread = id_arg(args[1])?
+            if !word(thread, false) { fail problem("Invalid review thread ID.") }
+            Action { kind: .Resolve, thread }
+        },
+        "postPrComment" => {
+            require_arity(args, 3, 3)?
+            let url = string_arg(args[1], 1, 500)?
+            Action { kind: .Post, number: pr_from_url(url)?, url: url.clone(), body: comment_text(args[2])? }
+        },
+        "editPrComment" => {
+            require_arity(args, 3, 3)?
+            Action { kind: .Edit, comment_id: positive(args[1])?, body: comment_text(args[2])? }
+        },
+        "deletePrComment" => {
+            require_arity(args, 2, 2)?
+            Action { kind: .Delete, comment_id: positive(args[1])? }
+        },
+        _ => fail problem("Unknown method"),
+    }
+}
+
+priv fn resolve_thread(dir: str, slug: str, thread: str) needs { Commands } fails { Problem } {
+    let vars = bw.put("{}", "id", bw.q(thread))
+    let read = graphql(dir, THREAD_REPO, vars)
+    let node = bw.raw(bw.raw(read.output, "data"), "node")
+    let repo = bw.raw(bw.raw(node, "pullRequest"), "repository")
+    if !read.ok || bw.text(node, "id") != thread || lower(bw.text(repo, "nameWithOwner")) != lower(slug) ||
+        !bw.flag(node, "viewerCanResolve") || bw.raw(node, "isResolved") != "false" {
+        fail problem("Could not verify an unresolved review thread in this repository.")
+    }
+    let response = graphql(dir, RESOLVE, vars)
+    let resolved = bw.raw(bw.raw(bw.raw(response.output, "data"), "resolveReviewThread"), "thread")
+    if !response.ok || bw.text(resolved, "id") != thread || !bw.flag(resolved, "isResolved") {
+        fail problem("Could not confirm thread resolution. Check GitHub before retrying.")
+    }
+}
+
+priv fn create_pull(dir: str, repo: Repo, action: Action) needs { Commands } fails { Problem } {
+    let head = current_branch(dir)
+    let base = first(action.base, repo.base)
+    if !branch_name(head, 255) { fail problem("Check out a branch before creating a pull request.") }
+    if !branch_name(base, 255) { fail problem("Select a base branch.") }
+    if head == base { fail problem("The head and base branches must be different.") }
+    // Avoid gh pr create's interactive push/fork flow. The REST API can only
+    // open a PR from an existing remote branch and never pushes a checkout.
+    let data = "{\"title\":${bw.q(action.title)},\"body\":${bw.q(action.body)},\"base\":${bw.q(base)},\"head\":${bw.q(head)}}"
+    let result = github_api(dir, "repos/${repo.slug}/pulls", .Post, data)
+    if !result.ok {
+        if result.reason == "push-first" { fail problem("Push this branch to the remote before creating a pull request.") }
+        if result.reason == "no-commits" { fail problem("No commits between this branch and the base branch.") }
+        fail problem("Could not create the pull request. Verify the remote branch and check GitHub before retrying.")
+    }
+    let number = bw.num(result.output, "number")
+    if !bw.unique_json(result.output) || number == 0 || lower(bw.text(result.output, "html_url")) != lower(pr_url(repo.slug, number)) {
+        fail problem("Could not confirm PR creation. Check GitHub before retrying.")
+    }
+}
+
+priv fn send_comment(dir: str, slug: str, action: Action) needs { Commands } fails { Problem } {
+    let number = action.number
+    let id = action.comment_id
+    let path = "repos/$slug/pulls/comments/$id"
+    let verb: Verb = .Post
+    let body = bw.put("{}", "body", bw.q(action.body))
+    match action.kind {
+        .Reply => { path = "repos/$slug/pulls/$number/comments/$id/replies" },
+        .Post => {
+            if lower(action.url) != lower(pr_url(slug, number)) { fail problem("This PR belongs to another repository.") }
+            // The REST comment endpoint accepts issue numbers too. Verify
+            // that this is a PR in this repository before posting to it.
+            let pr = github_api(dir, "repos/$slug/pulls/$number")
+            if !pr.ok || !bw.unique_json(pr.output) || lower(bw.text(pr.output, "html_url")) != lower(action.url) {
+                fail problem("Could not verify the target pull request.")
+            }
+            path = "repos/$slug/issues/$number/comments"
+        },
+        .Edit | .Delete => {
+            let current = github_api(dir, path)
+            let author = bw.text(bw.raw(current.output, "user"), "login")
+            if !current.ok || !bw.unique_json(current.output) || bw.num(current.output, "id") != id ||
+                author.is_empty() || lower(author) != lower(viewer(dir)) {
+                fail problem("Only your own review comments can be changed.")
+            }
+            if action.kind == .Edit { verb = .Patch } else {
+                verb = .Delete
+                body = ""
+            }
+        },
+        _ => fail problem("Invalid PR comment action."),
+    }
+    let response = github_api(dir, path, verb, body)
+    let result_id = bw.num(response.output, "id")
+    if !response.ok || (verb != .Delete && (!bw.unique_json(response.output) || result_id == 0)) ||
+        (verb == .Patch && result_id != id) {
+        fail problem("Could not confirm the comment change. Check GitHub before retrying.")
+    }
+}
+
+priv fn change_pr(dir: str, action: Action) -> str needs { Commands, std.sys.Env } fails { Problem } {
+    let repo = write_repo(dir)?
+    match action.kind {
+        .Create => create_pull(dir, repo, action)?,
+        .Resolve => resolve_thread(dir, repo.slug, action.thread)?,
+        _ => send_comment(dir, repo.slug, action)?,
+    }
+    checks_view(dir, repo) catch {
+        Problem { .. } => fail problem("GitHub accepted the change, but refreshing checks failed. Reload before retrying."),
+    }
+}

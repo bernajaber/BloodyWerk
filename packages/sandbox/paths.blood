@@ -1,0 +1,195 @@
+/// Every operation below the trusted workspace uses one path component per
+/// openat/fstatat/mkdirat call. No user path is resolved and reopened by name.
+namespace sandbox
+
+priv fn printable(s: str) -> bool {
+    for c: u32 in s.chars() {
+        // A path is displayed both on approval cards and in line-oriented
+        // results. Do not let filenames insert extra lines or reorder text.
+        if c < 32 || (c >= 127 && c <= 159) || c == 0x061c || c == 0x200e || c == 0x200f ||
+            (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return false }
+    }
+    true
+}
+
+priv fn protected(leaf: str) -> bool {
+    if std.text.is_ascii(leaf) {
+        if !leaf.starts_with(".") { return false }
+        let name = std.text.ascii_lower_str(leaf)
+        return name == ".git" || name.starts_with(".bw-sandbox-")
+    }
+    let key = ""
+    // Some case-insensitive filesystems also ignore format characters when
+    // comparing names. Never let those spellings designate a protected leaf.
+    for c: u32 in leaf.chars() {
+        if (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) ||
+            (c >= 0x2060 && c <= 0x206f) || c == 0xfeff { continue }
+        key.push_char(std.text.fold_char(std.text.Char(c)))
+    }
+    key == ".git" || key.starts_with(".bw-sandbox-")
+}
+
+priv fn drive_path(s: str) -> bool {
+    // Colons in ordinary POSIX filenames must round-trip through search.
+    s.len() >= 3 && s.byte(1) == ':' && s.byte(2) == '/'
+}
+
+priv fn leaf_ok(leaf: str) -> bool {
+    !leaf.is_empty() && leaf != "." && leaf != ".." && leaf.len() <= 255 &&
+        !leaf.contains("/") && !leaf.contains("\\") && printable(leaf)
+}
+
+// Darwin's /tmp and /var are OS-provided aliases. Expand only these fixed
+// prefixes. In particular a model-created link never authorizes another root.
+priv fn system_path(s: str) -> str {
+    if std.os.target() is .MacOs {
+        if s.starts_with("/tmp/") || s.starts_with("/var/") { return "/private$s" }
+    }
+    s.clone()
+}
+
+priv fn components(s: str, project: bool) -> str fails { Refusal } {
+    let parts: Vec<str> = []
+    for leaf in s.split("/") {
+        if leaf == "" || leaf == "." { continue }
+        if !leaf_ok(leaf) || (project && protected(leaf)) || parts.len() >= MAX_DEPTH {
+            fail refused("Invalid, protected or out-of-workspace path")
+        }
+        parts.push(leaf.clone())
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn workspace(cwd: str) -> str fails { Refusal } {
+    if !(std.os.target() is .MacOs | .Linux) { fail refused("Local sandbox unavailable on this platform") }
+    if !cwd.starts_with("/") || cwd.starts_with("//") || cwd.len() > MAX_PATH {
+        fail refused("Expected an absolute workspace directory")
+    }
+    let path = components(system_path(cwd), false)?
+    if path == "" { fail refused("The filesystem root cannot be a workspace") }
+    "/$path"
+}
+
+priv fn relative(base: str, requested: str) -> str fails { Refusal } {
+    if requested == "" || requested.starts_with("//") || requested.starts_with("~") ||
+        requested.len() > MAX_PATH || requested.contains("\\") ||
+        drive_path(requested) {
+        fail refused("Expected a workspace path")
+    }
+    let path = if requested.starts_with("/") {
+        let abs = system_path(requested)
+        if abs == base { return "." }
+        if !abs.starts_with("$base/") { fail refused("Path is outside the workspace") }
+        abs[base.len() + 1..abs.len()].clone()
+    } else { requested.clone() }
+    let rel = components(path, true)?
+    if rel == "" { "." } else { rel }
+}
+
+priv fn next_dir(dir: std.os.DirFd, leaf: str, create: bool) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if !leaf_ok(leaf) { fail std.os.Errno { code: std.os.EINVAL } }
+    dir.open_dir_at_nofollow(leaf) catch {
+        std.os.Errno { code } => {
+            if !create || code != std.os.ENOENT { fail std.os.Errno { code } }
+            dir.mkdir_at_bytes(leaf, 448) catch {
+                std.os.Errno { code: error } => {
+                    if error != std.os.EEXIST { fail std.os.Errno { code: error } }
+                },
+            }
+            dir.open_dir_at_nofollow(leaf)?
+        },
+    }
+}
+
+priv fn directory(root: std.os.DirFd, rel: str, create: bool) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let from_root = rel.starts_with("/")
+    let device = std.sys.stat_dev(root.borrow().fstat()?)
+    let cur = root.open_dir_at_nofollow(".")?
+    for leaf in rel.split("/") {
+        if leaf == "" || leaf == "." { continue }
+        let next = next_dir(cur, leaf, create) catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move cur)
+                fail std.os.Errno { code }
+            },
+        }
+        std.os.DirFd.close_quiet(move cur)
+        cur = move next
+        if !from_root {
+            let st = cur.borrow().fstat() catch {
+                std.os.Errno { code } => {
+                    std.os.DirFd.close_quiet(move cur)
+                    fail std.os.Errno { code }
+                },
+            }
+            if std.sys.stat_dev(st) != device {
+                std.os.DirFd.close_quiet(move cur)
+                fail std.os.Errno { code: std.os.EACCES }
+            }
+        }
+    }
+    cur
+}
+
+priv fn open_workspace(base: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let fs = std.os.DirFd.open_dir_nofollow("/")?
+    defer std.os.DirFd.close_quiet(move fs)
+    directory(fs, base, false)?
+}
+
+priv fn entry(dir: std.os.DirFd, leaf: str) -> Option<std.sys.Stat>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if !leaf_ok(leaf) { fail std.os.Errno { code: std.os.EINVAL } }
+    let st = dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail std.os.Errno { code }
+        },
+    }
+    .Some(std.sys.stat_meta(st))
+}
+
+priv fn regular(dir: std.os.DirFd, st: std.sys.Stat)
+    needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    if !(st.kind is .File) || st.nlink != 1 || st.file_id().is_none() ||
+        st.dev != std.sys.stat_dev(dir.borrow().fstat()?) {
+        fail refused("Expected an ordinary workspace file with no links")
+    }
+}
+
+priv fn read_bytes(dir: std.os.DirFd, leaf: str, expected: std.sys.Stat, limit: u64) -> std.bytes.Bytes
+    needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    regular(dir, expected)?
+    if expected.len > limit { fail refused("File exceeds the read limit") }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(leaf, flags, 0)?
+    defer std.os.close_quiet(move fd)
+    if std.sys.stat_meta(fd.fstat()?) != expected { fail refused("File changed before reading") }
+    let bytes = std.bytes.Bytes.zeroed(expected.len)
+    let at: u64 = 0
+    while at < expected.len {
+        let chunk = bytes.slice_mut(at, expected.len)
+        let n = fd.read(mut chunk)?
+        if n == 0 { fail refused("File shortened while reading") }
+        at += n
+    }
+    if std.sys.stat_meta(fd.fstat()?) != expected { fail refused("File changed while reading") }
+    bytes
+}
+
+priv fn as_text(bytes: std.bytes.Bytes) -> str fails { Refusal } {
+    if std.bytes.find_byte(bytes.view_of(), 0, bytes.len(), 0) < bytes.len() {
+        fail refused("Cannot read a binary file as text")
+    }
+    bytes.to_str() catch { std.Malformed {} => fail refused("File is not valid UTF-8 text") }
+}
+
+priv fn parent_path(rel: str) -> str { std.path.parent(rel) ?? "." }
+
+priv fn file_leaf(rel: str) -> str fails { Refusal } {
+    let leaf = std.path.file_name(rel) ?? ""
+    if !leaf_ok(leaf) || protected(leaf) { fail refused("Expected a workspace filename") }
+    leaf
+}

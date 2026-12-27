@@ -1,0 +1,158 @@
+namespace server
+
+/// A local Chat Completions endpoint. It verifies the real provider transport
+/// and leaves the third response open so the client can cancel in flight.
+priv fn provider_request(fd: std.os.Fd, until: u64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let data = std.bytes.Bytes.new()
+    while data.len() <= MIB && std.sys.Clock.now() < until {
+        if read_some(fd, mut data) ?? true { return "" }
+        let text = data.to_str() ?? ""
+        let split = text.find("\r\n\r\n") catch {
+            std.NotFound {} => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        let n: u64 = 0
+        for line in text[0..split].lines() {
+            if lower(line).starts_with("content-length:") { n = std.num.parse_u64(line[15..].trim()) ?? 0 }
+        }
+        if n > 0 && text.len() - split - 4 >= n { return text }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    ""
+}
+
+priv fn fixture_provider(listener: std.os.Fd, progress: std.sync.Atomic<u32>) -> bool
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let until = std.sys.Clock.now() + 20_000_000_000
+    let count: u32 = 0
+    while count < 3 && std.sys.Clock.now() < until {
+        if progress.load(.Acquire) == 9 { return false }
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let text = provider_request(fd, until)
+        if !text.starts_with("POST /v1/chat/completions ") || lower(text).contains("authorization:") { return false }
+        let raw = reply_body(text)
+        if !bw.items(bw.raw(raw, "tools")).is_empty() || bw.text(raw, "model") != "fixture" { return false }
+        let messages = bw.items(bw.raw(raw, "messages"))
+        if count == 0 && (messages.len() != 2 || bw.text(messages[1], "content") != "First question") { return false }
+        if count == 1 && (messages.len() != 4 || bw.text(messages[2], "content") != "First answer") { return false }
+        count += 1
+        progress.store(count, .Release)
+        if count == 3 {
+            let tail = std.bytes.Bytes.new()
+            while std.sys.Clock.now() < until {
+                if read_some(fd, mut tail) ?? true { return true }
+                if progress.load(.Acquire) == 9 { return false }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            return false
+        }
+        let answer = if count == 1 { "First answer" } else { "Second answer" }
+        let body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"$answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":2}}"
+        let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+        std.sys.Net.set_nonblocking(fd, false) catch { _ => return false }
+        std.sys.Net.send(fd, reply) catch { _ => return false }
+    }
+    false
+}
+
+priv fn wait_for_frame(fd: std.os.Fd, mut events: std.bytes.Bytes, pattern: str)
+    needs { std.sys.Net, std.sys.Clock } fails { Problem }
+{
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while events.len() < MIB && std.sys.Clock.now() < deadline {
+        if read_some(fd, mut events) ?? true { break }
+        if (events.to_str() ?? "").contains(pattern) { return }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail smoke_failure("missing turn event")
+}
+
+priv fn cancel_during_turn(port: u16, token: str, id: str, progress: std.sync.Atomic<u32>)
+    needs { std.sys.Net, std.sys.Clock } fails { Problem }
+{
+    let error = smoke_failure("turn cancellation")
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => fail error }
+    defer std.sys.Net.close_quiet(move client)
+    let raw = "{\"prompt\":\"Cancel this question\",\"threadId\":${bw.q(id)}}"
+    std.sys.Net.send(client, request_wire("POST", "/api/turn", token, raw)) catch { _ => fail error }
+    std.sys.Net.set_nonblocking(client, true) catch { _ => fail error }
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while progress.load(.Acquire) < 3 && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+    if progress.load(.Acquire) != 3 { fail smoke_failure("third provider request") }
+    let _ = smoke_http(port, request_wire("GET", "/healthz", "", ""), 200)?
+    let _ = smoke_http(port, request_wire("POST", "/api/turn", token, raw), 409)?
+    let cancel = smoke_http(port, request_wire("POST", "/api/turn/cancel", token, "{}"), 200)?
+    if !bw.flag(reply_body(cancel), "value") { fail error }
+    let data = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while data.len() < MIB && std.sys.Clock.now() < end {
+        if read_some(client, mut data) catch { _ => fail error } {
+            let body = reply_body(data.to_str() ?? "")
+            if bw.text(bw.raw(body, "value"), "status") != "cancelled" { fail error }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail error
+}
+
+priv fn turn_client(port: u16, secret: str, progress: std.sync.Atomic<u32>)
+    needs { std.sys.Net, std.sys.Clock } fails { Problem }
+{
+    let token = smoke_login(port, secret, "turns")?
+    let caps = smoke_http(port, request_wire("GET", "/api/capabilities", token, ""), 200)?
+    if !bw.flag(reply_body(caps), "serverTurns") { fail smoke_failure("server turn capability") }
+    let path = "/api/turn"
+    let prompt = r#"{"prompt":"First question"}"#
+    let _ = smoke_http(port, request_wire("POST", path, "", prompt), 401)?
+    let _ = smoke_http(port, request_wire("POST", path, secret, prompt), 401)?
+    let _ = smoke_http(port, request_wire("POST", path, token, bw.put(prompt, "baseUrl", bw.q("https://example.test"))), 400)?
+    let _ = smoke_http(port, request_wire("POST", path, token, bw.put(prompt, "apiKey", bw.q("synthetic"))), 400)?
+    let error = smoke_failure("turn stream")
+    let stream = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => fail error }
+    defer std.sys.Net.close_quiet(move stream)
+    std.sys.Net.send(stream, request_wire("GET", "/api/events", token, "")) catch { _ => fail error }
+    std.sys.Net.set_nonblocking(stream, true) catch { _ => fail error }
+    let events = std.bytes.Bytes.new()
+    wait_for_frame(stream, mut events, ": connected\n\n")?
+    let first = reply_body(smoke_http(port, request_wire("POST", path, token, prompt), 200)?)
+    let value = bw.raw(first, "value")
+    let id = bw.text(value, "threadId")
+    if !valid_turn_id(id) || bw.text(value, "status") != "completed" || bw.text(value, "text") != "First answer" {
+        fail smoke_failure("first model answer")
+    }
+    wait_for_frame(stream, mut events, "\"name\":\"workspaceChanged\"")?
+    let transcript = events.to_str() ?? ""
+    if !transcript.contains("\"name\":\"event\"") || !transcript.contains("turn.started") || !transcript.contains("turn.finished") ||
+        transcript.contains(secret) || transcript.contains(token) { fail error }
+    let resume = "{\"prompt\":\"Second question\",\"threadId\":${bw.q(id)}}"
+    let second = reply_body(smoke_http(port, request_wire("POST", path, token, resume), 200)?)
+    if bw.text(bw.raw(second, "value"), "text") != "Second answer" { fail smoke_failure("resume with history") }
+    let snapshot = reply_body(smoke_http(port, request_wire("GET", "/api/snapshot", token, ""), 200)?)
+    if !snapshot.contains(id) || !snapshot.contains("Second answer") { fail smoke_failure("turn snapshot") }
+    let stranger = smoke_login(port, secret, "elsewhere")?
+    let hidden = reply_body(smoke_http(port, request_wire("GET", "/api/snapshot", stranger, ""), 200)?)
+    if hidden.contains(id) || hidden.contains("First answer") { fail smoke_failure("turn account isolation") }
+    let denied = reply_body(smoke_http(port, request_wire("POST", path, stranger, resume), 200)?)
+    if bw.flag(denied, "ok") { fail smoke_failure("cross-account thread lookup") }
+    cancel_during_turn(port, token, id, progress)?
+    let _ = smoke_http(port, request_wire("POST", "/api/sign-out", token, ""), 200)?
+    let _ = smoke_http(port, request_wire("POST", path, token, prompt), 401)?
+}
+
+priv fn exercise_turns(port: u16, secret: str, provider: std.os.Fd)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Problem }
+{
+    let progress = std.sync.Atomic.new<u32>(0)
+    let (client, delivered) = scope {
+        let stub = fork { fixture_provider(provider, progress) }
+        let result = try turn_client(port, secret, progress)
+        if result.is_err() { progress.store(9, .Release) }
+        (result, stub.join_ok())
+    }
+    if client is .Err(e) { fail e }
+    if !delivered { fail smoke_failure("local provider contract") }
+}

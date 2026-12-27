@@ -1,0 +1,161 @@
+namespace remote
+
+priv const SMALL_BLOB: u64 = 256 * 1024
+priv const BLOB_BATCH: u64 = 2 * 1024 * 1024
+
+priv struct UploadFile {
+    file: Blob,
+    hash: str,
+}
+
+priv fn upload_files(root: str, c: Client, plan: UploadPlan, remote: Manifest) -> Vec<UploadFile>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let files = blob_files(std.path.join(c.dir, "blobs"))?
+    for item in move attachments(root)? { files.push(item) }
+    let seen = secure_map<bool>()?
+    let pending: Vec<UploadFile> = []
+    let size: u64 = 0
+    for f in files {
+        checkpoint(c.marker)?
+        let thread = blob_thread(f.key)
+        if f.key.starts_with("threads/") && !plan.allowed.contains(thread) { continue }
+        if seen.contains(f.key) { fail problem("Duplicate sync file in the local staging and attachment stores.") }
+        seen.insert(f.key.clone(), true)
+        if f.size > MAX_BLOB { fail problem(SYNC_SIZE_ERROR) }
+        let data = blob_read(f.base, f.key, MAX_BLOB)?
+        if data.len() != f.size { fail problem(BLOB_IO) }
+        let hash = digest(data)?
+        if remote.blobs.get_view(f.key) is .Some(dest) && dest.size == f.size &&
+            dest.sha256 is .Some(known) && known == hash { continue }
+        size = size.saturating_add(f.size)
+        if size > SYNC_BLOB_LIMIT { fail problem(SYNC_SIZE_ERROR) }
+        pending.push(UploadFile { file: f.clone(), hash })
+    }
+    pending
+}
+
+priv fn upload_bytes(item: UploadFile) -> Vec<u8>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let data = blob_read(item.file.base, item.file.key, MAX_BLOB)?
+    if data.len() != item.file.size || digest(data)? != item.hash { fail problem(BLOB_IO) }
+    data
+}
+
+priv fn put_blob(c: Client, item: UploadFile)
+    needs { Http, Desktop, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let path = "/api/sync/blob?key=${component(item.file.key)}"
+    let data = upload_bytes(item)?
+    let response = checked_json(transfer(c, path, data, false)?)?
+    if !bw.flag(response, "ok") || acknowledge(response, "bytes")? != item.file.size {
+        fail problem(BAD_ACK)
+    }
+}
+
+/// A 404 alone means an older host without the batch endpoint. Reuse the
+/// authenticated individual PUT path from then on, including this batch.
+priv fn put_many(c: Client, files: Vec<UploadFile>, start: u64, end: u64) -> bool
+    needs { Http, Desktop, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let entries: Vec<str> = []
+    let bytes: u64 = 0
+    for i in start..end {
+        checkpoint(c.marker)?
+        let data = upload_bytes(files[i])?
+        bytes += data.len()
+        entries.push("${bw.q(files[i].file.key)}:\"${std.enc.base64_str(data, .Standard)}\"")
+    }
+    let body = "{\"version\":1,\"blobs\":${members(entries)}}"
+    let response = send_gzip(c, "/api/sync/blobs-batch", body)?
+    if response.status == 404 { return false }
+    let ack = checked_json(response)?
+    if acknowledge(ack, "written")? != end - start || acknowledge(ack, "bytes")? != bytes { fail problem(BAD_ACK) }
+    true
+}
+
+priv fn push_blobs(c: Client, files: Vec<UploadFile>, mut op: Operation)
+    needs { Http, Desktop, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    if files.is_empty() { return }
+    let total_bytes: u64 = 0
+    for file in files { total_bytes += file.file.size }
+    let batches = true
+    let i: u64 = 0
+    let bytes: u64 = 0
+    while i < files.len() {
+        set_progress(c, mut op, "blobs", i, files.len(), bytes, total_bytes)?
+        let end = i
+        let size: u64 = 0
+        if batches && files[i].file.size < SMALL_BLOB {
+            while end < files.len() && end - i < 500 && files[end].file.size < SMALL_BLOB &&
+                size + files[end].file.size <= BLOB_BATCH {
+                size += files[end].file.size
+                end += 1
+            }
+            batches = put_many(c, files, i, end)?
+        }
+        if end == i || !batches {
+            put_blob(c, files[i])?
+            end = i + 1
+            size = files[i].file.size
+        }
+        bytes += size
+        i = end
+    }
+    set_progress(c, mut op, "blobs", i, files.len(), bytes, total_bytes)?
+}
+
+priv fn missing_blobs(base: str, c: Client, remote: Manifest) -> (Vec<str>, u64)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let cache = secure_map<u64>()?
+    for item in blob_files(base)? { cache.insert(item.key.clone(), item.size) }
+    let seen = secure_map<bool>()?
+    let keys: Vec<str> = []
+    let size: u64 = 0
+    for key in remote.blobs.keys_view() {
+        checkpoint(c.marker)?
+        let normalized = std.text.lower(key)
+        if seen.contains(normalized) { fail problem("Cloud files collide on a case-insensitive filesystem.") }
+        seen.insert(normalized, true)
+        let .Some(info) = remote.blobs.get_view(key) else { fail problem(MANIFEST_ERROR) }
+        let .Some(hash) = info.sha256 else { fail problem("Downloaded files require SHA-256 metadata.") }
+        if cache.get_cloned(key) == .Some(info.size) {
+            let data = blob_read(base, key, MAX_BLOB)?
+            if digest(data)? == hash { continue }
+        }
+        size = size.saturating_add(info.size)
+        if size > SYNC_BLOB_LIMIT { fail problem(SYNC_SIZE_ERROR) }
+        keys.push(key.clone())
+    }
+    (keys, size)
+}
+
+priv fn pull_blobs(c: Client, remote: Manifest, mut op: Operation)
+    needs { Http, Desktop, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    if remote.blobs.is_empty() { return }
+    let base = download_base(c.dir, c.session)?
+    let (keys, size) = missing_blobs(base, c, remote)?
+    let done: u64 = 0
+    let bytes: u64 = 0
+    for key in keys {
+        set_progress(c, mut op, "blobs", done, keys.len(), bytes, size)?
+        let .Some(info) = remote.blobs.get_view(key) else { fail problem(MANIFEST_ERROR) }
+        let .Some(hash) = info.sha256 else { fail problem(MANIFEST_ERROR) }
+        let req = signed_request(c, "/api/sync/blob?key=${component(key)}")
+        req.limit = std.num.max(info.size, 1)
+        let res = sync_request(c, req)?
+        if res.status != 200 { fail http_error(res.status) }
+        if res.body.len() != info.size || digest(res.body)? != hash {
+            fail problem("A downloaded file did not match its expected length and SHA-256 digest.")
+        }
+        checkpoint(c.marker)?
+        blob_save(base, key, res.body)?
+        bytes += info.size
+        done += 1
+    }
+    set_progress(c, mut op, "blobs", done, keys.len(), bytes, size)?
+}

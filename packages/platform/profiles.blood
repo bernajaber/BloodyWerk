@@ -1,0 +1,272 @@
+/// Dev profile control stays at the original app root. A selected data folder
+/// can be handed to a new host without moving the user's existing workspace.
+namespace platform
+
+@derive(std.Json)
+priv struct Profile {
+    id: str
+    name: str
+    createdAt: u64
+    threads: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Selection {
+    id: Option<str> = .None
+    appearance: str = "system"
+}
+
+priv struct Dev {
+    base: str
+    profiles: str
+    pointer: str
+    selection: Selection
+}
+
+priv fn profile_id(id: str) -> bool {
+    let start: u64 = if id.starts_with("fresh-") { 6 } else if id.starts_with("stable-") { 7 } else { return false }
+    if id.len() != start + 36 { return false }
+    let suffix = id[start..id.len()]
+    let uuid = std.Uuid.parse(suffix) catch { std.Malformed { .. } => return false }
+    uuid.version() == 4 && uuid.text() == suffix
+}
+
+priv fn appearance(s: str) -> bool { s == "light" || s == "dark" || s == "system" }
+
+priv fn profile_dir(dev: Dev, id: str) -> str fails { Error } {
+    if !profile_id(id) { fail problem("Invalid development profile id.") }
+    std.path.join(dev.profiles, id)
+}
+
+priv fn profile(dev: Dev, id: str) -> Profile needs { std.sys.Fs } fails { Error } {
+    let dir = profile_dir(dev, id)?
+    if !is_dir(dir) || !is_dir("$dir/data") { fail problem("That development profile is no longer available.") }
+    let raw = load_json("$dir/dev-profile.json", "", 4096)?
+    let meta = std.json.decode<Profile>(raw) catch { std.json.Bad { .. } => fail corrupt() }
+    if meta.id != id || meta.name.is_empty() || meta.name.len() > 256 || has_control(meta.name) { fail corrupt() }
+    meta.threads = if is_dir("$dir/data/threads") {
+        (std.sys.Fs.list("$dir/data/threads") ?? []).len()
+    } else { 0 }
+    meta
+}
+
+priv fn dev_path(dev: Dev) -> str needs { std.sys.Fs } fails { Error } {
+    let .Some(id) = dev.selection.id else { return dev.base.clone() }
+    let _ = profile(dev, id)?
+    std.path.join(profile_dir(dev, id)?, "data")
+}
+
+priv fn dev_state(dev: Dev) -> str needs { std.sys.Fs } fails { Error } {
+    let saved: Vec<Profile> = []
+    let entries = std.sys.Fs.list(dev.profiles) catch { std.sys.IoError { .. } => fail storage() }
+    for e in entries {
+        if e.kind != .Dir || !profile_id(e.name) { continue }
+        let item = profile(dev, e.name) catch { Error { .. } => continue }
+        saved.push(move item)
+    }
+    saved.sort_by { a, b => b.createdAt.cmp(a.createdAt) }
+    let path = dev_path(dev)?
+    let active = std.json.encode(dev.selection.id)
+    "{\"active\":$active,\"onStable\":false,\"stablePath\":${bw.q(dev.base)},\"path\":${bw.q(path)},\"appearance\":${bw.q(dev.selection.appearance)},\"profiles\":${std.json.encode(saved)}}"
+}
+
+@derive(Copy)
+priv struct CopyBudget {
+    files: u64 = 4096
+    bytes: u64 = 67_108_864
+}
+
+/// Clone a bounded snapshot, rejecting links, devices and ambiguous files.
+/// Database servers, authentication, caches and worktrees are never cloned.
+priv fn clone_entry(src: str, dst: str, depth: u64, mut budget: CopyBudget)
+    needs { std.sys.Fs } fails { Error } {
+    if depth > 16 || budget.files == 0 { fail problem("Development profile snapshot is too large.") }
+    budget.files -= 1
+    let info = std.sys.Fs.lstat(src) catch { std.sys.IoError { .. } => fail storage() }
+    if info.kind == .Dir {
+        ensure_dir(dst)?
+        let entries = std.sys.Fs.list(src) catch { std.sys.IoError { .. } => fail storage() }
+        for e in entries {
+            if e.name.ends_with(".lock") || e.name.ends_with(".pid") || e.name.starts_with(".") { continue }
+            clone_entry(std.path.join(src, e.name), std.path.join(dst, e.name), depth + 1, mut budget)?
+        }
+        return
+    }
+    if info.kind != .File || info.nlink > 1 { fail problem("Only ordinary, unlinked files can be cloned.") }
+    if info.len > budget.bytes { fail problem("Development profile snapshot is too large.") }
+    let contents = std.sys.Fs.read_regular_bounded_nofollow(src, budget.bytes) catch {
+        std.sys.IoError { .. } => fail storage()
+    }
+    budget.bytes -= contents.len()
+    std.sys.Fs.write_atomic(dst, contents.view_of()) catch { std.sys.IoError { .. } => fail storage() }
+}
+
+priv fn clone_stable(base: str, dst: str) needs { std.sys.Fs } fails { Error } {
+    let budget = CopyBudget {}
+    // These are upstream's portable userData entries. Never recurse into base
+    // or the platform control directory, or guess native store locations.
+    for leaf in ["workspace.json", "settings.json", "threads", "memory", "usage",
+        "bots.json", "canvas-themes.json", "thread-routines.json", "questioners.json", "usage-cache.json"] {
+        let src = std.path.join(base, leaf)
+        if exists(src)? { clone_entry(src, std.path.join(dst, leaf), 0, mut budget)? }
+    }
+    if budget.files == 4096 { fail problem("No supported Werk data found to clone. Use a fresh profile.") }
+}
+
+priv fn new_profile(dev: Dev, clone: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let prefix = if clone { "stable" } else { "fresh" }
+    let label = if clone { "Clone of stable" } else { "Fresh" }
+    let id = "$prefix-${new_id()?}"
+    let dir = profile_dir(dev, id)?
+    std.sys.Fs.create_dir_mode(dir, 448) catch { std.sys.IoError { .. } => fail storage() }
+    // Only the newly allocated, unpublished directory is eligible for cleanup.
+    errdefer std.sys.Fs.remove_tree(dir) ?? ()
+    ensure_dir("$dir/data")?
+    if clone { clone_stable(dev.base, "$dir/data")? }
+    let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    let meta = Profile { id: id.clone(), name: "$label · $stamp", createdAt: bw.now() }
+    save_json("$dir/dev-profile.json", std.json.encode(meta))?
+    id
+}
+
+priv fn select_profile(mut dev: Dev, input: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if input == "null" { dev.selection.id = .None }
+    else {
+        let value = string_arg(input, 200)?
+        let id = match value {
+            "fresh" | "clone-stable" => new_profile(dev, value == "clone-stable")?
+            "stable" => fail problem("Direct takeover of the stable data folder is unsupported.")
+            _ => { let _ = profile(dev, value)?; value.clone() }
+        }
+        dev.selection.id = .Some(id)
+    }
+    save_json(dev.pointer, std.json.encode(dev.selection))?
+}
+
+priv fn require_closed(path: str) needs { std.sys.Fs } fails { Error } {
+    for leaf in ["host.lock", "repos", "workspaces", "worktrees", ".git"] {
+        if exists(std.path.join(path, leaf))? {
+            fail problem("Close the profile and move any repositories or worktrees out before proceeding.")
+        }
+    }
+}
+
+priv fn archive(dev: Dev, path: str, id: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let dir = std.path.join(dev.base, "platform/discarded")
+    ensure_dir(dir)?
+    let dst = "$dir/$id-${new_id()?}"
+    if exists(dst)? { fail storage() }
+    std.sys.Fs.rename(path, dst) catch { std.sys.IoError { .. } => fail storage() }
+    dst
+}
+
+priv fn delete_profile(dev: Dev, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    if args.len() != 2 || args[1] != "true" {
+        fail problem("Confirm removing the inactive profile with [profileId, true].")
+    }
+    let id = string_arg(args[0], 200)?
+    if dev.selection.id is .Some(active) { if active == id { fail problem("Switch to a different profile first.") } }
+    let _ = profile(dev, id)?
+    let dir = profile_dir(dev, id)?
+    require_closed("$dir/data")?
+    let _ = archive(dev, dir, id)?
+    dev_state(dev)?
+}
+
+/// A reversible reset is restricted to an explicitly selected development
+/// profile. It never sweeps the app root, user home, or an arbitrary path.
+priv fn reset_profile(dev: Dev, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let .Some(id) = dev.selection.id else {
+        fail problem("Reset is restricted to managed development profiles.")
+    }
+    if args.len() != 2 || bw.unquote(args[0]) != id || bw.unquote(args[1]) != "RESET" {
+        fail problem("Confirm a managed profile reset with [activeProfileId, \"RESET\"].")
+    }
+    let current = dev_path(dev)?
+    require_closed(current)?
+    let marker = std.path.join(profile_dir(dev, id)?, "reset.json")
+    let old = archive(dev, current, id)?
+    std.sys.Fs.create_dir_mode(current, 448) catch { std.sys.IoError { .. } => {
+        std.sys.Fs.rename(old, current) ?? ()
+        fail storage()
+    } }
+    save_json(marker, "true") catch { Error { .. } => {
+        fail problem("Reset completed, but the first-run marker could not be saved. Previous data is in platform/discarded.")
+    } }
+    "null"
+}
+
+priv fn take_reset(dev: Dev) -> str needs { std.sys.Fs } fails { Error } {
+    let .Some(id) = dev.selection.id else { return "false" }
+    let _ = profile(dev, id)?
+    let path = std.path.join(profile_dir(dev, id)?, "reset.json")
+    if load_json(path, "false", 128)? != "true" { return "false" }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail storage() }
+    "true"
+}
+
+priv fn worktrees(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let top = std.path.join(path, "worktrees")
+    if !exists(top)? { return "[]" }
+    if !is_dir(top) { fail storage() }
+    let dirs: Vec<str> = [top]
+    let at_risk: Vec<str> = []
+    for _ in 0..3 {
+        let next: Vec<str> = []
+        for dir in dirs {
+            let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => fail storage() }
+            for e in entries {
+                if e.kind != .Dir { continue }
+                let folder = std.path.join(dir, e.name)
+                if exists(std.path.join(folder, ".git"))? {
+                    at_risk.push("{\"name\":${bw.q(e.name)},\"files\":null}")
+                } else { next.push(folder.clone()) }
+                if next.len() + at_risk.len() > 4096 { fail problem("Too many worktrees to inspect.") }
+            }
+        }
+        dirs = move next
+    }
+    at_risk.sort()
+    "[${std.text.join(at_risk, ",")}]"
+}
+
+priv fn profiles(name: str, args: Vec<str>, root: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Desktop } fails { Error } {
+    let dir = platform_dir(root)?
+    let base = std.path.parent(dir) catch { std.NotFound {} => fail storage() }
+    let pointer = std.path.join(dir, "active.json")
+    let guard = lock(pointer)?
+    defer std.sys.Fs.Lock.release(move guard)
+    let raw = load_json(pointer, "", 4096)?
+    let selection = if raw.is_empty() { Selection {} } else {
+        std.json.decode<Selection>(raw) catch { std.json.Bad { .. } => fail corrupt() }
+    }
+    if !appearance(selection.appearance) { fail corrupt() }
+    let dev = Dev { base, profiles: "$dir/profiles", pointer, selection }
+    ensure_dir(dev.profiles)?
+    match name {
+        "devDataUse" => {
+            if args.len() != 1 { fail invalid() }
+            select_profile(mut dev, args[0])?
+            return "null"
+        }
+        "devDataDelete" => return delete_profile(dev, args)?
+        "devAppearance" => {
+            if args.len() != 1 || !appearance(bw.unquote(args[0])) { fail invalid() }
+            dev.selection.appearance = bw.unquote(args[0])
+            save_json(dev.pointer, std.json.encode(dev.selection))?
+            return "null"
+        }
+        "factoryReset" => return reset_profile(dev, args)?
+        _ => { if !args.is_empty() { fail invalid() } }
+    }
+    match name {
+        "devData" => dev_state(dev)?
+        "devDataReveal" => { Desktop.launch(dev_path(dev)?)?; "null" }
+        "takeFactoryReset" => take_reset(dev)?
+        "factoryResetWorktrees" => worktrees(dev_path(dev)?)?
+        _ => fail problem("Unknown method")
+    }
+}

@@ -1,0 +1,192 @@
+/// Exercise the same native HTTP client against an in-process listener and,
+/// when BLOODYWERK_SERVER_TEST_BIN is set, a separately built server program.
+namespace server
+
+priv fn smoke_failure(label: str) -> Problem { problem(500, "Headless smoke check failed ($label).") }
+
+priv fn smoke_http(port: u16, move wire: str, status: u64) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { Problem }
+{
+    let network = smoke_failure("loopback HTTP")
+    let timeout = std.os.Timespec { sec: 3, nsec: 0 }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout)) catch { _ => fail network }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, wire) catch { _ => fail network }
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => fail network }
+    let response = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline && response.len() <= MIB {
+        if read_some(fd, mut response) catch { _ => fail network } {
+            let raw = response.to_str() catch { _ => fail network }
+            if !raw.starts_with("HTTP/1.1 $status ") { fail smoke_failure("expected HTTP $status") }
+            return raw
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail smoke_failure("HTTP read deadline")
+}
+
+priv fn smoke_login(port: u16, secret: str, user: str) -> str needs { std.sys.Net, std.sys.Clock } fails { Problem } {
+    let start = "/auth/start?redirect=%2Fdone&challenge=${s256(RFC_VERIFIER)}&device=Loopback"
+    let _ = smoke_http(port, request_wire("GET", start, "", ""), 401)?
+    let html = reply_body(smoke_http(port, request_wire("GET", start, secret, ""), 200)?)
+    let pieces = html.split("name=\"state\" value=\"")
+    if pieces.len() != 2 { fail smoke_failure("local sign-in form") }
+    let state = pieces[1].split("\"")[0].clone()
+    let form = "state=$state&email=$user%40example.test&name=Offline"
+    let post = request_wire("POST", "/auth/local", secret, form).replace("application/json", "application/x-www-form-urlencoded")
+    let redirect = smoke_http(port, move post, 302)?
+    let parts = redirect.split("Location: /done?code=")
+    if parts.len() != 2 { fail smoke_failure("local sign-in callback") }
+    let code = parts[1].split("\r\n")[0]
+    let redeem = "{\"code\":\"$code\",\"verifier\":\"$RFC_VERIFIER\"}"
+    let login = reply_body(smoke_http(port, request_wire("POST", "/auth/token", secret, redeem), 200)?)
+    let token = bw.text(login, "token")
+    if !bearer_text(token) || token == secret { fail smoke_failure("session creation") }
+    let _ = smoke_http(port, request_wire("POST", "/auth/token", secret, redeem), 400)?
+    token
+}
+
+priv fn smoke_workflow(port: u16, secret: str) needs { std.sys.Net, std.sys.Clock } fails { Problem } {
+    let anon = smoke_http(port, request_wire("GET", "/healthz?verbose=1", "", ""), 200)?
+    if reply_body(anon) != r#"{"ok":true}"# { fail smoke_failure("public readiness") }
+    let head = smoke_http(port, request_wire("HEAD", "/api/health", "", ""), 200)?
+    if reply_body(head) != "" || !head.contains("Content-Length: 11") { fail smoke_failure("health HEAD") }
+    let cookie = "GET /api/me?token=$secret HTTP/1.1\r\nHost: localhost\r\nCookie: rokura_session=$secret\r\n\r\n"
+    let _ = smoke_http(port, move cookie, 401)?
+    let token = smoke_login(port, secret, "loopback")?
+    let _ = smoke_http(port, request_wire("GET", "/api/me", secret, ""), 401)?
+    let me = reply_body(smoke_http(port, request_wire("GET", "/api/me", token, ""), 200)?)
+    if bw.text(bw.raw(me, "account"), "email") != "loopback@example.test" || me.contains(token) { fail smoke_failure("account identity") }
+    let rpc = r#"{"name":"getWorkspace","args":[]}"#
+    let old = request_wire("POST", "/api/call", token, rpc).replace("X-N8N-Loop-API: 2", "X-N8N-Loop-API: 1")
+    let _ = smoke_http(port, move old, 426)?
+    let response = reply_body(smoke_http(port, request_wire("POST", "/api/call", token, rpc), 200)?)
+    if !bw.flag(response, "ok") { fail smoke_failure("workspace RPC") }
+    let meta = r#"{"version":1,"collections":{"projects":[{"id":"demo","name":"Example"}]},"documents":{},"logs":{}}"#
+    let _ = smoke_http(port, request_wire("POST", "/api/sync/meta", token, meta), 200)?
+    let check = reply_body(smoke_http(port, request_wire("GET", "/api/sync/manifest", token, ""), 200)?)
+    if bw.num(bw.raw(check, "recordCounts"), "projects") != 1 { fail smoke_failure("sync manifest") }
+    let read = r#"{"op":"workspace.load","args":["projects"]}"#
+    let data = reply_body(smoke_http(port, request_wire("POST", "/api/storage", token, read), 200)?)
+    if !bw.flag(data, "ok") || bw.text(bw.at(bw.raw(data, "value"), 0), "id") != "demo" { fail smoke_failure("storage read") }
+    let _ = smoke_http(port, request_wire("POST", "/api/sign-out", token, ""), 200)?
+    let _ = smoke_http(port, request_wire("GET", "/api/sync/manifest", token, ""), 401)?
+}
+
+priv fn linked_headless(config: Config, secret: str, provider: std.os.Fd) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, Dispatch, OAuthTransport, std.tasks.Tasks, TurnRunner, std.sys.Signals
+} fails { std.sys.IoError, Problem } {
+    let state = State { registry: open_registry(config)? }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let listener = std.sys.Net.listen(address(config), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    register_listener(listener, mut poller)?
+    let sockets = Vec.new_linear<Option<std.os.Fd>>()
+    defer close_peers(move sockets)
+    let peers: Vec<Peer> = []
+    let done = std.sync.Atomic.new<u32>(0)
+    let error: Option<std.sys.IoError> = .None
+    let outcome = scope {
+        let client = fork {
+            let result = try {
+                smoke_workflow(port, secret)?
+                exercise_turns(port, secret, provider)?
+            }
+            done.store(1, .Release)
+            result
+        }
+        let end = std.sys.Clock.now() + 20_000_000_000
+        while done.load(.Acquire) == 0 && std.sys.Clock.now() < end {
+            poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 10_000_000) catch { e => { error = .Some(e); break } }
+            if state.active.queued.is_some() {
+                let stopped = run_queued_turn(config, mut state, listener, mut poller, mut sockets, mut peers, signals) catch {
+                    e => { error = .Some(e); break }
+                }
+                if stopped { break }
+            }
+        }
+        client.join_ok()
+    }
+    if error is .Some(e) { fail e }
+    if outcome is .Err(e) { fail e }
+}
+
+priv fn read_port(mut child: std.sys.PipeChild) -> u16 needs { std.sys.Process } fails { Problem } {
+    let bytes = std.bytes.Bytes.new()
+    let error = smoke_failure("server start")
+    let prefix = "Bloodywerk listening on 127.0.0.1:"
+    while bytes.len() < 4096 {
+        let n = child.read_within(mut bytes, 5_000_000_000) catch { _ => fail error }
+        if n == 0 { fail error }
+        let text = bytes.to_str() catch { _ => fail error }
+        if !text.contains("\n") { continue }
+        if !text.starts_with(prefix) { fail error }
+        let value = std.num.parse_u64(text[prefix.len()..].trim()) catch { _ => fail error }
+        if value == 0 || value > 65535 { fail error }
+        return value.to_u16()
+    }
+    fail error
+}
+
+priv fn packaged_headless(binary: str, dir: str, secret: str, provider: std.os.Fd)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Problem }
+{
+    if !std.path.is_abs(binary) || !std.sys.Fs.exists(binary)? { fail smoke_failure("binary path") }
+    std.sys.write_text("$dir/operator", secret)?
+    let upstream_port = std.sys.Net.local_port(provider)?
+    let cmd = std.sys.command(binary)
+    cmd.cwd = dir.clone()
+    cmd.env = .Some([
+        "HOME=$dir", "TMPDIR=$dir", "PATH=/usr/bin:/bin", "BLOODYWERK_TOKEN_FILE=$dir/operator",
+        "BLOODYWERK_DATA_DIR=$dir/data", "BLOODYWERK_SIGN_IN=local", "BLOODYWERK_PORT=0",
+        "BLOODYWERK_ENABLE_TURNS=1", "BLOODYWERK_TURN_MODEL=openai-chat/fixture",
+        "OPENAI_BASE_URL=http://127.0.0.1:$upstream_port/v1"
+    ])
+    cmd.timeout_ns = 30_000_000_000
+    let child = std.sys.spawn_stdin(cmd)?
+    child.close_stdin()
+    let port = read_port(mut child) catch { e => { child.abort(); fail e } }
+    smoke_workflow(port, secret) catch { e => { child.abort(); fail e } }
+    exercise_turns(port, secret, provider) catch { e => { child.abort(); fail e } }
+    // A second process sharing the same account store must not start a listener.
+    cmd.timeout_ns = 3_000_000_000
+    let second = std.sys.Process.run_status(cmd) catch { e => { child.abort(); fail e } }
+    if !second.stderr.contains("exclusive use") || second.timed_out {
+        child.abort()
+        fail smoke_failure("exclusive data lock")
+    }
+    std.sys.Process.kill(child.pid().to_u64(), 15) catch { _ => { child.abort(); fail smoke_failure("SIGTERM") } }
+    let result = child.close()?
+    let .Code { code } = result.status else { fail smoke_failure("shutdown signal") }
+    if code != 0 || result.timed_out || result.stderr != "" || result.stdout.contains(secret) {
+        fail smoke_failure("clean shutdown")
+    }
+}
+
+test "headless server signs in, syncs, serves the host and revokes over loopback" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bloodywerk-server-smoke")?
+        defer temp.close_quiet()
+        let secret = random_token(32)?
+        let provider = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move provider)
+        std.sys.Net.set_nonblocking(provider, true)?
+        let endpoint = "http://127.0.0.1:${std.sys.Net.local_port(provider)?}/v1"
+        let binary = std.sys.Env.var_non_empty("BLOODYWERK_SERVER_TEST_BIN") ?? ""
+        if binary != "" { packaged_headless(binary, temp.path(), secret, provider)? }
+        else {
+            let env = std.sys.EnvMap.from([("HOME", temp.path()), ("TMPDIR", temp.path()), ("PATH", "/usr/bin:/bin"), ("OPENAI_BASE_URL", endpoint)])?
+            provide { std.sys.Env.Fixed(move env) } {
+                provide { HostDispatch, HostTurns, TestOAuth } {
+                    let config = Config { data: temp.path(), operator_hash: digest(secret), port: 0, sign_in: "local", turn_model: "openai-chat/fixture" }
+                    linked_headless(config, secret, provider)?
+                }
+            }
+        }
+    }
+}

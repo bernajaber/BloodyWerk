@@ -1,0 +1,160 @@
+/// Shared lifecycle of bot routines and schedules attached directly to threads.
+namespace tasks
+
+priv fn routine_input(input: str, old: str, thread: str, now: u64) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    object(input, "Routine")?
+    let prompt = field(input, "prompt", 1, 20000, true)?
+    let schedule = normalize_schedule(bw.raw(input, "schedule"), now)?
+    let bot = thread.is_empty()
+    let enabled = if bot || has(input, "enabled") { boolean(bw.raw(input, "enabled"), "enabled")? } else { true }
+    let next: u64 = 0
+    if enabled {
+        let same = bw.raw(old, "schedule") == schedule
+        next = if same && bw.flag(old, "enabled") && bw.num(old, "nextRunAt") > 0 {
+            bw.num(old, "nextRunAt")
+        } else { next_run(schedule, now)? }
+        if !bot && next == 0 {
+            let date = bw.text(schedule, "date")
+            let time = bw.text(schedule, "time")
+            fail bad("That time ($date $time) has already passed. Pick a later one, or pass inMinutes.")
+        }
+    }
+    let id = if old == "null" { uid()? } else { bw.text(old, "id") }
+    let when = if next == 0 { "null" } else { "$next" }
+    let row = "{\"id\":${bw.q(id)},\"prompt\":${bw.q(prompt)},\"schedule\":$schedule,\"enabled\":${next != 0},\"nextRunAt\":$when,\"lastRunAt\":${bw.raw(old, "lastRunAt")}}"
+    if !bot {
+        row = bw.put(row, "threadId", bw.q(thread))
+        row = bw.put(row, "createdAt", get_or(old, "createdAt", "$now"))
+    }
+    row
+}
+
+priv fn routine_list(db: State, thread: str) -> Vec<str> {
+    let rows: Vec<str> = []
+    for routine in db.routines {
+        if bw.text(routine, "threadId") == thread { rows.push(routine.clone()) }
+    }
+    order_runs(mut rows)
+    rows
+}
+
+priv fn run_time(row: str) -> u64 {
+    let n = bw.num(row, "nextRunAt")
+    if n == 0 { std.u64.MAX } else { n }
+}
+
+priv fn order_runs(mut rows: Vec<str>) {
+    rows.sort_by { a, b =>
+        run_time(a).cmp(run_time(b)).then(bw.num(a, "createdAt").cmp(bw.num(b, "createdAt")))
+    }
+}
+
+priv fn save_thread_routine(mut db: State, thread: str, input: str, now: u64) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let meta = thread_meta(db, thread)
+    if find_row(db.bots, "threadId", thread) != "null" {
+        fail bad("This is a bot's conversation. Change its routines in the bot's settings.")
+    }
+    if archived(meta) { fail bad("This thread is archived, so its schedules are paused. Unarchive it first.") }
+    let mine = routine_list(db, thread)
+    let old = "null"
+    if has(input, "id") {
+        let id = id_arg(bw.raw(input, "id"))?
+        old = by_id(mine, id)
+        if old == "null" { fail bad("This thread has no schedule with id $id.") }
+    } else if mine.len() >= 20 {
+        fail bad("A thread can have at most 20 schedules. Remove one first.")
+    }
+    let routine = routine_input(input, old, thread, now)?
+    let project = default_project(db)
+    let _ = remember_thread(mut db, thread, project, now)
+    upsert(mut db.routines, routine)
+    public_thread(db, routine)
+}
+
+/// Manual thread reminders are consumed immediately. Manual bot sends keep
+/// their scheduled occurrence, matching the distinct upstream handlers.
+priv fn dispatch_run(mut db: State, bot: str, routine: str, now: u64, manual: bool) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let is_bot = bot != "null"
+    let owner = if is_bot { bot.clone() } else { routine.clone() }
+    let key = bw.text(owner, "threadId")
+    let meta = thread_meta(db, key)
+    if archived(meta) { fail bad("This thread is archived, so its schedules are paused. Unarchive it first.") }
+    if busy(db, key) {
+        let subject = if is_bot { bw.text(bot, "name") } else { "This thread" }
+        fail bad("$subject is busy. Try again when it's done.")
+    }
+    let id = bw.text(routine, "id")
+    let schedule = bw.raw(routine, "schedule")
+    let once = bw.text(schedule, "kind") == "once"
+    let intent = "{\"kind\":\"routine\",\"routineId\":${bw.q(id)}}"
+    if once && !is_bot { intent = bw.put(intent, "reminder", "true") }
+    let params = "{\"routineId\":${bw.q(id)},\"intent\":$intent,\"manual\":$manual}"
+    if is_bot { params = bw.put(params, "botId", bw.raw(bot, "id")) }
+    let row = bw.put(routine, "lastRunAt", "$now")
+    if !manual && !once {
+        let next = next_run(schedule, now)?
+        row = bw.put(row, "nextRunAt", "$next")
+    }
+    if is_bot {
+        let rows = bw.items(bw.raw(bot, "routines"))
+        if once && !manual { let _ = drop_row(mut rows, id) } else { upsert(mut rows, row) }
+        upsert(mut db.bots, bw.put(bot, "routines", array(rows)))
+    } else if once {
+        let _ = drop_row(mut db.routines, id)
+    } else {
+        upsert(mut db.routines, row)
+    }
+    let kind = if is_bot { "botRoutine" } else { "threadRoutine" }
+    enqueue(mut db, key, kind, bw.text(routine, "prompt"), params, now)?
+}
+
+priv fn due_now(row: str, now: u64) -> bool {
+    let at = bw.num(row, "nextRunAt")
+    bw.flag(row, "enabled") && at != 0 && at <= now
+}
+
+priv fn collect_routines(mut db: State, now: u64) needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    for i in 0..db.bots.len() {
+        let bot = db.bots[i].clone()
+        if busy(db, bw.text(bot, "threadId")) { continue }
+        let rows = bw.items(bw.raw(bot, "routines"))
+        order_runs(mut rows)
+        for row in rows {
+            if !due_now(row, now) { continue }
+            let _ = dispatch_run(mut db, bot, row, now, false)?
+            break
+        }
+    }
+    let rows = db.routines.clone()
+    order_runs(mut rows)
+    for row in rows {
+        if !due_now(row, now) || busy(db, bw.text(row, "threadId")) { continue }
+        let _ = dispatch_run(mut db, "null", row, now, false)?
+    }
+}
+
+priv fn thread_action(mut db: State, name: str, args: Vec<str>, now: u64) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let count: u64 = if name == "listThreadRoutines" { 1 } else { 2 }
+    arity(args, count, count)?
+    let key = thread_key(db, id_arg(args[0])?)
+    if name == "saveThreadRoutine" { return save_thread_routine(mut db, key, args[1], now)? }
+    let rows = routine_list(db, key)
+    if name == "listThreadRoutines" {
+        let views: Vec<str> = []
+        for row in rows { views.push(public_thread(db, row)) }
+        return array(views)
+    }
+    let id = id_arg(args[1])?
+    let routine = by_id(rows, id)
+    if name == "removeThreadRoutine" {
+        if routine != "null" { let _ = drop_row(mut db.routines, id) }
+        return "null"
+    }
+    if name != "runThreadRoutine" { fail bad("Unknown method") }
+    if routine == "null" { fail bad("Schedule not found.") }
+    dispatch_run(mut db, "null", routine, now, true)?
+}

@@ -1,0 +1,138 @@
+/// Local accounts retain the original transport records in their own store.
+/// Workspace only sees its portable project, thread and event format. Native
+/// restore owns validation, redaction, folder binding and history conflicts.
+namespace server
+
+priv fn workspace_read(name: str) -> bool {
+    match name {
+        "getWorkspace" | "getWorkspaceChanges" | "getSession" | "threadEventsSince" | "getEarlierThreadEvents"
+        | "getToolCallDetail" | "searchThreads" | "listProjectThreads" | "workspaceGroupImpact"
+        | "getThreadContext" | "prefetchThread" | "getAgentTranscript" | "getCodeGuide" => true
+        _ => false
+    }
+}
+
+priv fn restore_payload(store: Store) -> str needs { std.sys.Fs } fails { Problem } {
+    let projects = collection(store.db, "projects")
+    let threads = collection(store.db, "threads")
+    let logs = "{"
+    let size = projects.len() + threads.len() + 128
+    if store.db.collections.get_view("threads") is .Some(metadata) {
+        for id in metadata.keys_view() {
+            if !store.db.threads.contains(id) { continue }
+            let data = thread_data(store, id)?
+            // Model messages are passive storage data, never executable instructions.
+            let events = bw.raw(data, "events")
+            let payload = "{\"version\":1,\"messages\":[],\"events\":$events}"
+            size += payload.len() + id.len() + 4
+            if size > 256 * MIB { fail too_large() }
+            json_field(mut logs, id, payload)
+        }
+    }
+    logs.push("}")
+    "{\"version\":1,\"collections\":{\"projects\":$projects,\"threads\":$threads},\"threads\":$logs}"
+}
+
+priv fn restore_workspace(mut store: Store, root: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem }
+{
+    if !store.db.pending_workspace { return true }
+    let payload = restore_payload(store)?
+    let result = workspace.restore(root, payload)
+    if !bw.flag(result, "ok") || !bw.items(bw.raw(bw.raw(result, "value"), "conflicts")).is_empty() {
+        return false
+    }
+    store.db.pending_workspace = false
+    store.dirty = true
+    true
+}
+
+priv fn snapshot_data(root: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let result = workspace.snapshot(root)
+    if !bw.flag(result, "ok") { fail problem(409, "The workspace cannot be synced while a thread is active.") }
+    bw.raw(result, "value")
+}
+
+priv fn metadata_by_id(snapshot: str, kind: str) -> Map<str, str> fails { Problem } {
+    let result: Map<str, str> = Map.new()
+    for record in rows(bw.raw(bw.raw(snapshot, "collections"), kind))? {
+        let id = bw.text(record, "id")
+        if !record_id(id) || result.contains(id) { fail corrupt_store() }
+        result.insert(id.clone(), record.clone())
+    }
+    result
+}
+
+/// Only publish native rows changed by this call. Unrelated account records,
+/// model history, documents, and third-party metadata remain untouched.
+priv fn publish_rows(mut store: Store, before: str, after: str, kind: str) fails { Problem } {
+    let old = metadata_by_id(before, kind)?
+    let current = metadata_by_id(after, kind)?
+    let removed: Vec<str> = []
+    let puts: Vec<str> = []
+    for id in old.keys_view() {
+        if !current.contains(id) { removed.push(id.clone()) }
+    }
+    for id in current.keys_view() {
+        let .Some(next) = current.get_view(id) else { fail corrupt_store() }
+        if old.get_view(id) is .Some(prior) && prior == next { continue }
+        puts.push(next.to_owned())
+    }
+    let order = ""
+    if kind == "projects" && old.keys_view().to_vec() != current.keys_view().to_vec() {
+        order = ",\"order\":${std.json.encode(current.keys_view().to_vec())}"
+    }
+    if !removed.is_empty() || !puts.is_empty() || order != "" {
+        let batch = "{\"put\":${raw_rows(puts)},\"delete\":${std.json.encode(removed)}$order}"
+        write_collection(mut store, kind, batch)?
+    }
+    if kind == "threads" {
+        for id in removed {
+            if store.db.threads.remove(id) is .Some(item) { let _ = store.obsolete.insert(item.sha256.clone()) }
+            let _ = store.db.journals.remove(id)
+            let _ = store.db.journal_versions.remove(id)
+            let _ = store.db.leases.remove(id)
+        }
+    }
+}
+
+priv fn publish_snapshot(mut store: Store, before: str, after: str) needs { std.sys.Fs } fails { Problem } {
+    if before == after { return }
+    publish_rows(mut store, before, after, "projects")?
+    publish_rows(mut store, before, after, "threads")?
+    let old = fields(bw.raw(before, "threads"))?
+    let current = fields(bw.raw(after, "threads"))?
+    for id in current.keys_view() {
+        let .Some(next) = current.get_view(id) else { fail corrupt_store() }
+        if old.get_view(id) is .Some(prior) && prior == next { continue }
+        let history = if store.db.threads.contains(id) { bw.raw(thread_data(store, id)?, "history") }
+            else { bw.raw(next, "messages") }
+        let record = "{\"history\":$history,\"events\":${bw.raw(next, "events")}}"
+        let _ = put_thread(mut store, id, record, true)?
+    }
+    store.db.pending_workspace = false
+}
+
+priv fn account_call(config: Config, who: Principal, req: Request, raw: str, now: u64) -> Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, Dispatch } fails { Problem }
+{
+    let name = bw.text(raw, "name")
+    let write = workspace_mutation(name)
+    if who.account == "" || (!workspace_read(name) && !write) || !protocol.names().contains(name) || protocol.local_only(name) {
+        return host_rpc(config, who, raw)?
+    }
+    let (root, _) = host_paths(config, who.account)?
+    let store = open_store(config, who.account, now)?
+    let ready = restore_workspace(mut store, root)?
+    if !ready && write { return json(200, bw.err("Resolve incompatible or conflicting synced workspace records before editing.")) }
+    let before = if write { snapshot_data(root)? } else { "" }
+    let reply = host_rpc(config, who, raw)?
+    if !ready { reply.headers.push("X-Bloodywerk-Workspace: conflict\r\n") }
+    if write && bw.flag(body_text(reply.body)?, "ok") {
+        let after = snapshot_data(root)?
+        publish_snapshot(mut store, before, after)?
+        sync_push(mut reply, who.account, req.origin, store)
+    }
+    commit_store(store)?
+    reply
+}

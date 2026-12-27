@@ -1,0 +1,100 @@
+# benchwerk
+
+`benchwerk` measures a packaged macOS Werk build in a fresh, untouched session. The observer and tests are Blood 0.0.25 with no package dependencies. The shell script only builds or verifies the observer in a disposable workspace, so it works independently of the parent workspace manifest.
+
+## Reproduce a comparison
+
+Use a logged-in, unlocked macOS 15+ GUI session on the same Mac for both builds. Use trusted release artifacts, a quiet machine on the same power setting, and a disposable test login without personal data. Keep the display awake, leave the windows alone, and avoid concurrent builds. The tool never opens the ZIP or mounts the DMG. Put the already-extracted apps and corresponding archives at these paths relative to the repository root.
+
+| Build | App | Update ZIP | Installer |
+| --- | --- | --- | --- |
+| upstream | `.local/baseline/n8n Werk.app` | `.local/baseline/Werk.zip` | `.local/baseline/Werk.dmg` |
+| native | `dist/BloodyWerk.app` | `dist/BloodyWerk.zip` | `dist/BloodyWerk.dmg` |
+
+```sh
+mkdir -p build
+tools/benchwerk/build.sh build/benchwerk
+build/benchwerk static upstream > build/before-static.json
+build/benchwerk static native > build/after-static.json
+build/benchwerk pair 6 > build/paired.json
+```
+
+`static` only inspects artifacts. `pair 6` runs six rounds of two 10-second trials, alternating upstream then native, native then upstream, and so on. An even number of rounds balances first position. Each side runs once per round. The first pair counts. A single-build run and explicit path overrides work as follows.
+
+```sh
+build/benchwerk run upstream 3 > build/before.json
+build/benchwerk run native 3 > build/after.json
+build/benchwerk static upstream "$old_app" "$old_zip" "$old_dmg"
+build/benchwerk run native 1 "$new_app" "$new_zip" "$new_dmg"
+build/benchwerk pair 4 "$old_app" "$old_zip" "$old_dmg" "$new_app" "$new_zip" "$new_dmg"
+```
+
+Round counts are 1–30. Supply either all paths or none. Choose `upstream` for Electron and `native` for BloodyWerk, since these select the profile arguments. Redirect stdout to a new report file outside both bundles. Progress and diagnostics go to stderr. Check the exit status before using a report. A failed preflight may only have diagnostics. A failed series exits nonzero with `complete=false`, the error and available traces, and no medians. Fix the cause and rerun the whole series. A successful dynamic report has `complete=true`.
+
+## Interpret the JSON
+
+- `static` emits a single inventory. Dynamic reports include the same inventories in `artifacts`, plus OS version, machine architecture, timing parameters and round count. The tool reads `CFBundleExecutable` and `CFBundleShortVersionString` from the app's plist. SHA-256 hashes identify the launcher, ZIP and DMG. The hashes do not certify bundle signatures or prove an archive contains the supplied app.
+- `trials` follows execution order. Each entry includes its `kind`, `round`, raw `samples`, elapsed time, coverage counters, and per-trial `metrics`. Each raw `at_us` is monotonic microseconds since immediately before spawning the launcher. `tree=null` is a missed snapshot. `window=null` means no window poll on that sample. No PID, command line, machine name, local path, app log, title or image is included.
+- `summaries[].median` gives each build's median across trial metrics, with an arithmetic midpoint for even counts. `median_paired_delta_native_minus_upstream` takes the median of the within-round differences. A negative value indicates a lower native measurement. CPU percentage differences are percentage points. This field is null for a single build.
+- For example, with `jq` installed, inspect the summaries without printing traces.
+
+```sh
+jq -e 'select(.complete) | {summaries, median_paired_delta_native_minus_upstream}' build/paired.json
+```
+
+### Artifact rules
+
+`app_bytes` sums logical file lengths over all regular directory entries, including hidden files. The walk uses lstat, skips symlinks and special files, counts hard-linked names separately and excludes directory metadata, extended attributes and block rounding. `regular_files` counts the same entries. `launcher_bytes`, `zip_bytes` and `dmg_bytes` are logical lengths in bytes. Divide by 1,048,576 for MiB.
+
+`macho_files` and `macho_bytes` cover whole Mach-O files found by header, including helpers, frameworks, libraries and native modules regardless of extension or execute bit. A universal file counts once, including padding, code signatures and non-code sections. The reader follows 32- and 64-bit thin and fat headers, uses each slice's byte order and unions direct dylib load, weak, re-export, lazy and upward imports across slices. It excludes install IDs and retains only distinct absolute install names beginning with `/System/` or `/usr/lib/`. The sorted launcher and bundle lists accompany their counts. These are static imports. They exclude runtime loads, transitive system dependencies and files embedded inside archives. The reader bounds load commands to 16 MiB per slice and fat tables to 44 slices, distinguishing Java class versions sharing the fat magic. A changed inventory at the end of the series invalidates the comparison.
+
+### Timing and counters
+
+The launcher runs directly from `Contents/MacOS`. Sampling uses absolute 40 ms deadlines through 10 seconds, skips missed ticks, and records actual times. The 8–10 second interval is a fixed idle observation after launch. OS caches, GPU state, scheduling and system load can persist between trials. These are fresh profiles, with no claim of a cold disk or cache.
+
+Check the per-trial one-minute host load average (`host_load_1m`) alongside `logical_cpus` when assessing interference. The observer requests a temporary macOS user-interactive quality of service on its own sampling thread after spawning the target and releases it before the next trial. `observer_interactive_qos` records whether the request succeeded. The tool leaves target priorities alone. Heavy load can still delay both the app and the observer.
+
+| Metric | Definition |
+| --- | --- |
+| `first_window_ms` | First positive CoreGraphics poll. The observer checks on-screen, non-desktop windows owned by the launcher PID, on layer zero with positive alpha and bounds at least 100 × 80 points. `last_absent_us` and `first_window_us` bracket observed onset. Visibility does not establish a rendered or interactive UI. A qualifying dialog could also be counted. |
+| `startup_peak_rss_bytes` | Maximum sampled aggregate RSS before 8 seconds. |
+| `peak_rss_bytes` | Maximum sampled aggregate RSS over the entire trial. |
+| `idle_rss_bytes`, `idle_threads`, `idle_processes`, `idle_fds` | Median of the corresponding process-tree totals during the idle interval. RSS sums each task's resident size and may double-count shared pages. Descriptor counts use actual `PROC_PIDLISTFDS` record lengths. Unavailable counts propagate to null for affected idle metrics and medians. |
+| `observed_cpu_ms` | Last observed cumulative task user plus system CPU time in Mach ticks, scaled with `mach_timebase_info`. Tracks PID and process start time and retains the last observation of exited helpers. |
+| `idle_cpu_pct` | Increase in that cumulative CPU counter between the first and last valid idle samples divided by their actual elapsed time, times 100. One fully busy core is 100%. |
+
+The observer uses Darwin `proc_listpids` scoped to the new process group and recursively to the observed parents, then `proc_pidinfo(PROC_PIDTASKALLINFO)` for numeric counters. It follows observed children changing groups by PID and start time. It does not enumerate the global process table. External system services such as WindowServer are excluded. Processes created and exited between polls, final CPU increments before exit, and brief memory spikes can be missed. Snapshots across processes are sequential. CoreGraphics returns window dictionaries, of which the observer reads only the owner PID and, for the target, numeric layer, alpha and bounds. It neither requests images nor uses window names or accessibility APIs.
+
+The series stops on the first error. Each trial needs a live launcher through the final sample, window detection by 8 seconds, successful idle visibility checks including the end, a final valid sample at 10–10.2 seconds, at least 90% of the expected total and idle samples, and no gap over 200 ms. The sampler rejects incomplete trials instead of averaging partial results. The report retains null samples and actual gaps for inspection.
+
+## Workload and isolation
+
+Each trial uses a newly created private directory under `/private/tmp` with mode 0700, separate empty home, working, state, profile and temp directories, and a replacement environment. Both sides get a system-only PATH, isolated `HOME`, `CFFIXED_USER_HOME`, `TMPDIR`, XDG directories, `BLOODYWERK_HOME`, `N8N_WERK_HOME`, `N8N_LOOP_HOME`, `N8N_WERK_TELEMETRY=0`, `DO_NOT_TRACK=1` and `TELEMETRY_DISABLED=1`. The upstream command includes `--user-data-dir=<fresh profile>`. In Werk's `apps/desktop/src/main/index.ts` this skips legacy data migration and the move-to-Applications prompt. No project, login, scripted clicks or user settings are supplied. The application inherits no terminal streams.
+
+Both apps run with their usual operating-system and application protections. An extra Seatbelt profile interferes with Electron’s own sandbox and prevents its local server from starting. Both environments set `WERK_UPDATE_FEED` to a private empty path and `WERK_UPDATE_FIRST_CHECK_MS=600000` to defer update checks beyond the observation. Profile separation does not enforce network or filesystem isolation. Use trusted binaries and a disposable test login.
+
+The observer starts a new session and process group, checks for early exit without reaping the leader, then terminates and reaps its own grouped child through Blood's `IoChild.abort`. It never signals a process found by enumeration. It checks for surviving observed tasks and fails if one persists for a second, including helpers that escaped the group. SIGINT, SIGTERM, SIGHUP and SIGQUIT during trials request cleanup. A forced kill of the observer or machine failure can prevent cleanup. Trial directories are recursively removed without following symlinks.
+
+## Build and test
+
+Use Blood 0.0.25 and its normal Clang toolchain. The script uses `$BLOOD`, then the repository's `.local/toolchain/blood`, then `blood` from PATH. The first argument can also be a verification command.
+
+```sh
+tools/benchwerk/build.sh test
+tools/benchwerk/build.sh check
+tools/benchwerk/build.sh lint
+```
+
+Tests cover synthetic thin and universal images, invalid commands and links, the pinned upstream profile arguments, private profile cleanup and macOS process counters, isolated child exit, scheduling order, coverage rejection and paired statistics. They never launch either Werk app. The Darwin FFI and live tests are target-gated. Linux can run the portable tests and compile the CLI, which declines live or static measurement there.
+
+### Optional GUI smoke test
+
+On an unlocked Mac, exercise the entire measurement path without any release artifacts.
+
+```sh
+tools/benchwerk/build.sh smoke > build/smoke.json
+jq -e '.complete and ([.trials[].kind] == ["upstream","native","native","upstream"])
+    and all(.trials[]; .metrics.idle_processes == 2 and .first_window_us >= 120000)' build/smoke.json
+```
+
+The script builds the separate Blood AppKit fixture, creates its disposable bundle, and supplies the same fixture to both sides of two rounds. Expect four small blank windows in succession. Each launch checks its empty state, working directory, environment and arguments, starts one sleeping helper, waits 120 ms before displaying the window, and schedules its own exit as a fallback. The observer normally stops it at 10 seconds. The two archive inputs are short synthetic byte strings. The `0.0.0-synthetic` results test the observer only. Never use them as a Werk comparison.

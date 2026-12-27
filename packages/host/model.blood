@@ -1,0 +1,131 @@
+namespace host
+
+priv fn turn_path(root: str, owner: str, suffix: str) -> str {
+    std.path.join(std.path.join(root,"turns"),"$owner.$suffix")
+}
+
+priv fn cancelled(root: str, owner: str, token: str) -> bool needs { Progress, std.sys.Fs } {
+    if Progress.cancelled() { return true }
+    bw.load(turn_path(root,owner,"cancel"),"") == token
+}
+
+priv layer ModelProgress(root: str, owner: str, token: str): models.Cancellation needs { Progress, std.sys.Fs } {
+    fn cancelled() -> bool { host.cancelled(root,owner,token) }
+}
+
+priv layer Fragments(id: str, start: u64, pieces: std.sync.Mutex<Vec<str>>, visible: bool):
+    models.Deltas needs { Progress } {
+    fn text(value: str) {
+        if value.is_empty() { return }
+        let count = pieces.with { xs =>
+            xs.push(value.clone())
+            xs.len()
+        }
+        if visible {
+            let seq = start + count - 1
+            Progress.event("{\"type\":\"assistant.delta\",\"sessionId\":${bw.q(id)},\"seq\":$seq,\"text\":${bw.q(value)}}")
+        }
+    }
+}
+
+priv fn check_cancel(home: Home, mut r: Run) -> bool needs { Runtime } {
+    if !cancelled(home.root, r.owner, r.token) { return false }
+    core.terminate(mut r.turn,"cancelled","Cancelled")
+    true
+}
+
+priv fn wait_retry(home: Home, mut r: Run) -> bool needs { Runtime } {
+    let delay = r.turn.delay_ms
+    while delay > 0 {
+        if check_cancel(home,mut r) { return false }
+        let part = std.num.min<u64>(delay, 50)
+        std.sys.Clock.sleep(std.time.millis(part.to_i64()))
+        delay -= part
+    }
+    true
+}
+
+priv fn input_budget(options: str, conn: str) -> u64 {
+    let window = bw.num(options,"contextLimit")
+    let maximum = bw.num(conn,"maxOutput")
+    let reserve = std.num.min(window / 4, if maximum == 0 { 8192 } else { maximum })
+    window - reserve
+}
+
+priv fn provider_request(r: Run, conn: str, fitted: str) -> str {
+    let messages: Vec<str> = [core.role_message("system",r.system_prompt)]
+    for item in bw.items(bw.raw(fitted,"messages")) { messages.push(item.clone()) }
+    let req = bw.put(conn, "stream", "true")
+    if bw.text(conn,"authKind") == "chatgpt-subscription" { req = bw.put(req,"cacheKey",bw.q(r.turn.id)) }
+    let effort = bw.text(r.options,"effort")
+    if effort != "" { req = bw.put(req, "effort", bw.q(effort)) }
+    let maximum = bw.num(conn,"maxOutput")
+    if maximum > 0 { req = bw.put(req,"maxTokens","${std.num.min(maximum, std.num.max<u64>(1, bw.num(r.options,"contextLimit") / 4))}") }
+    req = bw.put(req, "tools", r.tools)
+    bw.put(req, "messages", core.array(messages))
+}
+
+priv fn elapsed(start: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_sub(bw.now(), start)
+}
+
+priv fn account(home: Home, mut r: Run, conn: str, reply: str, duration: u64) needs { Services } {
+    let value = bw.raw(reply,"value")
+    let price = bw.raw(conn,"price")
+    if price == "null" || bw.flag(conn,"fast") { price = models.rates(home.root,conn) }
+    let child = r.owner != r.turn.id
+    let feature = if child { "subagent" } else { "agent" }
+    let row = ledger.row(r.owner, r.turn.model, feature, bw.raw(value,"usage"), price, duration)
+    if bw.text(conn,"authKind") == "chatgpt-subscription" { row = bw.put(row,"subscription","true") }
+    if r.turn.project != "" { row = bw.put(row, "projectId", bw.q(r.turn.project)) }
+    if child { row = bw.put(row, "agentId", bw.q(r.turn.id)) }
+    if !bw.flag(reply,"ok") {
+        let status = if bw.text(reply,"error") == "Cancelled" { "aborted" } else { "error" }
+        row = bw.put(row, "status", bw.q(status))
+    }
+    if !bw.flag(r.options,"ephemeral") && !ledger.record(home.root, row) {
+        core.terminate(mut r.turn,"failed","Could not persist this request's usage record.")
+    }
+    r.turn.rows.push(row)
+}
+
+priv fn request_model(home: Home, r: Run, request: str, pieces: std.sync.Mutex<Vec<str>>) -> str needs { Runtime } {
+    provide { ModelProgress(home.root,r.owner,r.token),
+        Fragments(r.turn.id, r.turn.sequence, pieces, r.owner == r.turn.id) } {
+        models.complete_streaming(request)
+    }
+}
+
+/// Resolve the credential at the last possible moment. The resumable Run only
+/// holds the nonsecret model selection. Reject changes to it while paused.
+priv fn ask_model(home: Home, mut r: Run) needs { Runtime } {
+    if !core.may_call_model(mut r.turn) || !wait_retry(home,mut r) { return }
+    let conn = checked_connection(home,r.options) catch {
+        Problem { message } => { core.terminate(mut r.turn, "failed", message); return }
+    }
+    if bw.raw(r.options,"fast") != "null" { conn = bw.put(conn,"fast",bw.raw(r.options,"fast")) }
+    let fitted = context.fit(r.system_prompt, core.array(r.turn.messages), r.tools, input_budget(r.options, conn))
+    if !bw.flag(fitted,"ok") {
+        core.terminate(mut r.turn, "context-full", bw.text(fitted,"error"))
+        return
+    }
+    let request = provider_request(r, conn, bw.raw(fitted,"value"))
+    let started = bw.now()
+    let pieces = std.sync.Mutex.new<Vec<str>>([])
+    let reply = request_model(home,r,request,pieces)
+    let prefix = ""
+    for piece in pieces.into_inner() {
+        prefix.push(piece)
+        core.emit(mut r.turn,"assistant.delta","\"text\":${bw.q(piece)}")
+    }
+    r.live_until = r.turn.events.len()
+    account(home, mut r, conn, reply, elapsed(started))
+    if check_cancel(home, mut r) || r.turn.status != "running" { return }
+    if !bw.flag(reply, "ok") {
+        let note = first(bw.text(reply,"error"),"The provider returned no result.")
+        let status = if note == "Cancelled" { "cancelled" } else if context.context_overflow(reply) { "context-full" } else { "failed" }
+        core.terminate(mut r.turn, status, note)
+        return
+    }
+    core.receive_streamed(mut r.turn, bw.raw(reply,"value"), bw.now(), prefix)
+}

@@ -1,0 +1,180 @@
+namespace remote
+
+priv const AUTH_TIMEOUT_NS: u64 = 180_000_000_000
+priv const CALLBACK_ERROR: str = "Could not open the loopback sign-in callback."
+
+priv fn random_text(len: u64) -> str needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(len) ?? []
+    if bytes.len() != len { fail problem("Secure random data is unavailable.") }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+priv fn challenge(verifier: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    std.enc.base64_str(sha256(verifier)?, .UrlNoPad)
+}
+
+priv fn start_url(base: str, port: u16, state: str, proof: str) -> str {
+    let redirect = "http://127.0.0.1:$port/callback?state=$state"
+    "$base/auth/start?redirect=${component(redirect)}&challenge=$proof&device=BloodyWerk%20Desktop"
+}
+
+priv enum Callback {
+    Ignore,
+    Denied,
+    Code(str),
+}
+
+/// Bind the response to the exact local authority and per-login redirect.
+/// Ignore unrelated browser requests, including speculative connections.
+priv fn parse_callback(request: str, port: u16, state: str) -> Callback {
+    if request.len() > 16_384 || !request.ends_with("\r\n\r\n") { return .Ignore }
+    let lines = request.split("\r\n")
+    if lines.len() < 2 { return .Ignore }
+    let start = lines[0].split(" ")
+    if start.len() != 3 || start[0] != "GET" || !start[1].starts_with("/callback?") ||
+        (start[2] != "HTTP/1.0" && start[2] != "HTTP/1.1") { return .Ignore }
+    let hosts: u64 = 0
+    for line in lines {
+        if std.text.ascii_lower_str(line).starts_with("host:") {
+            if line[5..line.len()].trim() != "127.0.0.1:$port" { return .Ignore }
+            hosts += 1
+        }
+    }
+    if hosts != 1 { return .Ignore }
+    let query = start[1][10..start[1].len()]
+    let code = ""
+    let matched = false
+    let denied = false
+    let pos: u64 = 0
+    while pos < query.len() {
+        let pair = std.url.next_param(query, mut pos) catch {
+            NotFound => return .Ignore,
+            std.Malformed { .. } => return .Ignore,
+        }
+        if pair.key == "state" {
+            if matched || pair.value != state { return .Ignore }
+            matched = true
+        } else if pair.key == "code" {
+            if !code.is_empty() || pair.value.len() > 1024 || !url_safe(pair.value) { return .Ignore }
+            code = pair.value
+        } else if pair.key == "error" { denied = true }
+    }
+    if !matched { return .Ignore }
+    if denied || code.is_empty() { return .Denied }
+    .Code(code)
+}
+
+priv fn receive_callback(socket: std.os.Fd, port: u16, state: str, deadline: u64, marker: str) -> Callback
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+{
+    let stop = std.num.min(deadline, std.sys.Clock.now().saturating_add(1_000_000_000))
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 16_384 && std.sys.Clock.now() < stop && !cancelled(marker) {
+        let n = std.sys.Net.recv_upto(socket, mut bytes, 2048) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(10))
+                continue
+            },
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0 { break }
+        let req = bytes.to_str() ?? ""
+        if req.contains("\r\n\r\n") {
+            let callback = parse_callback(req, port, state)
+            let status = if callback is .Ignore { "404 Not Found" } else { "200 OK" }
+            let text = match callback {
+                .Code(_) => "Sign-in response received. Return to BloodyWerk to finish.",
+                .Denied => "Sign-in was not completed. Return to BloodyWerk and try again.",
+                .Ignore => "Unknown callback.",
+            }
+            let response = "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\nContent-Length: ${text.len()}\r\n\r\n$text"
+            std.sys.Net.send(socket, response) ?? ()
+            return callback
+        }
+    }
+    .Ignore
+}
+
+priv fn authorization_code(base: str, proof: str, marker: str) -> str
+    needs { Desktop, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { Error }
+{
+    checkpoint(marker)?
+    let state = random_text(24)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 }) catch {
+        std.sys.IoError { .. } => fail problem(CALLBACK_ERROR)
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { std.sys.IoError { .. } => fail problem(CALLBACK_ERROR) }
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail problem(CALLBACK_ERROR) }
+    let deadline = std.sys.Clock.now().saturating_add(AUTH_TIMEOUT_NS)
+    Desktop.browse(start_url(base, port, state, proof))?
+    while std.sys.Clock.now() < deadline {
+        checkpoint(marker)?
+        let client = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(50))
+                continue
+            },
+            std.sys.IoError { .. } => fail problem(CALLBACK_ERROR),
+        }
+        defer std.sys.Net.close_quiet(move client)
+        match receive_callback(client, port, state, deadline, marker) {
+            .Ignore => continue,
+            .Denied => fail problem("The browser did not complete sign-in."),
+            .Code(code) => return code,
+        }
+    }
+    fail problem("Sign-in timed out.")
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct Session {
+    server_url: str,
+    account_id: str,
+    session_id: str,
+    token: str,
+    email: str,
+    name: str,
+}
+
+priv fn session_valid(s: Session, base: str) -> bool {
+    s.server_url == base && bearer(s.token) && valid_id(s.account_id) && valid_id(s.session_id) &&
+        safe_text(s.email, 512) && safe_text(s.name, 512) &&
+        !s.email.contains(s.token) && !s.name.contains(s.token) && !s.account_id.contains(s.token)
+}
+
+priv fn parse_session(base: str, payload: str) -> Session fails { Error } {
+    let account = bw.raw(payload, "account")
+    let email = bw.text(account, "email")
+    let name = bw.text(account, "name")
+    let session = Session {
+        server_url: base.clone(),
+        account_id: bw.text(account, "id"),
+        session_id: bw.text(bw.raw(payload, "session"), "id"),
+        token: bw.text(payload, "token"),
+        name: if name.is_empty() { email.clone() } else { name },
+        email,
+    }
+    if !session_valid(session, base) || field_count(payload, "token") != 1 ||
+        field_count(payload, "account") != 1 || field_count(payload, "session") != 1 ||
+        field_count(account, "id") != 1 || field_count(account, "email") != 1 ||
+        field_count(account, "name") > 1 || field_count(bw.raw(payload, "session"), "id") != 1 {
+        fail problem("The sign-in response was incomplete or invalid.")
+    }
+    session
+}
+
+priv fn browser_login(base: str, marker: str) -> Session
+    needs { Desktop, Http, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Error }
+{
+    let verifier = random_text(32)?
+    let proof = challenge(verifier)?
+    let code = authorization_code(base, proof, marker)?
+    checkpoint(marker)?
+    let payload = "{\"code\":${bw.q(code)},\"verifier\":${bw.q(verifier)}}"
+    let res = Http.send(Request {
+        base: base.clone(), method: "POST", path: "/auth/token", json: payload, cancel: marker.clone()
+    })?
+    parse_session(base, checked_json(res)?)?
+}

@@ -1,0 +1,150 @@
+namespace sandbox
+
+priv const MAX_WALK: u64 = 50000
+priv const MAX_PATH_BYTES: u64 = 8388608
+priv const MAX_WALK_NS: u64 = 15000000000
+
+priv struct Tree {
+    started: u64,
+    names: Vec<str> = [],
+    filter: Filter = Filter {},
+    filtered: bool = false,
+    ignores: Vec<Filter> = [],
+    examined: u64 = 0,
+    name_bytes: u64 = 0,
+    base_bytes: u64 = 0,
+    work: u64 = 100000000,
+}
+
+priv fn check_time(started: u64) needs { std.sys.Clock } fails { Refusal } {
+    let now = std.sys.Clock.now()
+    if now < started || now - started > MAX_WALK_NS { fail refused("File traversal timed out. Narrow the path.") }
+}
+
+priv fn default_ignore(name: str) -> bool {
+    name == "node_modules" || name == "dist" || name == "build" || name == ".turbo" || name == ".next"
+}
+
+priv fn load_ignores(dir: std.os.DirFd, prefix: str, mut tree: Tree)
+    needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let .Some(st) = entry(dir, ".gitignore")? else { return }
+    if !(st.kind is .File) || st.nlink != 1 { return }
+    let text = as_text(read_bytes(dir, ".gitignore", st, 65536)?)?
+    let at: u64 = 0
+    while at < text.len() {
+        let end = line_end(text, at)
+        let line = text[at..end].trim()
+        at = end + 1
+        if line == "" || line.starts_with("#") { continue }
+        if tree.ignores.len() >= 256 { fail refused("Too many active .gitignore rules") }
+        let negate = line.starts_with("!")
+        if negate { line = line.strip_prefix("!") ?? "" }
+        let directory_only = line.ends_with("/")
+        if directory_only { line = line.strip_suffix("/") ?? "" }
+        let anchored = line.starts_with("/")
+        if anchored { line = line.strip_prefix("/") ?? "" }
+        if line == "" { continue }
+        let rule = glob_pattern(line, anchored)?
+        rule.prefix = if prefix.is_empty() { 0 } else { prefix.len() + 1 }
+        rule.dir_only = directory_only
+        rule.negate = negate
+        tree.ignores.push(move rule)
+    }
+}
+
+priv fn ignored(mut tree: Tree, rel: str, is_dir: bool) -> bool fails { Refusal } {
+    let exclude = false
+    for i in 0..tree.ignores.len() {
+        if tree.ignores[i].dir_only && !is_dir { continue }
+        if accepts(mut tree.ignores[i], rel, mut tree.work)? { exclude = !tree.ignores[i].negate }
+    }
+    exclude
+}
+
+priv fn walk(dir: std.os.DirFd, prefix: str, depth: u64, mut tree: Tree)
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Refusal } {
+    check_time(tree.started)?
+    let level = tree.ignores.len()
+    load_ignores(dir, prefix, mut tree)?
+    let dev = std.sys.stat_dev(dir.borrow().fstat()?)
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let .Some(raw) = cursor.next(dir, mut buf, 8192)? else { break }
+        tree.examined += 1
+        if tree.examined > MAX_WALK { fail refused("Over 50000 workspace entries. Narrow the path.") }
+        if tree.examined % 64 == 0 { check_time(tree.started)? }
+        let leaf = std.text.from_utf8_slice(buf.view_range(raw.name_off, raw.name_off + raw.name_len)) ?? ""
+        if !leaf_ok(leaf) || protected(leaf) { continue }
+        let rel = std.path.join(prefix, leaf)
+        if tree.base_bytes + rel.len() > MAX_PATH { fail refused("Path exceeds the traversal limit") }
+        let .Some(st) = entry(dir, leaf)? else { continue }
+        if st.dev != dev { continue }
+        if st.kind is .Dir {
+            if default_ignore(leaf) || ignored(mut tree, rel, true)? { continue }
+            if depth >= MAX_DEPTH { fail refused("Tree exceeds the workspace path depth limit") }
+            let child = dir.open_dir_at_nofollow(leaf)?
+            defer std.os.DirFd.close_quiet(move child)
+            if std.sys.stat_meta(child.borrow().fstat()?).file_id() != st.file_id() {
+                fail refused("Directory changed while listing")
+            }
+            walk(child, rel, depth + 1, mut tree)?
+        } else if st.kind is .File && st.nlink == 1 {
+            if ignored(mut tree, rel, false)? { continue }
+            if tree.filtered && !accepts(mut tree.filter, rel, mut tree.work)? { continue }
+            if depth >= MAX_DEPTH { fail refused("File exceeds the workspace path depth limit") }
+            tree.name_bytes += rel.len()
+            if tree.name_bytes > MAX_PATH_BYTES { fail refused("Too many filenames. Narrow the path or glob.") }
+            tree.names.push(move rel)
+        }
+    }
+    while tree.ignores.len() > level { let _ = tree.ignores.pop() ?? Filter {} }
+}
+
+priv fn collect(dir: std.os.DirFd, path: str, glob: str, started: u64) -> Vec<str>
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Refusal } {
+    let tree = Tree { started }
+    if glob != "" {
+        tree.filter = glob_pattern(glob, false)?
+        tree.filtered = true
+    }
+    // A narrowed query must still produce names that can be read from the
+    // workspace root. Include its prefix in the byte and component budgets.
+    let depth: u64 = 0
+    if path != "." {
+        tree.base_bytes = path.len() + 1
+        depth = path.count("/") + 1
+    }
+    walk(dir, "", depth, mut tree)?
+    tree.names.sort()
+    tree.names
+}
+
+priv fn list_files(root: std.os.DirFd, path: str, req: Request) -> str
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Refusal } {
+    let dir = directory(root, path, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let names = collect(dir, path, req.glob, std.sys.Clock.now())?
+    let total = names.len()
+    let skip = req.offset
+    let limit: u64 = if req.limit == 0 { 500 } else { req.limit }
+    let out = ""
+    let end = skip
+    while end < total && end - skip < limit {
+        if out.len() + names[end].len() + 1 > MAX_PAGE { break }
+        if end > skip { out.push("\n") }
+        out.push(names[end])
+        end += 1
+    }
+    if total == 0 {
+        out = "(no files)"
+    } else if end == skip {
+        out = "(no files at offset $skip; $total total files)"
+    } else if end < total {
+        out.push("\n\n[Showing ${skip + 1}-$end of $total files (${total - end} more). Pass offset=$end to continue, or filter with path/glob.]")
+    } else if skip > 0 {
+        out.push("\n\n[Showing ${skip + 1}-$end of $total files.]")
+    }
+    let noun = if total == 1 { "file" } else { "files" }
+    response(out, "Listed $total $noun in $path", "{\"total\":$total,\"offset\":$skip,\"shown\":${end - skip},\"truncated\":${end < total}}")
+}

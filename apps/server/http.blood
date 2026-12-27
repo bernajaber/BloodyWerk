@@ -1,0 +1,241 @@
+/// A bounded HTTP/1 transport. Each request owns its connection. Closing after a reply
+/// also prevents pipeline bytes or an unread request body being mistaken for the next request.
+namespace server
+
+priv const HEAD_LIMIT: u64 = 16384
+priv const CHUNK_OVERHEAD: u64 = 256 * 1024
+
+priv struct Frame {
+    request: Request = Request {}
+    start: u64 = 0
+    length: u64 = 0
+    chunked: bool = false
+    expect_continue: bool = false
+    // Incremental chunk decoder cursor. No rescanning already accepted chunks.
+    cursor: u64 = 0
+    decoded: Vec<u8> = []
+}
+
+priv fn health_path(path: str) -> bool { path == "/healthz" || path == "/api/health" }
+
+priv fn input_limit(path: str) -> u64 {
+    if path.starts_with("/oauth/mcp/") { return 4096 }
+    match path {
+        "/api/snapshot" => 50 * MIB
+        "/api/sync/threads" => 30 * MIB
+        "/api/sync/threads/fetch" => MIB
+        "/api/sync/blob" => 25 * MIB
+        "/api/storage" | "/api/call" | "/api/sync/meta" | "/api/sync/blobs-batch" => 25 * MIB
+        _ => 65536
+    }
+}
+
+priv fn inflated_limit(path: str) -> u64 {
+    match path {
+        "/api/sync/threads" => 256 * MIB
+        "/api/sync/meta" | "/api/storage" => 128 * MIB
+        "/api/sync/blobs-batch" => 64 * MIB
+        _ => input_limit(path)
+    }
+}
+
+priv fn bad_request() -> Problem { problem(400, "Malformed HTTP request.") }
+priv fn too_large() -> Problem { problem(413, "Request too large.") }
+
+priv fn gzip_accepted(value: str) -> bool {
+    for item in lower(value).split(",") {
+        let fields = item.split(";")
+        if fields.is_empty() || fields[0].trim() != "gzip" { continue }
+        for i in 1..fields.len() {
+            let field = fields[i].trim()
+            if field.starts_with("q=") {
+                let q = std.num.parse_f64(field[2..]) ?? 0.0
+                return q > 0.0 && q <= 1.0
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn safe_field(key: str) -> bool {
+    if key == "" { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn auth_header(value: str) -> str {
+    if value.len() < 8 || !value.is_char_boundary(7) || lower(value[0..7].clone()) != "bearer " { return "" }
+    let token = value[7..].clone()
+    if !bearer_text(token) { return "" }
+    digest(token)
+}
+
+priv fn request_head(head: [u8]) -> Frame fails { Problem } {
+    if head.len() > HEAD_LIMIT { fail problem(431, "Request headers too large.") }
+    let text = body_text(head)?
+    let lines = text.split("\r\n")
+    if lines.is_empty() || lines.len() > 65 { fail bad_request() }
+    let start = lines[0].split(" ")
+    if start.len() != 3 || !safe_field(start[0]) || (start[2] != "HTTP/1.1" && start[2] != "HTTP/1.0") {
+        fail bad_request()
+    }
+    let target = start[1]
+    if !target.starts_with("/") || target.starts_with("//") || target.contains("#") || target.contains("\\") || !safe_text(target) || !std.text.is_ascii(target) {
+        fail bad_request()
+    }
+    let end = target.find("?") ?? target.len()
+    let req = Request { method: start[0].clone(), path: target[0..end].clone() }
+    if end < target.len() { req.query = target[end + 1..].clone() }
+    let frame = Frame {}
+    let seen: Vec<str> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") catch { std.NotFound {} => fail bad_request() }
+        let key = lower(line[0..colon].clone())
+        if !safe_field(key) || seen.contains(key) { fail bad_request() }
+        seen.push(key.clone())
+        let raw = line[colon + 1..].clone()
+        if !safe_text(raw.replace("\t", " ")) { fail bad_request() }
+        let value = raw.trim()
+        match key {
+            "host" => {
+                if value.is_empty() || value.contains(" ") || value.contains("@") || value.contains("/") || value.contains(",") || value.contains("\\") { fail bad_request() }
+                req.host = lower(value)
+            }
+            "authorization" => req.bearer_hash = auth_header(value)
+            "content-length" => {
+                if !digits(value) { fail bad_request() }
+                frame.length = std.num.parse_u64(value) catch { _ => fail too_large() }
+                if frame.length > input_limit(req.path) { fail too_large() }
+            }
+            "transfer-encoding" => {
+                if lower(value) != "chunked" || start[2] != "HTTP/1.1" { fail bad_request() }
+                frame.chunked = true
+            }
+            "content-type" => req.content_type = lower(value.split(";")[0].trim())
+            "content-encoding" => req.encoding = lower(value)
+            "expect" => {
+                if lower(value) != "100-continue" { fail problem(417, "Expectation failed.") }
+                frame.expect_continue = true
+            }
+            "range" => req.range = value.clone()
+            "x-loop-origin" => {
+                if value.len() > 256 { fail bad_request() }
+                req.origin = value.clone()
+            }
+            "accept-encoding" => req.gzip_ok = gzip_accepted(value)
+            "x-n8n-loop-api" => req.version = value.clone()
+            _ => ()
+        }
+    }
+    if start[2] == "HTTP/1.1" && req.host == "" { fail bad_request() }
+    if frame.chunked && seen.contains("content-length") { fail bad_request() }
+    frame.start = head.len() + 4
+    frame.cursor = frame.start
+    frame.request = move req
+    frame
+}
+
+priv fn parse_chunk_size(input: [u8]) -> u64 fails { Problem } {
+    if input.is_empty() || input.len() > 16 { fail bad_request() }
+    let n: u64 = 0
+    for b in input {
+        let .Some(digit) = std.enc.hex_nibble(b) else { fail bad_request() }
+        if n > 50 * MIB { fail too_large() }
+        n = n * 16 + digit.to_u64()
+    }
+    n
+}
+
+/// Client-supplied trailers and chunk extensions are deliberately unsupported.
+priv fn complete_frame(mut frame: Frame, raw: [u8]) -> bool fails { Problem } {
+    if !frame.chunked { return raw.len() >= frame.start + frame.length }
+    let limit = input_limit(frame.request.path)
+    if raw.len() > frame.start + limit + CHUNK_OVERHEAD { fail too_large() }
+    loop {
+        if raw.len() < frame.cursor { return false }
+        let end = std.bytes.find(raw, frame.cursor, raw.len(), b"\r\n")
+        if end == raw.len() {
+            if raw.len() - frame.cursor > 17 { fail bad_request() }
+            return false
+        }
+        let count = parse_chunk_size(raw[frame.cursor..end])?
+        if count > limit - frame.decoded.len() { fail too_large() }
+        let first = end + 2
+        let last = first + count
+        if raw.len() < last + 2 { return false }
+        if raw[last] != '\r' || raw[last + 1] != '\n' { fail bad_request() }
+        frame.cursor = last + 2
+        if count == 0 { return true }
+        frame.decoded.push_bytes(raw[first..last])
+        if frame.cursor - frame.start - frame.decoded.len() > CHUNK_OVERHEAD { fail too_large() }
+    }
+}
+
+priv fn unpack(request: Request, body: [u8]) -> Vec<u8> fails { Problem } {
+    if body.len() > input_limit(request.path) { fail too_large() }
+    if request.encoding == "gzip" && !request.path.starts_with("/oauth/") && request.path != "/api/sync/blob" {
+        return std.compress.gzip.decompress(body, inflated_limit(request.path)) catch {
+            std.compress.gzip.Error.OutputTooLarge => fail too_large()
+            _ => fail problem(400, "Invalid gzip body.")
+        }
+    }
+    if request.encoding != "" && request.encoding != "identity" { fail problem(415, "Unsupported content encoding.") }
+    let out: Vec<u8> = []
+    out.push_bytes(body)
+    out
+}
+
+priv fn reason(status: u64) -> str {
+    match status {
+        200 => "OK"
+        204 => "No Content"
+        206 => "Partial Content"
+        302 => "Found"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        413 => "Content Too Large"
+        415 => "Unsupported Media Type"
+        416 => "Range Not Satisfiable"
+        417 => "Expectation Failed"
+        426 => "Upgrade Required"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        507 => "Insufficient Storage"
+        _ => "Response"
+    }
+}
+
+priv fn serialize(mut tx: std.bytes.Bytes, req: Request, move reply: Response) {
+    tx.push_str("HTTP/1.1 ${reply.status} ${reason(reply.status)}\r\n")
+    tx.push_str("Content-Type: ${reply.content_type}\r\nCache-Control: ${reply.cache}\r\n")
+    tx.push_str("X-N8N-Loop-API: $VERSION\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n")
+    tx.push_str("Connection: close\r\n")
+    tx.push_str(reply.headers)
+    if reply.stream {
+        tx.push_str("X-Accel-Buffering: no\r\n\r\n: connected\n\n")
+        return
+    }
+    if reply.status == 204 { tx.push_str("\r\n"); return }
+    if reply.body.len() >= 1024 && reply.content_type == "application/json" && req.gzip_ok && req.path.starts_with("/api/") {
+        let compressed = std.compress.gzip.compress_level(reply.body, 1)
+        tx.push_str("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nContent-Length: ${compressed.len()}\r\n\r\n")
+        if req.method != "HEAD" { tx.push_bytes(compressed) }
+        return
+    }
+    tx.push_str("Content-Length: ${reply.body.len()}\r\n\r\n")
+    if req.method != "HEAD" { tx.push_bytes(reply.body) }
+}

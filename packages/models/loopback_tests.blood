@@ -1,0 +1,177 @@
+/// Each test binds an ephemeral IPv4 loopback port. The server records what
+/// the actual /usr/bin/curl child sent, including the headers and exact bytes.
+namespace models
+
+priv fn fixture_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+priv fn fixture_reply(status: u64, payload: str) -> str {
+    "HTTP/1.1 $status Fixture\r\nContent-Type: application/json\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n$payload"
+}
+
+priv fn request_body(request: str) -> str {
+    let end = request.find("\r\n\r\n") catch { NotFound { .. } => return "" }
+    request[end + 4..request.len()].clone()
+}
+
+priv fn read_fixture(fd: std.os.Fd, deadline: u64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= 2_000_000 && std.sys.Clock.now() < deadline {
+        let n = std.sys.Net.recv(fd, mut bytes) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(1))
+                    continue
+                }
+                return ""
+            },
+        }
+        if n == 0 { return "" }
+        let raw = bytes.to_str() ?? ""
+        let end = raw.find("\r\n\r\n") catch { NotFound { .. } => continue }
+        let length: u64 = 0
+        for line in raw[0..end].lines() {
+            if std.text.ascii_lower_str(line).starts_with("content-length:") {
+                length = std.num.parse_u64(line[15..line.len()].trim()) ?? 0
+            }
+        }
+        if bytes.len() - end - 4 >= length { return raw }
+    }
+    ""
+}
+
+priv fn serve(listener: std.os.Fd, replies: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let seen: Vec<str> = []
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while seen.len() < replies.len() && std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            },
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let request = read_fixture(fd, deadline)
+        if request.is_empty() { break }
+        std.sys.Net.set_nonblocking(fd, false) catch { std.sys.IoError { .. } => break }
+        std.sys.Net.send(fd, replies[seen.len()]) catch { std.sys.IoError { .. } => break }
+        seen.push(request)
+    }
+    seen
+}
+
+test "Real curl round trips literal configuration characters, Unicode and credentials via a loopback POST" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let payload = "{\"message\":${bw.q("Hi 👋\n\t\r\\\" & @fake $$(x)\nurl = \\\"oops\\\"")}}"
+        let reply = r#"{"ok":true,"data":"ê"}"#
+        let replies: Vec<str> = [fixture_reply(200, reply)]
+        let (response, seen) = scope {
+            let server = fork { serve(listener, replies) }
+            let r = try send_http("http://127.0.0.1:$port/v1/messages", ["x-api-key: test-only"], payload, 4)
+            (r, server.join_ok())
+        }
+        let r = response?
+        assert success(r) && r.body == reply
+        assert seen.len() == 1 && seen[0].starts_with("POST /v1/messages HTTP/1.1")
+        assert seen[0].contains("x-api-key: test-only")
+        assert request_body(seen[0]) == payload
+    }
+}
+
+priv fn loopback_turn(model: str, extra: str, replies: Vec<str>) -> (str, Vec<str>)
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let cfg = "{\"model\":${bw.q(model)},\"baseUrl\":\"http://127.0.0.1:$port/v1\",\"apiKey\":\"fixture-credential\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi!\"}]$extra}"
+    scope {
+        let server = fork { serve(listener, replies) }
+        let result = complete(cfg)
+        (result, server.join_ok())
+    }
+}
+
+test "Completion retries a transient status and a specific token-name refusal without changing the model" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let replies: Vec<str> = [
+            fixture_reply(503, "{\"error\":\"temporary\"}"),
+            fixture_reply(400, "{\"error\":{\"message\":\"Use max_completion_tokens\"}}"),
+            fixture_reply(200, events([
+                r#"{"choices":[{"delta":{"content":"Answer"},"finish_reason":"stop"}]}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":6}}"#, "[DONE]",
+            ])),
+        ]
+        let (result, seen) = loopback_turn("openrouter/lab/model", ",\"maxTokens\":50,\"stream\":true", replies)?
+        assert seen.len() == 3 && seen[0].starts_with("POST /v1/chat/completions ")
+        assert seen[0].contains("Authorization: Bearer fixture-credential")
+        assert bw.num(request_body(seen[0]), "max_tokens") == 50
+        assert bw.num(request_body(seen[2]), "max_completion_tokens") == 50
+        assert bw.text(request_body(seen[2]), "model") == "lab/model"
+        assert bw.flag(result, "ok") && bw.text(bw.raw(result, "value"), "text") == "Answer"
+        assert bw.num(bw.raw(bw.raw(result, "value"), "usage"), "input") == 42
+    }
+}
+
+test "The public model turn sends credentials only in the correct provider headers" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let examples: Vec<(str, str, str, str, str)> = [
+            ("openai/test", "", "/v1/responses", "Authorization: Bearer", r#"{"status":"completed","output_text":"Yes"}"#),
+            ("anthropic/test", "", "/v1/messages", "x-api-key:", r#"{"type":"message","content":[{"type":"text","text":"Yes"}],"stop_reason":"end_turn"}"#),
+            ("bifrost/vertex/gemini-3", ",\"stream\":true", "/genai/v1beta/models/vertex/gemini-3:streamGenerateContent?alt=sse", "x-goog-api-key:",
+                events([r#"{"candidates":[{"content":{"parts":[{"text":"Yes"}]},"finishReason":"STOP"}]}"#])),
+            ("ollama/local", ",\"adapter\":\"ollama\"", "/api/chat", "Authorization: Bearer", r#"{"message":{"content":"Yes"},"done":true}"#),
+            ("ollama/local", "", "/v1/chat/completions", "Authorization: Bearer", r#"{"choices":[{"message":{"content":"Yes"}}]}"#),
+        ]
+        for item in examples {
+            let (model, extra, path, header, payload) = item.clone()
+            let (result, seen) = loopback_turn(model, extra, [fixture_reply(200, payload)])?
+            assert seen.len() == 1 && seen[0].starts_with("POST $path ")
+            assert seen[0].contains("$header fixture-credential")
+            if model.starts_with("bifrost/") { assert seen[0].contains("x-bf-vk: fixture-credential") }
+            assert !request_body(seen[0]).contains("fixture-credential")
+            assert bw.flag(result, "ok") && bw.text(bw.raw(result, "value"), "text") == "Yes"
+        }
+    }
+}
+
+test "Refusals, redirects and invalid responses never return provider echoes or a false success" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for status in [401u64, 302, 200] {
+            let (result, seen) = loopback_turn("deepseek/chat", "", [fixture_reply(status, "{\"error\":\"fixture-credential\"}")])?
+            assert seen.len() == 1 && !bw.flag(result, "ok") && !result.contains("fixture-credential")
+        }
+        for bad in ["[]", "null", "{}", "{\"model\":\"x\"}", "{\"model\":\"a/b\",\"model\":\"a/c\"}", "{\"baseURL\":false}"] {
+            assert !bw.flag(complete(bad), "ok")
+        }
+    }
+}
+
+test "Fast mode is opt-in, uses the catalog's priority fields and never copies headers from the caller" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let extra = ",\"fast\":true,\"fastMode\":{\"headers\":{\"X-Fake\":\"ignored\"},\"body\":{\"unsupported\":1}}"
+        let (priority, p_sent) = loopback_turn("bifrost/openai/gpt-5.4", extra, [
+            fixture_reply(200, r#"{"status":"completed","output_text":"OK"}"#),
+        ])?
+        assert bw.flag(priority, "ok") && p_sent.len() == 1
+        assert bw.text(request_body(p_sent[0]), "service_tier") == "priority"
+        assert !p_sent[0].contains("X-Fake") && !p_sent[0].contains("unsupported")
+        let (fast, a_sent) = loopback_turn("anthropic/claude-opus-5", extra, [
+            fixture_reply(200, r#"{"type":"message","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn"}"#),
+        ])?
+        assert bw.flag(fast, "ok") && a_sent.len() == 1
+        assert a_sent[0].contains("anthropic-beta: fast-mode-2026-02-01")
+        assert bw.text(request_body(a_sent[0]), "speed") == "fast"
+        let unknown = split_model("custom/unknown")?
+        assert (try requested_speed("{\"fast\":true}", unknown, .Chat)).is_err()
+        assert requested_speed("{}", unknown, .Chat)? == .Default
+        let rates = rates("", r#"{"model":"bifrost/openai/gpt-5.4","fast":true}"#)
+        assert price_number(rates, "input", -1.0) == 5.0 && price_number(rates, "output", -1.0) == 30.0
+    }
+}

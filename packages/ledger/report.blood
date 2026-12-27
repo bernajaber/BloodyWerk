@@ -1,0 +1,133 @@
+namespace ledger
+
+priv const HOUR_MS: u64 = 3_600_000
+priv const RETENTION_HOURS: u64 = 72
+
+/// The wire dimensions are the grouping key. Keeping them typed avoids
+/// concatenating identifiers with ambiguous delimiters.
+@derive(std.Json, std.Hash, std.Eq)
+@std.Json(rename_all: "camelCase")
+priv struct Scope {
+    @std.Json(omit_empty) day: Option<str> = .None,
+    @std.Json(omit_empty) hour_start_ms: Option<u64> = .None,
+    @std.Json(omit_empty) thread_id: Option<str>,
+    @std.Json(omit_empty) project_id: Option<str>,
+    @std.Json(omit_empty) bot_id: Option<str>,
+    feature: str,
+    model_id: str,
+    approximate: bool,
+    @std.Json(omit_empty) subscription: Option<bool>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Entry {
+    @std.Json(flatten) scope: Scope,
+    model_name: str,
+    usage: Step,
+    cost: Option<Cost>,
+    calls: u64,
+    unreported: u64,
+}
+
+priv fn hour_of(ms: u64) -> u64 { ms / HOUR_MS * HOUR_MS }
+
+priv fn from_call(r: Record, day: Option<str>, hour: Option<u64>) -> Entry {
+    let calls = r.calls ?? 1
+    Entry {
+        scope: Scope {
+            day: day.clone(), hour_start_ms: hour,
+            thread_id: r.thread_id.clone(), project_id: r.project_id.clone(), bot_id: r.bot_id.clone(),
+            feature: r.feature.clone(), model_id: r.model_id.clone(),
+            approximate: r.approximate ?? false, subscription: r.subscription,
+        },
+        model_name: r.model_name.clone(),
+        usage: if r.usage is .Some(u) { usage_step(u) } else { Step {} },
+        cost: r.cost, calls, unreported: if r.usage.is_none() { calls } else { 0 },
+    }
+}
+
+/// Null plus a priced cost is the priced part only. Unreported calls stay
+/// visible even if their bucket also contains calls that were priced.
+priv fn merge_entry(mut entries: Map<Scope, Entry>, src: Entry) {
+    let _ = entries.update_or_insert(src.scope.clone(), { => src.clone() }, { dst =>
+        dst.calls = std.u64.saturating_add(dst.calls, src.calls)
+        dst.unreported = std.u64.saturating_add(dst.unreported, src.unreported)
+        add_step(mut dst.usage, src.usage)
+        dst.cost = add_cost(dst.cost, src.cost)
+    })
+}
+
+/// A disposable index of the immutable calls. A backwards clock jump past
+/// cached retention or a changed file invalidates it before any use.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Month {
+    v: u64,
+    revision: str,
+    cutoff: u64,
+    entries: Vec<Entry>,
+    hourly_entries: Vec<Entry>,
+}
+
+priv fn revision(path: str, now: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let meta = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return "" }
+    if meta.kind != .File { return "" }
+    let zone = std.sys.Clock.zone_offset(timestamp(now)) ?? 0
+    "${meta.dev}:${meta.inode}:${meta.inode_hi}:${meta.len}:${meta.modified.ns}:${meta.changed.ns}:$zone"
+}
+
+priv fn cached_month(path: str, version: str, cutoff: u64) -> Option<Month> needs { std.sys.Fs } {
+    if version.is_empty() { return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 64 * 1024 * 1024) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let cache = std.json.decode_bytes<Month>(data.view_of()) catch { std.json.Bad { .. } => return .None }
+    if cache.v != 1 || cache.revision != version || cache.cutoff > cutoff { return .None }
+    for e in cache.entries {
+        if e.scope.day.is_none() || e.scope.hour_start_ms.is_some() || e.calls == 0 { return .None }
+    }
+    for e in cache.hourly_entries {
+        if e.scope.hour_start_ms.is_none() || e.scope.day.is_some() || e.calls == 0 { return .None }
+    }
+    .Some(cache)
+}
+
+priv fn load_month(root: str, name: str, now: u64, cutoff: u64) -> Option<Month> needs { std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(std.path.join(root, "usage"), name)
+    let cache_dir = std.path.join(root, "usage-cache")
+    let cache_path = std.path.join(cache_dir, "${name[0..7]}.json")
+    let version = revision(path, now)
+    if plain_dir(cache_dir) {
+        if cached_month(cache_path, version, cutoff) is .Some(cache) { return .Some(cache) }
+    }
+    let daily: Map<Scope, Entry> = Map.new()
+    let hourly: Map<Scope, Entry> = Map.new()
+    scan_stream(path, { r =>
+        merge_entry(mut daily, from_call(r, .Some(day_key(r.at)), .None))
+        if r.at >= cutoff {
+            merge_entry(mut hourly, from_call(r, .None, .Some(hour_of(r.at))))
+        }
+    }) catch { std.sys.IoError { .. } => return .None }
+    let result = Month { v: 1, revision: version.clone(), cutoff, entries: daily.values(), hourly_entries: hourly.values() }
+    if !version.is_empty() && version == revision(path, now) && make_dir(cache_dir) {
+        let _ = bw.save(cache_path, std.json.encode(result))
+    }
+    .Some(result)
+}
+
+priv fn report_at(root: str, hourly: bool, now: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let cutoff = std.u64.saturating_sub(hour_of(now), RETENTION_HOURS * HOUR_MS)
+    let entries: Map<Scope, Entry> = Map.new()
+    for name in streams(root) {
+        let .Some(month) = load_month(root, name, now, cutoff) else { continue }
+        if hourly {
+            for entry in month.hourly_entries {
+                if (entry.scope.hour_start_ms ?? 0) >= cutoff { merge_entry(mut entries, entry) }
+            }
+        } else {
+            for entry in month.entries { merge_entry(mut entries, entry) }
+        }
+    }
+    "{\"entries\":${std.json.encode(entries.values())}}"
+}

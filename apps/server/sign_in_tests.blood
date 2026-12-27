@@ -1,0 +1,154 @@
+namespace server
+
+priv const RFC_VERIFIER: str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+
+priv fn login_state(config: Config, mut attempts: SignIns, now: u64) -> str needs { std.sys.Random } fails { Problem } {
+    let start = start_login(config, mut attempts, "redirect=%2Fdone%3Fa%3D1&challenge=${s256(RFC_VERIFIER)}&device=Phone", now)?
+    let html = response_text(start)
+    let parts = html.split("name=\"state\" value=\"")
+    if start.status != 200 || parts.len() != 2 { fail server_error() }
+    parts[1].split("\"")[0].clone()
+}
+
+priv fn issue_test_code(config: Config, mut attempts: SignIns, now: u64) -> str needs { std.sys.Random } fails { Problem } {
+    let state = login_state(config, mut attempts, now)?
+    let back = local_login(config, mut attempts, "state=$state&email=Ada%40Example.test&name=Ada", now + 1)?
+    let prefix = "Location: /done?a=1&code="
+    if back.status != 302 || !back.headers.starts_with(prefix) { fail server_error() }
+    back.headers[prefix.len()..].trim()
+}
+
+test "only same-site and loopback sign-in redirects are accepted" {
+    assert allowed_redirect("/")
+    assert allowed_redirect("/auth/done?state=1")
+    assert allowed_redirect("http://127.0.0.1:5555/done")
+    assert allowed_redirect("http://localhost:5555/done")
+    for target in ["//outside.test", "/\\outside.test", "/%2Foutside.test", "/done?code=foo", "http://localhost.example/", "https://outside.example/", "http://x@localhost/", "/\r\nother"] {
+        assert !allowed_redirect(target)
+    }
+}
+
+test "PKCE verifier is bound to a one-use code, including failed redemptions" {
+    provide { std.sys.Random.Live, std.sys.MemFs } {
+        let config = test_config("local")
+        let attempts = SignIns {}
+        let registry = open_registry(config)?
+        assert s256(RFC_VERIFIER) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        let one = issue_test_code(config, mut attempts, 1000)?
+        let wrong = "{\"code\":\"$one\",\"verifier\":\"$TEST_SECRET\"}"
+        assert (try redeem(config, mut attempts, mut registry, wrong, 2000)).is_err()
+        let spent = bw.put(wrong, "verifier", bw.q(RFC_VERIFIER))
+        assert (try redeem(config, mut attempts, mut registry, spent, 2000)).is_err()
+        let two = issue_test_code(config, mut attempts, 3000)?
+        let next = bw.put(spent, "code", bw.q(two))
+        let redeemed = response_text(redeem(config, mut attempts, mut registry, next, 4000)?)
+        assert bw.text(bw.raw(redeemed, "account"), "email") == "ada@example.test"
+        assert bw.text(bw.raw(redeemed, "session"), "device") == "Phone"
+        assert (try redeem(config, mut attempts, mut registry, next, 4000)).is_err()
+        let late = issue_test_code(config, mut attempts, 5000)?
+        assert (try redeem(config, mut attempts, mut registry, bw.put(next, "code", bw.q(late)), 65001)).is_err()
+    }
+}
+
+test "pending state expires and allowlists use exact email or domain matches" {
+    provide { std.sys.Random.Live } {
+        let config = test_config("local")
+        config.domains = ["example.test"]
+        config.emails = ["guest@partner.test"]
+        assert email_allowed(config, "Ada@EXAMPLE.test")
+        assert email_allowed(config, "guest@partner.test")
+        assert !email_allowed(config, "user@sub.example.test")
+        assert !email_allowed(config, "other@partner.test")
+        assert !email_allowed(config, "a@b@example.test")
+        let attempts = SignIns {}
+        let state = login_state(config, mut attempts, 1000)?
+        assert (try local_login(config, mut attempts, "state=$state&email=user%40example.test", 601000)).is_err()
+        let new_state = login_state(config, mut attempts, 602000)?
+        assert (try local_login(config, mut attempts, "state=$new_state&email=user%40outside.test", 603000)).is_err()
+        assert attempts.issued.is_empty()
+    }
+}
+
+priv fn test_claims(raw: str) -> str {
+    let header = std.enc.base64_str(r#"{"alg":"RS256"}"#, .UrlNoPad)
+    "{\"id_token\":\"$header.${std.enc.base64_str(raw, .UrlNoPad)}.signature\"}"
+}
+
+test "Google identity checks issuer, audience, time, verified email, subject and nonce" {
+    provide { std.sys.Random.Live } {
+        let config = test_config("google")
+        config.google_id = "client"
+        config.domains = ["example.test"]
+        let attempts = SignIns {}
+        let back = start_login(config, mut attempts, "challenge=${s256(RFC_VERIFIER)}", 1000)?
+        assert back.status == 302 && back.headers.contains("hd=example.test")
+        let pending = attempts.pending[0]
+        let raw = bw.put(r#"{"iss":"accounts.google.com","aud":"client","exp":10000,"email_verified":true,"sub":"1","email":"ADA@example.test"}"#, "nonce", bw.q(pending.nonce))
+        assert google_identity(config, pending, test_claims(raw), 3000)?.email == "ada@example.test"
+        for field in ["iss", "aud", "exp", "email_verified", "sub", "email", "nonce"] {
+            let invalid = test_claims(bw.put(raw, field, "null"))
+            assert (try google_identity(config, pending, invalid, 3000)).is_err()
+        }
+        assert (try google_identity(config, pending, test_claims(raw), 10000000)).is_err()
+    }
+}
+
+priv layer GoogleFixture(nonce: str, challenge: str): OAuthTransport {
+    fn exchange(request: Exchange) -> Upstream fails { Problem } {
+        let form = request.body
+        if request.provider != "google" || request.delete_grant ||
+            param(form, "code") != "provider-test-code" || param(form, "grant_type") != "authorization_code" ||
+            param(form, "client_id") != "client" || param(form, "client_secret") != "server-only" ||
+            param(form, "redirect_uri") != "https://example.test/auth/google/callback" ||
+            s256(param(form, "code_verifier")) != challenge { fail upstream_error() }
+        let claims = bw.put(r#"{"iss":"https://accounts.google.com","aud":"client","exp":10000,"email_verified":true,"sub":"fixture","email":"ada@example.test","name":"Ada"}"#, "nonce", bw.q(nonce))
+        Upstream { status: 200, body: test_claims(claims) }
+    }
+}
+
+test "Google browser exchange binds both PKCE challenges to a single account session" {
+    provide { std.sys.Host, std.os.Libc, EchoDispatch } {
+        let dir = std.r#test.TempDir.with_prefix("bloodywerk-google")?
+        defer dir.close_quiet()
+        let config = test_config("google")
+        config.data = dir.path()
+        config.public_url = "https://example.test"
+        config.google_id = "client"
+        config.google_secret = "server-only"
+        config.login_hash = digest("login-only-synthetic-server-credential-0000")
+        config.domains = ["example.test"]
+        let state = State { registry: open_registry(config)? }
+        let back = encode_param("http://127.0.0.1:55432/return?state=desktop")
+        let query = "redirect=$back&challenge=${s256(RFC_VERIFIER)}&device=Fixture"
+        let req = Request { path: "/auth/start", query, bearer_hash: config.login_hash.clone() }
+        let response = provide { TestOAuth } { route(config, mut state, req, b"", 1000)? }
+        assert response.status == 302 && !response.headers.contains("server-only")
+        let provider = response.headers.split("?")[1].trim()
+        let nonce = param(provider, "nonce")
+        let challenge = param(provider, "code_challenge")
+        let pending = param(provider, "state")
+        assert !nonce.is_empty() && !pending.is_empty() && challenge != s256(RFC_VERIFIER)
+        provide { GoogleFixture(nonce, challenge) } {
+            req.path = "/auth/google/callback"
+            req.query = "state=$pending&code=provider-test-code"
+            let callback = route(config, mut state, req, b"", 2000)?
+            assert callback.status == 302
+            assert callback.headers.starts_with("Location: http://127.0.0.1:55432/return?state=desktop&code=")
+            assert (try route(config, mut state, req, b"", 2000)).is_err()
+            let code = param(callback.headers.split("?")[1].trim(), "code")
+            req.path = "/auth/token"
+            req.query = ""
+            req.method = "POST"
+            let body = "{\"code\":\"$code\",\"verifier\":\"$RFC_VERIFIER\"}"
+            let signed = response_text(route(config, mut state, req, body, 3000)?)
+            assert bw.text(bw.raw(signed, "account"), "email") == "ada@example.test"
+            assert bw.text(bw.raw(signed, "session"), "device") == "Fixture"
+            assert (try route(config, mut state, req, body, 3000)).is_err()
+            let token = bw.text(signed, "token")
+            let me = route(config, mut state, Request { path: "/api/me", bearer_hash: digest(token) }, b"", 4000)?
+            assert me.status == 200 && !response_text(me).contains(token)
+            let saved = std.sys.Fs.read_text(registry_file(config))?
+            assert !saved.contains(token) && !saved.contains(code) && !saved.contains("server-only")
+        }
+    }
+}

@@ -1,0 +1,130 @@
+namespace protocol
+
+priv fn sample_host_error() -> HostError {
+    let info = HostErrorInfo { code: "claude-cli.login-failed", detail: .Some("exit 1\nOAuth error") }
+    HostError { message: "Claude sign-in failed. Try again.", info: .Some(info) }
+}
+
+test "Host errors round-trip message, code and detail through a message-only bridge" {
+    let err = sample_host_error()
+    let message = encode_host_error(err)
+    assert message.contains("\n\u{2063}loop-error:")
+    let decoded = decode_host_error(message)
+    assert decoded.message == err.message
+    let .Some(info) = decoded.info else { assert false; return }
+    assert info.code == "claude-cli.login-failed"
+    assert info.detail == .Some("exit 1\nOAuth error")
+    assert decode_host_error("plain message").info.is_none()
+    assert decode_host_error("plain${TRAILER}broken").message == "plain"
+    assert decode_host_error("plain${TRAILER}{\"code\":1}").info.is_none()
+    assert decode_host_error("plain${TRAILER}{\"code\":\"x\",\"detail\":1}").info is .Some(v) && v.detail.is_none()
+    assert claude_cli_problem_of(claude_cli_code("api-key")) == "api-key"
+    assert claude_cli_problem_of("claude-cli.something-new") == ""
+    assert claude_cli_problem_of("other.missing") == ""
+}
+
+test "A port peer correlates out-of-order replies and ignores late or foreign messages" {
+    let a = RpcPeer.new()
+    let b = RpcPeer.new()
+    let bytes = encode_bytes([1, 2, 250])
+    let .Ok(request) = a.begin("echo", "[$bytes]") else { assert false; return }
+    assert a.begin("fail", "[]").is_ok()
+    assert a.begin("oops", "null").is_err()
+    assert a.waiting() == 2
+    let .Request { id, name, args } = b.receive(request) else { assert false; return }
+    assert id == 1 && name == "echo" && args == "[$bytes]"
+    let err = b.reply(2, .Err(sample_host_error()))
+    let .Reply { id: failed, result: .Err(error) } = a.receive(err) else { assert false; return }
+    assert failed == 2 && error.message == sample_host_error().message
+    assert error.info is .Some(info) && info.code == "claude-cli.login-failed" && info.detail == .Some("exit 1\nOAuth error")
+    assert a.receive(err) is .Ignored
+    assert a.receive("not-json") is .Ignored
+    assert a.receive(r#"{"t":"reply","id":91}"#) is .Ignored
+    assert a.waiting() == 1
+    let .Reply { id: done, result: .Ok(value) } = a.receive(b.reply(id, .Ok(bw.at(args, 0)))) else { assert false; return }
+    assert done == 1 && decode_bytes(value) == .Some([1, 2, 250])
+    assert a.waiting() == 0
+    for event in ["one", "two"] {
+        assert a.receive(b.push(event, "2")) is .Pushed(push) && push.name == event && push.payload == "2"
+    }
+    assert a.begin("never", "[]").is_ok()
+    let canceled = a.close("")
+    assert canceled.len() == 1
+    assert canceled[0] is .Reply { id: 3, result: .Err(e) } && e.message == RPC_CLOSED
+    assert a.close("already closed").is_empty()
+    assert a.waiting() == 0
+    assert a.begin("next", "[]") is .Err(reason) && reason == RPC_CLOSED
+    assert a.receive(b.push("ignored", "2")) is .Ignored
+    assert a.push("ignored", "2").is_empty()
+}
+
+test "HTTP envelopes handle wire bytes, missing values, version errors and host errors" {
+    let .Ok(body) = http_body("getWorkspace", "[\"arg1\"]") else { assert false; return }
+    assert body == r#"{"name":"getWorkspace","args":["arg1"]}"#
+    assert http_body("getWorkspace", "{}").is_err()
+    let bytes = encode_bytes([1, 2, 3])
+    let payload = "{\"bytes\":$bytes,\"count\":42}"
+    assert http_response(200, "{\"ok\":true,\"value\":$payload}") is .Ok(v) && v == payload
+    assert http_response(200, "{\"value\":1}") is .Ok(v) && v == "1"
+    assert http_response(204, "") is .Ok(v) && v == "null"
+    assert http_response(401, "{}") is .Err(e) && e.message.contains("session expired")
+    assert http_response(426, "{}") is .Err(e) && e.message == OUTDATED_CLIENT_MESSAGE
+    assert http_response(500, "bad") is .Err(e) && e.message == "Remote host error (500)."
+    assert http_response(400, "{\"error\":\"bad settings\"}") is .Err(e) && e.message == "bad settings"
+    let .Err(error) = http_response(200, error_envelope(sample_host_error())) else { assert false; return }
+    assert error.info is .Some(info) && info.code == "claude-cli.login-failed"
+    assert http_response(200, "{\"value\":{\"$BYTE_TAG\":\"!\"}}").is_err()
+}
+
+test "SSE handles split CRLF, multiline data, batches, named events and skipped keepalives" {
+    let stream = SseDecoder.new()
+    assert stream.feed(": keepalive\r\n\r\nevent: old\r\n\r\ndata: {\"name\":\"ev").is_empty()
+    assert stream.feed("ent\",\r\ndata: \"payload\":[{\"type\":\"a\"},{\"type\":\"b\"}]}\r\n\r").is_empty()
+    let batch = stream.feed("\ndata: malformed\n\ndata: {\"name\":\"botsChanged\",\"payload\":null}\n\n")
+    assert batch.len() == 3
+    assert batch[0].name == "event" && bw.text(batch[0].payload, "type") == "a"
+    assert batch[1].name == "event" && bw.text(batch[1].payload, "type") == "b"
+    assert batch[2].name == "botsChanged" && batch[2].payload == "null"
+    let other = stream.feed("event: custom \ndata: {\"x\":1}\n\ndata: {\"$BYTE_TAG\":\"!\"}\n\ndata: 2\n\ndata: 3")
+    assert other.len() == 2
+    assert other[0].name == "custom" && other[0].payload == "{\"x\":1}"
+    assert other[1].name == "message" && other[1].payload == "2"
+    assert stream.feed("\n\n")[0].payload == "3"
+}
+
+test "SSE reads byte boundaries, strips the first BOM and cancels retries on stop or version errors" {
+    let bytes: [u8] = "\u{feff}data: {\"name\":\"event\",\"payload\":{\"text\":\"Olá 🐼\"}}\r\n\r\n"
+    for i in 0..bytes.len {
+        let decoder = SseDecoder.new()
+        assert decoder.feed_bytes(bytes[0..i]).is_empty()
+        let events = decoder.feed_bytes(bytes[i..bytes.len])
+        assert events.len() == 1
+        assert bw.text(events[0].payload, "text") == "Olá 🐼"
+    }
+    let stream = EventStream.with_options(10, 20, 60)
+    assert stream.start() is .Connect
+    assert stream.response(503, false, 0) is .Retry { delay_ms: 10, stalled: false }
+    assert stream.tick(9) is .Idle && stream.tick(10) is .Connect
+    assert stream.dropped(11) is .Retry { delay_ms: 20, stalled: false }
+    assert stream.tick(31) is .Connect
+    assert stream.dropped(32) is .Retry { delay_ms: 20, stalled: false }
+    assert stream.tick(52) is .Connect
+    assert stream.response(200, true, 53) is .Connected { reconnect: false }
+    assert stream.feed(bytes, 100).len() == 1
+    assert stream.tick(159) is .Idle
+    assert stream.tick(160) is .Retry { delay_ms: 10, stalled: true }
+    assert stream.tick(170) is .Connect
+    assert stream.response(200, true, 171) is .Connected { reconnect: true }
+    assert stream.dropped(172) is .Retry { delay_ms: 10, stalled: false }
+    stream.stop()
+    assert stream.tick(1000) is .Idle && stream.feed(bytes, 1001).is_empty()
+    assert stream.start() is .Connect
+    assert stream.response(401, false, 1002) is .Unauthorized
+    assert stream.tick(1500) is .Idle
+    assert stream.start() is .Connect
+    assert stream.response(426, false, 1501) is .Outdated
+    assert stream.tick(3000) is .Idle
+    let default_stream = EventStream.new()
+    assert default_stream.start() is .Connect
+    assert default_stream.dropped(0) is .Retry { delay_ms: 500, stalled: false }
+}

@@ -1,0 +1,218 @@
+namespace server
+
+priv fn request_wire(method: str, path: str, token: str, body: str) -> str {
+    let head = "$method $path HTTP/1.1\r\nHost: localhost\r\nX-N8N-Loop-API: 2\r\n"
+    if token != "" { head.push("Authorization: Bearer $token\r\n") }
+    head.push("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    head
+}
+
+priv fn read_some(client: std.os.Fd, mut raw: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = std.sys.Net.recv_upto(client, mut raw, 65536) catch {
+        e => { if e.kind is .WouldBlock || e.is_interrupted() { return false }; fail e }
+    }
+    n == 0
+}
+
+priv fn loopback_exchange(
+    config: Config, mut state: State, listener: std.os.Fd, mut poller: std.sys.Poller,
+    mut sockets: Vec<Option<std.os.Fd>>, mut peers: Vec<Peer>, wire: str
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, Dispatch, OAuthTransport }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let reply = exchange_bytes(config, mut state, listener, mut poller, mut sockets, mut peers, wire)?
+    reply.to_str()?
+}
+
+priv fn exchange_bytes(
+    config: Config, mut state: State, listener: std.os.Fd, mut poller: std.sys.Poller,
+    mut sockets: Vec<Option<std.os.Fd>>, mut peers: Vec<Peer>, wire: [u8]
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, Dispatch, OAuthTransport }
+    fails { std.sys.IoError }
+{
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, wire)?
+    std.sys.Net.set_nonblocking(client, true)?
+    let raw = std.bytes.Bytes.new()
+    for _ in 0..100 {
+        poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 10000000)?
+        if read_some(client, mut raw)? { return raw }
+    }
+    fail std.sys.io(.TimedOut, "")
+}
+
+priv fn reply_body(response: str) -> str {
+    let split = response.find("\r\n\r\n") catch { std.NotFound {} => return "" }
+    response[split + 4..].clone()
+}
+
+test "real HTTP over ephemeral loopback handles health, auth, pairing and a host round trip while SSE stays open" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            provide { HostDispatch, TestOAuth } {
+                let temp = std.r#test.TempDir.with_prefix("bloodywerk-server")?
+                defer temp.close_quiet()
+                let config = test_config("pairing")
+                config.data = temp.path()
+                config.port = 0
+                let state = State { registry: open_registry(config)? }
+                let listener = std.sys.Net.listen(address(config), std.sys.ListenOptions { backlog: 8 })?
+                defer std.sys.Net.close_quiet(move listener)
+                let poller = std.sys.Poll.open()?
+                defer { let _ = try std.sys.Poll.close(mut poller) }
+                register_listener(listener, mut poller)?
+                let sockets = Vec.new_linear<Option<std.os.Fd>>()
+                defer close_peers(move sockets)
+                let peers: Vec<Peer> = []
+                let health = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, request_wire("GET", "/healthz?verbose=1", "", ""))?
+                assert health.starts_with("HTTP/1.1 200") && reply_body(health) == r#"{"ok":true}"#
+                let denied = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, request_wire("GET", "/api/capabilities", "", ""))?
+                assert denied.starts_with("HTTP/1.1 401") && denied.contains("WWW-Authenticate: Bearer")
+                let code = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, request_wire("POST", "/api/pairings", TEST_SECRET, "{}"))?
+                assert code.starts_with("HTTP/1.1 200")
+                let pairing = request_wire("POST", "/api/pair", TEST_SECRET, reply_body(code))
+                let paired = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, pairing)?
+                let token = bw.text(reply_body(paired), "token")
+                assert token.len() == 43
+                let reused = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, pairing)?
+                assert reused.starts_with("HTTP/1.1 403")
+                let stream = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+                defer std.sys.Net.close_quiet(move stream)
+                std.sys.Net.send(stream, request_wire("GET", "/api/events", token, ""))?
+                std.sys.Net.set_nonblocking(stream, true)?
+                let events = std.bytes.Bytes.new()
+                for _ in 0..100 {
+                    poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 10000000)?
+                    let _ = read_some(stream, mut events)?
+                    if events.to_str()?.contains(": connected\n\n") { break }
+                }
+                assert events.to_str()?.contains("Content-Type: text/event-stream")
+                assert events.to_str()?.contains(": connected\n\n")
+                let rpc = request_wire("POST", "/api/call", token, r#"{"name":"getWorkspace","args":[]}"#)
+                let workspace = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, rpc)?
+                assert workspace.starts_with("HTTP/1.1 200") && workspace.contains("X-N8N-Loop-API: 2")
+                assert bw.flag(reply_body(workspace), "ok")
+                assert bw.raw(bw.raw(reply_body(workspace), "value"), "projects") == "[]"
+                let create = request_wire("POST", "/api/call", token, r#"{"name":"createProject","args":[{"name":"Pushed","sources":[{"kind":"repo","url":"https://example.test/demo"}]}]}"#)
+                let created = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, create)?
+                assert bw.flag(reply_body(created), "ok")
+                for _ in 0..100 {
+                    poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 10000000)?
+                    let _ = read_some(stream, mut events)?
+                    if events.to_str()?.contains("Pushed") { break }
+                }
+                assert events.to_str()?.contains("data: {\"name\":\"workspaceChanged\"")
+                assert events.to_str()?.contains("Pushed")
+                let revoke = request_wire("POST", "/api/sign-out", token, "")
+                let out = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, revoke)?
+                assert out.starts_with("HTTP/1.1 200")
+                let ended = false
+                for _ in 0..100 {
+                    if read_some(stream, mut events)? { ended = true; break }
+                    poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 10000000)?
+                }
+                assert ended
+                let after = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, rpc)?
+                assert after.starts_with("HTTP/1.1 401")
+            }
+        }
+    }
+}
+
+test "SSE strips event history, keeps origin and account isolation and emits idle beats" {
+    let config = test_config("pairing")
+    let registry = Registry { version: 1, accounts: [], credentials: [] }
+    let peer = Peer { stream: true, deadline: 100 }
+    peer.frame.request = Request { path: "/api/events", bearer_hash: config.operator_hash.clone() }
+    let reply = json(200, "{}")
+    add_push(mut reply, "", "sessionChanged", "{\n\"events\":[\"large\"],\"threadId\":\"t\"}")
+    add_push(mut reply, "another", "workspaceChanged", r#"{"secret":1}"#)
+    deliver(config, registry, mut peer, reply.pushes, 100)
+    let output = peer.tx.to_str()?
+    assert output.contains("\"eventsOmitted\":true") && !output.contains("large") && !output.contains("secret")
+    assert output.ends_with(": beat\n\n")
+    peer.tx.clear()
+    peer.frame.request.path = "/api/sync/events"
+    peer.frame.request.origin = "self"
+    let sync: Vec<Push> = [Push { account: "", sync: true, origin: "self", payload: "1" }, Push { account: "", sync: true, origin: "other", payload: "2" }]
+    deliver(config, registry, mut peer, sync, 101)
+    assert peer.tx.to_str()? == "data: 2\n\n"
+}
+
+priv fn subscribe(fd: std.os.Fd, token: str, origin: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = request_wire("GET", "/api/sync/events", token, "").replace("Host: localhost", "Host: localhost\r\nX-Loop-Origin: $origin")
+    std.sys.Net.send(fd, wire)?
+    std.sys.Net.set_nonblocking(fd, true)?
+}
+
+test "compressed account sync notifies only subscribers from other origins of that account" {
+    provide { std.sys.Host, std.os.Libc, EchoDispatch, TestOAuth } {
+        let temp = std.r#test.TempDir.with_prefix("bloodywerk-sync-sse")?
+        defer temp.close_quiet()
+        let config = test_config("local")
+        config.data = temp.path()
+        config.port = 0
+        let state = State { registry: open_registry(config)? }
+        let login = Login { issuer: "local", subject: "a@example.test", email: "a@example.test", name: "A" }
+        let writer = bw.text(response_text(sign_in(config, mut state.registry, login, "A1", 1000)?), "token")
+        let reader = bw.text(response_text(sign_in(config, mut state.registry, login, "A2", 1000)?), "token")
+        let other = Login { issuer: "local", subject: "b@example.test", email: "b@example.test", name: "B" }
+        let separate = bw.text(response_text(sign_in(config, mut state.registry, other, "B1", 1000)?), "token")
+        let listener = std.sys.Net.listen(address(config), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        register_listener(listener, mut poller)?
+        let sockets = Vec.new_linear<Option<std.os.Fd>>()
+        defer close_peers(move sockets)
+        let peers: Vec<Peer> = []
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let a = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move b)
+        let c = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c)
+        subscribe(a, writer, "writer")?
+        subscribe(b, reader, "reader")?
+        subscribe(c, separate, "other")?
+        let left = std.bytes.Bytes.new()
+        let middle = std.bytes.Bytes.new()
+        let right = std.bytes.Bytes.new()
+        for _ in 0..100 {
+            poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 10000000)?
+            let _ = read_some(a, mut left)?
+            let _ = read_some(b, mut middle)?
+            let _ = read_some(c, mut right)?
+            if left.to_str()?.contains(": connected\n\n") && middle.to_str()?.contains(": connected\n\n") && right.to_str()?.contains(": connected\n\n") { break }
+        }
+        assert left.to_str()?.ends_with(": connected\n\n") && middle.to_str()?.ends_with(": connected\n\n") && right.to_str()?.ends_with(": connected\n\n")
+        let document = ""
+        for _ in 0..100 { document.push("Synthetic repeated content. ") }
+        let data = "{\"version\":1,\"collections\":{},\"documents\":{\"notes.txt\":${bw.q(document)}}}"
+        let encoded = std.compress.gzip.compress_level(data, 1)
+        let wire = std.bytes.Bytes.new()
+        wire.push_str("POST /api/sync/meta HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $writer\r\nX-Loop-Origin: writer\r\nContent-Encoding: gzip\r\nContent-Type: application/json\r\nContent-Length: ${encoded.len()}\r\n\r\n")
+        wire.push_bytes(encoded)
+        let result = exchange_bytes(config, mut state, listener, mut poller, mut sockets, mut peers, wire.view_of())?
+        assert bw.num(reply_body(result.to_str()?), "documents") == 1
+        for _ in 0..100 {
+            poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 10000000)?
+            let _ = read_some(a, mut left)?
+            let _ = read_some(b, mut middle)?
+            let _ = read_some(c, mut right)?
+            if middle.to_str()?.contains("data: ") { break }
+        }
+        assert !left.to_str()?.contains("data: ")
+        assert middle.to_str()?.ends_with("data: {\"scope\":\"documents\",\"origin\":\"writer\"}\n\n")
+        assert !right.to_str()?.contains("data: ")
+        let get = request_wire("GET", "/api/sync/meta", writer, "").replace("Host: localhost", "Host: localhost\r\nAccept-Encoding: gzip")
+        let response = exchange_bytes(config, mut state, listener, mut poller, mut sockets, mut peers, get)?
+        let raw = response.view_of()
+        let split = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
+        assert split < raw.len() && body_text(raw[0..split])?.contains("Content-Encoding: gzip")
+        let decoded = std.compress.gzip.decompress(raw[split + 4..], MIB)?
+        assert bw.text(bw.raw(body_text(decoded)?, "documents"), "notes.txt") == document
+    }
+}

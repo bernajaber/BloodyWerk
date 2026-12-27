@@ -1,0 +1,184 @@
+/// Reviewer requests are correlated by card and stage dispatch ID. A late
+/// result from an earlier visit to the same stage cannot clear a new review.
+namespace tasks
+
+priv fn start_review(mut db: State, job: str, now: u64) needs { std.sys.Random } fails { Error } {
+    if bw.raw(db.config, "boardEnabled") == "false" { return }
+    let key = bw.text(job, "taskThreadId")
+    let card = find_row(db.cards, "threadId", key)
+    if card == "null" || has(card, "botReview") || bw.text(card, "status") == "done" { return }
+    if archived(thread_meta(db, key)) || find_row(db.queue, "taskThreadId", key) != "null" { return }
+    let id = bw.text(card, "stageId")
+    if has(job, "stageId") && bw.text(job, "stageId") != id { return }
+    let project = bw.text(card, "projectId")
+    let stage = by_id(board_stages(db, project), id)
+    let listeners = stage_listeners(db, project, id)
+    let asker = task_asker(thread_meta(db, key))
+    listeners.retain { bot => bw.text(bot, "id") != asker }
+    if listeners.is_empty() || stage == "null" { return }
+    let pending = listeners.map { bot => bw.raw(bot, "id") }
+    let review = "{\"phase\":\"waiting\",\"pendingBotIds\":${array(pending)},\"feedbackBotIds\":[]}"
+    card = bw.put(bw.put(card, "botReview", review), "reviewRound", bw.raw(job, "id"))
+    upsert(mut db.cards, card, "threadId")
+    offer_review(mut db, card, now)?
+}
+
+priv fn queue_checkin(mut db: State, card: str, now: u64) needs { std.sys.Random } fails { Error } {
+    let key = bw.text(card, "threadId")
+    let id = bw.text(card, "stageId")
+    let project = bw.text(card, "projectId")
+    let stages = board_stages(db, project)
+    let current = by_id(stages, id)
+    if current == "null" { return }
+    let stage_name = bw.text(current, "name")
+    let next = stage_index(stages, id) + 1
+    let step = if next >= stages.len() {
+        "call werk_board (action: \"move\") to mark $stage_name done"
+    } else {
+        let next_name = bw.text(stages[next], "name")
+        if bw.text(current, "gate") == "you" {
+            "call werk_board (action: \"move\") to request approval to advance to $next_name and end your turn immediately"
+        } else {
+            "call werk_board (action: \"move\") to advance to $next_name and end your turn immediately so the $next_name turn can start"
+        }
+    }
+    let state = snapshot_board(db, card, "bots checked in")
+    let parts: Vec<str> = ["[Board: all stage bots have checked in for $stage_name]", board_block(state)]
+    let feedback = bw.items(bw.raw(card, "feedback"))
+    if feedback.is_empty() {
+        parts.push("No stage bots raised any gaps for $stage_name. Call${step[4..step.len()]}.")
+    } else {
+        for note in feedback { parts.push("[Feedback from ${bw.text(note, "name")}]\n${bw.text(note, "text")}") }
+        parts.push("Stay within the scope of $stage_name while addressing relevant feedback (or skipping what is not), then $step.")
+    }
+    let intent = "{\"kind\":\"board\",\"stageId\":${bw.q(id)},\"stageName\":${bw.q(stage_name)},\"checkIn\":true,\"boardState\":$state}"
+    let params = copy_fields("{\"stageId\":${bw.q(id)},\"intent\":$intent}", thread_meta(db, key), ["model", "effort"])
+    let _ = enqueue(mut db, key, "board", std.text.join(parts, "\n\n"), params, now)?
+}
+
+priv fn reconcile_review(mut db: State, card: str, finished_bot: str, feedback_text: str, now: u64)
+    needs { std.sys.Random } fails { Error } {
+    let review = bw.raw(card, "botReview")
+    if bw.text(review, "phase") != "waiting" || archived(thread_meta(db, bw.text(card, "threadId"))) { return }
+    let pending = bw.items(bw.raw(review, "pendingBotIds"))
+    let active = stage_listeners(db, bw.text(card, "projectId"), bw.text(card, "stageId"))
+    let checked = bw.q(finished_bot)
+    if !finished_bot.is_empty() && !pending.contains(checked) { return }
+    let before = pending.len()
+    pending.retain { id => id != checked && by_id(active, bw.unquote(id)) != "null" }
+    if before == pending.len() { return }
+    let updated = card.clone()
+    let next = bw.put(review, "pendingBotIds", array(pending))
+    if !feedback_text.is_empty() && !finished_bot.is_empty() {
+        let bot = by_id(db.bots, finished_bot)
+        let feedback = bw.items(bw.raw(card, "feedback"))
+        let ids = bw.items(bw.raw(review, "feedbackBotIds"))
+        if !ids.contains(checked) { ids.push(checked.clone()) }
+        next = bw.put(next, "feedbackBotIds", array(ids))
+        feedback.push("{\"name\":${bw.raw(bot, "name")},\"text\":${bw.q(clip(feedback_text, 20000))}}")
+        updated = bw.put(updated, "feedback", array(feedback))
+        updated = bw.put(updated, "lastBotFeedback", "{\"botId\":$checked,\"botName\":${bw.raw(bot, "name")},\"at\":$now}")
+    }
+    if pending.is_empty() { next = bw.put(next, "phase", "\"checked\"") }
+    updated = bw.put(updated, "botReview", next)
+    if pending.is_empty() {
+        queue_checkin(mut db, updated, now)?
+        updated = without(updated, ["feedback", "reviewRound", "reviewDeferred"])
+    }
+    upsert(mut db.cards, updated, "threadId")
+}
+
+priv fn finish_review(mut db: State, job: str, result: str, now: u64) needs { std.sys.Random } fails { Error } {
+    if bw.raw(db.config, "boardEnabled") == "false" { return }
+    let targets = bw.items(bw.raw(job, "reviewTargets"))
+    let feedback = bw.raw(result, "boardFeedback")
+    for target in targets {
+        let key = thread_key(db, bw.text(target, "threadId"))
+        let card = find_row(db.cards, "threadId", key)
+        if !has(card, "reviewRound") || bw.text(card, "reviewRound") != bw.text(target, "reviewRound") { continue }
+        let text = if targets.len() == 1 && feedback.starts_with("\"") { bw.unquote(feedback) }
+            else { bw.text(feedback, visible_id(db, key)) }
+        reconcile_review(mut db, card, bw.text(job, "botId"), text.trim(), now)?
+    }
+}
+
+priv fn reconcile_reviews(mut db: State, now: u64) needs { std.sys.Random } fails { Error } {
+    if bw.raw(db.config, "boardEnabled") == "false" { return }
+    let cards = db.cards.clone()
+    for card in cards {
+        if !has(card, "botReview") { continue }
+        reconcile_review(mut db, card, "", "", now)?
+        if bw.flag(card, "reviewDeferred") {
+            let updated = find_row(db.cards, "threadId", bw.text(card, "threadId"))
+            offer_review(mut db, updated, now)?
+        }
+    }
+}
+
+priv fn review_outstanding(db: State, target: str, bot_id: str) -> bool {
+    let card = find_row(db.cards, "threadId", bw.text(target, "threadId"))
+    let review = bw.raw(card, "botReview")
+    bw.text(review, "phase") == "waiting" && bw.text(card, "reviewRound") == bw.text(target, "reviewRound")
+        && bw.items(bw.raw(review, "pendingBotIds")).contains(bw.q(bot_id))
+}
+
+/// A saturated reviewer must not silently lose a check-in. Defer this round
+/// until every recipient can accept a message or place it in a gather window.
+priv fn offer_review(mut db: State, card: str, now: u64) needs { std.sys.Random } fails { Error } {
+    let review = bw.raw(card, "botReview")
+    if bw.text(review, "phase") != "waiting" || archived(thread_meta(db, bw.text(card, "threadId"))) { return }
+    let id = bw.text(card, "stageId")
+    let project = bw.text(card, "projectId")
+    let stage = by_id(board_stages(db, project), id)
+    if stage == "null" { return }
+    let probe = "{\"source\":\"loop\",\"type\":\"board.stage.finished\",\"fields\":{\"project\":${bw.q(project)},\"stage\":${bw.q(id)}}}"
+    for pending in bw.items(bw.raw(review, "pendingBotIds")) {
+        let bot_id = bw.unquote(pending)
+        let bot = by_id(db.bots, bot_id)
+        let waiting = trigger_backlog(db, bot_id)
+        let available = for t in bw.items(bw.raw(bot, "triggers")) {
+            if !bw.flag(t, "enabled") || !matches_event(bw.raw(t, "when"), probe) { continue }
+            if bw.num(t, "gather") == 0 {
+                if waiting < 5 { break true }
+            } else if bw.items(bw.raw(bw.raw(t, "gathered"), "events")).len() < 30 { break true }
+        } else { false }
+        if !available {
+            upsert(mut db.cards, bw.put(card, "reviewDeferred", "true"), "threadId")
+            return
+        }
+    }
+    upsert(mut db.cards, without(card, ["reviewDeferred"]), "threadId")
+    board_event(mut db, card, stage, "board.stage.finished", "", now)?
+}
+
+/// An unclaimed batch can outlive a stage move or removal. Rebuild the
+/// outgoing prompt from the remaining events so other cards still get review.
+priv fn refresh_reviews(mut db: State) {
+    for i in 0..db.queue.len() {
+        let job = db.queue[i].clone()
+        if bw.text(job, "status") != "queued" || !has(job, "reviewTargets") { continue }
+        let bot_id = bw.text(job, "botId")
+        let targets = bw.items(bw.raw(job, "reviewTargets"))
+        let count = targets.len()
+        targets.retain { target => review_outstanding(db, target, bot_id) }
+        if count == targets.len() { continue }
+        let row = bw.put(job, "reviewTargets", array(targets))
+        if !targets.is_empty() {
+            let events = bw.items(bw.raw(job, "reviewEvents"))
+            events.retain { event => review_outstanding(db, event, bot_id) }
+            if !events.is_empty() {
+                let bot = by_id(db.bots, bot_id)
+                let trigger = by_id(bw.items(bw.raw(bot, "triggers")), bw.text(job, "triggerId"))
+                let prompt = trigger_text(bw.text(trigger, "prompt"), events, 0)
+                row = bw.put(row, "prompt", bw.q(prompt))
+                row = bw.put(row, "reviewEvents", array(events))
+                row = bw.put(row, "originThreadId", bw.raw(events[0], "threadId"))
+                let summary = bw.text(events[0], "summary")
+                if events.len() > 1 { summary.push(" and ${events.len() - 1} more") }
+                row = bw.put(row, "intent", bw.put(bw.raw(job, "intent"), "summary", bw.q(clip(summary, 500))))
+            }
+        }
+        db.queue[i] = row
+    }
+    db.queue.retain { job => bw.text(job, "status") != "queued" || bw.raw(job, "reviewTargets") != "[]" }
+}

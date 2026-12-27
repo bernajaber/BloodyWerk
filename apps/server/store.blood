@@ -1,0 +1,275 @@
+/// Account storage is independent of the host's executable configuration. Client
+/// keys never become file paths. Only the immutable content hash enters objects/.
+namespace server
+
+priv const MAX_INDEX_BYTES: u64 = 64 * MIB
+priv const MAX_OBJECTS: u64 = 100000
+priv const MAX_ACCOUNT_BYTES: u64 = 2048 * MIB
+priv const MAX_BLOB_BYTES: u64 = 25 * MIB
+priv const MAX_THREAD_BYTES: u64 = 64 * MIB
+priv const MAX_SAFE_INTEGER: u64 = 9007199254740991
+
+@derive(std.Json)
+priv struct StoredObject {
+    sha256: str
+    size: u64
+    version: u64
+    events: u64 = 0
+    updated: u64
+}
+
+@derive(std.Json)
+priv struct Lease {
+    owner: str
+    until: u64
+}
+
+/// All metadata for an account is replaced together, including object references,
+/// revision counters, ordering, leases, journals, and deletion markers.
+@derive(std.Json)
+priv struct SyncIndex {
+    version: u64 = 1
+    epoch: u64 = 0
+    pending_workspace: bool = false
+    collections: Map<str, Map<str, str>> = Map.new()
+    revisions: Map<str, u64> = Map.new()
+    deleted: Map<str, Map<str, u64>> = Map.new()
+    documents: Map<str, str> = Map.new()
+    document_versions: Map<str, u64> = Map.new()
+    logs: Map<str, Vec<str>> = Map.new()
+    threads: Map<str, StoredObject> = Map.new()
+    blobs: Map<str, StoredObject> = Map.new()
+    journals: Map<str, Vec<str>> = Map.new()
+    journal_versions: Map<str, u64> = Map.new()
+    leases: Map<str, Lease> = Map.new()
+}
+
+priv struct Store {
+    dir: str
+    db: SyncIndex
+    now: u64
+    // Uploaded data is not persisted until all parts of a batch have been checked.
+    pending: Map<str, Vec<u8>> = Map.new()
+    obsolete: Set<str> = Set.new()
+    dirty: bool = false
+    scope: str = ""
+    thread: str = ""
+}
+
+priv fn invalid_storage() -> Problem { problem(400, "Invalid storage data.") }
+priv fn invalid_key() -> Problem { problem(400, "Invalid storage key.") }
+priv fn corrupt_store() -> Problem { problem(500, "Unable to read account storage.") }
+priv fn quota_error() -> Problem { problem(507, "Account storage limit exceeded.") }
+
+priv fn record_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= 256 && safe_text(id) && !id.contains("/") && !id.contains("\\") &&
+        id != "." && id != ".." && id != "__proto__" && id != "prototype" && id != "constructor"
+}
+
+priv fn object_key(hash: str) -> bool { hash.len() == 64 && std.enc.is_lower_hex(hash) }
+
+priv fn storage_name(name: str) -> bool {
+    if !safe_path(name) { return false }
+    for part in name.split("/") {
+        if !record_id(part) { return false }
+    }
+    true
+}
+
+priv fn secret_filename(part: str) -> bool {
+    match lower(part) {
+        "auth.json" | "mod-secrets.json" | "credentials.json" | "account-session.json"
+        | "secret.json" | "secret.yaml" | "secret.yml" | "secret.toml"
+        | "secrets.json" | "secrets.yaml" | "secrets.yml" | "secrets.toml"
+        | "id_rsa" | "id_ed25519" => true
+        name => name.ends_with(".pem") || name.ends_with(".key")
+    }
+}
+
+priv fn check_document(name: str) fails { Problem } {
+    if !storage_name(name) { fail invalid_key() }
+    for part in name.split("/") {
+        if secret_filename(part) { fail problem(403, "Credential documents require a secure vault and cannot be stored here.") }
+    }
+}
+
+priv fn safe_blob_key(key: str) -> bool {
+    if !storage_name(key) { return false }
+    let parts = key.split("/")
+    if key.len() > 1024 || parts.len() < 2 || parts.len() > 32 { return false }
+    for part in parts { if secret_filename(part) { return false } }
+    match parts[0] {
+        "threads" => {
+            if parts.len() == 2 && (key.ends_with(".json") || key.ends_with(".journal.jsonl")) { return false }
+            if parts.len() >= 3 && parts[2] == "browser" { return false }
+            if parts.len() >= 4 && parts[2] == "previews" && parts[3].ends_with(".thumbs") { return false }
+            true
+        }
+        "themes" | "skills" | "bots" | "preview-assets" => true
+        _ => false
+    }
+}
+
+priv fn fields(raw: str) -> Map<str, str> fails { Problem } {
+    if !raw.starts_with("{") { fail invalid_storage() }
+    let out: Map<str, str> = Map.new()
+    let cursor = std.json.Cursor.new(raw)
+    loop {
+        let field = cursor.next_field() catch { _ => fail invalid_storage() }
+        let .Some(entry) = field else { break }
+        let key = entry.key_str() catch { _ => fail invalid_storage() }
+        if key.len() > 4096 || out.contains(key) || out.len() >= MAX_OBJECTS { fail invalid_storage() }
+        let bytes = entry.value.raw() catch { _ => fail invalid_storage() }
+        out.insert(move key, body_text(bytes)?)
+    }
+    out
+}
+
+priv fn rows(raw: str) -> Vec<str> fails { Problem } {
+    if !raw.starts_with("[") { fail invalid_storage() }
+    let cursor = std.json.Cursor.new(raw)
+    let values: Vec<str> = []
+    loop {
+        let entry = cursor.next_elem() catch { _ => fail invalid_storage() }
+        let .Some(item) = entry else { break }
+        if values.len() >= MAX_OBJECTS { fail too_large() }
+        let bytes = item.raw() catch { _ => fail invalid_storage() }
+        values.push(body_text(bytes)?)
+    }
+    values
+}
+
+priv fn raw_rows(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+priv fn json_field(mut obj: str, key: str, raw: str) {
+    if obj.len() > 1 { obj.push(",") }
+    obj.push(bw.q(key))
+    obj.push(":")
+    obj.push(raw)
+}
+
+priv fn check_index(db: SyncIndex) -> Set<str> fails { Problem } {
+    if db.version != 1 || db.epoch > MAX_SAFE_INTEGER { fail corrupt_store() }
+    if db.threads.len() + db.blobs.len() > MAX_OBJECTS { fail quota_error() }
+    let referenced: Set<str> = Set.new()
+    let total: u64 = 0
+    for id in db.threads.keys_view() {
+        let .Some(entry) = db.threads.get_view(id) else { fail corrupt_store() }
+        if !record_id(id) || !object_key(entry.sha256) || entry.size > MAX_THREAD_BYTES || entry.version > db.epoch { fail corrupt_store() }
+        total += entry.size
+        let _ = referenced.insert(entry.sha256.clone())
+    }
+    for key in db.blobs.keys_view() {
+        let .Some(entry) = db.blobs.get_view(key) else { fail corrupt_store() }
+        if !safe_blob_key(key) || !object_key(entry.sha256) || entry.size > MAX_BLOB_BYTES || entry.version > db.epoch { fail corrupt_store() }
+        total += entry.size
+        let _ = referenced.insert(entry.sha256.clone())
+    }
+    if total > MAX_ACCOUNT_BYTES { fail quota_error() }
+    for name in db.documents.keys_view() { check_document(name) catch { _ => fail corrupt_store() } }
+    for kind in db.collections.keys_view() {
+        let .Some(records) = db.collections.get_view(kind) else { fail corrupt_store() }
+        for id in records.keys_view() {
+            let .Some(item) = records.get_view(id) else { fail corrupt_store() }
+            if !record_id(id) || !bw.valid(item) || bw.text(item, "id") != id { fail corrupt_store() }
+        }
+    }
+    for name in db.logs.keys_view() {
+        let .Some(entries) = db.logs.get_view(name) else { fail corrupt_store() }
+        for line in entries { if !bw.valid(line) { fail corrupt_store() } }
+    }
+    for id in db.journals.keys_view() {
+        let .Some(entries) = db.journals.get_view(id) else { fail corrupt_store() }
+        for line in entries { if !bw.valid(line) { fail corrupt_store() } }
+    }
+    referenced
+}
+
+priv fn open_store(config: Config, account: str, now: u64) -> Store needs { std.sys.Fs } fails { Problem } {
+    if !valid_id(account) { fail problem(403, "An account session is required.") }
+    let parent = "${config.data}/server/sync"
+    let dir = "$parent/$account"
+    private_dir(parent)?
+    private_dir(dir)?
+    private_dir("$dir/objects")?
+    private_dir("$dir/search")?
+    let path = "$dir/index.json"
+    if !(std.sys.Fs.exists(path) ?? true) {
+        return Store { dir, db: SyncIndex {}, now }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_INDEX_BYTES) catch { _ => fail corrupt_store() }
+    let text = bytes.to_str() catch { _ => fail corrupt_store() }
+    let db = std.json.decode<SyncIndex>(text) catch { _ => fail corrupt_store() }
+    let _ = check_index(db)?
+    Store { dir, db, now }
+}
+
+priv fn next_revision(mut store: Store) -> u64 fails { Problem } {
+    if store.db.epoch >= MAX_SAFE_INTEGER { fail quota_error() }
+    store.db.epoch += 1
+    store.dirty = true
+    store.db.epoch
+}
+
+priv fn changed(mut store: Store, scope: str, thread: str) {
+    store.dirty = true
+    if scope == "workspace" || scope == "thread" { store.db.pending_workspace = true }
+    if store.scope == "" {
+        store.scope = scope.clone()
+        store.thread = thread.clone()
+    } else if store.scope != scope || store.thread != thread {
+        store.scope = "all"
+        store.thread = ""
+    }
+}
+
+priv fn object_bytes(store: Store, entry: StoredObject) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    if !object_key(entry.sha256) || entry.size > MAX_THREAD_BYTES { fail corrupt_store() }
+    if store.pending.get_view(entry.sha256) is .Some(bytes) { return bytes.to_owned() }
+    let path = "${store.dir}/objects/${entry.sha256}"
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, entry.size) catch { _ => fail corrupt_store() }
+    if bytes.len() != entry.size || std.enc.hex_32(std.crypto.sha256(bytes)) != entry.sha256 { fail corrupt_store() }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn stage(mut store: Store, move bytes: Vec<u8>, events: u64) -> StoredObject fails { Problem } {
+    let hash = std.enc.hex_32(std.crypto.sha256(bytes))
+    let size = bytes.len()
+    store.pending.insert(hash.clone(), move bytes)
+    let version = next_revision(mut store)?
+    StoredObject { sha256: hash, size, events, version, updated: store.now }
+}
+
+priv fn forget_unreferenced(store: Store, keep: Set<str>) needs { std.sys.Fs } {
+    for hash in store.obsolete.items_view() {
+        if !object_key(hash) || keep.contains(hash) { continue }
+        std.sys.Fs.remove("${store.dir}/search/$hash") ?? ()
+        std.sys.Fs.remove("${store.dir}/objects/$hash") catch { std.sys.IoError { .. } => continue }
+    }
+}
+
+priv fn commit_store(store: Store) needs { std.sys.Fs } fails { Problem } {
+    if !store.dirty { return }
+    let keep = check_index(store.db)?
+    let text = std.json.encode(store.db)
+    if text.len() > MAX_INDEX_BYTES { fail quota_error() }
+    for hash in store.pending.keys_view() {
+        if !keep.contains(hash) { continue }
+        let .Some(bytes) = store.pending.get_view(hash) else { fail server_error() }
+        std.sys.Fs.write_atomic("${store.dir}/objects/$hash", bytes.view_of()) catch { _ => fail server_error() }
+    }
+    // The registry lock serializes writers. A failed publish leaves the prior index readable.
+    if !bw.save("${store.dir}/index.json", text) { fail server_error() }
+    forget_unreferenced(store, keep)
+}
+
+priv fn sync_push(mut response: Response, account: str, origin: str, store: Store) {
+    let scope = store.scope
+    let thread = store.thread
+    if scope == "" { return }
+    let payload = "{\"scope\":${bw.q(scope)}"
+    if thread != "" { payload.push(",\"threadId\":${bw.q(thread)}") }
+    if origin != "" { payload.push(",\"origin\":${bw.q(origin)}") }
+    payload.push("}")
+    response.pushes.push(Push { account: account.clone(), origin: origin.clone(), sync: true, payload })
+}

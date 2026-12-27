@@ -1,0 +1,136 @@
+/// The authenticated turn endpoint is a separate, closed request schema.
+/// No HTTP method can pass arbitrary options to the host's private turn runner.
+namespace server
+
+priv const TURN_TIMEOUT_MS: u64 = 120000
+priv const TURN_RATE: u64 = 10
+priv const TURN_PROMPT: u64 = 32768
+
+priv struct TurnInput {
+    args: str
+    model: str
+    root: str
+    cwd: str
+}
+
+priv struct PreparedTurn {
+    input: TurnInput
+    before: str
+    origin: str
+}
+
+priv struct ActiveTurn {
+    ticket: str = ""
+    account: str = ""
+    bearer_hash: str = ""
+    cancel: bool = false
+    queued: Option<PreparedTurn> = .None
+}
+
+priv fn valid_turn_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 200 || value == "." || value == ".." { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn configured_turn_model(flag: str, model: str) -> str fails { Problem } {
+    if flag == "0" { return "" }
+    if flag != "1" { fail problem(500, "ENABLE_TURNS must be 0 or 1.") }
+    let error = problem(500, "ENABLE_TURNS=1 requires TURN_MODEL in provider/model form.")
+    let parts = model.split("/")
+    if model.len() > 512 || parts.len() < 2 || parts.len() > 4 { fail error }
+    for part in parts { if !valid_turn_id(part) { fail error } }
+    model.clone()
+}
+
+priv fn turn_args(raw: str) -> str fails { Problem } {
+    let error = problem(400, "Expected a nonempty prompt with optional threadId and projectId.")
+    let prompt = bw.text(raw, "prompt")
+    if prompt.is_empty() || prompt.len() > TURN_PROMPT || prompt.contains("\0") || prompt.trim().is_empty() { fail error }
+    let input = "{\"prompt\":${bw.q(prompt)}}"
+    for key in bw.keys(raw) {
+        if key == "prompt" { continue }
+        if key != "threadId" && key != "projectId" { fail error }
+        let value = bw.text(raw, key)
+        if !valid_turn_id(value) { fail error }
+        input = bw.put(input, key, bw.q(value))
+    }
+    "[$input]"
+}
+
+priv fn turn_busy() -> Problem {
+    problem(409, "Another turn is in progress. Wait for its result before writing.")
+}
+
+priv fn turn_enabled(config: Config) fails { Problem } {
+    if config.turn_model.is_empty() { fail problem(403, "Server turns are disabled.") }
+}
+
+priv fn queue_turn(config: Config, mut state: State, req: Request, who: Principal, raw: str, now: u64) -> Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem }
+{
+    turn_enabled(config)?
+    if state.active.ticket != "" { fail turn_busy() }
+    let args = turn_args(raw)?
+    state.turn_hits.retain { stamp => stamp > now || now - stamp < 60000 }
+    if state.turn_hits.len() >= TURN_RATE {
+        let response = answer_error(problem(429, "Too many turns. Try again later."))
+        response.headers.push("Retry-After: 60\r\n")
+        return response
+    }
+    let (root, _) = host_paths(config, who.account)?
+    // Never use a shared folder as a turn workspace, even for a paired operator.
+    let parent = "${config.data}/server/turn-work"
+    private_dir(parent)?
+    let cwd = "$parent/${digest(root)}"
+    private_dir(cwd)?
+    let before = ""
+    if who.account != "" {
+        let store = open_store(config, who.account, now)?
+        if !restore_workspace(mut store, root)? {
+            fail problem(409, "Resolve conflicting synced workspace records before starting a turn.")
+        }
+        commit_store(store)?
+        before = snapshot_data(root)?
+    }
+    let input = TurnInput { args, model: config.turn_model.clone(), root, cwd }
+    let ticket = random_token(16)?
+    let queued = PreparedTurn { input, before, origin: req.origin.clone() }
+    state.turn_hits.push(now)
+    state.active = ActiveTurn {
+        ticket: ticket.clone(), account: who.account.clone(), bearer_hash: req.bearer_hash.clone(),
+        queued: .Some(move queued)
+    }
+    Response { status: 200, deferred: ticket }
+}
+
+priv fn stop_turn(config: Config, mut state: State, req: Request, body: str) -> Response fails { Problem } {
+    turn_enabled(config)?
+    if !bw.keys(body).is_empty() { fail problem(400, "Expected an empty JSON object.") }
+    let matched = state.active.ticket != "" && std.crypto.ct_eq(state.active.bearer_hash, req.bearer_hash)
+    if matched { state.active.cancel = true }
+    json(200, bw.ok(std.json.encode(matched)))
+}
+
+/// Only the socket loop publishes metadata and change notices. The worker owns
+/// the native turn while writes to this account are excluded at the API boundary.
+priv fn complete_turn(config: Config, job: PreparedTurn, account: str, result: str, now: u64) -> Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Dispatch } fails { Problem }
+{
+    let reply = json(200, result)
+    if !bw.unique_json(result) || (bw.raw(result, "ok") != "true" && bw.raw(result, "ok") != "false") {
+        reply = answer_error(server_error())
+    }
+    if account != "" {
+        let store = open_store(config, account, now)?
+        let after = snapshot_data(job.input.root)?
+        publish_snapshot(mut store, job.before, after)?
+        commit_store(store)?
+        sync_push(mut reply, account, job.origin, store)
+    }
+    workspace_push(mut reply, account, job.input.root, job.input.cwd)
+    reply
+}

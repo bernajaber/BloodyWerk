@@ -1,0 +1,197 @@
+/// The sync boundary carries conversation data and display metadata. Account
+/// files, host paths, queue entries, local permissions, and the window state
+/// never enter these records.
+namespace workspace
+
+priv const MAX_SYNC_BYTES: u64 = 268435456
+priv const MAX_LOG_BYTES: u64 = 20971520
+priv const MAX_SYNC_ROWS: u64 = 100000
+
+priv fn portable_id(s: str) -> str fails { Error } {
+    if !valid_thread_id(s) || knowledge.clean_text(s) != s || s == "__proto__" || s == "constructor" || s == "prototype" {
+        fail problem("Invalid sync record ID.")
+    }
+    s.clone()
+}
+
+priv fn protected_field(name: str) -> bool {
+    let key = std.text.ascii_lower_str(name).replace("_", "").replace("-", "")
+    for suffix in [
+        "apikey","authkey","password","passwd","passphrase","privatekey","accesskey","signingkey",
+        "token","secret","authorization","cookie","credentials","passwordhash",
+    ] {
+        if key.ends_with(suffix) { return true }
+    }
+    key == "auth" || key == "env" || key == "environment"
+}
+
+priv fn private_roots(root: str, p: Project) -> Vec<str> {
+    let roots: Vec<str> = []
+    if root.len() > 1 { roots.push(root.clone()) }
+    for s in p.sources {
+        if s.path is .Some(path) && path.len() > 1 { roots.push(path.clone()) }
+    }
+    for tree in p.worktrees {
+        for repo in tree.repos {
+            if repo.path.len() > 1 { roots.push(repo.path.clone()) }
+        }
+    }
+    roots.sort_by { a, b => b.len().cmp(a.len()) }
+    roots
+}
+
+priv fn sync_text(value: str, roots: Vec<str>) -> str {
+    let lower = std.text.ascii_lower_str(value)
+    if lower.contains("bearer ") || lower.contains("authorization: basic ") { return "[redacted]" }
+    let text = knowledge.clean_text(value)
+    if text.contains("/") {
+        for root in roots {
+            if text.contains(root) { text = text.replace(root, r"$project") }
+        }
+    }
+    text
+}
+
+/// A stable field order permits comparing log prefixes after a wire round
+/// trip through a server that reorders keys or changes JSON whitespace.
+priv fn portable_json(v: std.json.Value, roots: Vec<str>) -> str fails { Error } {
+    match v {
+        .Null | .Bool { .. } | .Number { .. } => v.encode(),
+        .Str { value } => bw.q(sync_text(value, roots)),
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() { out.push(portable_json(items[i], roots)?) }
+            array(out)
+        },
+        .Object { keys, values } => {
+            let fields: Vec<str> = []
+            let names: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                let name = sync_text(keys[i], roots)
+                if !names.insert(name.clone()) { fail problem("Duplicate sync field.") }
+                let item = if protected_field(name) { "\"[redacted]\"" } else { portable_json(values[i], roots)? }
+                fields.push("${bw.q(name)}:$item")
+            }
+            fields.sort_by { a, b => a.cmp(b) }
+            "{${std.text.join(fields, ",")}}"
+        },
+    }
+}
+
+priv fn synced_filename(path: str) -> str {
+    let base = std.path.file_name(path.replace("\\", "/")) ?? ""
+    if base.is_empty() || base == "." || base == ".." { return "attachment" }
+    prefix(base, 500)
+}
+
+priv fn portable_event(raw: str, roots: Vec<str>) -> str fails { Error } {
+    let out = without(raw, ["queueId"])
+    if has(raw, "attachments") {
+        let attachments: Vec<str> = []
+        for file in bw.items(bw.raw(raw, "attachments")) {
+            if file.starts_with("\"") {
+                let name = synced_filename(bw.unquote(file))
+                attachments.push("{\"name\":${bw.q(name)}}")
+                continue
+            }
+            require_object(file, [])?
+            let safe = "{}"
+            for key in ["id","name","mediaType","size","width","height"] {
+                if has(file, key) { safe = bw.put(safe, key, bw.raw(file, key)) }
+            }
+            if !has(safe, "name") && has(file, "path") {
+                safe = bw.put(safe, "name", bw.q(synced_filename(bw.text(file, "path"))))
+            }
+            if has(safe, "id") {
+                let id = bw.text(safe, "id")
+                if !is_key(id, 255) || id == "." || id == ".." { fail problem("Invalid synced attachment ID.") }
+            }
+            attachments.push(safe)
+        }
+        out = bw.put(out, "attachments", array(attachments))
+    }
+    portable_json(decode<std.json.Value>(out, "sync event")?, roots)?
+}
+
+priv fn portable_project(p: Project, roots: Vec<str>) -> str fails { Error } {
+    let item = Project { id: portable_id(p.id)?, name: p.name.clone(), created_at: p.created_at, sources: p.sources.clone(), groups: p.groups.clone() }
+    for source in mut item.sources {
+        source.problem = .None
+        source.path = .None
+    }
+    for group in mut item.groups {
+        if knowledge.clean_text(group.id) != group.id { fail problem("Invalid sync group ID.") }
+        group.worktree_ids.clear()
+    }
+    if p.icon is .Some(icon) { item.icon = .Some(Icon { glyph: icon.glyph.clone(), color: icon.color.clone() }) }
+    let raw = bw.put(std.json.encode(item), "updatedAt", std.json.encode(item.created_at))
+    portable_json(decode<std.json.Value>(raw, "sync project")?, roots)?
+}
+
+priv fn portable_thread(t: Thread, roots: Vec<str>) -> str fails { Error } {
+    if t.meta.status != "idle" { fail problem("Stop running threads before syncing the workspace.") }
+    let m = t.meta.clone()
+    let _ = portable_id(m.id)?
+    m.settings = Settings {}
+    m.waiting_from.clear()
+    m.queued_bots.clear()
+    m.unread = false
+    m.failed = false
+    let raw = bw.put(std.json.encode(m), "nextSeq", std.json.encode(t.next_seq))
+    portable_json(decode<std.json.Value>(raw, "sync thread")?, roots)?
+}
+
+priv fn export_state(root: str) -> str needs { StateIO } fails { Error, std.sys.IoError } {
+    let dir = store_dir(root)?
+    let lock = lock_store(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = load_store(dir)?
+    if db.projects.len() > MAX_SYNC_ROWS || db.threads.len() > MAX_SYNC_ROWS { fail problem("Too many sync records.") }
+    let projects: Vec<str> = []
+    let threads: Vec<str> = []
+    let logs: Vec<str> = []
+    let size: u64 = 0
+    let roots: Map<str, Vec<str>> = Map.new()
+    for p in db.projects {
+        let paths = private_roots(root, p)
+        let raw = portable_project(p, paths)?
+        size += raw.len()
+        if size > MAX_SYNC_BYTES { fail problem("The workspace exceeds the sync size limit.") }
+        projects.push(raw)
+        roots.insert(p.id.clone(), paths)
+    }
+    for t in db.threads {
+        let .Some(paths) = roots.get_view(t.meta.project_id) else { fail problem("Missing sync project.") }
+        let meta = portable_thread(t, paths)?
+        let events: Vec<str> = []
+        let bytes: u64 = 0
+        for block in t.log {
+            for row in read_segment(dir, t.meta.id, block)? {
+                let cleaned = portable_event(row, paths)?
+                bytes += cleaned.len() + 1
+                if bytes > MAX_LOG_BYTES { fail problem("The thread exceeds the sync size limit.") }
+                events.push(cleaned)
+            }
+        }
+        let payload = "{\"version\":1,\"events\":${array(events)},\"messages\":[]}"
+        if payload.len() > MAX_LOG_BYTES { fail problem("The thread exceeds the sync size limit.") }
+        let pair = "${bw.q(t.meta.id)}:$payload"
+        size += pair.len() + meta.len()
+        if size > MAX_SYNC_BYTES { fail problem("The workspace exceeds the sync size limit.") }
+        threads.push(meta)
+        logs.push(pair)
+    }
+    let data = "{\"projects\":${array(projects)},\"threads\":${array(threads)}}"
+    let out = "{\"version\":1,\"collections\":$data,\"threads\":{${std.text.join(logs, ",")}}}"
+    if out.len() > MAX_SYNC_BYTES { fail problem("The workspace exceeds the sync size limit.") }
+    out
+}
+
+/// Host integration only. The remote client transfers the returned value.
+pub fn snapshot(root: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let raw = export_state(root) catch {
+        Error { message } => return bw.err(message),
+        std.sys.IoError { .. } => return bw.err("Workspace storage operation failed."),
+    }
+    bw.ok(raw)
+}

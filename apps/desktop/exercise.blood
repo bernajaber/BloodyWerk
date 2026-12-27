@@ -1,0 +1,209 @@
+/// Headless host verification shares the production process bridge and state
+/// reducer. The executable in desktop.verify gives it an empty temporary home.
+namespace desktop
+
+priv bundle VerifyServices = { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+
+priv fn verify_step(mut s: State, mut jobs: Vec<Process>, worker: Worker) needs { VerifyServices } {
+    s.now = bw.now()
+    let _ = poll_children(mut jobs, mut s)
+    request_stop(mut s, mut jobs, worker)
+    let replies = start_jobs(mut jobs, mut s.queue, worker)
+    for reply in replies { handle_reply(mut s, reply) }
+    s.pending = jobs.len()
+    if pending(s) { std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+priv fn verify_idle(mut s: State, mut jobs: Vec<Process>, worker: Worker) -> str needs { VerifyServices } {
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    while pending(s) && std.sys.Clock.now() < deadline { verify_step(mut s, mut jobs, worker) }
+    if pending(s) { return "Timed out draining the desktop worker." }
+    s.error.clone()
+}
+
+priv fn fixture_request(client: std.os.Fd, deadline: u64) -> str
+    needs { VerifyServices } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < 4_000_000 && std.sys.Clock.now() < deadline {
+        let n = std.sys.Net.recv(client, mut data) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue }
+            e => fail e
+        }
+        if n == 0 { return "" }
+        let text = data.to_str() ?? ""
+        let pos = text.find("\r\n\r\n") catch { NotFound {} => continue }
+        let size: u64 = 0
+        for line in text[..pos].lines() {
+            if line.lower().starts_with("content-length:") { size = std.num.parse_u64(line[15..].trim()) ?? 0 }
+        }
+        if text.len() >= pos + 4 + size { return text[pos + 4..].clone() }
+    }
+    ""
+}
+
+@derive(Copy)
+priv enum Probe { Stream, Cancel, Ask, Answer }
+
+/// Withhold the final bytes until the reducer can see an assistant fragment.
+/// This fails if any of the model, CLI or window layers buffers through EOF.
+priv fn verify_turn(mut s: State, mut jobs: Vec<Process>, worker: Worker, listener: std.os.Fd, probe: Probe) -> str
+    needs { VerifyServices } fails { std.sys.IoError } {
+    if probe is .Answer {
+        if !pending_approval(s) { return "The question was lost before the user could answer." }
+        s.answers.insert("0", "Copper")
+        submit_turn(mut s, "approve")
+    } else {
+        s.draft = if probe is .Ask { "Ask a question." } else { "Show progress." }
+        submit_turn(mut s, "")
+    }
+    if !s.running { return fallback(s.error, "The run did not start.") }
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    while std.sys.Clock.now() < deadline {
+        verify_step(mut s, mut jobs, worker)
+        if !s.running { return fallback(s.error, "The worker finished without contacting the fixture.") }
+        let client = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            e => fail e
+        }
+        defer std.sys.Net.close_quiet(move client)
+        let body = fixture_request(client, deadline)?
+        if body.is_empty() { return "The local model received an incomplete request." }
+        if probe is .Answer && !body.contains("Copper") { return "The host lost the user's answer." }
+        std.sys.Net.set_nonblocking(client, false)?
+        let start = "data: {\"choices\":[{\"delta\":{\"content\":\"Olá 🌱\"}}]}\n\n"
+        let end = "data: {\"choices\":[{\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"
+        if probe is .Ask {
+            let input = bw.q(r#"{"questions":[{"type":"text","prompt":"Which metal?"}]}"#)
+            let call = "{\"id\":\"ask-one\",\"type\":\"function\",\"function\":{\"name\":\"ask_user\",\"arguments\":$input}}"
+            let response = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[$call]},\"finish_reason\":\"tool_calls\"}]}"
+            std.sys.Net.send(client, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${response.len()}\r\nConnection: close\r\n\r\n$response")?
+            break
+        }
+        if !bw.flag(body, "stream") { return "The model request did not enable streaming." }
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${start.len() + end.len()}\r\nConnection: close\r\n\r\n"
+        std.sys.Net.send(client, "$headers$start")?
+        let observed = false
+        while std.sys.Clock.now() < deadline && s.running {
+            verify_step(mut s, mut jobs, worker)
+            if !s.messages.is_empty() && s.messages[s.messages.len() - 1].body == "Olá 🌱" { observed = true; break }
+        }
+        if !observed || !s.running { return fallback(s.error, "No live text before the model's final bytes.") }
+        if probe is .Cancel {
+            cancel_turn(mut s)
+            while std.sys.Clock.now() < deadline && s.running { verify_step(mut s, mut jobs, worker) }
+        } else { std.sys.Net.send(client, end)? }
+        break
+    }
+    let error = verify_idle(mut s, mut jobs, worker)
+    if !error.is_empty() { return error }
+    if s.running || s.cancel_pending || s.thread_id.is_empty() { return "An active run or cancellation did not settle." }
+    if probe is .Ask {
+        if !pending_approval(s) { return "Missing approval request." }
+        return ""
+    }
+    if s.messages.is_empty() || s.events.is_empty() { return "The host returned an empty turn." }
+    if probe is .Cancel {
+        if !s.cancel_sent || bw.text(s.events[s.events.len() - 1], "status") != "cancelled" {
+            return "The host did not persist the stop request."
+        }
+    } else if s.messages[s.messages.len() - 1].body != "Olá 🌱 world" { return "Assistant text was lost or duplicated." }
+    ""
+}
+
+pub fn check_live(program: str, folder: str) -> str needs { VerifyServices } fails { std.sys.IoError } {
+    let state = std.path.join(folder, "data")
+    let cwd = std.path.join(folder, "Checkout")
+    std.sys.Fs.make_dir_all(state)?
+    std.sys.Fs.make_dir_all(cwd)?
+    let worker = Worker {
+        program: program.clone(),
+        env: .Some(["HOME=$folder", "BLOODYWERK_HOME=$state", "PATH=/usr/bin:/bin", "LC_ALL=C"])
+    }
+    let s = State { loading: false }
+    let jobs = Vec.new_linear<Process>()
+    defer shutdown(move jobs, worker)
+    project_request(mut s, cwd)
+    let problem = verify_idle(mut s, mut jobs, worker)
+    if !problem.is_empty() { return problem }
+    if s.project_id.is_empty() || s.cwd != cwd { return "The desktop did not attach its test workspace." }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    s.model = "custom/local-test"
+    s.base_url = "http://127.0.0.1:$port/v1"
+    s.changed_model = true
+    s.policy = "ask"
+    s.changed_policy = true
+    for probe in [Probe.Stream, Probe.Ask, Probe.Answer, Probe.Cancel] {
+        let issue = verify_turn(mut s, mut jobs, worker, listener, probe)?
+        if !issue.is_empty() { return issue }
+    }
+    query_page(mut s)
+    let error = verify_idle(mut s, mut jobs, worker)
+    if !error.is_empty() { return error }
+    if s.events.is_empty() || bw.text(s.events[s.events.len()-1], "status") != "cancelled" {
+        return "Cancellation was lost when the thread reopened."
+    }
+    let file = std.path.join(cwd, "README.md")
+    std.sys.write_text(file, "Draft\n")?
+    select_file(mut s, "Checkout/README.md")
+    let read = verify_idle(mut s, mut jobs, worker)
+    if !read.is_empty() { return read }
+    if s.file != "Draft\n" || !s.file_rendered || s.directory != "Checkout" { return "The desktop did not open the test file." }
+    s.file_edit = true
+    edit_source(mut s, 0, "replace", "Saved")
+    save_file(mut s)
+    let saved = verify_idle(mut s, mut jobs, worker)
+    if !saved.is_empty() { return saved }
+    if bw.load(file, "") != "Saved\n" { return "The editor failed to publish a saved file." }
+    verify_records(mut s, mut jobs, worker)
+}
+
+priv fn verify_records(mut s: State, mut jobs: Vec<Process>, worker: Worker) -> str needs { VerifyServices } {
+    go(mut s, .Tasks)
+    dialog(mut s, .Task)
+    input(mut s, .Label, "Review the build")
+    input(mut s, .Body, "Check the regenerated file.")
+    apply_dialog(mut s)
+    let problem = verify_idle(mut s, mut jobs, worker)
+    if !problem.is_empty() { return problem }
+    let task = bw.at(bw.raw(s.data, "tasks"), 0)
+    if bw.text(task, "title") != "Review the build" { return "The desktop could not create or reload a task." }
+    let args = "[{\"id\":${bw.raw(task, "id")},\"completed\":true}]"
+    change(mut s, "todosUpdate", args)
+    problem = verify_idle(mut s, mut jobs, worker)
+    if !problem.is_empty() { return problem }
+    if !bw.flag(bw.at(bw.raw(s.data, "tasks"), 0), "completed") { return "The task update did not persist." }
+    go(mut s, .Notebook)
+    dialog(mut s, .Note)
+    input(mut s, .Label, "Local notes")
+    apply_dialog(mut s)
+    problem = verify_idle(mut s, mut jobs, worker)
+    if !problem.is_empty() { return problem }
+    let pad = bw.at(s.data, 0)
+    if bw.text(pad, "title") != "Local notes" { return "The scratchpad did not appear in the list." }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Item("pad", bw.text(pad, "id")), mut cmds)
+    input(mut s, .Value, "A note from the desktop.")
+    action(mut s, .Submit, mut cmds)
+    problem = verify_idle(mut s, mut jobs, worker)
+    if !problem.is_empty() { return problem }
+    if bw.text(bw.at(s.secondary, 0), "content") != "A note from the desktop." { return "Failed to reload a scratchpad note." }
+    go(mut s, .Models)
+    problem = verify_idle(mut s, mut jobs, worker)
+    if !problem.is_empty() { return problem }
+    let model = "openai/gpt-5.5"
+    add_catalog_model(mut s, model)
+    if !s.busy { return "The host catalog did not contain the expected model." }
+    problem = verify_idle(mut s, mut jobs, worker)
+    if !problem.is_empty() { return problem }
+    s.model = model.clone()
+    s.base_url = ""
+    if !can_save_model(s) { return "The added model was absent from the host settings." }
+    save_defaults(mut s)
+    problem = verify_idle(mut s, mut jobs, worker)
+    if !problem.is_empty() { return problem }
+    if bw.text(s.settings, "defaultModelId") != model { return "The default model was not saved." }
+    ""
+}

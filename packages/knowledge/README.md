@@ -1,0 +1,187 @@
+# Knowledge
+
+Blood 0.0.25 implementation of local long-term memory, project instructions, skill discovery and learned skills. The package depends on `bw` and the Blood standard library. The embedding host supplies the active checkout, trusted policy, approved decisions, runtime services and events. No daemon, automatic sync, scheduling, external classifier or model connection starts here.
+
+## Host interface
+
+Paths are absolute. `root` is the private app data directory. `cwd` is the checkout the host resolved for the request. An observed `projectId` associates that checkout with its persistent project. A first project memory write can establish the association. Until then the normalized checkout path serves as a fallback, with a digest for long paths. Checkouts mapped to the same project share learned skills. The package has no dependency on the workspace store.
+
+All public functions have no `fails` clause. Except for the raw helpers in the last three rows, results are JSON strings in the shared envelope `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. In the signatures below, the arguments are `str` except for `ephemeral` and `approved`, which are `bool`. Only test and main entry points provide `std.sys.Host`.
+
+| Function | Success value | Services needed from `std.sys` |
+| --- | --- | --- |
+| `call(name, args, root, cwd)` | IPC result, including `null` for void operations | Fs, Env, Clock, Process, Random |
+| `context(root, cwd, prompt, skills_dir, selection, ephemeral)` | `{rules, memory, skills}` with effective names, descriptions, scopes, files, locations and `required` | Fs, Env, Clock |
+| `load_skill(root, cwd, skills_dir, selection, ephemeral, name)` | JSON string containing instructions, supporting file names and any local notes | Fs, Env, Clock |
+| `load_skill_file(root, cwd, skills_dir, selection, ephemeral, name, file)` | JSON string containing a relative supporting file, or instructions for an empty file argument | Fs, Env, Clock |
+| `observe(root, cwd, thread, events)` | `{observed, saved, proposed}` | Fs, Env, Clock, Random |
+| `recall(root, cwd, thread, request_json)` | `{text, entries, last}` | Fs, Clock |
+| `memory(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Clock, Random |
+| `skill(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Env, Clock, Random |
+| `skill_pass(root, cwd, input, policy, approved)` | Maintenance preview or the applied operation | Fs, Env, Clock, Random |
+| `take_reply(root, thread, request_id)` | Matching one-shot question response or `null` | Fs, Clock |
+| `group_impact(root, project_id, group_id)` | `{memories, revision}` across all active records, independent of the search limit | Fs, Clock |
+| `delete_group_memory(root, project_id, group_id)` | Number of entries removed, including stale or expired entries | Fs, Clock |
+| `methods()` | Raw `Vec<str>` of registered RPC names | None |
+| `definitions(policy)` | Raw JSON array of OpenAI chat function descriptors | None |
+| `requires_approval(name, input, policy)` and `clean_text(s)` | Raw boolean and redacted plain string, respectively | None |
+
+### IPC methods
+
+`args` contains exactly one JSON array. Requests with duplicate object member names are rejected, including keys that decode to the same string. Arguments below are in array order. The wire definitions come from Werk's `packages/protocol/src/host-api/ipc.ts`, `long-term-memory.ts` and `skills.ts`. Names are case sensitive. Unknown methods produce `Unknown method`. Transport notifications such as `memoryChanged` belong to the host.
+
+| Method | Arguments | Result |
+| --- | --- | --- |
+| `memoryFind` | `[query]` | Matching records. Supply 1–10 `scopes`, optional `text`, `all`, `visibilities` and `limit` up to 500 |
+| `memoryScopes` | `[]` | Active counts grouped by scope |
+| `memoryProposals` | `[]` or `[scopes]` | Pending cards, optionally filtered by scope |
+| `memoryProposal` | `[id]` | Card with optional current text and staleness reason, or `null` |
+| `memoryApprove` | `[id]` or `[id, revisedChange]` | Applied entry or `null` after removal |
+| `memoryReject` | `[id]` | `null` |
+| `memoryApply` | `[scope, change]` or `[scope, change, "thread:t1"]` | Direct user edit with source and revision, or `null` after removal |
+| `memoryHistory` | `[entryId]` | Revision records with before and after values |
+| `memoryRevert` and `memoryUndo` | `[entryId, version]` | Restore that revision's after or before value, respectively. Undoing an add removes it |
+| `memoryLearned` | `[threadId]` | Latest text changes made by the thread, with current version flags |
+| `memoryNotRelevant` | `[threadId, entryId]` | `null` after recording negative relevance feedback |
+| `memoryThreadNotes` | `[threadId]` | Saved observer notes and recent turn summaries, or `null` |
+| `memoryCleanup` | `[projectId]` or `[projectId, groupId]` | `{checked, proposed, skipped, tidied}` |
+| `discoverProjectMemory` and `cancelProjectDiscovery` | `[projectId, groupId]` | Candidates, thread count and optional cancellation/truncation flags, or `null` to cancel |
+| `saveDiscoveredMemory` and `dismissDiscoveredMemory` | `[projectId, groupId, [{threadId, text}]]` | `{saved, skipped}` or `{dismissed}` |
+| `replyProjectQuestions` | `[projectId, groupId, [{threadId, requestId}], text]` | Per-thread acceptance or error. The live host consumes accepted answers with `take_reply` |
+| `skills` | `[{}]` or `[{projectId, worktreeId?, threadId?}]` | Settings view with every discovered copy, problems and searched folders |
+| `openSkill` | `[{file, action, projectId?, worktreeId?}]` | `null` if the OS accepts `open` or `reveal` for a listed document |
+| `skillSources` | `[]` | Configured and detected sources |
+| `inspectSkillRepo` | `[{url}]` | Fresh repository inspection with normalized address, plugin and skill summaries |
+| `addSkillSource` | `[{kind:"folder", path, name?, detected?}]` or `[{kind:"git", url, name?, enabledPlugins?}]` | Updated sources view |
+| `updateSkillSource` | `[{id, enabled?, enabledPlugins?}]` | Updated sources view |
+| `removeSkillSource` and `dismissDetectedSkillSource` | `[id]` | Updated sources view |
+| `syncSkillSource` | `[]` for enabled repositories or `[id]` for one repository | Updated view. Inspect the individual source's `error` for a failed fetch |
+
+For example, these are complete argument arrays for `memoryApply` and a subsequent `memoryFind`.
+
+```json
+[
+  {"kind":"project","projectId":"p"},
+  {"kind":"add","fields":{"text":"Run the package tests before committing","confidence":"observed","topic":"testing","when":["commit"]}}
+]
+```
+
+```json
+[{"scopes":[{"kind":"project","projectId":"p"}],"text":"package tests","limit":10}]
+```
+
+The store accepts user, project, named group, repo, system, team and org scopes. Tool reads and edits use the active project, its observed named group, the user's own records and shared system records. The host remains responsible for authenticated project selection and any organization-level access policy. Explicit `memoryFind` honors caller-supplied visibility filters. A named group's entries stay in a single topic. The workspace may call `delete_group_memory` **after** it has confirmed and committed the deletion. It also clears that group's revisions, proposals, dismissals and relevance feedback, detaches its thread records, and refuses the default group. Cleanup may safely be retried.
+
+### Memory and skill tools
+
+`input` is a JSON object encoded as a string. `approved` and `policy` are separate, trusted host arguments. The package rejects attempts to set them in the input. Unknown policies fail closed. `read-only` exposes only memory `search`, `open` and skill `history`. `ask` requires host approval for every mutation. `auto` asks before memory updates, user-scope writes, removals, learned file writes, skill updates and restores. `yolo` bypasses those interactive approval checks. Independent review gates can still create a pending proposal, for example for unapproved knowledge from a web or MCP source. The host should show that outcome as pending.
+
+| Tool | Actions and example inputs |
+| --- | --- |
+| `memory` | `{"action":"search","query":"Redis","since":"2026-01-01"}`, `{"action":"open","topic":"testing"}` |
+| `memory` | `{"action":"remember","scope":"project","text":"Tests require a local Redis instance","from":"file:README.md"}`. `update` and `forget` use `entry_id` |
+| `skill` | `{"action":"create","name":"test-package","description":"Test a package","body":"Run the package test target."}` |
+| `skill` | `update` accepts replacement instructions or description. `write_file` and `remove_file` use `file`. `note` takes `text` and can annotate another source's skill. `history`, `delete` and `restore` use a name. Supply `version` to restore and a `reason` for updates, deletions and restores |
+
+Search combines field-weighted BM25-style ranking with final-word prefixes, plurals and a bounded typo match. Search results can include linked entries and matching recent thread excerpts. Opening a topic includes saved artifacts. The context index shows artifact names only. Proposal decisions are single use. An unanswered proposal expires after seven days, and the latest 200 decisions are retained. Metadata-only edits preserve original authorship. Version restoration is itself recorded.
+
+### Events, review and recall
+
+Pass a JSON array to `observe`. A `turn.started` event can include `text`, `projectId`, `threadTitle`, `groupId` or `workspaceGroupId`, `typed`, `at`, and `runtime` with `policy` and `memoryWatch`. Subsequent events may include `turn.steered`, `assistant.delta`, `turn.replied`, `tool.started`, `tool.finished`, `approval.request`, `approval.resolved`, `thread.updated` and `turn.finished`. Plain user/assistant messages with `role` and `content` are supported. The host should supply monotonically increasing `seq` values when replaying or sending overlapping batches. Without a sequence, an exact retry of the last batch is deduplicated. If supplied, `sessionId` must match `thread`. Once a thread has an explicit `projectId`, a later event cannot move its observations to another project. Send `groupId` as `"default"` or `""` when leaving a named group.
+
+Send an initial event to bind the project before a tool call. Send the pending question event before accepting answers, then the terminal batch to finish review. Only a single direct text or choice question in an unfinished turn can receive a batch reply. The package checks decoded prompts, details and options for sensitive text before saving them. A replaced request, a changed group or an already consumed answer cannot be replayed. `take_reply` returns an `approval.respond` command for the live host. This package cannot resume a process or deliver a message by itself.
+
+```json
+[
+  {"type":"turn.started","seq":7,"projectId":"p","threadTitle":"Test setup","typed":true,"text":"Remember that tests require a local Redis instance.","runtime":{"policy":"auto","memoryWatch":"on"}},
+  {"type":"assistant.delta","seq":8,"text":"Redis is required for integration tests."},
+  {"type":"turn.finished","seq":9,"status":"completed"}
+]
+```
+
+- A batch with `ephemeral`, `oneShot` or `memoryOff` set to `true` on an event or its `runtime` skips persistence. The host should omit observation for disposable and one-shot turns. When it explicitly calls `observe` in an ordinary session, notes and usage metadata persist independently of tool write approval. Automatic long-term additions and proposals are disabled under `ask`, `read-only` and `memoryWatch` set to `off` or `shadow`.
+- Notes keep bounded user and assistant excerpts plus summarized tool actions. Raw tool outputs and reasoning events are excluded. The host may provide `memory.observed`, `memory.updated` or `providerOptions.rokura.observation` with observation notes and a `durable` string or array. `memory.reviewed` accepts `facts` with `scope`, `text`, optional `userSaid`, `from`, `details` and filtering labels. These records pass the same local guard checks.
+- An explicit, typed request to remember a project fact can save immediately. Other reviewed candidates wait for approval. Guessed habits and file locations need two conversations. Unconfirmed evidence retains digests for up to 45 days. Review checks near-duplicates, earlier rejections, source feedback, one-off requests, size, sensitive data and per-thread, daily and inbox limits.
+- `memoryCleanup` files missing topics and cues through reversible revisions. Duplicate, overlong or potentially personal records go to the inbox. A missing file referenced by project evidence can produce a proposal to mark the entry stale. Checks skip ambiguous references, external paths, pinned records and symbolic links. Project discovery uses direct decisions in the latest completed conversations, checks membership again before publishing, and respects cancellation tokens, reversals and dismissals. It examines up to 30 answered conversations and offers up to 20 candidates.
+- Standing-rule recall uses `when` values `commit`, `release`, `pr` and `ui-edit`. The initial prompt can trigger the first three. Step checks recognize `run_command`, `bash`, `shell`, `edit_file`, `multi_edit`, `write_file`, `call_tool`, `find_tools`, `mcp__namespace__tool`, `namespace__tool`, pull-request tool names and `run_script`. Script checks prefer recorded `meta.scriptSteps` and otherwise inspect a bounded set of literal calls. They do not execute scripts. Pre-step checks exclude setup commands, file writes and tool discovery. The command scanner omits quoted text and here-documents. Calls to ordinary JavaScript globals and prototype methods do not count as outside systems.
+- `recall` takes a JSON object with `moment` equal to `turn`, `pre-step`, `step` or `query`. Optional `text`, `subject`, `calls` and `last` describe the current request. `query` invokes explicit cue, rarity, focus, feedback and place ranking. Automatic moments use only standing rules or the systems being touched. They return up to three turn entries or two step entries. Keep the returned `last` separately for each thread. It contains up to 80 short id and content digest pairs. Pinning preserves suppression. Corrected content or an undo can surface again. The helper never writes the request. To avoid rendering turn reminders twice, a host using this hook for the turn can pass a blank prompt to `context`. `ephemeral:true` or `memoryOff:true` returns no recall before reading state.
+
+```json
+{"moment":"pre-step","calls":[{"tool":"run_command","input":{"command":"git commit -m 'Update tests'"}}],"last":""}
+```
+
+### Skill discovery and sources
+
+The settings list includes every distinct canonical `SKILL.md`. Session lookup takes the last copy of a name in this order.
+
+1. Built-in `canvas` and `prototype`, plus `mod-author` when `WERK_MODS=1`. A real `WERK_APP_SKILLS_DIR` can supply app documents. Built-in default paths are virtual until a user requests `openSkill`.
+2. `$HOME/.agents/skills` followed by enabled configured sources.
+3. Project-scoped learned skills, then `cwd/.agents/skills`.
+4. A trusted staged directory supplied for an ephemeral invocation.
+
+An ephemeral invocation omits learned skills, stored source configuration and long-term memory. A staged directory also hides home skills. The host resolves the directory relative to the invoking checkout before passing it. Omitted or blank `selection` selects all staged directories, `[]` selects none, and `[{"name":"review","required":true}]` selects a named skill. The final duplicate wins. Folder names allow up to 64 lowercase ASCII letters and digits separated by single hyphens. Frontmatter must describe the skill and any supplied name must match its folder. Missing selections, unknown fields, malformed values, invalid names and symlinked staged folders or documents return errors. The model prompt is responsible for communicating `required`. The package rechecks selection and reads the selected documents again on every load. Project instructions combine `AGENTS.md`, `CLAUDE.md` and `.cursorrules` in order and cap their combined body at 20,000 UTF-16 units.
+
+Local sources support Claude and Agents marketplace manifests, `plugins/*`, `.agents/skills`, `skills` and direct folders. A plugin id qualifies its skill names. An exact name wins. An unqualified name may identify one plugin, and an ambiguous name reports the alternatives. Settings detect Claude Code, Codex, Cursor and opencode folders when `HOME` is set. Dismissals persist. Removing a folder source preserves the folder. The built-in global folder cannot be removed.
+
+Only explicit `inspectSkillRepo`, git `addSkillSource` and `syncSkillSource` can invoke `/usr/bin/git`. Public HTTPS, GitHub `owner/repo`, explicit SSH and absolute local paths or `file:///` addresses are supported. URL credentials, unencrypted HTTP, helper transports and unsafe paths are refused. There is no automatic credential or transport fallback. The command uses structured arguments, a private checkout, a 60-second timeout, a replacement environment, disabled hooks, no submodule checkout and no interactive credential prompts. Only an explicit SSH request may use the user's SSH agent and already trusted hosts. The helper never returns git output. A successful inspection can be reused for 15 minutes. Successful sync publishes a fresh checkout by atomically replacing the configuration. A failed fetch keeps the preceding checkout available. Reading context, listing skills, opening a document or reading a supporting file performs no sync.
+
+`openSkill` delegates a listed regular `SKILL.md` to macOS `open` or Linux `xdg-open`. On Linux, reveal opens the parent directory. Unsupported platforms and rejected OS requests return errors. Loading a skill never launches a desktop program.
+
+### Learned-skill maintenance
+
+Learned skills are local to a mapped project. A repository skill can shadow a learned one. The tool refuses to modify the repository copy and a note on an external skill stays in local metadata. Supporting files must be safe relative paths with no hidden or symbolic-link components. Instructions have a 20,000-character limit. A skill may have up to 40 supporting files of at most 1 MB apiece. Each project may have up to 50 learned skills. Notes retain up to 8,000 characters. Metadata retains 100 changes, 200 uses and 20 evaluation cases per skill.
+
+Successful `load_skill` calls are counted once per skill and turn. A completed turn counts as `used`. Steering or a cancellation without withdrawal counts as `corrected`. Failed or withdrawn turns supply no positive signal. A recorded correction can mark the skill as changed. Redacted task or steering text cannot become an evaluation case. This history supports later review.
+
+`skill_pass` is an explicit host integration, separate from the agent's skill tool.
+
+- `{"action":"preview"}` reads the active catalog, lists retirement candidates after 60 days of inactivity, and offers up to five annotated learned skills for review. Each review includes a content key and up to eight recent safe examples. With at least five eligible project facts, the preview also lists current facts with id and version.
+- Every change needs `runId`, `name` and `reason`. Only a trusted approval or a `yolo` policy allows changes. `read-only` always blocks them. Each request changes one skill.
+- `retire` requires a matching preview `key` and rechecks inactivity. Its revision and supporting files remain recoverable with `skill` and `restore`.
+- `improve` requires the preview `key`. It can replace `description`, `body` and `notes`, or move up to three safe `facts` into project memory. Changes to instructions require one distinct `{"case":1,"verdict":"same"}` or `better` result for each example. A missing or worse verdict blocks the update. The host supplies the judgments.
+- `create` accepts `description`, `body` and `entries` containing at least three distinct current `{id,version}` references from the preview. Eligible saved artifacts transfer to supporting files. The source records receive undoable stale revisions. Conflicting filenames or stale reference versions abort the change.
+
+### Storage and boundaries
+
+All persistent paths are below `root/knowledge`. Treat this directory as private application data. JSON files are local plaintext.
+
+| Path under `knowledge/` | Contents |
+| --- | --- |
+| `memory.json` | Entries, proposals, history, notes, thread mappings, dismissals, review evidence and feedback |
+| `discovery-<digest>` | Per-group discovery generation and cancellation state |
+| `skills/<project-key>/<name>/` | Learned `SKILL.md` and supporting files |
+| `skills/<project-key>/.meta/<key>/` | Version history, uses, cases and separate notes |
+| `skill-sources.json` | Configured sources, dismissed detections and staged inspection references |
+| `skill-sources/fetch-<uuid>/contents/` | Managed repository checkout |
+| `builtins/<name>/SKILL.md` | Default document materialized on explicit open or reveal |
+
+Writes take filesystem locks and use `bw.save` for atomic replacement. Multi-file learned edits validate all paths first and attempt rollback after a write failure. Independent files do not share a crash-atomic database transaction. Corrupt documents and unsafe storage links fail closed. An interrupted clone can leave an unreferenced private checkout. The host owns data-directory permissions, user confirmation, backups, cancellation of live tasks and authentication of every RPC.
+
+The credential guard recognizes common key shapes, private keys, signed token shapes, common HTTP authorization headers, URL credentials and explicit assignments. Review and observation also screen email addresses and payment-card-like values. The package does not inspect private key stores or consult a live registry of saved credentials. Pattern checks cannot identify every secret or all personal information. Explicit user entries, project rules, skill instructions, artifacts and answers can contain sensitive or untrusted content. Keep them in the intended thread, escape them when constructing model prompts, and keep them out of logs. Content returned by `load_skill` may be included in a session export.
+
+### Upstream mapping and limits
+
+| Werk area | Blood implementation |
+| --- | --- |
+| `protocol/src/long-term-memory.ts`, `host/src/stores/memory-store.ts`, `host/src/handlers/memory-handlers.ts` | `protocol.blood`, `store.blood`, `rpc.blood`, `groups.blood`, `search.blood` |
+| `core/src/intelligence/memory`, `host/src/memory-watch`, `core/src/control/capabilities/app/memory-tool.ts` | `observe.blood`, `transcript.blood`, `review.blood`, `watch.blood`, `memory_tool.blood`, `render.blood`, `recall.blood`, `recall_hook.blood`, `moments.blood` |
+| `core/src/intelligence/memory/discover.ts` and `host/src/issues/project-catch-up.ts` | `discovery.blood` and `projects.blood` |
+| `protocol/src/skills.ts`, `core/src/skills`, `host/src/skills/skill-sources.ts` and `docs/cli-ci-contract.md` | `skills*.blood`, `frontmatter.blood`, `source*.blood` and `bundled.blood` |
+| `host/src/memory/skill-watch.ts`, `core/src/intelligence/skills/pass.ts` and agent tool implementations | `learned*.blood`, `skill_watch.blood`, `skill_pass.blood` and `tools.blood` |
+
+This is a local Blood port of the above interfaces. It uses a new on-disk layout and does not directly open Werk databases or histories. The host provides checkout and group metadata. Thread search uses the retained local notes and turn excerpts. It cannot consult unobserved threads or an external workspace database. Named-group context requires a thread-aware tool or recall request. The generic `context` function has no thread identity. The separate context package handles request compaction and repeated-read reduction.
+
+Review, discovery and filing use local rules plus optional supplied results. They do not make provider calls, schedule daily dreaming, generate a global user profile, run vector retrieval, perform remote MCP skill discovery, or sync with a cloud memory backend. A static script scan cannot resolve arbitrary dynamically constructed commands. The frontmatter reader supports the upstream top-level string subset, including indented and block values. It is not a full YAML implementation. Matching uses the upstream ASCII search-term strategy and a local field-weighted ranker. Unicode normalization does not implement full NFKC. The bundled documents are derived from the pinned n8n Werk `packages/host/skills` under Apache-2.0. See the repository license and notice.
+
+## Verification
+
+Use the shared isolated verifier from the repository root.
+
+```sh
+.local/verify knowledge test
+BLOOD_NO_VERDICT_CACHE=1 .local/verify knowledge test --guard --slowest 8
+.local/verify knowledge check
+.local/verify knowledge lint
+```
+
+Tests use Blood temporary directories and fixed environment maps for filesystem discovery. The suite covers memory revisions, proposal expiration and stale decisions, approval policies, large named groups, guarded review, event replay, standing rules, discovery cancellation, question delivery, staged bundles, marketplace plugin selection, learned skill use and restoration, maintenance checks, and safe handling of failed source refreshes. Repository tests validate command construction, cached snapshots and preflight errors without running Git, contacting the network, reading personal credentials or launching the desktop opener. A real clone, SSH authentication and OS document opening therefore remain integration checks.

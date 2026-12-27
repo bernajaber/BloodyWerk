@@ -1,0 +1,231 @@
+namespace remote
+
+priv bundle TestClient = { Access, Fixture, std.r#test.Asserts }
+
+priv fn local_value(root: str, method: str, args: str) -> str needs { System, std.r#test.Asserts } {
+    let reply = workspace.call(method, args, root, root)
+    std.r#test.assert_msg(bw.flag(reply, "ok"), "Workspace fixture failed in $method.")
+    bw.raw(reply, "value")
+}
+
+priv fn rpc_value(root: str, method: str, args: str) -> str needs { Access, std.r#test.Asserts } {
+    let reply = dispatch(method, args, root, root)
+    std.r#test.assert_msg(bw.flag(reply, "ok"), "Remote fixture failed in $method. ${bw.text(reply, "error")}")
+    bw.raw(reply, "value")
+}
+
+priv fn sample_project(root: str) -> (str, str) needs { System, std.r#test.Asserts } {
+    let input = "[{\"name\":\"Fixture App\",\"folders\":[${bw.q(root)}]}]"
+    let project = bw.text(local_value(root, "createProject", input), "id")
+    let thread = bw.text(local_value(root, "newThread", "[${bw.q(project)}]"), "id")
+    let events = r#"[{"type":"turn.started","text":"Demo question"},{"type":"assistant.delta","text":"Demo reply"},{"type":"turn.finished","status":"completed","usage":{"inputTokens":1,"outputTokens":2}}]"#
+    let _ = local_value(root, "appendEvents", "[${bw.q(thread)},$events]")
+    (project, thread)
+}
+
+priv fn login_rpc(root: str) needs { TestClient } {
+    let settings = rpc_value(root, "accountSetAutoSync", "[true]")
+    assert bw.flag(settings, "autoSync")
+    Fixture.enqueue(200, LOGIN_REPLY)
+    let signed = rpc_value(root, "accountSignIn", "[${bw.q(FIXTURE_BASE)}]")
+    assert bw.flag(signed, "pendingInitialSync") && bw.flag(signed, "signedIn") && !bw.flag(signed, "cloudActive")
+    assert bw.flag(signed, "manualSyncOnly") && !signed.contains("fixture.bearer")
+}
+
+priv fn uploaded_json(i: u64) -> str needs { Fixture } fails { Error } {
+    let body = std.compress.gzip.decompress(Fixture.uploaded(i), MAX_RESPONSE) catch { _ => fail problem("Invalid fixture gzip.") }
+    std.bytes.to_str(body) catch { _ => fail problem("Invalid fixture text.") }
+}
+
+test "Full upload commits only after metadata acknowledgement and resumes without replaying completed threads" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("remote-upload")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let (project, thread) = sample_project(root)
+        login_rpc(root)
+        assert Fixture.requests().len() == 1 && Fixture.gh_reads() == 0
+        assert !bw.flag(dispatch("resetCloud", "[${bw.q(project)}]", root, root), "ok")
+        assert bw.save("$root/settings/auth.json", "must-never-upload")
+        Fixture.enqueue(200, EMPTY_MANIFEST)
+        Fixture.enqueue(200, r#"{"written":1,"skipped":0}"#)
+        Fixture.enqueue(400, r#"{"error":"malicious fixture.bearer echo"}"#)
+        let rejected = dispatch("accountSyncUpload", "[]", root, root)
+        assert !bw.flag(rejected, "ok") && !rejected.contains("fixture.bearer")
+        assert Fixture.requests().len() == 4
+        let status = rpc_value(root, "accountStatus", "[]")
+        assert bw.flag(status, "pendingInitialSync") && bw.raw(status, "syncProgress") == "null"
+        let logs = uploaded_json(2)?
+        let meta = uploaded_json(3)?
+        assert bw.raw(bw.raw(logs, "threads"), thread).contains("Demo reply")
+        assert !meta.contains(root) && !logs.contains(root) && !meta.contains("must-never-upload")
+        assert bw.raw(meta, "documents") == "{}" && bw.raw(meta, "logs") == "{}"
+        let first = bw.at(bw.raw(bw.raw(meta, "collections"), "projects"), 0)
+        assert bw.text(first, "id") == project && !bw.items(bw.raw(first, "sources")).is_empty()
+        let manifest = bw.put(EMPTY_MANIFEST, "threads", bw.put("{}", thread, r#"{"version":1,"events":3}"#))
+        Fixture.enqueue(200, manifest)
+        Fixture.enqueue(200, META_OK)
+        let completed = rpc_value(root, "accountSyncUpload", "[]")
+        assert bw.flag(completed, "cloudActive") && !bw.flag(completed, "pendingInitialSync")
+        assert Fixture.requests().len() == 6 && Fixture.requests()[5].path == "/api/sync/meta"
+        assert !std.sys.Fs.exists("$root/remote/operation.json")?
+        Fixture.enqueue(200, bw.ok("\"https://preview.invalid/demo\""))
+        assert rpc_value(root, "cloudPreviewUrl", "[${bw.q(project)},8080]") == "\"https://preview.invalid/demo\""
+        Fixture.enqueue(204, "")
+        assert !bw.flag(rpc_value(root, "accountSignOut", "[]"), "signedIn")
+        assert Fixture.requests().len() == 8 && Fixture.gh_reads() == 0
+        assert Fixture.requests()[7].path == "/api/sign-out" && Fixture.vault_size() == 0
+    }
+}
+
+
+test "Round trip across separate workspace roots preserves ids and events and isolates verified attachments" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let src = std.r#test.TempDir.with_prefix("remote-export")?
+        defer std.r#test.TempDir.close_quiet(move src)
+        let dest = std.r#test.TempDir.with_prefix("remote-import")?
+        defer std.r#test.TempDir.close_quiet(move dest)
+        let first = src.path()
+        let second = dest.path()
+        let (project, thread) = sample_project(first)
+        let key = "threads/$thread/attachments/synthetic.txt"
+        assert bw.save("$first/$key", "abcdef")
+        assert bw.save("$first/threads/$thread/attachments/.env", "ignored")
+        login_rpc(first)
+        Fixture.enqueue(200, EMPTY_MANIFEST)
+        Fixture.enqueue(200, r#"{"written":1,"bytes":6}"#)
+        Fixture.enqueue(200, r#"{"written":1,"skipped":0}"#)
+        Fixture.enqueue(200, META_OK)
+        let uploaded = rpc_value(first, "accountSyncUpload", "[]")
+        assert bw.flag(uploaded, "cloudActive") && Fixture.requests().len() == 5
+        let blobs = bw.raw(uploaded_json(2)?, "blobs")
+        assert bw.keys(blobs) == [key.clone()] && bw.text(blobs, key) == "YWJjZGVm"
+        let threads = uploaded_json(3)?
+        let meta = bw.put(uploaded_json(4)?, "documents", r#"{"auth.json":"ignored"}"#)
+        let hash = digest("abcdef")?
+        let info = "{\"size\":6,\"sha256\":\"$hash\"}"
+        let listing = bw.put("{}", thread, r#"{"version":8,"events":3}"#)
+        let manifest = bw.put(bw.put(EMPTY_MANIFEST, "threads", listing), "blobs", bw.put("{}", key, info))
+        login_rpc(second)
+        assert bw.save("$second/settings/auth.json", "local-only")
+        Fixture.enqueue(200, manifest)
+        Fixture.enqueue(200, "abcdef")
+        Fixture.enqueue(200, threads)
+        Fixture.enqueue(200, meta)
+        let downloaded = rpc_value(second, "accountSyncDownload", "[]")
+        assert bw.flag(downloaded, "pendingInitialSync") && !bw.flag(downloaded, "cloudActive")
+        let merged = bw.raw(downloaded, "syncResult")
+        assert bw.num(merged, "projectsAdded") == 1 && bw.num(merged, "threadsAdded") == 1
+        assert bw.raw(merged, "conflicts") == "[]"
+        assert Fixture.requests().len() == 10 && Fixture.requests()[8].path == "/api/sync/threads/fetch"
+        let restored = local_value(second, "getSession", "[${bw.q(thread)}]")
+        assert bw.text(restored, "threadId") == thread && bw.text(restored, "projectId") == project
+        assert bw.raw(restored, "events").contains("Demo reply")
+        assert !std.sys.Fs.exists("$second/$key")?
+        let dir = directory(second, false)?
+        let base = download_base(dir, read_session(read_config(dir)?)?)?
+        assert blob_read(base, key, MAX_BLOB)? == std.bytes.of_str("abcdef")
+        assert bw.load("$second/settings/auth.json", "") == "local-only"
+        let place = "[{\"projectId\":${bw.q(project)},\"worktreeId\":null}]"
+        assert !bw.flag(workspace.call("resolveCwd", place, second, second), "ok")
+        Fixture.enqueue(200, manifest)
+        Fixture.enqueue(200, meta)
+        let again = rpc_value(second, "accountSyncDownload", "[]")
+        assert bw.num(bw.raw(again, "syncResult"), "threadsAdded") == 0
+        assert Fixture.requests().len() == 12 && Fixture.requests()[11].path == "/api/sync/meta"
+    }
+}
+
+test "Incomplete downloads leave the workspace unchanged and never echo upstream error bodies" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("remote-bad-import")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let _ = sample_project(root)
+        login_rpc(root)
+        let before = workspace.snapshot(root)
+        assert bw.flag(before, "ok")
+        Fixture.enqueue(200, PAIR_MANIFEST)
+        Fixture.enqueue(200, PAIR_FETCH.replace("\"t1\":", "\"foreign\":"))
+        let changed = dispatch("accountSyncDownload", "[]", root, root)
+        assert !bw.flag(changed, "ok") && Fixture.requests().len() == 3
+        assert before == workspace.snapshot(root)
+        Fixture.enqueue(200, PAIR_MANIFEST)
+        Fixture.enqueue(200, PAIR_FETCH)
+        Fixture.enqueue(403, r#"{"error":"private server diagnostic"}"#)
+        let denied = dispatch("accountSyncDownload", "[]", root, root)
+        assert !bw.flag(denied, "ok") && !denied.contains("private server")
+        assert before == workspace.snapshot(root)
+        assert Fixture.vault_size() == 1 && !std.sys.Fs.exists("$root/remote/operation.json")?
+    }
+}
+
+
+test "A divergent download keeps the local thread and reports its id, then accepts a genuine extension" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let src = std.r#test.TempDir.with_prefix("remote-compare")?
+        defer std.r#test.TempDir.close_quiet(move src)
+        let dest = std.r#test.TempDir.with_prefix("remote-keep")?
+        defer std.r#test.TempDir.close_quiet(move dest)
+        let first = src.path()
+        let second = dest.path()
+        let (_, thread) = sample_project(first)
+        let original = bw.raw(workspace.snapshot(first), "value")
+        assert bw.flag(workspace.restore(second, original), "ok")
+        let initial = workspace.snapshot(second)
+        let events = r#"[{"type":"turn.started","text":"Next"},{"type":"assistant.delta","text":"Extension"},{"type":"turn.finished","status":"completed","usage":{"inputTokens":3,"outputTokens":4}}]"#
+        let _ = local_value(first, "appendEvents", "[${bw.q(thread)},$events]")
+        let latest = bw.raw(workspace.snapshot(first), "value")
+        let log = bw.raw(bw.raw(latest, "threads"), thread)
+        let listing = bw.put("{}", thread, r#"{"version":2,"events":6}"#)
+        let manifest = bw.put(EMPTY_MANIFEST, "threads", listing)
+        let wire = bw.put("{}", thread, portable_log(log, true)?)
+        let reply = "{\"version\":1,\"threads\":$wire}"
+        let meta = "{\"version\":1,\"collections\":${bw.raw(latest, "collections")}}"
+        login_rpc(second)
+        Fixture.enqueue(200, manifest)
+        Fixture.enqueue(200, reply.replace("Demo question", "Different start"))
+        Fixture.enqueue(200, meta)
+        let conflict = rpc_value(second, "accountSyncDownload", "[]")
+        let ids = bw.raw(bw.raw(conflict, "syncResult"), "conflicts")
+        assert bw.unquote(bw.at(ids, 0)) == thread && bw.text(conflict, "error").contains("conflicting")
+        assert workspace.snapshot(second) == initial
+        Fixture.enqueue(200, manifest)
+        Fixture.enqueue(200, reply)
+        Fixture.enqueue(200, meta)
+        let accepted = rpc_value(second, "accountSyncDownload", "[]")
+        assert bw.num(bw.raw(accepted, "syncResult"), "threadsUpdated") == 1
+        assert bw.raw(accepted, "error") == "null"
+        let session = local_value(second, "getSession", "[${bw.q(thread)}]")
+        assert bw.items(bw.raw(session, "events")).len() == 6 && session.contains("Extension")
+    }
+}
+
+
+test "Cancellation at upload commit leaves the pending account intact and removes temporary bodies" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("remote-cancel-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let (_, thread) = sample_project(root)
+        login_rpc(root)
+        Fixture.enqueue(200, EMPTY_MANIFEST)
+        Fixture.enqueue(200, r#"{"written":1,"skipped":0}"#)
+        Fixture.enqueue(200, META_OK)
+        Fixture.cancel_on(3)
+        let cancelled_reply = dispatch("accountSyncUpload", "[]", root, root)
+        assert cancelled_reply == bw.err(CANCELLED)
+        let status = rpc_value(root, "accountStatus", "[]")
+        assert bw.flag(status, "pendingInitialSync") && !bw.flag(status, "cloudActive")
+        assert bw.raw(status, "syncProgress") == "null" && Fixture.vault_size() == 1
+        for request in Fixture.requests() {
+            if !request.upload.is_empty() { assert !std.sys.Fs.exists(request.upload)? }
+            if !request.cancel.is_empty() { assert !std.sys.Fs.exists(request.cancel)? }
+        }
+        let manifest = bw.put(EMPTY_MANIFEST, "threads", bw.put("{}", thread, r#"{"version":1,"events":3}"#))
+        Fixture.enqueue(200, manifest)
+        Fixture.enqueue(200, META_OK)
+        let next = rpc_value(root, "accountSyncUpload", "[]")
+        assert bw.flag(next, "cloudActive") && Fixture.requests().len() == 6
+    }
+}

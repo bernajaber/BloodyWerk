@@ -1,0 +1,206 @@
+namespace server
+
+priv fn issuer_for(config: Config) -> str {
+    if config.sign_in == "google" { "https://accounts.google.com" } else { "local" }
+}
+
+priv fn email_allowed(config: Config, raw: str) -> bool {
+    let email = lower(raw.trim())
+    let parts = email.split("@")
+    if email.len() > 320 || !safe_text(email) || !std.text.is_ascii(email) || email.contains(" ") || parts.len() != 2 || parts[0] == "" || parts[1] == "" {
+        return false
+    }
+    (config.domains.is_empty() && config.emails.is_empty()) || config.domains.contains(parts[1]) || config.emails.contains(email)
+}
+
+priv const SIGN_IN_LIMIT: u64 = 500
+
+priv struct Pending {
+    state: str
+    redirect: str
+    challenge: str
+    device: str
+    nonce: str
+    verifier: str
+    expires: u64
+}
+
+priv struct Issued {
+    hash: str
+    challenge: str
+    login: Login
+    device: str
+    expires: u64
+}
+
+priv struct SignIns {
+    pending: Vec<Pending> = []
+    issued: Vec<Issued> = []
+}
+
+priv fn verifier_text(value: str) -> bool {
+    if value.len() < 43 || value.len() > 128 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != '~' { return false }
+    }
+    true
+}
+
+priv fn allowed_redirect(target: str) -> bool {
+    if target.is_empty() || target.len() > 2048 || !safe_text(target) || !std.text.is_ascii(target) || target.contains(" ") || target.contains("\\") || target.contains("#") {
+        return false
+    }
+    let query_at = target.find("?") ?? target.len()
+    if query_at < target.len() {
+        let query = target[query_at + 1..].clone()
+        let offset: u64 = 0
+        loop {
+            let field = std.url.next_param(query, mut offset) catch {
+                std.NotFound {} => break
+                std.Malformed { .. } => return false
+            }
+            if field.key == "code" { return false }
+        }
+    }
+    if target.starts_with("/") {
+        let path = ""
+        std.url.decode_segment(target[0..query_at], mut path) catch { std.Malformed { .. } => return false }
+        if path.starts_with("//") || path.contains("\\") || !safe_text(path) { return false }
+        let parts = path.split("/")
+        return !parts.contains(".") && !parts.contains("..")
+    }
+    let url = std.url.parse_view(target) catch { std.Malformed { .. } => return false }
+    url.scheme == "http" && !url.host.is_empty() && (url.host == "localhost" || url.host == "127.0.0.1") && url.userinfo.is_empty() && !target.contains("@")
+}
+
+priv fn local_page(state: str) -> Response {
+    let page = "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Sign in · Bloodywerk</title>"
+    page.push("<style>:root{color-scheme:light dark;font-family:system-ui,sans-serif}body{display:grid;place-items:center;min-height:100vh;margin:0}form{display:grid;gap:1rem;max-width:22rem}input,button{font:inherit;padding:.75rem;border-radius:.5rem;border:1px solid GrayText}button{color:white;background:#a31945;cursor:pointer}label{display:grid;gap:.4rem}</style>")
+    page.push("<form method=\"post\" action=\"/auth/local\"><h1>Local test sign-in</h1><p>This development server accepts an email without verifying ownership. A client must send the operator bearer for each step.</p>")
+    page.push("<input type=\"hidden\" name=\"state\" value=\"$state\"><label>Email<input name=\"email\" type=\"email\" required autofocus></label><label>Name<input name=\"name\"></label><button>Continue</button></form>")
+    Response {
+        status: 200, content_type: "text/html; charset=utf-8", body: std.bytes.of_str(page),
+        headers: "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'\r\n"
+    }
+}
+
+priv fn start_login(config: Config, mut attempts: SignIns, query: str, now: u64) -> Response
+    needs { std.sys.Random } fails { Problem }
+{
+    let back = std.url.query_param(query, "redirect") ?? "/"
+    let challenge = param(query, "challenge")
+    if !allowed_redirect(back) { fail problem(400, "That redirect is not allowed.") }
+    let invalid_proof = problem(400, "Expected an S256 PKCE challenge.")
+    if challenge.len() != 43 || !url_token(challenge) { fail invalid_proof }
+    let proof = std.enc.base64_decode_vec(challenge, .UrlNoPad) catch { _ => fail invalid_proof }
+    if proof.len() != 32 || std.enc.base64_str(proof, .UrlNoPad) != challenge { fail invalid_proof }
+    attempts.pending.retain { entry => entry.expires > now }
+    attempts.issued.retain { entry => entry.expires > now }
+    if attempts.pending.len() >= SIGN_IN_LIMIT { let _ = attempts.pending.try_remove(0) }
+    let state = random_token(24)?
+    let nonce = random_token(16)?
+    let verifier = random_token(32)?
+    attempts.pending.push(Pending {
+        state: state.clone(), redirect: back, challenge, device: label(param(query, "device"), "Browser"),
+        nonce: nonce.clone(), verifier: verifier.clone(), expires: now + 600000
+    })
+    if config.sign_in == "local" { return local_page(state) }
+    let target = "https://accounts.google.com/o/oauth2/v2/auth?client_id=${encode_param(config.google_id)}"
+    target.push("&redirect_uri=${encode_param("${config.public_url}/auth/google/callback")}&response_type=code&scope=openid+email+profile")
+    target.push("&state=$state&nonce=$nonce&code_challenge=${s256(verifier)}&code_challenge_method=S256&prompt=select_account")
+    if config.domains.len() == 1 && config.emails.is_empty() { target.push("&hd=${encode_param(config.domains[0])}") }
+    redirect(target)
+}
+
+priv fn take_pending(mut attempts: SignIns, state: str, now: u64) -> Pending fails { Problem } {
+    let expired = problem(400, "This sign-in expired. Start again.")
+    for i in 0..attempts.pending.len() {
+        if !std.crypto.ct_eq(state, attempts.pending[i].state) { continue }
+        let .Some(entry) = attempts.pending.try_remove(i) else { fail expired }
+        if entry.expires <= now { fail expired }
+        return entry
+    }
+    fail expired
+}
+
+priv fn finish_login(config: Config, mut attempts: SignIns, pending: Pending, login: Login, now: u64) -> Response
+    needs { std.sys.Random } fails { Problem }
+{
+    if !email_allowed(config, login.email) { fail problem(400, "This email address is not allowed to sign in.") }
+    if attempts.issued.len() >= SIGN_IN_LIMIT { let _ = attempts.issued.try_remove(0) }
+    let code = random_token(24)?
+    attempts.issued.push(Issued {
+        hash: digest(code), challenge: pending.challenge.clone(), login: login.clone(),
+        device: pending.device.clone(), expires: now + 60000
+    })
+    let sep = if pending.redirect.contains("?") { "&" } else { "?" }
+    redirect("${pending.redirect}${sep}code=$code")
+}
+
+priv fn local_login(config: Config, mut attempts: SignIns, form: str, now: u64) -> Response
+    needs { std.sys.Random } fails { Problem }
+{
+    if config.sign_in != "local" { fail problem(400, "Local sign-in is not enabled.") }
+    let pending = take_pending(mut attempts, param(form, "state"), now)?
+    let email = lower(param(form, "email").trim())
+    let name = label(param(form, "name"), email.split("@")[0])
+    let login = Login { issuer: "local", subject: email.clone(), email, name }
+    finish_login(config, mut attempts, pending, login, now)?
+}
+
+priv fn redeem(config: Config, mut attempts: SignIns, mut registry: Registry, raw: str, now: u64) -> Response
+    needs { std.sys.Random, std.sys.Fs } fails { Problem }
+{
+    let code_hash = digest(bw.text(raw, "code"))
+    let verifier = bw.text(raw, "verifier")
+    let expired = problem(400, "That sign-in code expired. Sign in again.")
+    for i in 0..attempts.issued.len() {
+        if !std.crypto.ct_eq(code_hash, attempts.issued[i].hash) { continue }
+        let .Some(entry) = attempts.issued.try_remove(i) else { fail expired }
+        if entry.expires <= now { fail expired }
+        if !verifier_text(verifier) || !std.crypto.ct_eq(s256(verifier), entry.challenge) {
+            fail problem(400, "That sign-in code was not meant for this app.")
+        }
+        return sign_in(config, mut registry, entry.login, entry.device, now)?
+    }
+    fail expired
+}
+
+/// OIDC direct code exchange. Only call this on the token obtained from Google's fixed
+/// TLS endpoint, never on a token supplied by the client.
+priv fn google_identity(config: Config, pending: Pending, raw: str, now: u64) -> Login fails { Problem } {
+    let bad = problem(400, "Google did not confirm this sign-in.")
+    let pieces = bw.text(raw, "id_token").split(".")
+    if pieces.len() != 3 || !url_token(pieces[0]) || !url_token(pieces[2]) { fail bad }
+    let header_bytes = std.enc.base64_decode_vec(pieces[0], .UrlNoPad) catch { _ => fail bad }
+    let header = std.bytes.to_str(header_bytes) catch { _ => fail bad }
+    if !bw.valid(header) || bw.text(header, "alg") != "RS256" { fail bad }
+    let bytes = std.enc.base64_decode_vec(pieces[1], .UrlNoPad) catch { std.Malformed { .. } => fail bad }
+    let claims = std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail bad }
+    if !bw.valid(claims) || (try fields(claims)).is_err() { fail bad }
+    if bw.raw(claims, "azp") != "null" && bw.text(claims, "azp") != config.google_id { fail bad }
+    let issuer = bw.text(claims, "iss")
+    let subject = bw.text(claims, "sub")
+    let email = lower(bw.text(claims, "email"))
+    if (issuer != "https://accounts.google.com" && issuer != "accounts.google.com") ||
+        bw.text(claims, "aud") != config.google_id || bw.num(claims, "exp") <= now / 1000 ||
+        !std.crypto.ct_eq(bw.text(claims, "nonce"), pending.nonce) || !bw.flag(claims, "email_verified") ||
+        subject == "" || subject.len() > 255 || !safe_text(subject) || !email_allowed(config, email) { fail bad }
+    Login { issuer: issuer_for(config), subject, email: email.clone(), name: label(bw.text(claims, "name"), email) }
+}
+
+priv fn google_login(config: Config, mut attempts: SignIns, query: str, now: u64) -> Response
+    needs { std.sys.Random, OAuthTransport } fails { Problem }
+{
+    if config.sign_in != "google" { fail problem(400, "Google sign-in is not enabled.") }
+    let pending = take_pending(mut attempts, param(query, "state"), now)?
+    let code = param(query, "code")
+    if param(query, "error") != "" || code == "" { fail problem(400, "Google sign-in stopped.") }
+    let form = "code=${encode_param(code)}&client_id=${encode_param(config.google_id)}&client_secret=${encode_param(config.google_secret)}"
+    form.push("&redirect_uri=${encode_param("${config.public_url}/auth/google/callback")}&grant_type=authorization_code&code_verifier=${encode_param(pending.verifier)}")
+    let response = OAuthTransport.exchange(Exchange { provider: "google", body: form })?
+    if response.status != 200 { fail problem(400, "Google refused the sign-in.") }
+    let login = google_identity(config, pending, response.body, now)?
+    finish_login(config, mut attempts, pending, login, now)?
+}

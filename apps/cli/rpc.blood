@@ -1,0 +1,138 @@
+namespace werkcli
+
+/// The production CLI talks to the linked Blood host. A service keeps command
+/// parsing and rendering testable with a deterministic in-memory transport.
+priv service Rpc {
+    fn call(name: str, args: str, root: str, cwd: str) -> str
+    fn stream(args: str, root: str, cwd: str, format: str, state: std.sync.Mutex<StreamState>) -> str
+}
+
+/// Raw terminal control stays on the caller's thread. Turn callbacks can be
+/// invoked by workers and must never acquire the process-wide terminal mode.
+priv service ConsoleInput {
+    fn read_prompt(_recent: Vec<str>) -> InputLine fails { Failure } { .Plain }
+    fn secret_prompt(name: str) -> str fails { Failure }
+}
+
+priv layer Local: Rpc needs { host.Services, std.sys.Stdio, std.sys.Signals } {
+    fn call(name: str, args: str, root: str, cwd: str) -> str {
+        host.call(name, args, root, cwd)
+    }
+    fn stream(args: str, root: str, cwd: str, format: str, state: std.sync.Mutex<StreamState>) -> str {
+        let watch = open_watcher()
+        defer close_watcher(move watch)
+        provide { Live(format, state, watch) } {
+            host.stream_turn(args, root, cwd)
+        }
+    }
+}
+
+priv layer TerminalInput: ConsoleInput needs { std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Poll, std.sys.Env } {
+    fn read_prompt(recent: Vec<str>) -> InputLine fails { Failure } {
+        interactive_prompt(recent)?
+    }
+    fn secret_prompt(name: str) -> str fails { Failure } {
+        let bytes = std.sys.Tty.prompt_no_echo("  Save $name in the system keyring (hidden): ", 10_000) catch {
+            std.sys.IoError { .. } => fail Failure { message: "Could not read the hidden terminal input." }
+        }
+        defer { bytes.zeroize() }
+        bytes.to_str() catch {
+            std.Malformed { .. } => fail Failure { message: "Expected a UTF-8 secret." }
+        }
+    }
+}
+
+priv fn invoke(options: Options, name: str, args: str) -> str needs { Rpc } fails { Failure } {
+    let res = Rpc.call(name, args, options.root, options.cwd)
+    rpc_value(res, name)?
+}
+
+priv fn rpc_value(res: str, name: str) -> str fails { Failure } {
+    if !bw.valid(res) || !bw.flag(res, "ok") {
+        let message = bw.text(res, "error")
+        fail Failure { message: if message.is_empty() { "Invalid host response for $name." } else { message } }
+    }
+    bw.raw(res, "value")
+}
+
+priv fn rpc_request(options: Options) -> str needs { Rpc, std.sys.Stdio } fails { Failure } {
+    let name = options.args.get_cloned(0) ?? ""
+    if name.trim().is_empty() || options.args.len() > 2 {
+        fail Failure { message: "Usage: werk rpc NAME '[args]' (or pipe an argument array on stdin)." }
+    }
+    let args = if options.args.len() > 1 { options.args[1].trim() }
+        else if name == "methods" || std.sys.Stdio.is_tty(0) { "[]" }
+        else { read_all()?.trim() }
+    if args.is_empty() && options.args.len() == 1 { args = "[]" }
+    if !args.starts_with("[") || !bw.unique_json(args) {
+        fail Failure { message: "RPC arguments must be one JSON array with distinct object keys." }
+    }
+    // A resumed host turn can include already-published events in its final
+    // transcript. Only callbacks are fresh. Keep the final RPC envelope intact.
+    let response = if name == "streamTurn" {
+        let state = StreamState {}
+        stream_response(options, args, "stream-json", mut state)?
+    } else {
+        // Discovery has no state, even on machines without a configured HOME.
+        let root = if name == "methods" { fallback(options.root, options.cwd) } else { options.root.clone() }
+        Rpc.call(name, args, root, options.cwd)
+    }
+    if !bw.valid(response) || !(bw.raw(response, "ok") == "true" || bw.raw(response, "ok") == "false") {
+        fail Failure { message: "Invalid host response for $name." }
+    }
+    response
+}
+
+priv fn rpc(options: Options) -> u8 needs { Rpc, std.sys.Stdio } fails { Failure } {
+    let response = rpc_request(options) catch {
+        Failure { message } => { json_line(bw.err(message))?; return 2 }
+    }
+    json_line(response)?
+    if bw.flag(response, "ok") { 0 } else { 1 }
+}
+
+priv fn add_string(mut request: str, key: str, field: str) {
+    if !field.is_empty() { request.push(",\"${key}\":${bw.q(field)}") }
+}
+
+/// Keep scalars typed at the host boundary. Omitted values let the saved model
+/// and settings apply. In particular, [] and an absent --skills are different.
+priv fn turn_request(options: Options, prompt: str, thread: str, interactive: bool, approval: str) -> str {
+    let request = "{\"prompt\":${bw.q(prompt)},\"interactive\":$interactive,\"local\":${options.local},\"oneShot\":${options.one_shot},\"ephemeral\":${options.ephemeral},\"reviewProfile\":${options.review},\"enableModels\":${std.json.encode(options.enable_models)}"
+    add_string(mut request, "model", options.model)
+    add_string(mut request, "effort", options.effort)
+    add_string(mut request, "policy", options.policy)
+    add_string(mut request, "mcpConfig", options.mcp_config)
+    add_string(mut request, "skillsDir", options.skills_dir)
+    add_string(mut request, "exportSession", options.export_session)
+    add_string(mut request, "usageFile", options.usage_file)
+    add_string(mut request, "baseUrl", options.base_url)
+    add_string(mut request, "threadId", thread)
+    if options.context_limit != 0 { request.push(",\"contextLimit\":${options.context_limit}") }
+    if options.max_steps != 0 { request.push(",\"maxSteps\":${options.max_steps}") }
+    if !options.skills.is_empty() { request.push(",\"skills\":${options.skills}") }
+    if !approval.is_empty() { request.push(",\"approval\":$approval") }
+    request.push("}")
+    request
+}
+
+priv fn stream_response(opts: Options, args: str, format: str, mut state: StreamState)
+    -> str needs { Rpc } fails { Failure } {
+    let progress = std.sync.Mutex.new(std.mem.replace(mut state, StreamState {}))
+    let reply = Rpc.stream(args, opts.root, opts.cwd, format, progress)
+    state = std.sync.Mutex.into_inner(move progress)
+    if !state.error.is_empty() { fail Failure { message: state.error.clone() } }
+    reply
+}
+
+/// A continuation can return part of its earlier transcript. Keep stream
+/// identity and display state across approval rounds, until the next prompt.
+priv fn stream_turn(opts: Options, request: str, format: str, mut state: StreamState)
+    -> str needs { Rpc } fails { Failure } {
+    let reply = stream_response(opts, "[$request]", format, mut state)?
+    let value = rpc_value(reply, "runTurn")?
+    if bw.text(value, "status").is_empty() {
+        fail Failure { message: "The host returned a turn without a status." }
+    }
+    value
+}

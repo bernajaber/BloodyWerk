@@ -2,15 +2,54 @@
 
 # BloodyWerk
 
-An independent native port of [n8n Werk](https://github.com/n8n-io/werk) in [Blood](https://github.com/anomalyco/blood).
+[![Blood regression tests](https://github.com/bernajaber/BloodyWerk/actions/workflows/ci.yml/badge.svg)](https://github.com/bernajaber/BloodyWerk/actions/workflows/ci.yml)
 
-Development is in progress. The reference revision is recorded in [upstream/werk.rev](upstream/werk.rev). The project uses Blood 0.0.25 and Clang. On Apple Silicon or Linux, run the following from the checkout.
+BloodyWerk is an independent native port of [n8n Werk](https://github.com/n8n-io/werk) in [Blood](https://github.com/anomalyco/blood). It includes a desktop workspace, a command-line client and an optional authenticated server. The client and host share the same project, conversation, approval and tool implementations.
+
+**Development preview.** Use a separate data directory and a disposable checkout when evaluating it. Some upstream features are still being ported. The data format is specific to BloodyWerk. Keep your original Werk data and backups.
+
+## Try it on Apple Silicon
+
+Use macOS 15 or newer and current Xcode Command Line Tools. The build installs Blood 0.0.25 under `.local/toolchain`, checks its digest and fetches dependencies using the committed lockfile.
 
 ```sh
-./scripts/bootstrap.sh
-.local/toolchain/blood check
-.local/toolchain/blood test
+git clone https://github.com/bernajaber/BloodyWerk.git
+cd BloodyWerk
+./scripts/build.sh desktop
+./scripts/package-macos.sh --from-build
+open dist/BloodyWerk.app
 ```
+
+The script creates an ad-hoc signed application, ZIP and DMG and checks the extracted binaries against the app. The local build has no Developer ID signature or notarization. The desktop launches the bundled `werk` process for each request. Keep the app bundle together.
+
+## Use the CLI
+
+```sh
+./scripts/build.sh cli
+build/bin/werk --help
+build/bin/werk rpc methods
+build/bin/werk --model ollama/llama3.2 --policy read-only -p 'Describe this project'
+```
+
+The last example needs a running local Ollama server with the selected model. Choose the [provider and credentials](packages/models/README.md) appropriate to your setup. Use a dedicated `BLOODYWERK_HOME` to separate test data. The app can send workspace context to the configured model and approved tools can change files. Review permissions before using a new project.
+
+## Test and inspect
+
+```sh
+./scripts/ci.sh
+./scripts/upstream.sh status
+./scripts/upstream.sh review
+```
+
+- [Upstream tracking](docs/upstream.md) explains the recorded revision, source inventory, API changes, patch review and explicit acceptance.
+- [Measurement guide](tools/benchwerk/README.md) defines the macOS comparison and raw samples.
+- [Protocol](packages/protocol/README.md) covers the reference IPC channels, schemas and validation.
+- [Workspace](packages/workspace/README.md) documents persistence, replay and recovery.
+- [Server](apps/server/README.md) describes authentication, self-hosting and storage.
+- [Tool isolation](packages/sandbox/README.md), [MCP](packages/connectors/README.md) and [memory](packages/knowledge/README.md) describe execution and data handling.
+- [Review](packages/review/README.md) and [transcript rendering](packages/prose/README.md) describe artifact formats and supported presentation features.
+
+The application and tests are Blood. Build, packaging and CI use shell and YAML. The compiler, official UI libraries, system frameworks, Git and other documented native utilities are external dependencies.
 
 ## License
 

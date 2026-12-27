@@ -1,0 +1,192 @@
+namespace remote
+
+priv const MAX_BLOB: u64 = 25 * 1024 * 1024
+priv const MAX_RESPONSE: u64 = 64 * 1024 * 1024
+priv const NETWORK_ERROR: str = "Cannot reach the account server securely. Check the URL, TLS certificate and connection."
+priv const TOO_LARGE: str = "The server response exceeded the size limit."
+priv const CANCELLED: str = "The operation was cancelled."
+
+priv struct Request {
+    base: str,
+    path: str,
+    method: str = "GET",
+    token: str = "",
+    json: str = "",
+    upload: str = "",
+    gzip: bool = false,
+    limit: u64 = 1_048_576,
+    cancel: str = "",
+}
+
+priv struct Reply {
+    status: u64,
+    body: Vec<u8>,
+}
+
+priv service Http {
+    fn send(request: Request) -> Reply from {} fails { Error }
+}
+
+priv fn cancelled(marker: str) -> bool needs { std.sys.Fs } {
+    !marker.is_empty() && (std.sys.Fs.exists(marker) ?? true)
+}
+
+priv fn checkpoint(marker: str) needs { std.sys.Fs } fails { Error } {
+    if cancelled(marker) { fail problem(CANCELLED) }
+}
+
+/// Both the request and response travel on pipes. Reject oversized or truncated
+/// output, time out stagnant children and never forward the tool's diagnostics.
+priv fn filter_bytes(cmd: std.sys.Command, input: [u8], limit: u64, marker: str, message: str) -> std.bytes.Bytes
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    checkpoint(marker)?
+    let deadline = std.sys.Clock.now().saturating_add(cmd.timeout_ns)
+    let child = std.sys.spawn_stdin(cmd) catch { std.sys.IoError { .. } => fail problem(message) }
+    child.write_all(input) catch {
+        std.sys.IoError { .. } => {
+            std.sys.PipeChild.abort(move child)
+            fail problem(message)
+        }
+    }
+    child.close_stdin()
+    let output = std.bytes.Bytes.new()
+    loop {
+        if cancelled(marker) || std.sys.Clock.now() >= deadline || output.len() > limit {
+            std.sys.PipeChild.abort(move child)
+            checkpoint(marker)?
+            if output.len() > limit && cmd.program == "/usr/bin/curl" { fail problem(TOO_LARGE) }
+            fail problem(message)
+        }
+        let n = child.read_within(mut output, 150_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            std.sys.IoError { .. } => {
+                std.sys.PipeChild.abort(move child)
+                fail problem(message)
+            }
+        }
+        if n == 0 { break }
+    }
+    let status = std.sys.PipeChild.close_exit(move child) catch {
+        std.sys.IoError { .. } => fail problem(message)
+    }
+    // curl uses 63 when --max-filesize rejects the advertised size.
+    if status == .Code(63) && cmd.program == "/usr/bin/curl" { fail problem(TOO_LARGE) }
+    if status != .Code(0) { fail problem(message) }
+    output
+}
+
+/// Drop inherited application configuration, proxy, TLS key log and CA override
+/// environment variables for tools handling the session or the PKCE verifier.
+priv fn system_tool(program: str, args: Vec<str>, seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = "/"
+    cmd.stderr = .Null
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.timeout_ns = seconds * 1_000_000_000
+    cmd
+}
+
+/// Use the system crypto implementation for S256 and file fingerprints.
+priv fn sha256(data: [u8]) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let cmd = system_tool("/usr/bin/openssl", ["dgst", "-sha256", "-binary"], 15)
+    let message = "The system SHA-256 tool is unavailable."
+    let out = filter_bytes(cmd, data, 32, "", message)?
+    if out.len() != 32 { fail problem(message) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn digest(data: [u8]) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    std.enc.hex_str(sha256(data)?)
+}
+
+priv fn curl_command(limit: u64) -> std.sys.Command {
+    system_tool("/usr/bin/curl", [
+        "-q", "--globoff", "--silent", "--proto", "=https", "--proto-redir", "=https",
+        "--tlsv1.2", "--connect-timeout", "10", "--max-time", "90", "--compressed",
+        "--max-filesize", "$limit", "--write-out", "\\n%{http_code}", "--config", "-"
+    ], 95)
+}
+
+/// Escaping for curl's configuration language. An argument must occupy a
+/// single physical line. In particular, do not let '@' trigger file reads
+/// for a JSON body, even if the caller eventually adds a new RPC.
+priv fn curl_quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+        .replace("\r", "\\r").replace("\t", "\\t")
+    "\"$escaped\""
+}
+
+priv fn curl_config(req: Request) -> str fails { Error } {
+    let base = normalize_server(req.base)?
+    if base != req.base || !safe_text(req.path, 8192) || !req.path.starts_with("/") ||
+        req.path.starts_with("//") || req.path.contains("\\") || req.path.contains("#") ||
+        req.path.contains(" ") || req.limit == 0 || req.limit > MAX_RESPONSE ||
+        !(req.method == "GET" || req.method == "POST" || req.method == "PUT") {
+        fail problem("Invalid account request.")
+    }
+    let url = "$base${req.path}"
+    let conf = "url = ${curl_quote(url)}\nrequest = ${req.method}\n"
+    if !req.token.is_empty() {
+        if !bearer(req.token) { fail problem("Invalid account credentials.") }
+        conf.push("header = \"Authorization: Bearer ${req.token}\"\n")
+    } else if req.path != "/auth/token" || req.method != "POST" {
+        fail problem("Sign in to use this service.")
+    }
+    if req.path == "/api/call" { conf.push("header = \"x-n8n-loop-api: 2\"\n") }
+    if !req.upload.is_empty() {
+        if !safe_text(req.upload, 4096) || !req.upload.starts_with("/") || !req.json.is_empty() ||
+            (req.gzip && req.method != "POST") || (!req.gzip && req.method != "PUT") {
+            fail problem("Invalid sync payload.")
+        }
+        if req.gzip {
+            conf.push("header = \"Content-Type: application/json\"\nheader = \"Content-Encoding: gzip\"\n")
+        } else {
+            conf.push("header = \"Content-Type: application/octet-stream\"\n")
+        }
+        let file = "@${req.upload}"
+        conf.push("data-binary = ${curl_quote(file)}\n")
+    } else if !req.json.is_empty() {
+        if req.method != "POST" || !object(req.json) { fail problem("Invalid JSON request.") }
+        let data = curl_quote(req.json)
+        if data.len() > 9 * 1024 * 1024 { fail problem("Request is too large.") }
+        conf.push("header = \"Content-Type: application/json\"\ndata-raw = $data\n")
+    } else if req.method == "POST" {
+        conf.push("header = \"Content-Length: 0\"\n")
+    }
+    conf
+}
+
+priv fn parse_response(move raw: std.bytes.Bytes, limit: u64) -> Reply fails { Error } {
+    let len = raw.len()
+    if len < 4 || len > limit + 4 || raw.view_of()[len - 4] != '\n' {
+        fail problem("Invalid or oversized response from the account server.")
+    }
+    let status = std.num.parse_u64(std.bytes.to_str(raw.view_of()[len - 3..len]) ?? "") ?? 0
+    if status < 100 || status > 599 { fail problem("Invalid HTTP status.") }
+    raw.truncate(len - 4)
+    Reply { status, body: std.bytes.Bytes.into_vec(move raw) }
+}
+
+priv layer HttpLive: Http needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    fn send(request: Request) -> Reply fails { Error } {
+        let config = curl_config(request)?
+        let raw = filter_bytes(curl_command(request.limit), config, request.limit + 4, request.cancel, NETWORK_ERROR)?
+        parse_response(move raw, request.limit)?
+    }
+}
+
+priv fn http_error(status: u64) -> Error {
+    if status == 401 { return problem("Account session expired. Please sign in again.") }
+    if status == 426 { return problem("This host requires a newer version of the app.") }
+    if status >= 300 && status < 400 { return problem("The account server returned an unexpected redirect.") }
+    problem("The account server returned HTTP $status.")
+}
+
+priv fn checked_json(response: Reply) -> str fails { Error } {
+    if response.status < 200 || response.status >= 300 { fail http_error(response.status) }
+    let value = std.bytes.to_str(response.body) ?? ""
+    if !object(value) { fail problem("Invalid JSON response from the account server.") }
+    value
+}

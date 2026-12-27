@@ -1,0 +1,151 @@
+/// GCS JSON API media transfers. Every mutable write carries a generation
+/// precondition. Immutable objects can only be created or verified.
+namespace cloudstore
+
+priv const GCS_PREFIX: str = "bloodywerk/v1"
+priv const GCS_FORMAT: str = "bloodywerk_store_v1\n"
+priv const METADATA_LIMIT: u64 = 65536
+
+priv struct Reply {
+    status: u64
+    generation: str
+    body: Vec<u8>
+}
+
+priv fn component(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+priv fn head_key(account: str) -> str {
+    if account == "" { return "$GCS_PREFIX/registry.json" }
+    "$GCS_PREFIX/accounts/$account/index.json"
+}
+
+priv fn object_key(account: str, hash: str) -> str {
+    "$GCS_PREFIX/accounts/$account/objects/$hash"
+}
+
+priv fn crc32c(bytes: [u8]) -> str {
+    let checksum = std.bytes.Bytes.new()
+    checksum.push_u32_be(std.hash.crc32c(bytes))
+    std.enc.base64_str(checksum.view_of(), .Standard)
+}
+
+priv fn authorization(config: Config) -> str needs { std.sys.Fs } fails { Error } {
+    let token = credential(config.token, config.token_file)?
+    if !token_ok(token) { fail invalid_secret() }
+    "Authorization: Bearer $token\n"
+}
+
+priv fn gcs_command(config: Config, path: str, limit: u64, file: str, mime: str) -> std.sys.Command {
+    let cmd = client("/usr/bin/curl")
+    let proto = if config.origin.starts_with("http://") { "=http" } else { "=https" }
+    cmd.args = [
+        "--disable", "--silent", "--globoff", "--proto", proto, "--tlsv1.2", "--noproxy", "*",
+        "--connect-timeout", "10", "--max-time", "60", "--max-filesize", "$limit",
+        "--header", "@-", "--header", "Cache-Control: no-cache", "--header", "Accept-Encoding: identity",
+        "--write-out", "\n%{http_code}:%header{x-goog-generation}:%header{x-goog-hash}",
+        "--url", "${config.origin}$path"
+    ]
+    if file != "" {
+        cmd.args.push("--request")
+        cmd.args.push("POST")
+        cmd.args.push("--header")
+        cmd.args.push("Content-Type: $mime")
+        cmd.args.push("--header")
+        cmd.args.push("Expect:")
+        cmd.args.push("--upload-file")
+        cmd.args.push(file.clone())
+    }
+    cmd
+}
+
+/// Parse curl's appended status and headers, never search within the body
+/// for a status text. HTTP redirects, auth and transport failures stay errors.
+priv fn parse_reply(move raw: Vec<u8>, limit: u64, media: bool) -> Reply fails { Error } {
+    let .Some(at) = std.bytes.rfind_byte(raw, '\n') else { fail unavailable() }
+    if at > limit || raw.len() - at > 512 { fail unavailable() }
+    let suffix = std.bytes.to_str(raw[at+1..]) catch { _ => fail unavailable() }
+    let fields = suffix.split(":")
+    if fields.len() != 3 || fields[0].len() != 3 { fail unavailable() }
+    let status = std.num.parse_u64(fields[0]) ?? 0
+    if status != 200 && status != 201 && status != 404 && status != 412 { fail unavailable() }
+    raw.truncate(at)
+    if media && status == 200 {
+        for field in fields[2].split(",") {
+            let entry = field.trim()
+            if entry.starts_with("crc32c=") && entry[7..] != crc32c(raw) { fail corrupt() }
+        }
+    }
+    Reply { status, generation: fields[1].clone(), body: move raw }
+}
+
+priv fn request(cmd: std.sys.Command, headers: str, limit: u64, media: bool) -> Reply
+    needs { std.sys.Process } fails { Error }
+{
+    let bytes = execute(cmd, headers, "", "", limit + 512)?
+    parse_reply(move bytes, limit, media)?
+}
+
+priv fn download(config: Config, key: str, limit: u64) -> (str, Vec<u8>)
+    needs { std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let path = "/storage/v1/b/${config.bucket}/o/${component(key)}?alt=media"
+    let cap = std.num.max(limit, METADATA_LIMIT)
+    let cmd = gcs_command(config, path, cap, "", "")
+    let response = request(cmd, authorization(config)?, cap, true)?
+    if response.status == 404 { return ("", []) }
+    if response.status != 200 { fail unavailable() }
+    if !revision_number(response.generation) || response.body.len() > limit { fail corrupt() }
+    let Reply { status: _, generation, body } = move response
+    (generation, move body)
+}
+
+priv fn upload_info(response: Reply, key: str, bytes: [u8]) -> str fails { Error } {
+    if response.status == 412 { fail conflict() }
+    if response.status != 200 && response.status != 201 { fail unavailable() }
+    let json = response.body.to_str() catch { _ => fail corrupt() }
+    if !bw.unique_json(json) { fail corrupt() }
+    let revision = bw.text(json, "generation")
+    if !revision_number(revision) || bw.text(json, "name") != key ||
+        bw.text(json, "size") != "${bytes.len()}" || bw.text(json, "crc32c") != crc32c(bytes) {
+        fail corrupt()
+    }
+    revision
+}
+
+/// Bookworm curl can read headers on stdin and stream a regular file. The
+/// staging descriptor is exclusive, mode 0600, and is never renamed into place.
+priv fn upload(config: Config, key: str, expected: str, bytes: [u8], mime: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let headers = authorization(config)?
+    let match_value = if expected == "" { "0" } else { expected.clone() }
+    let path = "/upload/storage/v1/b/${config.bucket}/o?uploadType=media&name=${component(key)}&ifGenerationMatch=$match_value&fields=name,generation,size,crc32c"
+    let file = std.sys.AtomicFile.create(config.staging, 0o600) catch { _ => fail unavailable() }
+    defer std.sys.AtomicFile.abort(move file)
+    file.write_all(bytes) catch { _ => fail unavailable() }
+    let cmd = gcs_command(config, path, METADATA_LIMIT, file.temp_path().display_safe(), mime)
+    let response = request(cmd, headers, METADATA_LIMIT, false)?
+    upload_info(response, key, bytes)?
+}
+
+priv fn create_immutable(config: Config, key: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let _ = upload(config, key, "", bytes, "application/octet-stream") catch {
+        err => {
+            if err.status != 409 { fail err }
+            let (revision, present) = download(config, key, bytes.len())?
+            if revision == "" || present.len() != bytes.len() || digest(present) != digest(bytes) { fail corrupt() }
+            return
+        }
+    }
+}
+
+priv fn gcs_init(config: Config) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let key = "$GCS_PREFIX/format"
+    let (revision, existing) = download(config, key, GCS_FORMAT.len())?
+    if revision == "" { create_immutable(config, key, GCS_FORMAT)?; return }
+    if (existing.to_str() ?? "") != GCS_FORMAT { fail corrupt() }
+}

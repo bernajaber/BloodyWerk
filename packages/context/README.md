@@ -1,0 +1,95 @@
+# BloodyWerk context
+
+Blood 0.0.25 library in namespace `context`. It depends on `bw`. There is no RPC dispatcher, background work, model client, command execution or persistence. Only the three file-reading entry points need `std.sys.Fs` and `std.os.Libc`. The manifest enables `ffi: Ffi {}` for the standard library's descriptor-relative operations. All package source and tests are Blood.
+
+## Building a request
+
+1. Call `system(options, cwd, knowledge, tools)` for the raw system string.
+2. Rebuild the saved transcript with `history(events)`, or use `thread_history(events, root, thread_id)` if the host can authorize and read that thread's saved files.
+3. Add the user message from `thread_attachment_message(prompt, attachments, root, cwd, thread_id)`. Unwrap its `bw` result first.
+4. Optionally apply provider-specific media limits with `fit_media(messages, options)`. Pass its `messages` array onward.
+5. Call `fit(system_prompt, messages, tools, limit)`. Send its fitted messages with the same system text and tool definitions. Keep the full events or messages separately for later calls.
+
+Objects and arrays cross the package boundary as raw JSON in `str`. Plain text, paths, IDs and prompts pass directly as `str`. Unless otherwise specified, returns are `str`. Only `fit` and the two attachment message builders wrap their result in `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`.
+
+### Prompt and workspace
+
+`system(options, cwd, knowledge, tools)` accepts an options object and OpenAI function tools. It uses known tool names to select instructions and keeps arbitrary tool descriptions out of system text. The stable instructions precede a bounded workspace block. Rules, memory, skill metadata, file names and other supplied context are escaped and delimited. The user prompt itself is preserved verbatim.
+
+- `options` supports `model` (string or `{id}`), `policy` (`ask`, `auto`, `read-only`, `yolo`), `oneShot`, `reviewProfile` (boolean or `{readLines,searchMatches}`), `ephemeral`, `interactive`, `unattended`, `agentDepth`, `cacheRules`, `date`, `platform`, `sandbox` and `network`.
+- Optional snapshots include `topLevel` and `workingFiles` arrays of names or `{path,name,dir}` entries, preformatted `gitStatus` and `jobs` strings, and `namespaces` for the deferred tool catalog. The host supplies facts and enforces permissions. The prompt cannot enforce access policy.
+- `knowledge` accepts `rules` and `memory` strings (up to 20,000 source bytes each), `skills` as names or `{name,description,required,enabled}` objects, and fallback `workingFiles`. The list is limited to 100 skills and 16,000 bytes.
+- `catalog(namespaces)` renders compact, naturally sorted signatures for entries shaped as `{name,summary?,tools:{toolName:{spec:{jsonSchema}}}}`. Tool-map values can also carry `parameters` or `function.parameters`. Large namespaces list names, then direct the model to `find_tools`.
+
+### Local files and history
+
+`attachment_message(prompt, attachments, root, cwd)` and `thread_attachment_message(prompt, attachments, root, cwd, thread_id)` return one OpenAI user message inside a `bw` result. Pass a trusted absolute workspace directory as `cwd`. Empty attachment lists produce plain text. A message needs text or at least one file.
+
+- The JSON array accepts workspace paths as strings or `{"path":"src/example.txt","name":"example"}`. Absolute paths must be inside `cwd`. There is no URL fetching, path expansion or recursive directory loading.
+- Use `{"id":"file.png","name":"screen.png"}` or `"rokura-attachment:file.png"` for a stored file. A stored ID takes precedence over any original path. An attachment cannot select its own thread.
+- Prefer the thread-aware function with the application state directory as `root` and an **authorized** thread ID from the host. It reads `<root>/threads/<thread_id>/<id>`, matching the files package. The four-argument function accepts that trusted thread directory directly or reads `<root>/attachments/<id>` for a generic root. It never searches sibling threads.
+- Thread IDs allow 1–200 ASCII letters, digits, underscores and hyphens. A file ID has a 1–100 character stem from the same alphabet and an optional 1–10 character alphanumeric or underscore extension. `comments.json` is reserved.
+- Files must be regular and singly linked. The resolver rejects traversal, `.git` paths, symlinks in selected components and invalid names. It opens children relative to directory descriptors and checks the open file before a bounded read. The host owns root selection and its trusted ancestors. Workspace paths into the configured thread and attachment stores are rejected, including when state is inside the workspace.
+- Limits are ten files, 512 KiB of attachment metadata and 20 MiB of file bytes per user message. UTF-8 text without NUL bytes is inlined up to 100,000 bytes. PNG, JPEG, GIF, WebP and PDF signatures select OpenAI `image_url` or `file` data parts. Other binary or larger text files get a descriptive note. No image decoding, transcoding or remote loading is performed.
+
+`history(events)` returns a raw OpenAI message array from one ordered CoreEvent stream. It merges deltas and streaming starts, matches results by call ID, keeps parallel replies adjacent to their assistant, delays steering until that batch is complete and removes withdrawn turns. Missing replies distinguish pending approval, cancellation and uncertain execution. Status events, nested agent activity, orphan job output and provider diagnostics are excluded. Invalid top-level input produces `[]`. Historical files appear by escaped name only.
+
+`thread_history(events, root, thread_id)` returns the same array with available stored IDs restored. It processes surviving files newest first, with at most 50 attempts and 20 MiB of reads for the whole replay. It never reopens a historical workspace path. Missing, invalid or over-budget files retain a note. An invalid root or thread ID falls back to plain replay.
+
+`last_assistant_text(messages)` joins the most recent answer and adjacent plain assistant prefixes after a stream recovery. `truncate_middle(text, cap: u64)` caps UTF-8 bytes safely while keeping diagnostic headers and tails when space permits.
+
+### Budget and compaction
+
+`fit(system_prompt, messages, tools, limit: u64)` takes an **input token budget**, after any output reservation. On success the unwrapped JSON value has this shape.
+
+```json
+{"messages":[{"role":"user","content":"Inspect."}],"estimatedTokens":3,"compacted":false,"removed":0}
+```
+
+The estimate includes system text, tool definitions and retained chat content. The latest user text, system and developer messages, assistant tool calls and function arguments are never clipped. An assistant call and all results are one batch. The reducer rejects ambiguous JSON, orphan results, unknown result IDs and duplicate IDs in a batch. It synthesizes explicit interruption notes for unanswered calls. Array content must contain typed parts.
+
+The reducer first bounds media and tool text. It replaces identical successful read-only results of at least 2,000 UTF-16 units with pointers to a visible full result. Keys include the tool name and recursively ordered JSON arguments. Only `read_file`, `read_history`, `list_files` and `search` infer read-only status. Explicit `readOnly`, `meta.readOnly` or `providerOptions.rokura.readOnly` overrides that inference. Errors, reminders, multipart results and changed versions remain distinct. These annotations stay off the provider wire.
+
+When space is short, the reducer drops older turns, then earlier whole steps of the running turn. It preserves the current request and adds quoted observations of dropped work when space allows. The last batch's text results can shrink proportionally, retaining media placement and diagnostic tails. Tool text has a 1,000,000-byte ceiling. If the protected content still exceeds the budget, `fit` returns an error. `removed` counts whole indexed messages dropped, including paired results. `compacted` also covers substitutions, repairs and shortening. This is deterministic request-side compaction. It does not generate durable, model-written summaries.
+
+- `estimate_tokens(characters: u64) -> u64` rounds up at 3.5 UTF-16 units per token. `estimate(system_prompt, messages, tools) -> u64` estimates the supplied request as-is. Each media part costs 6,400 units. Provider-only reasoning and signatures are excluded. This is a heuristic and does not model a particular tokenizer or provider framing.
+- `next_request_tokens(system_prompt, messages, tools, measurement) -> u64` extends a prior `{tokens,messages,images?}` provider measurement over a full transcript with pending results. It accounts for repeated reads and net new media. Pass `{}` after changing the prefix or compacting the transcript.
+- `fit_media(messages, options)` returns raw JSON `{messages,sent:{images,bytes},leftOut}`. Options `image` and `pdf` default to true. `maxImages` and `maxBytes` default to 50 and 20 MiB. The measurement object accepts the same options. `images_to_drop(count: u64, max_images: u64) -> u64` removes the oldest media in batches of about 30% of the cap. URL sizes are unknown. Only inline data contributes bytes.
+- `breakdown(system_prompt, messages, tools, input: u64, output: u64)` allocates measured tokens by largest remainder to `system`, `rules`, `tools`, `skills`, `mcp` and `conversation`. The `mcpServers` array subdivides the MCP share. Output tokens go to the conversation.
+
+## Retry decisions and loop guard
+
+These helpers make decisions only. The caller owns timers, aborts, sleeping, retries, pauses and displaying notices.
+
+- `retry_limits()` returns the JSON defaults for three attempts, a 20-second waiting notice, first-response and stall timeouts of 90 and 120 seconds, a 30-second fast-failure threshold and a 60-second retry window.
+- `context_overflow(error) -> bool` recognizes provider length and media refusals, including HTTP 413. `model_retry(error, state)` accepts plain error text or a serialized provider error with `statusCode` or `status`, `message`, `code`, `isRetryable`, `responseHeaders`, `cause` or `lastError`. It returns `{retry,delayMs,reason?,maxAttempts?}` without echoing raw provider text. Pass one-based `tries`, `attemptMs`, `elapsedMs` and optional `received`, `timedOut`, `stalled`, `cancelled`, `aborted`, `maxAttempts`, `backoffMs` and `nowMs`. HTTP dates require an explicit epoch time in milliseconds. Carry the returned lower attempt cap into the next decision.
+- `empty_retry(finish_reason, retries: u64, had_reasoning: bool)` uses a zero-based count for the current step and returns `{retry,delayMs,hint?}`. `incomplete_reply(finish_reason)` returns `null` for a normal visible reply or `{kind,message}` for a cutoff. `continuation_hint(has_text: bool, interrupted_tool: bool)` returns ephemeral reminder text. Mark an interrupted call only when it was never executed.
+- Initialize `ReadGuard {}` once per turn and reset it on user steering. `guard_step(mut guard, step_calls, options)` takes one JSON array of `{tool,input,meta?}` and returns `{kind:"ok"}`, `{kind:"warn",message}` or `{kind:"stop",reason}`. It tracks actual `readRange`, searches, `scriptRead` hashes, `scriptSteps`, `scriptSearches`, no-op edits and repeated or alternating call batches. The guard supports `std.json` serialization. Its state can contain call inputs and must remain private.
+- Default thresholds are `warnAfterSteps` 40, `stopAfterSteps` 80, `warnAfterRepeats` 4, `stopAfterRepeats` 8, `warnAfterCallRepeats` 3 and `stopAfterCallRepeats` 6.
+
+## Context updates
+
+| Function | Input and result |
+| --- | --- |
+| `context_state(sections)` | Converts `[{title,body,snapshot?}]` to a JSON title-to-body map, excluding one-time snapshots. |
+| `reminder(before, after, notes)` | Compares two such maps, diffs bullet lists and includes an array of plain note strings. Returns reminder text or an empty string. |
+| `append_reminder(messages, note)` | Adds a trusted, already rendered note only to a trailing tool result. Returns a JSON message array. |
+| `budget_notes(measure, told)` | Consumes `{tokens,window,compactAt?,compactions?,step?,maxSteps?}` and the previous notification map. Returns `{notes,told}`. The step index is zero-based. |
+| `memory_note(observation, changed, mid_turn: bool)` | Quotes supplied `observations`, `codingLedger`, `workingSet`, `currentTask` and `suggestedResponse` with a changed-path array. |
+| `job_note(jobs)` | Formats newly ended `job.updated` records and bounded output tails. The host chooses which jobs are new. |
+| `status_snapshot(porcelain, max_lines: u64)` | Formats supplied NUL-separated porcelain-v1 records, including branch, renames and grouped untracked folders. |
+| `workspace_changes(before, after, moment)` | Compares mount maps of `{head,files:{path:"XY:size:mtime"}}`. Use `"turn"` or `"step"` for the interval. The host must exclude changes made by its own tools. |
+| `attribution_label(model, effort)`, `append_commit_trailers(message, self_label, assisted)` | Format model labels and deduplicated trailer text. `assisted` is a JSON string array. The caller controls attribution and any later use of the text. |
+
+## Source mapping and verification
+
+Adapted from n8n Werk's Apache-2.0 sources under `packages/core/src`. The fixed prompts follow `intelligence/context/system-prompt.ts`, with the BloodyWerk identity and guidance limited to capabilities offered by the host. Workspace formatting, snapshots, notes, catalog, attribution and token shares correspond to the other `intelligence/context` modules. The file and media code follows `intelligence/attachments.ts`. Request fitting combines `intelligence/memory/view.ts`, `repeated-reads.ts` and ledger concepts with `control/loop/context-budget.ts` and `estimate.ts`. Recovery and loop policies follow `control/loop/history.ts`, `model-retry.ts`, `errors.ts`, `safety.ts`, `empty-reply.ts` and `read-loop-guard.ts`. The library adapts the upstream AI SDK message types to OpenAI Chat Completions.
+
+From the repository root, run the following isolated checks. Tests use synthetic events, supplied snapshots and temporary directories. They require no network, live workspace files, model service or repository commands.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 .local/verify context test --dev
+BLOOD_NO_VERDICT_CACHE=1 .local/verify context test --release
+.local/verify context check
+.local/verify context lint
+```

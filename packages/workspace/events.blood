@@ -1,0 +1,218 @@
+namespace workspace
+
+priv fn turn_status(status: str) -> bool {
+    match status {
+        "completed" | "failed" | "cancelled" | "step-limit" | "interrupted" | "context-full" => true,
+        _ => false,
+    }
+}
+
+priv fn event_text(event: str, key: str) fails { Error } {
+    if !bw.raw(event, key).starts_with("\"") { fail problem("Invalid event field $key.") }
+}
+
+priv fn check_event(row: str) fails { Error } {
+    require_object(row, [])?
+    let kind = bw.text(row, "type")
+    let fields = bw.keys(row)
+    for key in ["at","startedAt","finishedAt","endedAt"] {
+        if fields.contains(key) { let _ = int_arg(bw.raw(row, key), 0, MAX_SEQ, "event timestamp")? }
+    }
+    if fields.contains("durationMs") && decode<f64>(bw.raw(row, "durationMs"), "event duration")? < 0.0 {
+        fail problem("Invalid event duration.")
+    }
+    if fields.contains("fileEdits") { check_edits(bw.raw(row, "fileEdits"))? }
+    if fields.contains("scriptSteps") { check_steps(bw.raw(row, "scriptSteps"))? }
+    if fields.contains("usage") { check_usage(bw.raw(row, "usage"))? }
+    if fields.contains("step") { check_usage(bw.raw(row, "step"))? }
+    if fields.contains("exitCode") && bw.raw(row, "exitCode") != "null" { let _ = decode<i64>(bw.raw(row, "exitCode"), "exit code")? }
+    if fields.contains("attachments") {
+        let data = bw.raw(row, "attachments")
+        require_array(data)?
+        let attachments = bw.items(data)
+        if attachments.len() > 10 { fail problem("Too many attachments.") }
+        for file in attachments { check_event_file(file)? }
+    }
+    for key in ["typed", "edited", "withdrawn", "ok", "approved", "waiting"] {
+        if fields.contains(key) { let _ = decode<bool>(bw.raw(row, key), "event flag")? }
+    }
+    match kind {
+        "turn.started" | "turn.steered" => check_turn_input(row)?,
+        "turn.replied" | "assistant.delta" => event_text(row, "text")?,
+        "turn.finished" => {
+            let status = bw.text(row, "status")
+            if !turn_status(status) { fail problem("Invalid turn status.") }
+            if bw.flag(row, "withdrawn") && status != "cancelled" { fail problem("Only a cancelled turn can be withdrawn.") }
+            if fields.contains("error") { event_text(row, "error")? }
+            if fields.contains("errorSource") { variant(row, "errorSource", ["sandbox","safety"])? }
+            if fields.contains("measuredContext") {
+                let measured = bw.raw(row, "measuredContext")
+                let _ = int_arg(bw.raw(measured, "tokens"), 0, MAX_SEQ, "context tokens")?
+                let _ = int_arg(bw.raw(measured, "messages"), 0, MAX_SEQ, "context messages")?
+            }
+        },
+        "tool.started" | "tool.output" | "tool.finished" | "job.updated" => {
+            event_text(row, "callId")?
+            if kind == "tool.started" { event_text(row, "tool")? }
+            if kind == "tool.output" { event_text(row, "chunk")? }
+            if has(row, "output") { event_text(row, "output")? }
+            if fields.contains("summary") { event_text(row, "summary")? }
+            if kind == "job.updated" && fields.contains("state") { variant(row, "state", ["running","exited","stopped","ended"])? }
+        },
+        "approval.request" | "approval.resolved" => event_text(row, "requestId")?,
+        "approval.granted" => event_text(row, "callId")?,
+        "agent.started" | "agent.tool" | "agent.step" | "agent.finished" => {
+            event_text(row, "agentId")?
+            event_text(row, "callId")?
+            if kind == "agent.step" && !fields.contains("step") { fail problem("Missing agent token counts.") }
+            if kind == "agent.finished" && !turn_status(bw.text(row, "status")) { fail problem("Invalid agent status.") }
+            if kind == "agent.tool" { variant(row, "status", ["running","ok","error"])? }
+        },
+        "context.updated" => { let _ = int_arg(bw.raw(row, "contextTokens"), 0, MAX_SEQ, "context token count")? },
+        "mcp.update" => check_update(row)?,
+        "model.status" => check_model_status(row)?,
+        "memory.updated" => {
+            variant(row, "phase", ["observing","observed","resumed","failed"])?
+            if fields.contains("reason") { variant(row, "reason", ["limit"])? }
+            for key in ["midTurn","reflected","forced","retrying"] {
+                if fields.contains(key) { let _ = decode<bool>(bw.raw(row, key), "memory update flag")? }
+            }
+            for key in ["tokensBefore","tokensAfter","messages","failures"] {
+                if fields.contains(key) { let _ = int_arg(bw.raw(row, key), 0, MAX_SEQ, "memory count")? }
+            }
+        },
+        "memory.recalled" => check_recall(row)?,
+        "safety.notice" => {
+            variant(row, "kind", ["blocked","rerouted","held-back"])?
+            event_text(row, "message")?
+            for key in ["reason","requestedModel","servedModel"] { if fields.contains(key) { event_text(row, key)? } }
+        },
+        _ => fail problem("Unknown thread event type."),
+    }
+}
+
+/// A producer can supply sparse sequence numbers (e.g. an imported,
+/// compacted log). An explicit stale number cannot overwrite a newer turn.
+priv fn stamp(row: str, id: str, mut next: u64) -> str fails { Error } {
+    check_event(row)?
+    if has(row, "sessionId") && bw.text(row, "sessionId") != id { fail problem("Event belongs to a different thread.") }
+    let seq = if has(row, "seq") { int_arg(bw.raw(row, "seq"), 0, MAX_SEQ, "event sequence")? } else { next }
+    if seq < next || seq > MAX_SEQ { fail problem("Out-of-order thread event sequence.") }
+    next = seq + 1
+    let out = if has(row, "sessionId") { row.clone() } else { bw.put(row, "sessionId", bw.q(id)) }
+    if has(out, "seq") { out } else { bw.put(out, "seq", std.json.encode(seq)) }
+}
+
+priv fn runtime_stamp(mut t: Thread, raw: str) fails { Error } {
+    let model = bw.raw(raw, "model")
+    if has(model, "id") && t.meta.settings.model_id.is_none() {
+        t.meta.settings.model_id = .Some(bw.text(model, "id"))
+    }
+    t.runtime = .Some(decode<std.json.Value>(raw, "runtime stamp")?)
+}
+
+priv fn message_title(row: str) -> str {
+    let title = title_from(bw.text(row, "text"))
+    if !title.is_empty() { return title }
+    let names: Vec<str> = []
+    for file in bw.items(bw.raw(row, "attachments")) {
+        let name = bw.text(file, "name")
+        if name.is_empty() {
+            let path = if file.starts_with("\"") { bw.unquote(file) } else { bw.text(file, "path") }
+            name = std.path.file_name(path.replace("\\", "/")) ?? ""
+        }
+        if !name.is_empty() { names.push(name) }
+    }
+    title_from(std.text.join(names, ", "))
+}
+
+priv fn on_event(mut t: Thread, raw: str, watching: bool, now: u64, mut started: bool) -> str fails { Error } {
+    let kind = bw.text(raw, "type")
+    let row = raw.clone()
+    if kind == "turn.started" {
+        if t.meta.status != "idle" { fail problem("A turn is already running in this thread.") }
+        row = acknowledge(mut t, row, false, now)?
+        if !started && t.meta.title == "New thread" && !has(row, "intent") {
+            let title = message_title(row)
+            if !title.is_empty() { t.meta.title = title }
+        }
+        started = true
+        if has(row, "runtime") { runtime_stamp(mut t, bw.raw(row, "runtime"))? }
+        t.meta.status = "running"
+        t.meta.interrupted = false
+        t.meta.failed = false
+        t.approvals.clear()
+        t.queue.held = false
+        if bw.text(bw.raw(row, "intent"), "kind") == "task" {
+            t.queue.last_activity = .Some(now)
+        } else { activity(mut t.queue, now) }
+    } else if kind == "turn.steered" {
+        if t.meta.status == "idle" { fail problem("There is no running turn to steer.") }
+        row = acknowledge(mut t, row, true, now)?
+    } else if kind == "approval.request" {
+        if t.meta.status == "idle" { fail problem("There is no running turn to approve.") }
+        let request = bw.text(row, "requestId")
+        if !t.approvals.contains(request) { t.approvals.push(request) }
+        t.meta.status = "waiting"
+        if !watching { t.meta.unread = true }
+    } else if kind == "approval.resolved" {
+        let request = bw.text(row, "requestId")
+        t.approvals.retain { id => id != request }
+        if t.approvals.is_empty() && t.meta.status == "waiting" { t.meta.status = "running" }
+    } else if kind == "turn.finished" {
+        if t.meta.status == "idle" { fail problem("There is no running turn to finish.") }
+        let status = bw.text(row, "status")
+        t.meta.status = "idle"
+        t.approvals.clear()
+        t.meta.last_turn_status = .Some(status.clone())
+        t.meta.interrupted = status == "interrupted"
+        if !watching && status != "cancelled" {
+            t.meta.unread = true
+            t.meta.failed = status == "failed"
+        }
+        end_delivery(mut t.queue, status, now)
+    }
+    row
+}
+
+priv fn append_events(mut db: Store, mut journal: Journal, args: Vec<str>) -> str needs { StateIO } fails { Error } {
+    let id = identifier(args[0])?
+    let ti = thread_index(db, id)?
+    if db.threads[ti].meta.archived_at.is_some() { fail problem("Restore the thread before adding events.") }
+    require_array(args[1])?
+    let input = bw.items(args[1])
+    let watching = !db.covered && db.active_thread == .Some(id.clone())
+    let now = bw.now()
+    let started = has_turns(db.threads[ti])
+    let events: Vec<str> = []
+    let withdrawal = false
+    for raw in input {
+        let stamped = stamp(raw, id, mut db.threads[ti].next_seq)?
+        let row = on_event(mut db.threads[ti], stamped, watching, now, mut started)?
+        if bw.text(row, "type") == "turn.finished" && bw.flag(row, "withdrawn") { withdrawal = true }
+        events.push(row)
+    }
+    if !events.is_empty() {
+        let at = new_time(db)
+        db.threads[ti].meta.updated_at = at
+        if withdrawal {
+            let kept = read_from(journal.dir, db.threads[ti], 0)?
+            for row in move events {
+                if bw.text(row, "type") == "turn.finished" && bw.flag(row, "withdrawn") {
+                    let n = kept.len()
+                    while n > 0 {
+                        n -= 1
+                        if bw.text(kept[n], "type") == "turn.started" { break }
+                    }
+                    kept.truncate(n)
+                } else { kept.push(row) }
+            }
+            retain_blobs(mut db.threads[ti], kept)
+            db.threads[ti].log.clear()
+            stage_log(mut journal, mut db.threads[ti].log, compact(kept))?
+        } else { extend_log(mut journal, mut db.threads[ti], events)? }
+    }
+    let info = "{\"threadId\":${bw.q(id)},\"appended\":${input.len()},\"nextSeq\":${db.threads[ti].next_seq}"
+    info.push(",\"totalEventCount\":${event_count(db.threads[ti])}}")
+    info
+}

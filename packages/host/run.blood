@@ -1,0 +1,156 @@
+namespace host
+
+priv fn discard_file(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn lock_thread(home: Home, id: str) -> std.sys.Fs.Lock needs { Services } fails { Problem } {
+    std.sys.Fs.make_dir_all(std.path.join(home.root,"turns")) catch {
+        std.sys.IoError { .. } => fail problem("Could not prepare the turn directory.")
+    }
+    std.sys.Fs.lock_path_within(turn_path(home.root,id,"run"),std.time.millis(25)) catch {
+        std.sys.IoError { .. } => fail problem("Another turn is already running in this thread.")
+    }
+}
+
+priv fn pause_file(home: Home, id: str) -> str { turn_path(home.root,id,"pending") }
+
+priv fn load_pending(home: Home, id: str) -> Run needs { Services } fails { Problem } {
+    let saved = bw.load(pause_file(home,id),"")
+    if saved.is_empty() { fail problem("No outstanding approval for this thread.") }
+    let run = std.json.decode<Run>(saved) catch {
+        std.json.Bad { .. } => fail problem("Unable to open the pending turn.")
+    }
+    if run.turn.id != id || run.owner != id || !persistent(run) || run.cwd != home.cwd ||
+        run.turn.status != "awaiting-approval" || run.turn.cursor >= run.turn.calls.len() ||
+        run.turn.persistence_offset != run.turn.events.len() || run.turn.approved {
+        fail problem("The saved approval is no longer valid for this checkout.")
+    }
+    let session = selected_session(home,id)?
+    if bw.text(session,"projectId") != run.turn.project || bw.num(session,"nextSeq") != run.turn.sequence {
+        fail problem("The conversation changed while waiting for approval.")
+    }
+    run
+}
+
+priv fn consume(home: Home, id: str) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.remove(pause_file(home,id)) catch {
+        std.sys.IoError { .. } => fail problem("The approval could not be consumed safely.")
+    }
+}
+
+priv fn resume(home: Home, id: str, approval: str, token: str) -> Run needs { Services } fails { Problem } {
+    let run = load_pending(home,id)?
+    if !core.answer(mut run.turn,approval,bw.now()) {
+        fail problem("This response does not match the outstanding approval.")
+    }
+    consume(home,id)?
+    run.token = token.clone()
+    run
+}
+
+priv fn work(home: Home, mut r: Run) needs { Runtime } fails { Problem } {
+    while r.turn.status == "running" {
+        publish(home,mut r)?
+        if check_cancel(home,mut r) { break }
+        if core.current(r.turn) is .Some(call) { tool_step(home,mut r,call)? }
+        else { ask_model(home,mut r) }
+    }
+}
+
+priv fn finalize_run(home: Home, mut r: Run) -> str needs { Runtime } fails { Problem } {
+    let duration = elapsed(r.turn.start)
+    let usage = ledger.total(core.array(r.turn.rows))
+    if r.turn.status == "awaiting-approval" {
+        if !persistent(r) { fail problem("This turn cannot pause for approval.") }
+        // Save before publishing the card. The caller can answer it as soon as
+        // it arrives. The workspace sequence guards against a torn publication.
+        let offset = r.turn.persistence_offset
+        r.turn.persistence_offset = r.turn.events.len()
+        let saved = bw.save(pause_file(home,r.turn.id),std.json.encode(r))
+        r.turn.persistence_offset = offset
+        if !saved { core.terminate(mut r.turn,"failed","Could not save the pending approval.") }
+    }
+    core.finish(mut r.turn,usage,duration)
+    publish(home,mut r) catch {
+        Problem { message } => {
+            if r.turn.status == "awaiting-approval" { discard_file(pause_file(home,r.turn.id)) }
+            fail problem(message)
+        }
+    }
+    let result = result_with_artifacts(r,usage,duration)
+    acknowledge_job(home,bw.text(r.options,"dispatchId"),result)?
+    result
+}
+
+priv fn run_locked(home: Home, options: str, id: str) -> str needs { Runtime } fails { Problem } {
+    let token = bw.id()
+    if token == "" { fail problem("Cannot allocate a turn identifier.") }
+    let marker = turn_path(home.root,id,"active")
+    let cancel = turn_path(home.root,id,"cancel")
+    discard_file(cancel)
+    if !bw.save(marker,token) { fail problem("Cannot start this turn.") }
+    defer discard_file(marker)
+    defer discard_file(cancel)
+    let approval = bw.raw(options,"approval")
+    let r = if approval != "null" { resume(home,id,approval,token)? }
+        else {
+            if std.sys.Fs.exists(pause_file(home,id)) ?? true {
+                fail problem("Resolve the pending approval before starting another turn.")
+            }
+            prepare(home,id,options,token)?
+        }
+    work(home,mut r) catch {
+        Problem { message } => {
+            if r.turn.persistence_offset == 0 { fail problem(message) }
+            core.terminate(mut r.turn,"failed",message)
+        }
+    }
+    finalize_run(home,mut r)?
+}
+
+priv fn run(home: Home, options: str) -> str needs { Runtime } fails { Problem } {
+    if !std.path.is_abs(home.root) || !std.path.is_abs(home.cwd) { fail problem("A local turn needs absolute data and workspace paths.") }
+    let id = bw.text(options,"threadId")
+    if bw.raw(options,"approval") != "null" && id.is_empty() { fail problem("An approval needs a thread ID.") }
+    let ephemeral = bw.flag(options,"ephemeral")
+    if id.is_empty() {
+        let _ = effective_options(home,options,"{}")?
+        id = if ephemeral { bw.id() } else { new_thread(home,options)? }
+    }
+    if !identifier(id) { fail problem("Invalid thread identifier.") }
+    let lock = lock_thread(home,id)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let selected = rooted(home,options,id)?
+    let usage = destination(selected.cwd,bw.text(options,"usageFile"))
+    if usage != "" && usage == destination(selected.cwd,bw.text(options,"exportSession")) {
+        fail problem("The transcript and usage must be written to separate files.")
+    }
+    run_locked(selected,options,id)?
+}
+
+pub fn stream_turn(args: str, root: str, cwd: str) -> str needs { Services, Progress } {
+    let reply = try {
+        let request = request_args(args)?
+        run(at_home(root,cwd),request)?
+    } catch { Problem { message } => return bw.err(message) }
+    bw.ok(reply)
+}
+
+priv fn cancel_turn(home: Home, id: str) -> str needs { Runtime } fails { Problem } {
+    if !identifier(id) { fail problem("Invalid thread identifier.") }
+    let token = bw.load(turn_path(home.root,id,"active"),"")
+    if token != "" {
+        if !bw.save(turn_path(home.root,id,"cancel"),token) { fail problem("Could not deliver cancellation.") }
+        return "true"
+    }
+    let lock = lock_thread(home,id)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if !(std.sys.Fs.exists(pause_file(home,id)) ?? false) { return "false" }
+    let selected = rooted(home,"{}",id)?
+    let r = load_pending(selected,id)?
+    consume(selected,id)?
+    core.terminate(mut r.turn,"cancelled","Cancelled")
+    let _ = finalize_run(selected,mut r)?
+    "true"
+}

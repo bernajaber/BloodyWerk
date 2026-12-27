@@ -1,0 +1,429 @@
+/// The same scripted OpenAI-compatible endpoint verifies the linked CLI by
+/// default and an installed binary when BLOODYWERK_TEST_BIN is supplied. Never
+/// inherit a provider key, proxy, home directory or checkout into these runs.
+namespace werkcli
+
+@derive(Copy, Eq)
+priv enum Scenario { Success, Cancel, WriteError, Limit, Desktop, Question, Answer, Reopen }
+
+priv struct Smoke {
+    root: str
+    binary: str
+    which: Scenario
+    port: u16
+    thread: str = ""
+}
+
+priv struct Observation {
+    request: str = ""
+    early: str = ""
+    partial: str = ""
+    closed: bool = false
+}
+
+priv fn smoke_args(s: Smoke) -> Vec<str> {
+    if s.which == .Desktop || s.which == .Question { return ["rpc", "streamTurn", "--cwd", "checkout"] }
+    if s.which == .Answer || s.which == .Reopen { return ["resume", s.thread.clone()] }
+    let format = if s.which == .WriteError { "json" } else { "stream-json" }
+    let steps = if s.which == .Limit { "1" } else { "4" }
+    let args: Vec<str> = [
+        "--ephemeral", "--model", "custom/test", "--base-url", "http://127.0.0.1:${s.port}/v1",
+        "--cwd", "checkout", "--review-profile", "--policy", "read-only", "--max-steps", steps,
+        "--usage-file", "calls.jsonl", "--export-session", "run.loopthread", "--output", format
+    ]
+    if s.which != .Success { args.push("-p"); args.push("offline smoke") }
+    args
+}
+
+priv fn smoke_input(s: Smoke) -> str {
+    if s.which == .Success { return "  offline smoke\n" }
+    if s.which == .Answer { return "1\n/exit\n" }
+    if s.which != .Desktop && s.which != .Question { return "" }
+    let req = r#"{"prompt":"offline smoke","policy":"read-only","model":"custom/test","oneShot":true,"interactive":true}"#
+    req = bw.put(req, "baseUrl", bw.q("http://127.0.0.1:${s.port}/v1"))
+    req = bw.put(req, "usageFile", bw.q("${s.root}/runner/calls.jsonl"))
+    req = bw.put(req, "exportSession", bw.q("${s.root}/runner/run.loopthread"))
+    "[$req]\n"
+}
+
+priv fn smoke_reply(which: Scenario) -> (str, str) {
+    let data = if which == .Limit {
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"sample.txt\"}"}}]},"finish_reason":"tool_calls"}]}"#
+    } else if which == .Question {
+        let question = r#"{"questions":[{"type":"choice","prompt":"Which database?","options":[{"label":"SQLite"},{"label":"Postgres"}]}]}"#
+        let call = "{\"index\":0,\"id\":\"q1\",\"type\":\"function\",\"function\":{\"name\":\"ask_user\",\"arguments\":${bw.q(question)}}}"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[$call]},\"finish_reason\":\"tool_calls\"}]}"
+    } else {
+        r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Hello "},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"from localhost."},"finish_reason":"stop"}]}"#
+    }
+    let body = "$data\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":41,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n"
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    if which == .Success || which == .Desktop {
+        let stop = (body.find("\n\n") ?? 0) + 2
+        return ("$header${body[0..stop]}", body[stop..body.len()].clone())
+    }
+    ("$header$body", "")
+}
+
+priv fn first_fragment(stdout: str) -> bool {
+    for row in stdout.lines() {
+        if bw.text(row, "type") == "assistant.delta" && bw.text(row, "text") == "Hello " { return true }
+    }
+    false
+}
+
+priv fn read_post(peer: std.os.Fd, deadline: u64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    let expected: u64 = 0
+    while std.sys.Clock.now() < deadline && bytes.len() <= 4_000_000 {
+        let n = std.sys.Net.recv(peer, mut bytes) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { return "" }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        if n == 0 { break }
+        if expected == 0 {
+            let raw = bytes.to_str() ?? continue
+            let end = raw.find("\r\n\r\n") ?? continue
+            if !raw.starts_with("POST /v1/chat/completions ") { return "" }
+            for line in raw[0..end].lines() {
+                if !std.text.ascii_lower_str(line).starts_with("content-length:") { continue }
+                expected = end + 4 + (std.num.parse_u64(line[15..line.len()].trim()) ?? 0)
+                break
+            }
+        }
+        if expected > 0 && bytes.len() >= expected {
+            let raw = bytes.to_str() ?? return ""
+            let end = raw.find("\r\n\r\n") ?? return ""
+            return raw[(end + 4)..expected].clone()
+        }
+    }
+    ""
+}
+
+priv fn peer_closed(peer: std.os.Fd, deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let incoming = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < deadline {
+        let read = std.sys.Net.recv(peer, mut incoming) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { return false }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+        }
+        return read == 0
+    }
+    false
+}
+
+/// The response is withheld until the CLI has published turn.started. The
+/// cancellation case never receives a response and must close the HTTP socket.
+priv fn linked_endpoint(listener: std.os.Fd, flag: std.sync.Atomic<u32>, which: Scenario)
+    -> Observation needs { std.sys.Net, std.sys.Clock, std.sys.Stdio.CaptureControl } {
+    let deadline = std.sys.Clock.now() + 12_000_000_000
+    while std.sys.Clock.now() < deadline && flag.load(.Acquire) == 0 {
+        let peer = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        let request = read_post(peer, deadline)
+        let early = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if which == .Cancel {
+            flag.store(1, .Release)
+            return Observation { request, early, closed: peer_closed(peer, deadline) }
+        }
+        let (first, last) = smoke_reply(which)
+        let _ = try std.sys.Net.send(peer, first)
+        let partial = ""
+        if !last.is_empty() {
+            while std.sys.Clock.now() < deadline {
+                partial = std.sys.Stdio.Capture.stdout_text() ?? ""
+                if first_fragment(partial) { break }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            let _ = try std.sys.Net.send(peer, last)
+        }
+        return Observation { request, early, partial }
+    }
+    Observation {}
+}
+
+/// Inject only after the provider has received its complete request. No
+/// process-wide signal is sent to the concurrent Blood test runner.
+priv layer InterruptAfterPost(flag: std.sync.Atomic<u32>): std.sys.Signals needs { std.sys.Signals } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        if flag.load(.Acquire) == 1 { return .Some(.Int) }
+        std.sys.Signals.try_recv(w)?
+    }
+    ..
+}
+
+priv layer NoTerminal: ConsoleInput {
+    fn secret_prompt(_name: str) -> str fails { Failure } {
+        fail Failure { message: "A loopback turn cannot read credentials." }
+    }
+}
+
+priv fn linked_smoke(s: Smoke, listener: std.os.Fd, flag: std.sync.Atomic<u32>) -> (Run, Observation)
+    needs { host.Services, std.sys.Stdio, std.sys.Signals, std.sys.Stdio.CaptureControl } {
+    let argv = smoke_args(s)
+    std.sys.Stdio.Capture.feed_text(smoke_input(s))
+    scope {
+        let server = fork { linked_endpoint(listener, flag, s.which) }
+        let code = provide { InterruptAfterPost(flag), Local, NoTerminal } {
+            execute(argv, Defaults { cwd: "${s.root}/runner", root: "${s.root}/profile" })
+        }
+        flag.store(2, .Release)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        (Run { code, out, err }, server.join_ok())
+    }
+}
+
+/// Read the real program's first line while the loopback server is still
+/// waiting. Only signal the child started by this test, before reaping it.
+priv fn package_endpoint(mut child: std.sys.PipeChild, listener: std.os.Fd, s: Smoke)
+    -> Observation needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let which = s.which
+    let input = smoke_input(s)
+    if !input.is_empty() { child.write_all(input)? }
+    child.close_stdin()
+    if which == .Reopen { return Observation {} }
+    let early = ""
+    let deadline = std.sys.Clock.now() + 12_000_000_000
+    if which != .WriteError {
+        let first = std.bytes.Bytes.new()
+        while std.sys.Clock.now() < deadline && first.len() <= 1_000_000 && !early.contains("\n") {
+            if child.read_within(mut first, 10_000_000_000)? == 0 { break }
+            early = first.to_str() ?? ""
+        }
+    }
+    while std.sys.Clock.now() < deadline {
+        let peer = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        let request = read_post(peer, deadline)
+        if which == .Cancel {
+            std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.number(.Int)) catch {
+                std.os.Errno { .. } => return Observation { request, early }
+            }
+            return Observation { request, early, closed: peer_closed(peer, deadline) }
+        }
+        let (first, last) = smoke_reply(which)
+        std.sys.Net.send(peer, first)?
+        let partial = ""
+        if !last.is_empty() {
+            let captured = std.bytes.Bytes.new()
+            while std.sys.Clock.now() < deadline && captured.len() <= 1_000_000 && !first_fragment(partial) {
+                if child.read_within(mut captured, 10_000_000_000)? == 0 { break }
+                partial = captured.to_str() ?? ""
+            }
+            std.sys.Net.send(peer, last)?
+        }
+        return Observation { request, early, partial }
+    }
+    Observation { early }
+}
+
+priv fn package_smoke(s: Smoke, listener: std.os.Fd)
+    -> (Run, Observation) needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(s.binary)
+    cmd.cwd = "${s.root}/runner"
+    cmd.env = .Some(["HOME=${s.root}/home", "TMPDIR=${s.root}/temporary", "PATH=/usr/bin:/bin",
+        "BLOODYWERK_HOME=${s.root}/profile", "LC_ALL=C"])
+    cmd.timeout_ns = 20_000_000_000
+    cmd.args = smoke_args(s)
+    let child = std.sys.spawn_stdin(cmd)?
+    let observed = package_endpoint(mut child, listener, s) catch {
+        e => { child.abort(); fail e }
+    }
+    let result = child.close()?
+    let code = match result.status { .Code(c) => c, _ => 255u8 }
+    let out = "${observed.early}${observed.partial}${result.stdout}"
+    (Run { code, out, err: result.stderr }, observed)
+}
+
+priv fn smoke_check(s: Smoke, run: Run, watched: Observation)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    assert run.err == ""
+    assert bw.text(watched.request, "model") == "test" && bw.flag(watched.request, "stream")
+    let messages = bw.items(bw.raw(watched.request, "messages"))
+    assert !messages.is_empty() && bw.text(messages[messages.len() - 1], "content") == "offline smoke"
+    assert bw.raw(watched.request, "tools").contains("\"ask_user\"") == (s.which == .Desktop)
+    assert std.sys.Fs.exists("${s.root}/profile")? == (s.which == .Desktop)
+    assert std.sys.Fs.list("${s.root}/temporary")?.is_empty()
+    if s.which == .Success || s.which == .Desktop {
+        assert first_fragment(watched.partial) && !watched.partial.contains("from localhost.")
+    }
+    let result = run.out.clone()
+    let all: Vec<str> = []
+    if s.which == .WriteError {
+        all = bw.items(bw.raw(result, "events"))
+    } else {
+        assert bw.text(watched.early.trim().split("\n")[0], "type") == "turn.started"
+        let lines = run.out.trim().split("\n")
+        assert lines.len() >= 3
+        for row in lines { assert bw.valid(row) }
+        result = lines[lines.len() - 1].clone()
+        all = lines.slice(0, lines.len() - 1)
+        if s.which == .Desktop {
+            assert bw.flag(result, "ok")
+            result = bw.raw(result, "value")
+            assert bw.items(bw.raw(result, "events")) == all
+            assert bw.text(result, "threadId") == bw.text(result, "sessionId")
+        } else {
+            assert bw.text(result, "type") == "cli.result" && bw.raw(result, "events") == "null"
+        }
+    }
+    assert bw.valid(result) && bw.num(result, "schemaVersion") == 1
+    let id = bw.text(result, "sessionId")
+    assert id != "" && bw.text(result, "model") == "custom/test"
+    assert all.len() >= 2 && bw.text(all[0], "type") == "turn.started"
+    assert bw.text(all[all.len() - 1], "type") == "turn.finished"
+    for i in 0..all.len() {
+        assert bw.text(all[i], "sessionId") == id && bw.num(all[i], "seq") == i
+    }
+    let artifacts = bw.raw(result, "artifacts")
+    let session = "${s.root}/runner/run.loopthread"
+    assert bw.text(artifacts, "session") == session
+    let archive = std.sys.Fs.read(session)?
+    assert archive.len() > 4 && archive[0] == 'P' && archive[1] == 'K'
+    let ledger = "${s.root}/runner/calls.jsonl"
+    if s.which == .WriteError {
+        assert run.code == 1 && bw.text(result, "status") == "failed"
+        assert bw.text(result, "error").lower().contains("usage export failed")
+        assert bw.raw(artifacts, "usage") == "null"
+        return
+    }
+    assert bw.text(artifacts, "usage") == ledger
+    let row = bw.load(ledger, "").trim()
+    assert bw.valid(row) && bw.num(row, "v") == 1 && bw.text(row, "threadId") == id
+    assert bw.text(row, "apiModel") == "test" && bw.text(row, "feature") == "agent"
+    if s.which == .Cancel {
+        assert watched.closed && run.code == 130 && bw.text(result, "status") == "cancelled"
+        assert bw.text(row, "status") == "aborted"
+        return
+    }
+    assert bw.text(row, "status") == "ok" && bw.num(bw.raw(result, "usage"), "inputTokens") == 41
+    assert bw.num(bw.raw(result, "usage"), "outputTokens") == 7
+    if s.which == .Limit {
+        assert run.code == 3 && bw.text(result, "status") == "step-limit"
+        let found = false
+        for event in all {
+            if bw.text(event, "type") == "tool.finished" && bw.flag(event, "ok") &&
+                bw.text(event, "output").contains("fixture contents") { found = true }
+        }
+        assert found
+        return
+    }
+    assert run.code == 0 && bw.text(result, "status") == "completed"
+    let text = ""
+    for event in all {
+        if bw.text(event, "type") == "assistant.delta" { text.push(bw.text(event, "text")) }
+    }
+    assert text == "Hello from localhost." && bw.text(result, "text") == text
+}
+
+priv fn launch(s: Smoke, listener: std.os.Fd) -> (Run, Observation)
+    needs { host.Services } fails { std.sys.IoError } {
+    if !s.binary.is_empty() { return package_smoke(s, listener)? }
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test } {
+        std.sys.Env.Test.set("HOME", "${s.root}/home")
+        std.sys.Env.Test.set("TMPDIR", "${s.root}/temporary")
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let flag = std.sync.Atomic.new<u32>(0)
+        linked_smoke(s, listener, flag)
+    }
+}
+
+/// A desktop turn can pause in one process and continue in a separate CLI
+/// process. EOF must preserve the question and a successful answer consumes it.
+priv fn resume_check(mut s: Smoke, listener: std.os.Fd)
+    needs { host.Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    let (start, sent) = launch(s, listener)?
+    assert start.code == 0 && start.err == "" && bw.raw(sent.request, "tools").contains("\"ask_user\"")
+    let lines = start.out.trim().split("\n")
+    assert lines.len() >= 3
+    let paused = bw.raw(lines[lines.len() - 1], "value")
+    assert bw.text(paused, "status") == "awaiting-approval"
+    assert bw.text(lines[lines.len() - 2], "type") == "approval.request"
+    assert bw.items(bw.raw(paused, "events")) == lines.slice(0, lines.len() - 1)
+    s.thread = bw.text(paused, "threadId")
+    assert !s.thread.is_empty()
+    let ledger = "${s.root}/runner/calls.jsonl"
+    let session = "${s.root}/runner/run.loopthread"
+    assert !std.sys.Fs.exists(ledger)? && !std.sys.Fs.exists(session)?
+    s.which = .Reopen
+    let (deferred, idle) = launch(s, listener)?
+    assert deferred.code == 0 && deferred.err == "" && idle.request.is_empty()
+    assert deferred.out.split("? Which database?").len() == 2
+    assert !std.sys.Fs.exists(ledger)? && !std.sys.Fs.exists(session)?
+    s.which = .Answer
+    let (answer, continued) = launch(s, listener)?
+    assert answer.code == 0 && answer.err == ""
+    assert answer.out.split("> offline smoke").len() == 2
+    assert answer.out.split("? Which database?").len() == 2
+    assert answer.out.split("Hello from localhost.").len() == 2
+    let messages = bw.items(bw.raw(continued.request, "messages"))
+    assert !messages.is_empty()
+    let response = messages[messages.len() - 1]
+    assert bw.text(response, "role") == "tool" && bw.text(response, "tool_call_id") == "q1"
+    let choice = bw.at(bw.raw(bw.text(response, "content"), "answers"), 0)
+    assert bw.raw(choice, "choices") == r#"["SQLite"]"#
+    let attempts = bw.load(ledger, "").trim().split("\n")
+    assert attempts.len() == 2 && std.sys.Fs.exists(session)?
+    for row in attempts { assert bw.text(row, "threadId") == s.thread && bw.text(row, "status") == "ok" }
+    s.which = .Reopen
+    let (saved, quiet) = launch(s, listener)?
+    assert saved.code == 0 && saved.err == "" && quiet.request.is_empty()
+    assert saved.out.split("Hello from localhost.").len() == 2 && !saved.out.contains("? Which database?")
+}
+
+priv fn exercise(which: Scenario) needs {
+    host.Services, std.r#test.Asserts
+} fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("cli-smoke")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = std.sys.Fs.resolve(dir.path())?
+    for sub in ["runner/checkout", "home", "temporary"] { std.sys.Fs.make_dir_all("$root/$sub")? }
+    if which == .WriteError { std.sys.Fs.make_dir_all("$root/runner/calls.jsonl")? }
+    assert bw.save("$root/runner/checkout/sample.txt", "fixture contents\n")
+    let binary = std.sys.Env.var_non_empty("BLOODYWERK_TEST_BIN") ?? ""
+    if !binary.is_empty() { assert std.path.is_abs(binary) && std.sys.Fs.exists(binary)? }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let s = Smoke { root: root.clone(), binary, which, port: std.sys.Net.local_port(listener)? }
+    if which == .Question { resume_check(mut s, listener)?; return }
+    let (run, watched) = launch(s, listener)?
+    smoke_check(s, run, watched)?
+}
+
+test "CLI end to end streams a piped prompt against loopback and writes a bundle and ledger" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } { exercise(.Success)? }
+}
+
+test "CLI end to end cancellation closes the active request and exports the aborted attempt" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } { exercise(.Cancel)? }
+}
+
+test "CLI end to end a usage write error preserves the session and marks the turn failed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } { exercise(.WriteError)? }
+}
+
+test "CLI end to end a real file read reaches the step limit without losing artifacts" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } { exercise(.Limit)? }
+}
+
+test "CLI end to end desktop streamTurn delivers live fragments and the complete persistent transcript" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } { exercise(.Desktop)? }
+}
+
+test "CLI end to end a desktop question survives EOF and is answered exactly once by resume" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } { exercise(.Question)? }
+}

@@ -1,0 +1,223 @@
+/// The only subprocess boundary. Never pass a shell command, a token, a PR
+/// description, a comment or an API request body as a command line argument.
+namespace forge
+
+@derive(Copy, Eq)
+priv enum Program { Git, Gh, Curl }
+
+priv struct Request {
+    program: Program,
+    cwd: str,
+    args: Vec<str>,
+    input: str = "",
+    seconds: u64 = 20,
+}
+
+priv struct Reply {
+    ok: bool = false,
+    output: str = "",
+    reason: str = "other",
+}
+
+priv service Commands {
+    fn run(request: Request) -> Reply from {}
+}
+
+priv layer LiveCommands: Commands needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    fn run(request: Request) -> Reply {
+        execute(request)
+    }
+}
+
+priv const RESPONSE_LIMIT: u64 = 10 * 1024 * 1024
+
+// Host credentials must never appear in a command or in returned CI logs.
+// Treat reflected secrets as a failed request, including on exit status 0.
+priv fn includes_key(text: str) -> bool needs { std.sys.Env } {
+    for name in ["GH_TOKEN", "GITHUB_TOKEN", "BLOODYWERK_LINEAR_KEY"] {
+        if std.sys.Env.var(name) is .Some(value) && !value.is_empty() && text.contains(value) { return true }
+    }
+    false
+}
+
+priv fn classify(code: u8, stderr: str) -> str {
+    let msg = lower(stderr)
+    if code == 4 || msg.contains("gh auth login") || msg.contains("not logged into") ||
+        msg.contains("authentication") || msg.contains("http 401") ||
+        msg.contains("no oauth token") { return "no-auth" }
+    if msg.contains("not on any branch") || msg.contains("detached head") { return "detached-head" }
+    if msg.contains("no pull requests found") || msg.contains("no open pull requests found") ||
+        msg.contains("no pull request found") || msg.contains("no open pull request found") { return "no-pr" }
+    if msg.contains("no checks reported") { return "no-checks" }
+    if msg.contains("not a git repository") { return "no-repo" }
+    if msg.contains("statuscheckrollup") || msg.contains("reviewdecision") || msg.contains("not accessible") {
+        return "restricted"
+    }
+    if msg.contains("must first push") || msg.contains("head sha can't be blank") { return "push-first" }
+    if msg.contains("no commits between") { return "no-commits" }
+    "other"
+}
+
+priv fn program_path(program: Program) -> str needs { std.sys.Fs, std.sys.Env } {
+    match program {
+        .Git => "/usr/bin/git",
+        .Curl => "/usr/bin/curl",
+        .Gh => {
+            if std.sys.Env.var("BLOODYWERK_GH") is .Some(path) {
+                if absolute(path) { return path.clone() }
+                return ""
+            }
+            for path in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh", "/home/linuxbrew/.linuxbrew/bin/gh"] {
+                if std.sys.Fs.exists(path) ?? false { return path.clone() }
+            }
+            ""
+        },
+    }
+}
+
+// Start from an allowlist. In particular, discard inherited Git routing,
+// hook, trace, custom TLS, pager, alias and proxy environment variables.
+priv fn child_env(r: Request) -> Vec<str> needs { std.sys.Env } {
+    if r.program == .Curl { return ["LC_ALL=C"] }
+    let env: Vec<str> = [
+        "PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "LC_ALL=C",
+        "GH_HOST=github.com", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1",
+        "GH_NO_EXTENSION_UPDATE_NOTIFIER=1", "GH_PAGER=cat", "NO_COLOR=1",
+        "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1", "GIT_OPTIONAL_LOCKS=0",
+        "GIT_ALLOW_PROTOCOL=https:ssh", "GIT_CONFIG_COUNT=5",
+        "GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_VALUE_0=/dev/null",
+        "GIT_CONFIG_KEY_1=core.fsmonitor", "GIT_CONFIG_VALUE_1=false",
+        "GIT_CONFIG_KEY_2=maintenance.auto", "GIT_CONFIG_VALUE_2=false",
+        "GIT_CONFIG_KEY_3=submodule.recurse", "GIT_CONFIG_VALUE_3=false",
+        "GIT_CONFIG_KEY_4=log.showSignature", "GIT_CONFIG_VALUE_4=false",
+    ]
+    for name in ["HOME", "XDG_CONFIG_HOME", "SSH_AUTH_SOCK"] {
+        if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+    }
+    if r.program == .Gh {
+        for name in ["GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN"] {
+            if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+        }
+    }
+    env
+}
+
+priv fn os_request(r: Request, program: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = r.cwd.clone()
+    cmd.args = r.args.clone()
+    cmd.timeout_ns = r.seconds * 1_000_000_000
+    cmd.env = .Some(child_env(r))
+    cmd
+}
+
+priv fn run_child(cmd: std.sys.Command, input: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    if input.is_empty() {
+        let out = std.sys.run_bytes(cmd, RESPONSE_LIMIT)?
+        if out.truncated { fail std.sys.io(.Invalid, "") }
+        return std.sys.Output {
+            status: out.status,
+            stdout: std.sys.decode_utf8_lossy(out.stdout),
+            stderr: std.sys.decode_utf8_lossy(out.stderr),
+        }
+    }
+    let child = std.sys.spawn_stdin(cmd)?
+    child.write_all(input) catch {
+        e => {
+            std.sys.PipeChild.abort(move child)
+            fail e
+        },
+    }
+    child.close_stdin()
+    let output = std.bytes.Bytes.new()
+    loop {
+        let count = child.read_some(mut output) catch {
+            e => {
+                std.sys.PipeChild.abort(move child)
+                fail e
+            },
+        }
+        if count == 0 { break }
+        if output.len() > RESPONSE_LIMIT {
+            std.sys.PipeChild.abort(move child)
+            fail std.sys.io(.Invalid, "")
+        }
+        continue
+    }
+    let out = std.sys.PipeChild.close(move child)?
+    let stdout = output.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "") }
+    std.sys.Output { status: out.status, stdout, stderr: out.stderr.clone() }
+}
+
+priv fn execute(r: Request) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = program_path(r.program)
+    if path.is_empty() { return Reply { reason: "no-gh" } }
+    if !absolute(r.cwd) { return Reply { reason: "no-repo" } }
+    if includes_key(path) || includes_key(r.cwd) { return Reply {} }
+    for arg in r.args { if includes_key(arg) { return Reply {} } }
+    if r.program != .Curl && includes_key(r.input) { return Reply {} }
+    let out = run_child(os_request(r, path), r.input) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Reply { reason: if r.program == .Gh { "no-gh" } else { "missing" } },
+        std.sys.IoError { kind: .TimedOut, .. } => return Reply { reason: "timeout" },
+        std.sys.IoError { .. } => return Reply {},
+    }
+    let .Code(code) = out.status else { return Reply {} }
+    if includes_key(out.stdout) { return Reply {} }
+    if code == 0 { return Reply { ok: true, output: out.stdout.clone(), reason: "" } }
+    // gh pr checks returns nonzero for valid failed and pending checks.
+    if r.program == .Gh && r.args.len() >= 2 && r.args[0] == "pr" && r.args[1] == "checks" &&
+        (code == 1 || code == 8) && out.stdout.trim().starts_with("[") && bw.valid(out.stdout) {
+        return Reply { ok: true, output: out.stdout.clone(), reason: "" }
+    }
+    Reply { reason: classify(code, out.stderr) }
+}
+
+priv fn gh(dir: str, args: Vec<str>, input: str = "", seconds: u64 = 20) -> Reply needs { Commands } {
+    Commands.run(Request { program: .Gh, cwd: dir.clone(), args: args.clone(), input: input.clone(), seconds })
+}
+
+priv fn git(dir: str, args: Vec<str>) -> Reply needs { Commands } {
+    Commands.run(Request { program: .Git, cwd: dir.clone(), args: args.clone() })
+}
+
+priv fn git_text(dir: str, args: Vec<str>) -> str needs { Commands } {
+    let reply = git(dir, args)
+    if reply.ok { reply.output.trim() } else { "" }
+}
+
+priv fn current_branch(dir: str) -> str needs { Commands } {
+    git_text(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+}
+
+priv fn default_branch(dir: str) -> str needs { Commands } {
+    let remote = git_text(dir, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+    let name = std.text.strip_prefix(remote, "origin/") ?? ""
+    if branch_name(name, 255) { return name }
+    for candidate in ["main", "master"] {
+        if git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/$candidate"]).ok {
+            return candidate.clone()
+        }
+    }
+    ""
+}
+
+@derive(Copy, Eq)
+priv enum Verb { Get, Post, Patch, Delete }
+
+priv fn github_api(dir: str, endpoint: str, verb: Verb = .Get, input: str = "", seconds: u64 = 20) -> Reply needs { Commands } {
+    let method = match verb { .Get => "GET", .Post => "POST", .Patch => "PATCH", .Delete => "DELETE" }
+    let args: Vec<str> = ["api", "--hostname", "github.com", "--method", method, endpoint.clone()]
+    if !input.is_empty() {
+        args.push("--input")
+        args.push("-")
+    }
+    gh(dir, args, input, seconds)
+}
+
+priv fn graphql(dir: str, query: str, variables: str, seconds: u64 = 20) -> Reply needs { Commands } {
+    let data = "{\"query\":${bw.q(query)},\"variables\":$variables}"
+    let response = github_api(dir, "graphql", .Post, data, seconds)
+    if !response.ok || !bw.unique_json(response.output) ||
+        (has(response.output, "errors") && bw.raw(response.output, "errors") != "[]") { return Reply {} }
+    response
+}

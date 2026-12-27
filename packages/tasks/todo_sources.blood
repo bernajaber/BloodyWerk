@@ -1,0 +1,179 @@
+namespace tasks
+
+priv fn feed_items(feed: str) -> Vec<str> fails { Error } {
+    if feed.starts_with("[") { return list(feed, "Source items", 10000)? }
+    object(feed, "Source feed")?
+    let keys: Vec<str> = ["items", "issues", "rows", "edges", "nodes", "tasks", "results", "data", "threads", "messages", "pull_requests"]
+    for key in keys {
+        let raw = bw.raw(feed, key)
+        if raw.starts_with("[") { return list(raw, key, 10000)? }
+        if bw.raw(raw, "nodes").starts_with("[") { return list(bw.raw(raw, "nodes"), key, 10000)? }
+        if bw.raw(raw, "edges").starts_with("[") { return list(bw.raw(raw, "edges"), key, 10000)? }
+    }
+    fail bad("A task feed must contain an items array.")
+}
+
+priv fn in_scope(source: str, config: str, row: str) -> bool {
+    let scope = bw.text(config, "scope")
+    if source == "reminders" && !bw.text(config, "defaultList").is_empty() && has(row, "list") {
+        return bw.text(config, "defaultList") == bw.text(row, "list")
+    }
+    if scope == "all" || scope.is_empty() { return true }
+    if has(row, "scopes") { return bw.items(bw.raw(row, "scopes")).contains(bw.q(scope)) }
+    if scope == "assigned-to-me" && has(row, "assignedToMe") { return bw.flag(row, "assignedToMe") }
+    if scope == "review-and-assigned" && has(row, "assignedToMe") && has(row, "reviewRequested") {
+        return bw.flag(row, "assignedToMe") || bw.flag(row, "reviewRequested")
+    }
+    true
+}
+
+priv fn normalize_feed(source: str, items: Vec<str>, now: u64, feed: str = "{}") -> Vec<str> fails { Error } {
+    let columns = if source == "notion" { notion_columns(feed)? } else { NotionColumns {} }
+    let records: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for item in items {
+        let rec = if source == "notion" { remote_record(source, notion_row(item, columns)?, now)? }
+            else { remote_record(source, item, now)? }
+        if seen.insert(bw.text(rec, "id")) { records.push(rec) }
+    }
+    records
+}
+
+/// Move only unambiguous pre-global-ID GitHub overlays. An unrelated issue
+/// sharing a number must never acquire a link to another project's thread.
+priv fn migrate_github(mut db: State, records: Vec<str>) {
+    for old in db.todos {
+        if bw.text(old, "source") != "github" { continue }
+        let id = bw.text(old, "id")
+        let suffix = "#${bw.text(old, "externalId")}"
+        if bw.text(old, "key") != suffix || by_id(records, id) != "null" { continue }
+        let overlay = by_id(db.overlays, id)
+        if overlay == "null" { continue }
+        let candidates: Vec<str> = []
+        for row in records {
+            if !bw.text(row, "key").ends_with(suffix) { continue }
+            if !bw.text(old, "url").is_empty() && bw.text(old, "url") != bw.text(row, "url") { continue }
+            candidates.push(bw.text(row, "id"))
+        }
+        if candidates.len() == 1 && by_id(db.overlays, candidates[0]) == "null" {
+            db.overlays.push(bw.put(overlay, "id", bw.q(candidates[0])))
+        }
+        let _ = drop_row(mut db.overlays, id)
+    }
+}
+
+priv fn refresh_cache(mut db: State, source: str, records: Vec<str>, transport: str, writable: bool, now: u64) {
+    let config = source_config(db, source)
+    let selected = records.filter { row => in_scope(source, config, row) }
+    if source == "github" { migrate_github(mut db, selected) }
+    db.todos.retain { row => bw.text(row, "source") != source }
+    for item in selected { db.todos.push(item.clone()) }
+    let status = "{\"id\":${bw.q(source)},\"config\":$config,\"connectionState\":\"connected\",\"lastSyncedAt\":$now,\"transport\":${bw.q(transport)},\"writable\":$writable}"
+    upsert(mut db.sources, status)
+    db.config = bw.put(db.config, "lastSyncedAt", "$now")
+}
+
+priv fn failed_sync(mut db: State, source: str, message: str) {
+    let config = source_config(db, source)
+    let status = copy_fields("{\"id\":${bw.q(source)},\"config\":$config}", by_id(db.sources, source), ["lastSyncedAt"])
+    if message.is_empty() { status = bw.put(status, "connectionState", "\"disconnected\"") }
+    else {
+        status = bw.put(status, "connectionState", "\"error\"")
+        status = bw.put(status, "error", bw.q(message))
+    }
+    upsert(mut db.sources, status)
+}
+
+priv fn read_feed(root: str, source: str, now: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    // Source IDs are a closed enum. No caller-supplied path is dereferenced.
+    if !source_ids().contains(source) || source == "local" { fail bad("Unknown task source.") }
+    let path = std.path.join(root, "tasks-source-$source.json")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 16_777_216) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail bad(""),
+        std.sys.IoError { .. } => fail bad("Cannot read the local $source feed."),
+    }
+    let feed = bytes.to_str() catch { std.Malformed { .. } => fail bad("Invalid UTF-8 in the local $source feed.") }
+    if !bw.unique_json(feed) { fail bad("Invalid or ambiguous JSON in the local $source feed.") }
+    normalize_feed(source, feed_items(feed.trim())?, now, feed.trim())?
+}
+
+priv fn sync_source(mut db: State, root: str, source: str, now: u64) needs { std.sys.Fs } {
+    if source == "local" { return }
+    let mirror = by_id(db.mirrors, source)
+    if mirror != "null" {
+        let records = bw.items(bw.raw(mirror, "items"))
+        refresh_cache(mut db, source, records, "local-mirror", bw.flag(mirror, "writable"), now)
+        return
+    }
+    let records = read_feed(root, source, now) catch {
+        Error { message } => { failed_sync(mut db, source, message); return },
+    }
+    refresh_cache(mut db, source, records, "file", false, now)
+}
+
+priv fn update_source(mut db: State, root: str, input: str, now: u64) -> str needs { std.sys.Fs } fails { Error } {
+    object(input, "Source settings")?
+    let source = source_arg(bw.raw(input, "id"))?
+    optional_bool(input, "enabled")?
+    optional_string(input, "scope", 0, 200)?
+    optional_string(input, "autoRunSection", 0, 200, true)?
+    optional_string(input, "defaultList", 0, 200, true)?
+    if has(input, "commentMode") { let _ = one_of(input, "commentMode", ["manual", "auto"])? }
+    let config = copy_fields(source_config(db, source), input, ["enabled", "scope", "autoRunSection", "defaultList", "commentMode"])
+    let row = by_id(db.sources, source)
+    if row == "null" { row = "{\"id\":${bw.q(source)}}" }
+    upsert(mut db.sources, bw.put(row, "config", config))
+    if bw.flag(input, "enabled") && source != "local" { sync_source(mut db, root, source, now) }
+    source_status(db, source)
+}
+
+/// Opt-in offline adapter. The caller owns a mirror and can read back its
+/// changes or detach it. Neither imports nor comments contact a provider.
+priv fn mirror_action(mut db: State, input: str, now: u64) -> str fails { Error } {
+    object(input, "Local source")?
+    let source = source_arg(bw.raw(input, "id"))?
+    if source == "local" { fail bad("The built-in source does not need a mirror.") }
+    let old = by_id(db.mirrors, source)
+    optional_bool(input, "detach")?
+    if bw.flag(input, "detach") {
+        let _ = drop_row(mut db.mirrors, source)
+        failed_sync(mut db, source, "")
+        return source_status(db, source)
+    }
+    if !has(input, "items") && !has(input, "writable") { return old }
+    let writable = boolean(get_or(input, "writable", get_or(old, "writable", "false")), "writable")?
+    let rows = if has(input, "items") {
+        normalize_feed(source, list(bw.raw(input, "items"), "items", 10000)?, now, input)?
+    } else { bw.items(bw.raw(old, "items")) }
+    let comments = get_or(old, "comments", "[]")
+    let mirror = "{\"id\":${bw.q(source)},\"writable\":$writable,\"items\":${array(rows)},\"comments\":$comments}"
+    upsert(mut db.mirrors, mirror)
+    refresh_cache(mut db, source, rows, "local-mirror", writable, now)
+    source_status(db, source)
+}
+
+priv fn write_mirror(mut db: State, source: str, id: str, next: str) fails { Error } {
+    let mirror = by_id(db.mirrors, source)
+    if !bw.flag(mirror, "writable") { fail bad("The $source source has no writable local mirror.") }
+    let records = bw.items(bw.raw(mirror, "items"))
+    if next == "null" { let _ = drop_row(mut records, id) }
+    else { upsert(mut records, next) }
+    upsert(mut db.mirrors, bw.put(mirror, "items", array(records)))
+}
+
+priv fn todo_comment(mut db: State, id: str, body: str, now: u64) -> str {
+    if id.starts_with("local:") || !id.contains(":") { return bw.err("Comments can only be posted to external task sources.") }
+    let row = by_id(db.todos, id)
+    if row == "null" { return bw.err("Task not found.") }
+    let source = bw.text(row, "source")
+    if bw.text(capabilities(source, row), "commentPolicy") == "none" || source == "github" {
+        return bw.err("${bw.text(source_meta(source), "label")} does not support posting comments from n8n Werk.")
+    }
+    let mirror = by_id(db.mirrors, source)
+    if !bw.flag(mirror, "writable") { return bw.err("No writable local mirror is attached to $source.") }
+    let comments = bw.items(bw.raw(mirror, "comments"))
+    let mode = if source == "gmail" { "draft" } else { "comment" }
+    comments.push("{\"id\":${bw.q(id)},\"externalId\":${bw.raw(row, "externalId")},\"body\":${bw.q(body)},\"type\":${bw.q(mode)},\"at\":$now}")
+    upsert(mut db.mirrors, bw.put(mirror, "comments", array(comments)))
+    "{\"ok\":true,\"transport\":\"local-mirror\",\"type\":${bw.q(mode)}}"
+}

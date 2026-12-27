@@ -1,0 +1,99 @@
+# Desktop workspace files
+
+This Blood package implements 35 Werk desktop host invokes across `file:`, `attachment:`, `comments:`, `find:` and `listProjectArtifacts`. The six additional methods below connect a desktop event loop, preview loader and user-edit consumer. The module has two exports.
+
+- `files.methods() -> Vec<str>` returns the case-sensitive invoke names.
+- `files.call(name, args, root, cwd) -> str` accepts a JSON **array string**, absolute application data directory and absolute active checkout. It returns `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. Void results use JSON `null`.
+
+The caller supplies `std.sys.Fs`, `std.os.Libc`, `std.sys.Env`, `std.sys.Process`, `std.sys.Clock` and `std.sys.Random`. In a Blood main function or test, `provide { std.sys.Host, std.os.Libc }` supplies these services. The manifest depends on `bw` and `workspace`. The latter reads and updates its own data and brings in `gitops` and `knowledge`. The file code does not invoke Git.
+
+Use a private application directory outside the checkout, and supply the actual absolute checkout for every request. The host chooses the authorized local worktree. Each call sees one mount named for the basename of `cwd`. For `cwd = /work/app` the project paths `app/src/a.ts`, `src/a.ts` and `/work/app/src/a.ts` identify the same file. An empty scope selects the whole checkout. Paths cannot traverse parent entries, backslashes, symlinked folders, or repository metadata. A final symlink can be unlinked by `deletePath`. Do not use this package to resolve cloud placements or select projects.
+
+## Wire reference
+
+Square brackets in the arguments column represent the positional tuple. A trailing `?` means the element may be omitted. `bytes` is Werk's `{"$bytes":"<base64>"}` representation of a Uint8Array. Numeric byte arrays are also accepted. Returned paths and URLs are strings.
+
+| Invoke | Arguments | Value |
+| --- | --- | --- |
+| `findFile` | `[path]` | `{folder,relative,dir?}` or null |
+| `filePath` | `[path]` | Absolute path, including a valid future path, or null |
+| `openFile` | `[path,action]` | null. Actions are `reveal`, `default` and `browser` |
+| `readFile` | `[path,mode?]` | File artifact. `"source"` requests HTML text |
+| `saveFile` | `[path,text,expected]` | `{saved:true}` or `{saved:false,text}` with current text. Null expected means create exclusively |
+| `saveFileAsset` | `[path,base64]` | `{path,relative}`. A collision adds `-2` through `-50` |
+| `listDir` | `[scope,options?]` | `[{name,dir}]`. The empty scope lists the mount. Options are `{dotfiles,ignored}` booleans |
+| `createEntry` | `[path,kind]` | null. Kind is `file` or `folder` |
+| `renamePath` | `[path,name]` | null. A leaf renames in place, a path moves to an existing parent |
+| `duplicatePath` | `[path]` | New sibling path with a numbered copy suffix |
+| `deletePath` | `[path]` | null. See deletion modes below |
+| `searchFiles` | `[scope,query]` | Up to 100 fuzzy-ranked paths |
+| `warmFileSearch` | `[scope?]` | null after building the filename index |
+| `searchCode` | `[scope,query,options?]` | Up to 200 `{path,line,text}` matches, one-based lines and at most 20 per file |
+| `watchFiles` | `[scope]` | null. Replaces the existing watch |
+| `unwatchFiles` | `[]` | null. Stops polling |
+| `pagePath` | `[threadId,callId,page]` | Existing HTML path or null. Compressed pages materialize as standalone files |
+| `openPage` | `[threadId,callId,page,action]` | null. Actions are `reveal` and `browser` |
+| `savePage` | `[threadId,callId,page,title]` | Chosen absolute HTML destination or null on cancellation |
+| `attachmentPreview` | `[threadId,attachmentId]` | PNG data URL up to 320 pixels on the longer side or null |
+| `attachmentImage` | `[threadId,attachmentId]` | Original image data URL or null |
+| `attachmentText` | `[threadId,attachmentId]` | UTF-8 text, Markdown, CSV or JSON contents or null |
+| `openAttachment` | `[threadId,attachmentId]` | null after opening an allowed type |
+| `saveImage` | `[name,bytes]` | Chosen absolute image destination or null on cancellation |
+| `stagePendingPage` | `[html]` | Pending preview URL |
+| `stagePendingFile` | `[name,bytes]` | Pending PDF, audio or video URL, or null for unsupported types |
+| `listComments` | `[threadId]` | Comment pins, or an empty array for a missing thread |
+| `editComments` | `[threadId,op]` | Updated comment pins |
+| `listProjectArtifacts` | `[projectId,excludedThreadIdOrNull]` | `[{threadId,threadTitle,group,title,kind,versions,updatedAt}]` |
+| `findOpen` | `[browserIdOrNull,seed,editor]` | null. A browser target has the `browser:` prefix |
+| `findQuery` | `[query,matchCase]` | null |
+| `findStep` | `[forward]` | null |
+| `findClose` | `[]` | null |
+| `findRefresh` | `[]` | null |
+| `findEditorResult` | `[active,matches]` | null |
+
+File artifacts include `folder` and `relative`. `type` determines whether the artifact carries `text`, an image data URL, a sandboxed HTML/PDF/audio/video `url`, or an unsupported `reason`. A directory also has `dir:true`.
+
+Search options are `{caseSensitive,wholeWord,regex,include,exclude}`. The last two are comma-separated glob strings. Omitted options use smart-case literal matching. A repository marker enables hidden files by default. File searches honor nested `.gitignore`, `.ignore` and `.rgignore` rules, including common negations, anchoring and double stars. The filename index also includes ignored `.env*` names inside repositories. The include/exclude implementation covers common brace alternatives and globs. It does not read global Git configuration or provide every Git ignore or ripgrep glob extension. Regex mode needs `rg` on PATH. It receives a private pattern file and bounded, descriptor-checked UTF-8 source on stdin.
+
+Comment operations are `{op:"add",group,page,version,anchor,text}`, `{op:"reply",id,text}`, `{op:"status",id,status}`, `{op:"delete",id}` and `{op:"sent",ids}`. Anchors are `{kind:"point",x,y}` or `{kind:"element",selector,tag,text,fx,fy}`. Replies reopen resolved pins. The oldest resolved pin is pruned first at the 500-pin limit. Project artifacts use successful page and code guide calls from the 30 most recent eligible workspace threads, grouped per thread and ordered by latest completion.
+
+## Desktop integration
+
+The host owns the event loop. These additional methods use the same envelope and positional arrays as the upstream invokes.
+
+- `pollFiles([])` compares the watched checkout with its last snapshot. Forward `{dirs:[...]}` or `{failed:true}` as `filesChanged`. A null result means no notification. Polling coalesces changes, skips known build outputs and cannot report a transient change that leaves identical state between polls. A missing watch root or changed checkout disables that watch.
+- `pollFind([])` drains up to 128 queued `{name,value}` pairs. Forward `findShow`, `findResult` and `findEditor` to the renderer. Route `findPage` to the active document or browser named by `target`. It carries a request `id` and one of `{type:"search",query,matchCase}`, `{type:"step",forward}` or `{type:"close",keepSelection}`. The document or editor performs the actual search, highlighting and focus management.
+- `findPageResult([id,active,matches])` reports a document result. Replies from superseded requests are ignored. Editor results use the upstream `findEditorResult`.
+- `readPreview([url,range?])` is a trusted scheme-loader adapter. It returns `{status,headers,body}` for a `werk-preview://` or legacy `rokura-preview://` URL. Forward headers unchanged, especially the sandbox policy. The body uses `$bytes`, or null on a 404. A single HTTP-style `bytes=...` range supports seeking. Valid responses use 200, 206 or 416. The package does not start an HTTP server or run a page renderer.
+- `clearPendingPreviews([])` releases this host's staged entries, including media descriptors. Call it at session teardown. The queue also evicts the oldest entry when adding a 31st item.
+- `listUserEdits([threadId])` returns up to 50 recent `{path,created}` records. It preserves creation across subsequent saves. This history is a best-effort hint for the active thread. A metadata failure after publication does not turn a completed file save into a failed save.
+
+Use one private `root` per host session or coordinate its consumers. Each root has one active directory watch, one find bar and one cached filename index. A caller should validate and authorize thread access before forwarding inbound requests. The package checks thread membership through `workspace.getThreadLayout` and reads `getWorkspace`, `searchThreads` and `threadEventsSince` through the workspace RPC boundary.
+
+### Native operations
+
+- On macOS, the package uses `open`, Safari, `osascript` and `sips`. On Linux it uses `xdg-open`, `zenity` and `gdk-pixbuf-thumbnailer`. Linux reveal opens the containing directory and browser actions use the system file association. Unsupported or missing desktop programs return errors or a null thumbnail. Project files with executable permission bits and recognized launchable file types are denied for direct opening.
+- A host that already owns a save panel can provide `BLOODYWERK_SAVE_PATH` to a single request. An empty value cancels, and a nonempty selection must be an absolute destination inside `cwd` with the appropriate extension. Otherwise the native panel starts in the checkout. A selected existing regular file is atomically replaced.
+- **Headless deletion is permanent.** To use desktop Trash, set `BLOODYWERK_DESKTOP=1` on the local host, with `BLOODYWERK_OWN_MACHINE` other than `0` and `BLOODYWERK_CLOUD_ONLY` other than `1`. Desktop deletion moves the selected leaf by descriptor into a private staging directory and invokes `/usr/bin/trash` on macOS or `/usr/bin/gio trash` on Linux. This requires the same filesystem for app state and the selection. If the utility fails the host tries to restore the original path and otherwise reports the recovery location. It never switches to permanent deletion after a Trash failure. Native Put Back may refer to the staging directory.
+- All process calls use structured argument arrays. Save-panel prompts use constant code and pass names as data. Interactive native open, picker and Trash commands are tested at the argument and selection boundaries. The suite never opens a live desktop panel or touches the user's Trash.
+
+## Storage and bounds
+
+- `<root>/files/` contains atomic JSON metadata, the advisory lock, and materialized HTML for compressed snapshots. `<root>/staged/` holds random pending IDs and their metadata. Live project media is re-opened only in the same checkout. HTML and supplied byte arrays are snapshots.
+- `<root>/threads/<threadId>/` holds workspace-created attachments by ID, `comments.json` and `previews/<previewKey>/`. The 16-hex key uses Werk's two FNV-1a passes over JavaScript UTF-16 code units. Both raw preview folders and version-1 `manifest.json` snapshots are supported. Gzip assets under `<root>/preview-assets/<sha256>.gz` are checked against the manifest's size and SHA-256.
+- An installer can put `inter-latin-wght-normal.woff2`, `mermaid.min.js` and `elk.bundled.js` in `<root>/kit/`. These map to `kit/inter.woff2`, `kit/mermaid.js` and `kit/elk.js` in preview URLs. Assets are never fetched. Standalone HTML export inlines available kit resources, local images, fonts, styles, scripts, ES modules and lazy styles. The bounded markup and module scanner preserves missing, remote and unsupported references. Dynamically constructed URLs, workers, full browser grammar, page screenshots and live renderer script injection are outside this adapter.
+- Text reads and saves are limited to 5 MiB, pasted image assets to 10 MiB and attachment / preview bodies to 20 MiB. Request byte ranges for larger project media. Standalone output is capped at 32 MiB, 1,024 asset reads and 256 modules. JSON state is capped at 16 MiB per file. A single RPC tuple is limited to 90 MiB. Thumbnail decoding accepts PNG, JPEG, GIF and WebP headers up to 40 megapixels.
+- Tree scans and deletion are limited to 200,000 entries and depth 64. Copies allow 20,000 entries, 64 MiB per file and 128 MiB total. Code search reads up to 256 MiB of eligible UTF-8 text. The filename cache checks ancestor rule files and directory metadata, and expires after 15 seconds. These bounds can reject unusually large trees.
+- Descendant traversal uses directory descriptors and no-follow opens. New files use exclusive hard-link publication, updates use sibling temporary files and atomic rename. Host mutations serialize on a bounded lock. External editors do not share this lock and can still race a compare-and-save or rename. The trusted application directory and the supplied checkout root must remain stable. Native desktop applications re-open paths outside this package's descriptor lifetime.
+
+## Upstream mapping and verification
+
+The wire specification lives in Werk's `packages/protocol/src/host-api/ipc.ts` and `ipc-channels.ts`. Under `packages/host/src/` the corresponding behavior comes from `handlers/file-handlers.ts`, `workspace/workspace-fs.ts`, `workspace/file-index.ts`, `threads/attachments.ts`, `threads/artifacts.ts`, `file-watch.ts`, `canvas/comments.ts`, `canvas/preview-cas.ts`, `canvas/preview-files.ts`, `canvas/canvas-assets.ts` and `canvas/save-page.ts`. Tests exercise upstream explorer, preview, save-page, comment and artifact examples in isolated Blood `TempDir` fixtures, including workspace-generated attachment IDs, real regex subprocesses and native thumbnail resizing when available.
+
+Run from the repository root with Blood 0.0.25 and ripgrep installed.
+
+```sh
+EXTRA_PKGS="workspace gitops" .local/verify files check packages/files
+EXTRA_PKGS="workspace gitops" .local/verify files lint packages/files
+EXTRA_PKGS="workspace gitops" .local/verify files test packages/files
+```

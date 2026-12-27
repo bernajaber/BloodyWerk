@@ -1,0 +1,91 @@
+# Forge
+
+Blood 0.0.25 port of Werk's GitHub checks, repository picker, branch PRs, reviews, issue links, Linear planning, project activity and launches. The only public functions are `forge.methods()` and `forge.call(name, args, root, cwd)`.
+
+The caller supplies `std.sys.Fs`, `std.sys.Env`, `std.sys.Clock`, `std.sys.Process`, `std.sys.Random` and `std.sys.Net`. The settings RPC needs the network service. Pass the private absolute app data directory as `root` and the resolved absolute checkout as `cwd`. The host must resolve a thread or Place before dispatching a checkout operation. Project reads resolve the project's main folder through workspace for connector permissions. The input is a JSON array encoded as a string. Results are JSON strings with `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. Case-sensitive names come from the upstream IPC channels.
+
+## RPCs
+
+In the tables, `place` means `{projectId,worktreeId,placement?}` with a nullable worktree ID. A `checkout` is a Place or a thread ID. Placement defaults to `local`. A trailing `?` indicates an optional field or argument.
+
+| GitHub method | Argument tuple | Value |
+| --- | --- | --- |
+| `getChecks` | `[place]` | ChecksView with PR, CI, review threads, top-level comments and viewer, or a reason for unavailability |
+| `getCheckLog` | `[place,jobUrl]` | Last 200 log lines, or null |
+| `createPullRequest` | `[place,{title,body,base?}]` | Refreshed ChecksView |
+| `suggestPullRequest` | `[place,{base?,threadId?}?]` | Generated title and body from committed changes |
+| `replyToPrComment` | `[place,prNumber,commentId,body]` | Refreshed ChecksView |
+| `resolvePrThread` | `[place,graphqlThreadId]` | Refreshed ChecksView |
+| `postPrComment` | `[place,prUrl,body]` | Refreshed ChecksView |
+| `editPrComment` | `[place,commentId,body]` | Refreshed ChecksView |
+| `deletePrComment` | `[place,commentId]` | Refreshed ChecksView |
+| `listGitHubRepos` | `[]` | Recent repositories, connection status and default clone/workspace paths |
+| `cloneGitHubRepo` | `[{url,githubRepo?,parentDir?}]` | Verified local checkout path |
+| `getBranchPr` | `[checkout]` | Branch PR or null |
+| `postPrReview` | `[checkout,{prNumber,headSha,event,body,comments}]` | Review URL in `{url}` |
+| `getWorktreePrs` | `[projectId,placement?,worktreeIds?]` | Map keyed by worktree ID. A null entry means no PR. Failed lookups are omitted. |
+| `listPullRequests` | `[projectId,placement?]` | Open PRs ranked by requested review, authorship and update time |
+
+Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline comment has `path`, `line`, `side` (`LEFT` or `RIGHT`), `body` and optional `startLine`. Forge verifies the live open PR head and checks comments against the paginated files and patch hunks. It verifies the head again after reading the diff. The POST pins `commit_id`. GitHub performs final line validation when it omits a large patch with positive change counts.
+
+| Issue and project method | Argument tuple | Value |
+| --- | --- | --- |
+| `getProjectIssues` | `[projectId,placement?,include?]` | Issues by requested ID, team statuses, connected flag, optional linkedTasks and threadLinks |
+| `setThreadIssue` | `[threadId,issueIdOrUrlOrNull]` | null |
+| `linkThreadTask` | `[threadId,{ref,source?,key?}]` | null |
+| `unlinkThreadTask` | `[threadId,source,id]` | null |
+| `listRecentIssues` | `[query?]` | Assigned or matching issues |
+| `groupLinearIssues` | `[projectId,{query?,issueIds?,linearProjectIds?}]` | Search results or resolved issues and projects with membership |
+| `projectTicketPlan` | `[projectId,groupId,mode?]` | Plan, links, fetchedAt, refreshing and optional warning. Mode can be `cached` or `refresh`. |
+| `validateProjectTicket` | `[projectId,groupId,issueId]` | Fresh, verified ready Linear issue |
+| `projectCatchUp` | `[projectId,groupId,resumeThreadId?]` | Waiting questions, approvals and outcomes |
+| `startProjectTask` | `[projectId,groupId,taskIdOrIssue,branchOrNull,reviewedTitle]` | ID of a blank, linked thread. A direct Linear ticket uses `{issueId}` and a null branch. |
+| `launchProjectTickets` | `[projectId,groupId,[{issueId,branch,revision},...]]` | Per-ticket `{issueId,threadId,queued:true}` or `{issueId,error}` |
+
+`include` accepts Linear IDs or issue URLs and explicit `thread:<id>` references for archived threads. Explicit unlinks persist. Automatic Linear matches are verified in branch, cached PR, first-message order, with at most five candidates per source. The first message is scanned for threads active within 14 days. Plain can use a trusted MCP server to resolve a thread reference. Existing tasks are read from `todosSnapshot`.
+
+## Configuration and safety
+
+| Trusted host variable | Behavior |
+| --- | --- |
+| `BLOODYWERK_GH` | Optional absolute path to trusted gh. Defaults to common Homebrew and system locations. |
+| `BLOODYWERK_GITHUB_WRITE` | Exact `owner/repo` allowed for GitHub mutations. Disabled when absent. The checkout repository and GitHub URL must match. |
+| `BLOODYWERK_GITHUB_CLONE=1` | Enables cloning credential-free GitHub.com HTTPS or SSH URLs. Clones default to `root/repos`. |
+| `BLOODYWERK_CLONE_PARENT` | Explicitly allows one additional absolute clone parent. |
+| `BLOODYWERK_GH_STACK=1` | Allows an installed, trusted gh stack extension. |
+| `BLOODYWERK_LINEAR_KEY` | Optional personal Linear API key for read-only GraphQL over system TLS. This takes priority over MCP. |
+| `BLOODYWERK_LINEAR_MCP` | Verified read-only Linear server name. Defaults to `linear`. |
+| `BLOODYWERK_LINEAR_ACCOUNT` | Stable, account-specific MCP identity, changed on account switches. Without it, MCP display caches are disabled. Direct API caches use a digest of the key. |
+| `BLOODYWERK_PLAIN_MCP` | Explicitly enables Plain resolution using the named server's read-only `get_thread`. |
+| `BLOODYWERK_FORGE_LAUNCH=1` | Allows local project worktree, thread and queue creation. |
+
+Use an already authenticated GitHub CLI. Only gh receives `GH_TOKEN` or `GITHUB_TOKEN` in the child environment. Commands use structured arguments, bounded capture and timeouts. Mutating request bodies and the Linear curl configuration travel on stdin. Clone URLs with embedded credentials are rejected. Command stderr is classified into fixed messages. Forge checks for configured GitHub and Linear credentials in command arguments, RPC inputs and returned text. The log viewer and PR draft input mask common credential markers and PEM blocks. Masking cannot identify every secret, so treat CI logs and committed changes as sensitive.
+
+The production command adapter targets Unix systems with `/usr/bin/git` and `/usr/bin/curl`. PR creation requires an existing remote branch and preserves the submitted body. It does not push commits. Edits and deletions require matching viewer ownership. On ambiguous write responses, inspect GitHub before retrying.
+
+For MCP, the host must have called `connectors.prepare(root, projectFolder, "", false, "auto")` for trusted read grants. Forge uses `connectors.invoke` with the same scope. Grant only the needed tools from `get_user`, `get_issue`, `get_project`, `list_issue_statuses`, `list_issues`, `list_projects` and optional Plain `get_thread`. The recent picker uses the active folder. A connector error preserves existing automatic links unless the response explicitly identifies a missing record. Forge makes no Linear writes.
+
+## Host integration and limits
+
+- Direct Blood dependencies are `bw`, `workspace`, `gitops`, `tasks`, `settings`, `models` and `connectors`. Workspace also depends on `knowledge`. Forge adds no native FFI.
+- The host supplies local checkout routing. Direct cloud checks return the upstream unavailable reason. Cloud PR reads are empty and cloud mutations are rejected. No cloud execution, GitHub Enterprise or cross-fork PR creation is implemented. Checks read the first 50 review threads, 50 comments per thread and 50 top-level comments. A branch PR cache lasts one minute and may supply a stale sidebar result on transient lookup errors for up to a day.
+- `suggestPullRequest` sends up to 60,000 UTF-16 units of committed changes and up to 30 commit subjects of 512 units each to the configured small, thread or default model on request. It never creates a PR. Missing model access or a failed comparison returns an error.
+- Workspace owns threads and tasks owns Todo items. Their current public APIs lack generic setters for thread issue metadata and existing Todo-to-workspace-thread attachments. Forge persists associations atomically under `root/forge/links`. Merge `getProjectIssues.threadLinks[threadId]` into the corresponding thread's `issue` and `links` display fields. Task-side overlays, workspace broadcasts and deleted-thread garbage collection are separate integration work. Stale links are excluded when their threads disappear.
+- The `projects` feature flag gates group lookup, planning, validation, catch-up and launches. Todo starts also require `todos`. The planner checks up to eight linked projects, 50 tickets and 25 external blockers, retaining additional rows for display. Refresh is synchronous. Cached display data may survive outages with a warning. If a project listing stops partway through, verified pages are kept. Older members missing from those pages can still appear in the links display. Validation and launch always reread live membership, relations and status. Pass the exact opaque revision and branch returned by forge. Revisions are computed from canonicalized JSON.
+- Catch-up is local and synchronous. It returns single text/choice questions, generic approvals for more complex actions, existing cached outcomes, and the upstream count-based fallback for the latest eligible turn. It bounds backfill to three recent unread threads plus the requested resume thread. It sends no transcript to a model and cannot answer pending approvals.
+- A batch accepts one to five distinct reviewed tickets and branches. A state-directory lock covers verification and launch. The actual workspace queue records an untyped message restricted to the reviewed ticket. The host's regular turn runner must consume it, for example through `runQueuedMessage`. Queue acceptance confirms persistence only. Failed launches report retained threads and worktrees for inspection. Forge never force-deletes a checkout or silently substitutes a branch.
+
+## Verification
+
+From the repository root, use the package-scoped verifier. Its dependency copies reside in the forge scratch workspace.
+
+```sh
+export EXTRA_PKGS="workspace gitops settings models tasks connectors knowledge"
+.local/verify forge check packages/forge
+.local/verify forge lint packages/forge
+BLOOD_NO_VERDICT_CACHE=1 .local/verify forge test packages/forge
+```
+
+Tests use recorded subprocess and service interactions, memory filesystems and isolated temporary directories. Integration fixtures disable native processes and simulate the network. They exercise real workspace, settings and task storage, including a new blank Todo thread and a Linear ticket with a scripted GraphQL response. The queue test checks that a mismatched turn cannot consume the message and that a matching turn does. No live GitHub, Linear, Plain, model, Git or user repository access is required.
+
+The fixtures follow Werk's `checks-gh`, `checks-handlers`, `github-repos`, `branch-pr`, PR review, `issue-link`, `issue-service`, `ticket-plan`, `linear-cache`, `project-catch-up`, `project-launch` and project task starter behavior.

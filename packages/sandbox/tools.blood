@@ -1,0 +1,235 @@
+/// Direct model tools. The caller supplies the policy and approval independently
+/// of the model's JSON. All capabilities are rechecked on execution.
+namespace sandbox
+
+priv const MAX_FILE: u64 = 4194304
+priv const MAX_INPUT: u64 = 8388608
+priv const MAX_PAGE: u64 = 39872
+priv const MAX_PATH: u64 = 4096
+priv const MAX_DEPTH: u64 = 64
+priv const MAX_EDITS: u64 = 100
+
+priv struct Refusal { message: str }
+
+priv fn refused(message: str) -> Refusal { Refusal { message: message.clone() } }
+
+priv fn known_policy(policy: str) -> bool {
+    policy == "read-only" || policy == "ask" || policy == "auto" || policy == "yolo"
+}
+
+priv fn writes(name: str) -> bool {
+    name == "write_file" || name == "edit_file" || name == "multi_edit"
+}
+
+priv fn descriptor(name: str, description: str, fields: str, required: Vec<str>) -> str {
+    let keys = std.json.encode(required)
+    let schema = "{\"type\":\"object\",\"properties\":{$fields},\"required\":$keys,\"additionalProperties\":false}"
+    "{\"type\":\"function\",\"function\":{\"name\":${bw.q(name)},\"description\":${bw.q(description)},\"parameters\":$schema}}"
+}
+
+/// OpenAI Chat Completions descriptors. An unknown policy has no capabilities.
+pub fn definitions(policy: str, review: bool) -> str {
+    if !known_policy(policy) { return "[]" }
+    let locked = review || policy == "read-only"
+    let path = "\"path\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Workspace-relative path. No symlinks or parent components.\"}"
+    let glob = "\"glob\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Optional glob such as **/*.ts\"}"
+    let read_limit: u64 = if review { 200 } else { 2000 }
+    let search_limit: u64 = if review { 30 } else { 2000 }
+    let tools: Vec<str> = []
+    tools.push(descriptor("read_file",
+        "Read numbered UTF-8 text lines. Use offset (one-based) and limit for another page.",
+        "$path,\"offset\":{\"type\":\"integer\",\"minimum\":1},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":$read_limit}",
+        ["path"]))
+    tools.push(descriptor("list_files",
+        "List workspace files recursively in sorted order. Path defaults to the root. Offset is zero-based.",
+        "$path,$glob,\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2000}",
+        []))
+    tools.push(descriptor("search",
+        "Search UTF-8 files by regular expression or literal string. Returns paths and numbered lines. Context is capped at 20 lines.",
+        "$path,$glob,\"pattern\":{\"type\":\"string\",\"minLength\":1},\"ignore_case\":{\"type\":\"boolean\"},\"literal\":{\"type\":\"boolean\"},\"files_only\":{\"type\":\"boolean\"},\"context\":{\"type\":\"integer\",\"minimum\":0},\"max_results\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":$search_limit}",
+        ["pattern"]))
+    if !locked {
+        let one = "\"old_string\":{\"type\":\"string\",\"minLength\":1},\"new_string\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"}"
+        tools.push(descriptor("write_file",
+            "Create or replace a UTF-8 file. Prefer edit_file for existing files.",
+            "$path,\"content\":{\"type\":\"string\"}", ["path","content"]))
+        tools.push(descriptor("edit_file",
+            "Replace an exact string in a file. Include whitespace and enough context for one match, or set replace_all.",
+            "$path,$one", ["path","old_string","new_string"]))
+        tools.push(descriptor("multi_edit",
+            "Apply ordered exact replacements to one file. Each sees the previous result. All edits must succeed before writing.",
+            "$path,\"edits\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":100,\"items\":{\"type\":\"object\",\"properties\":{$one},\"required\":[\"old_string\",\"new_string\"],\"additionalProperties\":false}}",
+            ["path","edits"]))
+    }
+    let scope = if locked { "Only read-only commands are available." } else {
+        "Also accepts sleep, mkdir, touch, cp, mv and single-file rm. Use file tools for text changes."
+    }
+    tools.push(descriptor("run_command",
+        "Run one system command with network disabled. Supports pwd, ls, cat, head, tail, wc, grep, find, stat, du, sort, uniq, diff, cmp, cut, nl, od, sed -n '1,20p', echo, printf, basename, dirname, env, true, false and yes. Use relative file arguments, options first, single or double quotes. No shell operators, redirects, scripts, git or build tools. $scope",
+        "\"command\":{\"type\":\"string\",\"minLength\":1},\"cwd\":{\"type\":\"string\",\"minLength\":1},\"description\":{\"type\":\"string\",\"maxLength\":80},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":600000}",
+        ["command"]))
+    "[${std.text.join(tools, ",")}]"
+}
+
+priv struct Edit {
+    old: str = "",
+    replacement: str = "",
+    all: bool = false,
+}
+
+priv struct Request {
+    path: str = ".",
+    content: str = "",
+    edits: Vec<Edit> = [],
+    pattern: str = "",
+    glob: str = "",
+    ignore_case: bool = false,
+    literal: bool = false,
+    files_only: bool = false,
+    context: u64 = 0,
+    offset: u64 = 0,
+    limit: u64 = 0,
+    command: str = "",
+    timeout_ms: u64 = 120000,
+}
+
+priv fn num_field(c: std.json.Cursor, low: u64, high: u64) -> u64 fails { std.json.Bad, Refusal } {
+    let v = c.as_u64()?
+    if v < low || v > high { fail refused("Integer argument out of range") }
+    v
+}
+
+priv fn text_field(c: std.json.Cursor, low: u64, high: u64) -> str fails { std.json.Bad, Refusal } {
+    let s = c.as_str()?
+    if s.len() < low || s.len() > high || s.contains("\0") {
+        fail refused("Invalid string length or embedded NUL")
+    }
+    s
+}
+
+priv fn display_field(c: std.json.Cursor, max_chars: u64) fails { std.json.Bad, Refusal } {
+    let s = text_field(c, 0, 4 * max_chars)?
+    if std.text.char_count(s) > max_chars || !printable(s) { fail refused("Invalid command display text") }
+}
+
+priv fn edit_field(mut edit: Edit, key: str, c: std.json.Cursor) fails { std.json.Bad, Refusal } {
+    match key {
+        "old_string" => edit.old = text_field(c, 1, MAX_FILE)?,
+        "new_string" => edit.replacement = text_field(c, 0, MAX_FILE)?,
+        "replace_all" => edit.all = c.as_bool()?,
+        _ => fail refused("Unexpected edit property"),
+    }
+}
+
+priv fn check_edit(keys: Vec<str>) fails { Refusal } {
+    if !keys.contains("old_string") || !keys.contains("new_string") {
+        fail refused("Each edit requires old_string and new_string")
+    }
+}
+
+priv fn parse_edits(mut req: Request, array: std.json.Cursor) fails { std.json.Bad, Refusal } {
+    let entries = array
+    loop {
+        let .Some(item) = entries.next_elem()? else { break }
+        if req.edits.len() >= MAX_EDITS { fail refused("Too many edits (maximum 100)") }
+        let fields = item
+        let keys: Vec<str> = []
+        let edit = Edit {}
+        loop {
+            let .Some(pair) = fields.next_field()? else { break }
+            let key = pair.key_str()?
+            if keys.contains(key) { fail refused("Duplicate edit property") }
+            edit_field(mut edit, key, pair.value)?
+            keys.push(move key)
+        }
+        check_edit(keys)?
+        req.edits.push(move edit)
+    }
+    if req.edits.is_empty() { fail refused("At least one edit is required") }
+}
+
+// One strict decoder for both the approval preview and execution. Unknown fields
+// (including model-supplied policy/approval flags) and duplicate keys are errors.
+priv fn decode(name: str, input: str) -> Request fails { std.json.Bad, Refusal } {
+    if input.len() > MAX_INPUT { fail refused("Tool arguments exceed 8 MiB") }
+    if !writes(name) && name != "read_file" && name != "list_files" && name != "search" && name != "run_command" {
+        fail refused("Unknown tool")
+    }
+    // Cursor would replace unpaired UTF-16 escapes with U+FFFD. Never silently
+    // edit a different filename, or change the bytes of an exact replacement.
+    if input.contains("\\u") {
+        let strict = std.json.Pull.with_surrogates(input, .Reject)
+        strict.skip_value()?
+    }
+    let req = Request {}
+    let single = Edit {}
+    let obj = std.json.Cursor.new(input)
+    let keys: Vec<str> = []
+    loop {
+        let .Some(pair) = obj.next_field()? else { break }
+        let key = pair.key_str()?
+        if keys.contains(key) { fail refused("Duplicate tool property") }
+        let v = pair.value
+        if (key == "path" && name != "run_command") || (key == "cwd" && name == "run_command") {
+            req.path = text_field(v, 1, MAX_PATH)?
+        } else if (name == "read_file" || name == "list_files") && key == "offset" {
+            req.offset = num_field(v, if name == "read_file" { 1 } else { 0 }, 4294967295)?
+        } else if (name == "read_file" || name == "list_files") && key == "limit" {
+            req.limit = num_field(v, 1, 2000)?
+        } else if (name == "list_files" || name == "search") && key == "glob" {
+            req.glob = text_field(v, 1, 256)?
+        } else if name == "search" {
+            match key {
+                "pattern" => req.pattern = text_field(v, 1, 1024)?,
+                "ignore_case" => req.ignore_case = v.as_bool()?,
+                "literal" => req.literal = v.as_bool()?,
+                "files_only" => req.files_only = v.as_bool()?,
+                "context" => req.context = num_field(v, 0, 4294967295)?,
+                "max_results" => req.limit = num_field(v, 1, 2000)?,
+                _ => fail refused("Unexpected search property"),
+            }
+        } else if name == "write_file" && key == "content" {
+            req.content = text_field(v, 0, MAX_FILE)?
+        } else if name == "edit_file" {
+            edit_field(mut single, key, v)?
+        } else if name == "multi_edit" && key == "edits" {
+            parse_edits(mut req, v)?
+        } else if name == "run_command" {
+            match key {
+                "command" => req.command = text_field(v, 1, 16384)?,
+                "timeout_ms" => req.timeout_ms = num_field(v, 1, 600000)?,
+                "description" => display_field(v, 80)?,
+                "justification" => display_field(v, 300)?,
+                "outside_sandbox" => {
+                    if v.as_bool()? { fail refused("Running outside the sandbox is disabled") }
+                },
+                _ => fail refused("Unexpected command property"),
+            }
+        } else {
+            fail refused("Unexpected tool property")
+        }
+        keys.push(move key)
+    }
+    if !obj.at_end() { fail refused("Expected a single JSON object") }
+    if (name == "read_file" || writes(name)) && !keys.contains("path") { fail refused("Missing path") }
+    if name == "write_file" && !keys.contains("content") { fail refused("Missing content") }
+    if name == "edit_file" {
+        check_edit(keys)?
+        req.edits.push(move single)
+    }
+    if name == "multi_edit" && req.edits.is_empty() { fail refused("Missing edits") }
+    if name == "read_file" && req.offset == 0 { req.offset = 1 }
+    if name == "search" && req.pattern == "" { fail refused("Missing pattern") }
+    if name == "run_command" && req.command == "" { fail refused("Missing command") }
+    req
+}
+
+priv fn clip(s: view str, bytes: u64) -> str from {} {
+    if s.len() <= bytes { return s.to_owned() }
+    let end = s.floor_char_boundary(bytes)
+    "${s[0..end]}…"
+}
+
+priv fn response(output: str, summary: str, meta: str) -> str {
+    "{\"output\":${bw.q(output)},\"summary\":${bw.q(clip(summary, 320))},\"meta\":$meta}"
+}

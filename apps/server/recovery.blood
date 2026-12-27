@@ -1,0 +1,158 @@
+namespace server
+
+priv fn pending_approvals(events: Vec<str>) -> Set<str> {
+    let requests: Map<str, str> = Map.new()
+    let resolved: Set<str> = Set.new()
+    let attempted: Set<str> = Set.new()
+    for event in events {
+        let request = bw.text(event, "requestId")
+        let call = bw.text(event, "callId")
+        match bw.text(event, "type") {
+            "approval.request" => if call != "" { requests.insert(request.clone(), call.clone()) }
+            "approval.resolved" => {
+                let _ = resolved.insert(request.clone())
+                if bw.flag(event, "approved") {
+                    if requests.lookup(request) is .Some(id) { let _ = attempted.insert(id.clone()) }
+                }
+            }
+            "tool.output" => { let _ = attempted.insert(call.clone()) }
+            _ => ()
+        }
+    }
+    let waiting: Set<str> = Set.new()
+    for key in requests.keys_view() {
+        let call = requests.lookup(key) ?? ""
+        if !resolved.contains(key) && !attempted.contains(call) { let _ = waiting.insert(call.clone()) }
+    }
+    waiting
+}
+
+priv fn complete_calls(mut history: Vec<str>, events: Vec<str>, pending: Vec<str>) fails { Problem } {
+    let last = history.len()
+    for i in 0..history.len() {
+        if bw.text(history[i], "role") == "assistant" { last = i }
+    }
+    if last == history.len() { return }
+    let answered: Set<str> = Set.new()
+    for i in last + 1..history.len() {
+        if bw.text(history[i], "role") != "tool" { continue }
+        for part in bw.items(bw.raw(history[i], "content")) {
+            let _ = answered.insert(bw.text(part, "toolCallId"))
+        }
+    }
+    let results: Vec<str> = []
+    for part in pending {
+        let id = bw.text(part, "toolCallId")
+        if id != "" && answered.insert(id.clone()) { results.push(part.clone()) }
+    }
+    let waiting = pending_approvals(events)
+    for call in bw.items(bw.raw(history[last], "content")) {
+        if bw.text(call, "type") != "tool-call" { continue }
+        let id = bw.text(call, "toolCallId")
+        if id == "" || !answered.insert(id.clone()) { continue }
+        let short = if protocol.utf16_length(id) > 64 { "c_${digest(id)[0..16]}" } else { id.clone() }
+        let note = if waiting.contains(id) || waiting.contains(short) {
+            "The app stopped before this call ran."
+        } else {
+            "The app stopped while the call was running. Verify its effects before retrying."
+        }
+        results.push("{\"type\":\"tool-result\",\"toolCallId\":${bw.q(id)},\"toolName\":${bw.q(bw.text(call, "toolName"))},\"output\":{\"type\":\"text\",\"value\":${bw.q(note)}}}")
+    }
+    if results.is_empty() { return }
+    let position = last + 1
+    while position < history.len() && bw.text(history[position], "role") == "tool" { position += 1 }
+    let tool = "{\"role\":\"tool\",\"content\":${raw_rows(results)}}"
+    history.insert(position, move tool) catch { _ => fail invalid_storage() }
+}
+
+priv fn in_progress(events: Vec<str>) -> Option<u64> {
+    let start: Option<u64> = .None
+    for i in 0..events.len() {
+        match bw.text(events[i], "type") {
+            "turn.started" => start = .Some(i)
+            "turn.finished" => start = .None
+            _ => ()
+        }
+    }
+    start
+}
+
+priv fn close_interrupted(mut events: Vec<str>) fails { Problem } {
+    let .Some(at) = in_progress(events) else { return }
+    let input: u64 = 0
+    let output: u64 = 0
+    for i in at..events.len() {
+        let kind = bw.text(events[i], "type")
+        if kind != "context.updated" && kind != "agent.step" { continue }
+        let step = bw.raw(events[i], "step")
+        input += std.num.min(MAX_SAFE_INTEGER, bw.num(step, "inputTokens"))
+        output += std.num.min(MAX_SAFE_INTEGER, bw.num(step, "outputTokens"))
+        if input > MAX_SAFE_INTEGER || output > MAX_SAFE_INTEGER { fail invalid_storage() }
+    }
+    let last = events[events.len() - 1]
+    let seq = uint_arg(bw.raw(last, "seq"))? + 1
+    if seq > MAX_SAFE_INTEGER { fail invalid_storage() }
+    let session = bw.raw(last, "sessionId")
+    events.push("{\"type\":\"turn.finished\",\"seq\":$seq,\"sessionId\":$session,\"status\":\"interrupted\",\"usage\":{\"inputTokens\":$input,\"outputTokens\":$output}}")
+}
+
+priv fn recover_journal(mut history: Vec<str>, mut events: Vec<str>, entries: Vec<str>) -> bool fails { Problem } {
+    let next = if events.is_empty() { 0 } else { uint_arg(bw.raw(events[events.len() - 1], "seq"))? + 1 }
+    let stale = in_progress(events).is_none() && (for event in events {
+        if bw.text(event, "type") == "turn.finished" { break true }
+    } else { false })
+    if stale {
+        for entry in entries {
+            for event in rows(bw.raw(entry, "events"))? {
+                if uint_arg(bw.raw(event, "seq"))? >= next { stale = false; break }
+            }
+            if !stale { break }
+        }
+        if stale { return false }
+    }
+    let pending: Vec<str> = []
+    for entry in entries {
+        let checkpoint = bw.raw(entry, "checkpoint")
+        if checkpoint != "null" {
+            let at = uint_arg(bw.raw(checkpoint, "at"))?
+            if at > history.len() { fail problem(409, "Missing checkpoint. The journal is preserved.") }
+            history = history.slice(0, at)
+            for message in rows(bw.raw(checkpoint, "messages"))? { history.push(message.clone()) }
+            pending = rows(bw.raw(checkpoint, "pending"))?
+        }
+        for event in rows(bw.raw(entry, "events"))? {
+            let seq = uint_arg(bw.raw(event, "seq"))?
+            if seq < next { continue }
+            events.push(event.clone())
+            next = seq + 1
+        }
+        if events.len() > MAX_OBJECTS || history.len() > MAX_OBJECTS { fail too_large() }
+    }
+    complete_calls(mut history, events, pending)?
+    close_interrupted(mut events)?
+    true
+}
+
+priv fn recover(mut store: Store, id: str, options: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let data = thread_data(store, id)?
+    let events = rows(bw.raw(data, "events"))?
+    let history = rows(bw.raw(data, "history"))?
+    let holder = lease_holder(store, id)
+    let deferred = store.db.journals.contains(id) && holder != "" && holder != bw.text(options, "excludeLeaseOwner")
+    let recovered = false
+    if !deferred {
+        if store.db.journals.lookup(id) is .Some(entries) {
+            recovered = recover_journal(mut history, mut events, entries)?
+            if recovered {
+                let result = "{\"events\":${raw_rows(events)},\"history\":${raw_rows(history)}}"
+                write_log(mut store, id, result)?
+            } else { clear_journal(mut store, id)? }
+        }
+    }
+    let (version, size) = thread_meta(store.db, id)
+    let output = if bw.flag(options, "eventsOnly") { "null" } else { raw_rows(history) }
+    let value = "{\"events\":${raw_rows(events)},\"history\":$output,\"version\":$version,\"size\":$size,\"recovered\":${std.json.encode(recovered)}"
+    if deferred { value.push(",\"deferredRecovery\":true") }
+    value.push("}")
+    value
+}

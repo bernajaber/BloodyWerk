@@ -1,0 +1,239 @@
+/// The scanner only produces data. Source is never handed to an external runtime.
+namespace scriptkit
+
+priv const MAX_SOURCE: u64 = 65536
+priv const MAX_TOKENS: u64 = 8192
+priv const MAX_DEPTH: u64 = 48
+
+priv struct Fault {
+    message: str,
+    at: u64 = 0,
+    fatal: bool = false,
+}
+
+priv fn problem(message: str) -> Fault { Fault { message: message.clone() } }
+priv fn stopped(message: str) -> Fault { Fault { message: message.clone(), fatal: true } }
+priv fn syntax(at: u64, message: str) -> Fault { Fault { at, message: message.clone(), fatal: true } }
+
+priv fn location(source: str, at: u64) -> str {
+    let end = source.floor_char_boundary(std.num.min(source.len(), at))
+    let line: u64 = 1
+    let col: u64 = 1
+    for c: u32 in source[0..end].chars() {
+        if c == '\n' { line += 1; col = 1 }
+        else { col += 1 }
+    }
+    " (at line $line:$col)"
+}
+
+@derive(Copy, Eq)
+priv enum TokenKind { Name, Value, Mark, End }
+
+priv struct Token {
+    kind: TokenKind,
+    text: str,
+    at: u64,
+    newline: bool = false,
+}
+
+priv struct Scanner {
+    pos: u64 = 0,
+    newline: bool = false,
+    tokens: Vec<Token> = [],
+    // Each template substitution keeps its own nested brace count.
+    templates: Vec<u64> = [],
+}
+
+priv fn add_token(mut s: Scanner, kind: TokenKind, text: str, at: u64) fails { Fault } {
+    if s.tokens.len() >= MAX_TOKENS { fail syntax(at, "Script token limit reached") }
+    s.tokens.push(Token { kind, text: text.clone(), at, newline: s.newline })
+    s.newline = false
+}
+
+priv fn identifier_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_' || b == '$'
+}
+
+priv fn skip_space(mut s: Scanner, src: str) fails { Fault } {
+    while s.pos < src.len() {
+        let b = src.byte(s.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if b == '\n' || b == '\r' { s.newline = true }
+            s.pos += 1
+        } else if b == '/' && s.pos + 1 < src.len() && src.byte(s.pos + 1) == '/' {
+            s.pos = src.find_from("\n", s.pos + 2) ?? src.len()
+        } else if b == '/' && s.pos + 1 < src.len() && src.byte(s.pos + 1) == '*' {
+            let end = src.find_from("*/", s.pos + 2) catch {
+                NotFound {} => fail syntax(s.pos, "Unclosed comment"),
+            }
+            if src[s.pos..end].contains("\n") { s.newline = true }
+            s.pos = end + 2
+        } else { break }
+    }
+}
+
+// Encode both quote styles with std.json so escaped characters, including
+// surrogate pairs, have exactly one decoding path. Interpolation emits tokens
+// directly and never reparses the resulting string as program source.
+priv fn quoted(mut s: Scanner, src: str, quote: u8, resume: bool) fails { Fault } {
+    let at = s.pos
+    s.pos += 1
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('"')
+    if quote == '`' && !resume { add_token(mut s, .Mark, "(", at)? }
+    while s.pos < src.len() {
+        let b = src.byte(s.pos)
+        s.pos += 1
+        let hole = quote == '`' && b == '$' && s.pos < src.len() && src.byte(s.pos) == '{'
+        if b == quote || hole {
+            buf.push_byte('"')
+            let json = buf.to_str() ?? ""
+            let value = std.json.decode<str>(json) catch {
+                std.json.Bad { .. } => fail syntax(at, "Invalid string escape"),
+            }
+            add_token(mut s, .Value, bw.q(value), at)?
+            if hole {
+                if s.templates.len() >= MAX_DEPTH { fail syntax(at, "Template nesting limit reached") }
+                s.templates.push(0)
+                s.pos += 1
+                add_token(mut s, .Mark, "+", s.pos - 2)?
+                add_token(mut s, .Mark, "(", s.pos - 2)?
+            } else if quote == '`' {
+                add_token(mut s, .Mark, ")", s.pos - 1)?
+            }
+            return
+        }
+        if b == '\\' {
+            if s.pos == src.len() { break }
+            let escaped = src.byte(s.pos)
+            s.pos += 1
+            if escaped == '\'' || escaped == '`' || escaped == '$' {
+                buf.push_byte(escaped)
+            } else if escaped == '0' {
+                buf.push_str("\\u0000")
+            } else {
+                buf.push_byte('\\')
+                buf.push_byte(escaped)
+            }
+        } else if b == '"' { buf.push_str("\\\"") }
+        else if b == '\t' { buf.push_str("\\t") }
+        else if b == '\n' && quote == '`' { buf.push_str("\\n") }
+        else if b == '\r' && quote == '`' { buf.push_str("\\r") }
+        else { buf.push_byte(b) }
+    }
+    fail syntax(at, "Unclosed string")
+}
+
+priv fn regex_position(tokens: Vec<Token>) -> bool {
+    if tokens.is_empty() { return true }
+    match tokens[tokens.len() - 1].text {
+        ";" | "(" | "[" | "," | "=" | ":" | "return" | "=>" | "!" | "&&" | "||" | "?" => true,
+        _ => false,
+    }
+}
+
+priv fn regex_token(mut s: Scanner, src: str) fails { Fault } {
+    let at = s.pos
+    s.pos += 1
+    let in_class = false
+    while s.pos < src.len() {
+        let b = src.byte(s.pos)
+        s.pos += 1
+        if b == '\n' || b == '\r' { break }
+        if b == '\\' {
+            if s.pos < src.len() { s.pos += 1 }
+            continue
+        }
+        if b == '[' { in_class = true }
+        if b == ']' { in_class = false }
+        if b != '/' || in_class { continue }
+        let pattern = src[at + 1..s.pos - 1].clone()
+        let start = s.pos
+        while s.pos < src.len() && std.text.is_ascii_alpha(src.byte(s.pos)) {
+            let flag = src.byte(s.pos)
+            if flag != 'i' && flag != 'g' && flag != 'y' { fail syntax(s.pos, "Unsupported regex flag") }
+            for i in start..s.pos {
+                if src.byte(i) == flag { fail syntax(s.pos, "Duplicate regex flag") }
+            }
+            s.pos += 1
+        }
+        let flags = src[start..s.pos].clone()
+        add_token(mut s, .Value, "{\"source\":${bw.q(pattern)},\"flags\":${bw.q(flags)}}", at)?
+        return
+    }
+    fail syntax(at, "Unclosed regular expression")
+}
+
+priv fn number_token(mut s: Scanner, src: str) fails { Fault } {
+    let at = s.pos
+    while s.pos < src.len() && std.text.is_ascii_digit(src.byte(s.pos)) { s.pos += 1 }
+    if s.pos < src.len() && src.byte(s.pos) == '.' {
+        s.pos += 1
+        while s.pos < src.len() && std.text.is_ascii_digit(src.byte(s.pos)) { s.pos += 1 }
+    }
+    if s.pos < src.len() && (src.byte(s.pos) == 'e' || src.byte(s.pos) == 'E') {
+        s.pos += 1
+        if s.pos < src.len() && (src.byte(s.pos) == '+' || src.byte(s.pos) == '-') { s.pos += 1 }
+        while s.pos < src.len() && std.text.is_ascii_digit(src.byte(s.pos)) { s.pos += 1 }
+    }
+    let value = src[at..s.pos].clone()
+    if value.len() > 128 || !bw.valid(value) { fail syntax(at, "Invalid numeric literal") }
+    if !(std.num.parse_f64(value) ?? std.f64.NAN).is_finite() { fail syntax(at, "Expected a finite number") }
+    add_token(mut s, .Value, value, at)?
+}
+
+priv fn operator_size(src: str, at: u64) -> u64 {
+    let rest: view str = src[at..src.len()]
+    if rest.starts_with("===") || rest.starts_with("!==") || rest.starts_with("...") { return 3 }
+    if rest.starts_with("==") || rest.starts_with("!=") || rest.starts_with("=>") ||
+        rest.starts_with("&&") || rest.starts_with("||") || rest.starts_with("??") ||
+        rest.starts_with("<=") || rest.starts_with(">=") || rest.starts_with("?.") ||
+        rest.starts_with("++") || rest.starts_with("--") || rest.starts_with("+=") ||
+        rest.starts_with("-=") || rest.starts_with("*=") || rest.starts_with("/=") ||
+        rest.starts_with("%=") || rest.starts_with("**") { return 2 }
+    1
+}
+
+priv fn scan(src: str) -> Vec<Token> fails { Fault } {
+    if src.len() > MAX_SOURCE { fail stopped("Script exceeds 65536 bytes") }
+    let s = Scanner {}
+    loop {
+        skip_space(mut s, src)?
+        let at = s.pos
+        if at >= src.len() { break }
+        let b = src.byte(at)
+        if identifier_start(b) {
+            s.pos += 1
+            while s.pos < src.len() && (identifier_start(src.byte(s.pos)) || std.text.is_ascii_digit(src.byte(s.pos))) { s.pos += 1 }
+            if s.pos - at > 128 { fail syntax(at, "Identifier too long") }
+            add_token(mut s, .Name, src[at..s.pos].clone(), at)?
+        } else if std.text.is_ascii_digit(b) {
+            number_token(mut s, src)?
+        } else if b == '"' || b == '\'' || b == '`' {
+            quoted(mut s, src, b, false)?
+        } else if b == '/' && regex_position(s.tokens) {
+            regex_token(mut s, src)?
+        } else {
+            if b < 33 || b >= 127 { fail syntax(at, "Unsupported token") }
+            if !s.templates.is_empty() {
+                let last = s.templates.len() - 1
+                if b == '{' { s.templates[last] += 1 }
+                if b == '}' {
+                    if s.templates[last] == 0 {
+                        let _ = s.templates.pop() ?? 0
+                        add_token(mut s, .Mark, ")", at)?
+                        add_token(mut s, .Mark, "+", at)?
+                        quoted(mut s, src, '`', true)?
+                        continue
+                    }
+                    s.templates[last] -= 1
+                }
+            }
+            s.pos += operator_size(src, at)
+            add_token(mut s, .Mark, src[at..s.pos].clone(), at)?
+        }
+    }
+    if !s.templates.is_empty() { fail syntax(src.len(), "Unclosed template substitution") }
+    add_token(mut s, .End, "", src.len())?
+    s.tokens
+}

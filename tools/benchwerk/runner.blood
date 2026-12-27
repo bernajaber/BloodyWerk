@@ -1,0 +1,100 @@
+namespace benchwerk
+
+priv bundle Runtime = {
+    std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Signals,
+    std.sys.ProcSys, Darwin
+}
+
+priv fn interrupted(watch: std.sys.SignalWatcher) needs { std.sys.Signals } fails { Problem, std.sys.IoError } {
+    if std.sys.Signals.try_recv(watch)?.is_some() { fail problem("Interrupted.") }
+}
+
+priv fn still_running(pid: i32) needs { std.sys.ProcSys } fails { Problem, std.sys.IoError } {
+    // WNOWAIT keeps the leader's PID pinned until the owned handle aborts
+    // and reaps the group. Never signal PIDs obtained by enumerating tasks.
+    if std.sys.peek_child_exit(pid)? is .Some(status) { fail problem("Early exit $status.") }
+}
+
+priv fn collect(pid: i32, base: Timebase, keys: WindowKeys, watch: std.sys.SignalWatcher,
+    timer: std.time.Timer, mut state: Tracker, mut t: Trial) needs { Runtime } fails { Problem, std.sys.IoError } {
+    let qos = begin_observation()
+    t.observer_interactive_qos = qos.is_some()
+    defer end_observation(move qos)
+    let next: u64 = 0
+    let probe_window: u64 = 0
+    loop {
+        // Absolute deadlines avoid accumulating the cost of a snapshot. If
+        // the observer fell behind, skip expired slots, never burst-sample.
+        while timer.elapsed_ns() < next * 1000 {
+            let delay = std.u64.saturating_sub(next * 1000, timer.elapsed_ns())
+            if std.sys.Signals.wait(watch, .Some(delay))?.is_some() { fail problem("Interrupted.") }
+        }
+        interrupted(watch)?
+        still_running(pid)?
+        let tree = snapshot(pid, base, mut state)?
+        let before = timer.elapsed_ns() / 1000
+        let window: Option<bool> = if before >= probe_window || next == END_US {
+            let shown = visible(keys, pid)?
+            if shown { probe_window = if before < IDLE_US { IDLE_US } else { before + 1_000_000 } }
+            .Some(shown)
+        } else { .None }
+        let at_us = timer.elapsed_ns() / 1000
+        t.samples.push(Sample { at_us, tree, window })
+        if next == END_US { break }
+        next = std.num.min(END_US, (at_us / STEP_US + 1) * STEP_US)
+    }
+    still_running(pid)?
+    interrupted(watch)?
+}
+
+priv fn settled(state: Tracker, base: Timebase) -> bool needs { Darwin, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    loop {
+        let alive = for id in state.cpu.keys_view() {
+            if task_info(id.pid, base) is .Some(task) && task.id == id { break true }
+        } else { false }
+        if !alive { return true }
+        if timer.elapsed_ms() >= 1000 { return false }
+        std.time.sleep(std.time.millis(20))
+    }
+}
+
+priv fn observe(cmd: std.sys.Command, keys: WindowKeys, base: Timebase,
+    watch: std.sys.SignalWatcher, mut t: Trial) needs { Runtime } fails { Problem, std.sys.IoError } {
+    let options = launch_options()
+    let state = tracker()
+    interrupted(watch)?
+    t.host_load_1m = one_minute_load()
+    let timer = std.time.Timer.start()
+    let child = std.sys.spawn_io(cmd, options)?
+    let pid = child.pid().to_i32()
+    collect(pid, base, keys, watch, timer, mut state, mut t) catch {
+        Problem { reason } => { t.error = .Some(reason) }
+        std.sys.IoError { .. } => { t.error = .Some("Process or signal watcher failed.") }
+    }
+    t.elapsed_us = timer.elapsed_ns() / 1000
+    std.sys.IoChild.abort(move child)
+    if !settled(state, base) {
+        fail problem("A descendant survived group cleanup. No arbitrary PID was signalled.")
+    }
+}
+
+priv fn isolated(target: Target, keys: WindowKeys, base: Timebase,
+    watch: std.sys.SignalWatcher, mut t: Trial) needs { Runtime } fails { Problem, std.sys.IoError } {
+    let root = make_trial_root()?
+    errdefer { let _ = try std.sys.Fs.remove_tree(root) }
+    let cmd = trial_command(target, root)
+    observe(cmd, keys, base, watch, mut t)?
+    std.sys.Fs.remove_tree(root)?
+}
+
+priv fn run_trial(target: Target, round: u64, keys: WindowKeys, base: Timebase,
+    watch: std.sys.SignalWatcher) -> Trial needs { Runtime } {
+    let result = trial(target.inventory.kind, round)
+    isolated(target, keys, base, watch, mut result) catch {
+        Problem { reason } => { result.error = .Some(reason) }
+        std.sys.IoError { kind, .. } => { result.error = .Some("Trial I/O failed ($kind).") }
+    }
+    summarize(mut result)
+    result
+}

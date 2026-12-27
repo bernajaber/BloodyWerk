@@ -1,0 +1,146 @@
+namespace files
+
+priv const PAGE_POLICY: str = "sandbox allow-scripts; default-src werk-preview: data: blob: 'unsafe-inline'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src werk-preview: data: blob:"
+
+@derive(Copy)
+priv struct ByteRange {
+    start: u64 = 0,
+    end: u64,
+    status: u64,
+}
+
+/// Internally end is exclusive, including the legitimate zero-byte response.
+priv fn select_range(size: u64, header: str) -> ByteRange fails { Error } {
+    let start: u64 = 0
+    let end = size
+    let partial = header.starts_with("bytes=")
+    if partial {
+        let range = header[6..header.len()].clone().split("-")
+        if range.len() != 2 || (range[0].is_empty() && range[1].is_empty()) { fail invalid() }
+        if range[0].is_empty() {
+            let count = std.num.parse_u64(range[1]) ?? 0
+            start = size - std.num.min(count, size)
+        } else {
+            start = std.num.parse_u64(range[0]) ?? std.u64.MAX
+            if !range[1].is_empty() {
+                let final_byte = std.num.parse_u64(range[1]) catch { e => fail invalid() }
+                if final_byte < size { end = final_byte + 1 }
+            }
+        }
+        if start >= end { return ByteRange { end: 0, status: 416 } }
+    }
+    if end - start > ATTACHMENT_LIMIT {
+        if !partial { fail problem("Request a byte range for large media.") }
+        end = start + ATTACHMENT_LIMIT
+    }
+    ByteRange { start, end, status: if partial { 206 } else { 200 } }
+}
+
+priv fn response(kind: str, range: ByteRange, size: u64, data: [u8]) -> str {
+    let content = if kind.starts_with("text/") || kind == "application/json" { "$kind; charset=utf-8" } else { kind.clone() }
+    let headers = "{\"content-type\":${bw.q(content)},\"content-length\":${bw.q("${data.len()}")},\"cache-control\":\"no-store\",\"x-content-type-options\":\"nosniff\",\"accept-ranges\":\"bytes\"}"
+    if kind == "text/html" {
+        headers = bw.put(headers, "content-security-policy", bw.q(PAGE_POLICY))
+    } else if kind == "image/svg+xml" {
+        headers = bw.put(headers, "content-security-policy", bw.q("default-src 'none'; style-src 'unsafe-inline'; img-src data:"))
+    }
+    if range.status == 206 {
+        headers = bw.put(headers, "content-range", bw.q("bytes ${range.start}-${range.end - 1}/$size"))
+    } else if range.status == 416 {
+        headers = bw.put(headers, "content-range", bw.q("bytes */$size"))
+    }
+    let encoded = std.enc.base64_str(data, .Standard)
+    "{\"status\":${range.status},\"headers\":$headers,\"body\":{\"$$bytes\":\"$encoded\"}}"
+}
+
+priv struct Preview {
+    host: str,
+    path: str,
+    header: str,
+}
+
+priv fn file_response(request: Preview, root: str, rel: str, kind: str) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let dir = directory(root, parent(rel), false)?
+    defer dir.close_quiet()
+    let name = leaf(rel)
+    if !is_leaf(name) { fail invalid() }
+    let fd = dir.open_at_bytes(name, std.sys.open_flags(.ReadNonBlockNoFollow), 0) catch {
+        std.os.Errno { code } => fail io_failure(code)
+    }
+    defer std.os.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => fail no_page() }
+    if !(info.kind is .File) { fail no_page() }
+    let range = select_range(info.len, request.header)?
+    if range.end == 0 { return response(kind, range, info.len, "") }
+    let bytes = std.sys.Fs.read_exact_at(fd, range.start, range.end - range.start) catch {
+        std.sys.IoError { .. } => fail no_page()
+    }
+    response(kind, range, info.len, bytes)
+}
+
+priv fn pending_response(request: Preview, root: str, cwd: str) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let key = request.path.clone()
+    if !stage_key(key) { fail invalid() }
+    let saved = read_utf8(root, "staged/$key.json", 65536)?
+    if !bw.valid(saved) { fail invalid() }
+    if bw.flag(saved, "html") { return file_response(request, root, "staged/$key", "text/html")? }
+    let content_type = bw.text(saved, "type")
+    if media_kind(content_type).is_empty() { fail invalid() }
+    let original = bw.text(saved, "path")
+    if original.is_empty() { return file_response(request, root, "staged/$key", content_type)? }
+    let project = root_path(cwd)?
+    if bw.text(saved, "project") != project { fail outside() }
+    let rel = entry_name(project, original)?
+    if original != child(project, rel) || mime(ext(rel)) != content_type { fail outside() }
+    file_response(request, project, rel, content_type)?
+}
+
+priv fn parse_preview(url: str, header: str) -> Preview fails { Error } {
+    let scheme = if url.starts_with("rokura-preview://") { "rokura-preview://" } else { "werk-preview://" }
+    if !url.starts_with(scheme) { fail invalid() }
+    let cut = url.find_from("/", scheme.len()) ?? url.len()
+    if cut == url.len() { fail invalid() }
+    let host = url[scheme.len()..cut].clone()
+    let end = std.num.min(url.find_from("?", cut) ?? url.len(), url.find_from("#", cut) ?? url.len())
+    let decoded = ""
+    std.enc.push_percent_decode(mut decoded, url[cut + 1..end]) catch { std.Malformed => fail invalid() }
+    let path = relative_name(decoded)?
+    if path.is_empty() { fail invalid() }
+    Preview { host, path, header: header.clone() }
+}
+
+priv fn preview_response(request: Preview, root: str, cwd: str) -> str needs { Host } fails { Error } {
+    let path = request.path.clone()
+    let kind = mime(ext(path))
+    if request.host == "kit" { return file_response(request, root, kit_file(path)?, kind)? }
+    if request.host == "pending.attachments" { return pending_response(request, root, cwd)? }
+    let dot = std.text.rfind(request.host, ".") ?? 0
+    if dot == 0 { fail invalid() }
+    let thread = request.host[0..dot].clone()
+    let key = request.host[dot + 1..request.host.len()].clone()
+    if !thread_key(thread) || !has_thread(root, cwd, thread) { fail no_page() }
+    if key == "attachments" {
+        let id = attachment_id(bw.q(path))?
+        if kind != "text/html" && kind != "image/svg+xml" && media_kind(kind).is_empty() {
+            fail invalid()
+        }
+        return file_response(request, root, "threads/$thread/$id", kind)?
+    }
+    let pack = bundle(root, thread, key)?
+    if pack.manifest.is_empty() { return file_response(request, root, child(pack.dir, path), kind)? }
+    let bytes = bundle_bytes(root, pack, path, ATTACHMENT_LIMIT)?
+    let range = select_range(bytes.len(), request.header)?
+    response(kind, range, bytes.len(), bytes.view_of()[range.start..range.end])
+}
+
+priv const PREVIEW_MISSING: str = "{\"status\":404,\"headers\":{},\"body\":null}"
+
+priv fn preview_call(root: str, cwd: str, args: Vec<str>) -> str needs { Host } fails { Error } {
+    if args.is_empty() || args.len() > 2 { fail invalid() }
+    let url = string_arg(args[0], 1, 16384)?
+    let header = if args.len() == 2 { string_arg(args[1], 0, 80)? } else { "" }
+    let request = parse_preview(url, header) catch { Error { .. } => return PREVIEW_MISSING }
+    preview_response(request, root, cwd) ?? PREVIEW_MISSING
+}

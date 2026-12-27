@@ -1,0 +1,225 @@
+namespace gitops
+
+priv struct File {
+    name: str
+    rel: str
+}
+
+priv fn component_ok(name: str) -> bool {
+    name != "" && name != "." && name != ".." && !name.contains("\0")
+        && !std.text.eq_ignore_ascii_case(name, ".git")
+}
+
+// Only a leaf may be a symlink. Git stages and restores the link itself.
+// Re-check parent components before any filesystem operation outside Git.
+priv fn guard_path(r: Repo, path: str) needs { std.sys.Fs } fails { Problem } {
+    let parts = path.split("/")
+    let current = r.dir.clone()
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if !component_ok(part) { fail problem("The file is outside the checkout or in Git metadata.") }
+        current.push("/")
+        current.push(part)
+        let stat = std.sys.Fs.stat(current) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => fail problem("Could not inspect the requested file."),
+        }
+        if i + 1 == parts.len() {
+            if !(stat.kind is .File | .Symlink) { fail problem("Expected a file, not a directory or device.") }
+        } else if !(stat.kind is .Dir) || exists("$current/.git") {
+            fail problem("A path component leaves this checkout.")
+        }
+    }
+}
+
+priv fn locate(r: Repo, name: str) -> File needs { std.sys.Fs } fails { Problem } {
+    if name.is_empty() || name.contains("\0") || name.split("/").contains("..") {
+        fail problem("Expected a file inside the checkout.")
+    }
+    let rel = std.path.normalize(name)
+    if std.path.is_abs(name) {
+        rel = std.text.strip_prefix(rel, "${r.dir}/") catch {
+            NotFound => fail problem("The file is outside the checkout.")
+        }
+    } else {
+        let relative = std.text.strip_prefix(rel, "${leaf(r.dir)}/") ?? ""
+        if relative != "" && (exists("${r.dir}/$relative") || !exists("${r.dir}/$rel")) { rel = relative }
+    }
+    guard_path(r, rel)?
+    File { name: name.clone(), rel: move rel }
+}
+
+priv fn locate_many(r: Repo, names: Vec<str>) -> Vec<File> needs { std.sys.Fs } fails { Problem } {
+    let files: Vec<File> = []
+    let seen: Set<str> = Set.new()
+    for name in names {
+        let file = locate(r, name)?
+        if seen.insert(file.rel.clone()) { files.push(move file) }
+    }
+    files
+}
+
+priv fn names_by_path(files: Vec<File>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for f in files { out.insert(f.rel.clone(), f.name.clone()) }
+    out
+}
+
+priv fn relatives(files: Vec<File>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in files { out.push(f.rel.clone()) }
+    out
+}
+
+// Even with --literal-pathspecs, "removed" matches "removed/file" in HEAD or the
+// index. Check both trees before any path mutation, including prepare-and-reset
+// commits. A file replacing a directory (in either direction) has the same risk.
+priv fn guard_selection(r: Repo, files: Vec<File>) needs { GitIO } fails { Problem } {
+    let selected: Set<str> = Set.new()
+    let parents: Set<str> = Set.new()
+    for f in files {
+        let _ = selected.insert(f.rel.clone())
+        for parent in ancestors(f.rel) { let _ = parents.insert(parent.clone()) }
+    }
+    let head = tip(r, "HEAD")
+    for from_index in [true, false] {
+        if !from_index && head.is_empty() { continue }
+        let names = if from_index { git(r, ["ls-files", "-z", "--"])? }
+            else { git(r, ["ls-tree", "-r", "-z", "--name-only", head.clone(), "--"])? }
+        for path in names.split("\0") {
+            if path == "" { continue }
+            if parents.contains(path) { fail problem("A selected path would replace a tracked file with a directory.") }
+            for i in 0..path.len() {
+                if path.byte(i) == '/' && selected.contains(path[..i]) {
+                    fail problem("Select individual files inside the directory.")
+                }
+            }
+        }
+    }
+}
+
+priv struct Blob {
+    value: str = ""
+    binary: bool = false
+    missing: bool = false
+}
+
+priv const MAX_TEXT: u64 = 16_777_216
+priv const COUNT_LIMIT: u64 = 2_097_152
+
+priv fn decode_blob(bytes: Vec<u8>) -> Blob {
+    if bytes.contains(0) { return Blob { binary: true } }
+    let value = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return Blob { binary: true } }
+    Blob { value: move value }
+}
+
+priv fn disk_blob(r: Repo, rel: str, limit: u64) -> Blob needs { std.sys.Fs } fails { Problem } {
+    guard_path(r, rel)?
+    let path = "${r.dir}/$rel"
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Blob { missing: true },
+        std.sys.IoError { .. } => fail problem("Cannot inspect the file."),
+    }
+    if st.kind is .Symlink {
+        let target = std.sys.Fs.read_link(path) catch { e => fail io_problem(e) }
+        return Blob { value: move target }
+    }
+    if !(st.kind is .File) { fail problem("The path does not point to a regular file.") }
+    if st.len > limit { fail problem("The file is too large to display.") }
+    let bytes = std.sys.Fs.read(path) catch { e => fail io_problem(e) }
+    decode_blob(bytes)
+}
+
+priv fn blob(r: Repo, revision: str, rel: str) -> Blob needs { GitIO } fails { Problem } {
+    if revision == "" { return Blob { missing: true } }
+    let spec = if revision == ":" { ":./$rel" } else { "$revision:./$rel" }
+    let out = run(r, ["cat-file", "blob", spec])?
+    if out.status != .Code(0) {
+        let err = std.sys.decode_utf8_lossy(out.stderr)
+        if err.contains("does not exist") || err.contains("not in the index") || err.contains("exists on disk")
+            || err.contains("Not a valid object name") {
+            return Blob { missing: true }
+        }
+        fail problem("Could not read the Git blob.")
+    }
+    if out.stdout.len() > MAX_TEXT { fail problem("The Git blob is too large to display.") }
+    decode_blob(out.stdout)
+}
+
+priv fn line_count(value: str) -> u64 {
+    if value.is_empty() { return 0 }
+    let total: u64 = if value.ends_with("\n") { 0 } else { 1 }
+    for i in 0..value.len() {
+        if value.byte(i) == '\n' { total += 1 }
+    }
+    total
+}
+
+priv fn prefix(r: Repo) -> str needs { GitIO } fails { Problem } {
+    line(git(r, ["rev-parse", "--show-prefix"])?)
+}
+
+priv struct Entry {
+    code: str
+    path: str
+    old: str = ""
+}
+
+// Porcelain -z leaves special characters alone. A rename carries its old name in the next field.
+priv fn parse_status(out: str) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    let fields = out.split("\0")
+    let i: u64 = 0
+    while i < fields.len() {
+        let s = fields[i]
+        i += 1
+        if s.len() < 4 || s.byte(2) != ' ' || !s.is_char_boundary(2) { continue }
+        let code = s[0..2].clone()
+        let old = ""
+        if (code.byte(0) == 'R' || code.byte(0) == 'C') && i < fields.len() {
+            old = fields[i].clone()
+            i += 1
+        }
+        entries.push(Entry { code: move code, path: s[3..].clone(), old: move old })
+    }
+    entries
+}
+
+priv fn status(r: Repo) -> Vec<Entry> needs { GitIO } fails { Problem } {
+    parse_status(git(r, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."])?)
+}
+
+priv fn changed_paths(r: Repo) -> Set<str> needs { GitIO } fails { Problem } {
+    let pre = prefix(r)?
+    let changed: Set<str> = Set.new()
+    for entry in status(r)? {
+        for path in [entry.path.clone(), entry.old.clone()] {
+            if path != "" && path.starts_with(pre) {
+                let _ = changed.insert(path[pre.len()..].clone())
+            }
+        }
+    }
+    changed
+}
+
+priv fn unmerged(code: str) -> bool {
+    code == "DD" || code == "AU" || code == "UD" || code == "UA"
+        || code == "DU" || code == "AA" || code == "UU"
+}
+
+priv fn unresolved(r: Repo) -> Vec<str> needs { GitIO } fails { Problem } {
+    records(git(r, ["diff", "--name-only", "--diff-filter=U", "-z", "--"])?)
+}
+
+priv fn operation(r: Repo) -> str needs { Disk } fails { Problem } {
+    let dir = line(git(r, ["rev-parse", "--absolute-git-dir"])?)
+    if exists("$dir/rebase-merge") || exists("$dir/rebase-apply") { return "rebase" }
+    if exists("$dir/MERGE_HEAD") { return "merge" }
+    ""
+}
+
+priv fn idle(r: Repo) needs { Disk } fails { Problem } {
+    if operation(r)? != "" || !unresolved(r)?.is_empty() {
+        fail problem("Finish or abort the merge or rebase first. This checkout has unfinished work.")
+    }
+}

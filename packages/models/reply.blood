@@ -1,0 +1,226 @@
+namespace models
+
+priv struct ToolCall {
+    slot: u64,
+    id: str = "",
+    name: str = "",
+    arguments: str = "",
+    signature: str = "",
+    empty_input: bool = false,
+}
+
+priv struct Reply {
+    text: str = "",
+    output_parts: Map<str, str> = Map.new(),
+    tools: Vec<ToolCall> = [],
+    usage: Usage = Usage {},
+    reason: str = "",
+    terminal: bool = false,
+    attested: bool = false,
+}
+
+priv fn stop_reason(mut reply: Reply, reason: str) fails { Error } {
+    if reason.is_empty() { return }
+    reply.reason = match std.text.ascii_lower_str(reason) {
+        "stop" | "completed" | "end_turn" | "stop_sequence" => "stop",
+        "tool_calls" | "tool_use" | "function_call" => "tool_calls",
+        "length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded" => "length",
+        "refusal" | "safety" | "content_filter" | "blocklist" | "prohibited_content" | "recitation" | "spii" =>
+            fail problem("The provider declined this request."),
+        "malformed_function_call" | "unexpected_tool_call" => fail problem("The provider returned a malformed tool call."),
+        "failed" | "error" | "cancelled" => fail problem("The provider could not complete the request."),
+        _ => "other",
+    }
+}
+
+priv fn tool_slot(mut r: Reply, slot: u64) -> u64 fails { Error } {
+    for i in 0..r.tools.len() {
+        if r.tools[i].slot == slot { return i }
+    }
+    let index = r.tools.len()
+    if index >= MAX_TOOLS { fail problem("Provider returned too many tool calls.") }
+    r.tools.push(ToolCall { slot })
+    index
+}
+
+priv fn add_call(mut r: Reply, slot: u64, id: str, name: str, args: str, fragment: bool) fails { Error } {
+    let i = tool_slot(mut r, slot)?
+    if !id.is_empty() {
+        if !r.tools[i].id.is_empty() && r.tools[i].id != id { fail problem("Provider changed a tool call identifier.") }
+        r.tools[i].id = id.clone()
+    }
+    if !name.is_empty() {
+        if fragment && name != r.tools[i].name { r.tools[i].name.push(name) }
+        else { r.tools[i].name = name.clone() }
+    }
+    if fragment { r.tools[i].arguments.push(args) }
+    else if !args.is_empty() { r.tools[i].arguments = args.clone() }
+    if r.tools[i].arguments.len() > MAX_ARGS || r.tools[i].id.len() > 1024 || r.tools[i].name.len() > 128 {
+        fail problem("Provider exceeded a tool call limit.")
+    }
+}
+
+priv fn tool_output(calls: Vec<ToolCall>) -> str fails { Error } {
+    let items: Vec<str> = []
+    let seen: Vec<str> = []
+    for c in calls {
+        let args = if c.empty_input && c.arguments.is_empty() { "{}" } else { c.arguments.clone() }
+        if !object_args(args) || !valid_function(c.name) { fail problem("Provider returned an invalid tool name or argument object.") }
+        let id = first(c.id, "call_${c.slot}")
+        if seen.contains(id) { fail problem("Provider returned duplicate tool call identifiers.") }
+        seen.push(id.clone())
+        // Gemini signatures are opaque and must accompany subsequent tool turns.
+        let extra = if c.signature.is_empty() { "" } else { ",\"thoughtSignature\":${bw.q(c.signature)}" }
+        items.push("{\"id\":${bw.q(id)},\"name\":${bw.q(c.name)},\"arguments\":${bw.q(args)}$extra}")
+    }
+    array(items)
+}
+
+priv fn reply_json(mut r: Reply, model: str, streamed: bool) -> str fails { Error } {
+    if streamed && !r.terminal { fail problem("The provider stream ended before completion.") }
+    if !r.attested || (r.text.is_empty() && r.tools.is_empty() && r.reason != "length") {
+        fail problem("Provider returned no completion.")
+    }
+    if r.reason == "tool_calls" && r.tools.is_empty() { fail problem("Provider omitted the requested tool calls.") }
+    if r.reason == "length" && !r.tools.is_empty() { fail problem("Token limit interrupted a tool call.") }
+    r.tools.sort_by { a, b => a.slot.cmp(b.slot) }
+    let reason = if r.tools.is_empty() { first(r.reason, "stop") } else { "tool_calls" }
+    let calls = tool_output(r.tools)?
+    "{\"text\":${bw.q(r.text)},\"toolCalls\":$calls,\"usage\":${usage_json(r.usage)},\"finishReason\":${bw.q(reason)},\"model\":${bw.q(model)}}"
+}
+
+priv fn text_content(mut r: Reply, content: str) fails { Error } {
+    if content.starts_with("\"") { r.text.push(bw.unquote(content)) }
+    else if content.starts_with("[") {
+        for part in bounded_items(content, MAX_PARTS)? {
+            match bw.text(part, "type") {
+                "text" | "output_text" => r.text.push(bw.text(part, "text")),
+                "refusal" => fail problem("The provider declined this request."),
+                _ => (),
+            }
+        }
+    }
+}
+
+priv fn argument_text(raw: str) -> str {
+    if raw.starts_with("{") { raw.clone() } else { bw.unquote(raw) }
+}
+
+priv fn chat_message(mut r: Reply, message: str, fragment: bool) fails { Error } {
+    if !message.starts_with("{") { return }
+    if !bw.text(message, "refusal").is_empty() { fail problem("The provider declined this request.") }
+    r.attested = true
+    text_content(mut r, bw.raw(message, "content"))?
+    let list = bounded_items(bw.raw(message, "tool_calls"), MAX_TOOLS)?
+    for i in 0..list.len() {
+        let f = bw.raw(list[i], "function")
+        let slot = count(list[i], "index", i)
+        add_call(mut r, slot, bw.text(list[i], "id"), bw.text(f, "name"), argument_text(bw.raw(f, "arguments")), fragment)?
+    }
+    let legacy = bw.raw(message, "function_call")
+    if legacy.starts_with("{") {
+        add_call(mut r, 0, "", bw.text(legacy, "name"), argument_text(bw.raw(legacy, "arguments")), fragment)?
+    }
+}
+
+priv fn chat_event(mut r: Reply, raw: str) fails { Error } {
+    let choice = bw.at(bw.raw(raw, "choices"), 0)
+    if bw.raw(choice, "error") != "null" { fail problem("The provider reported an error.") }
+    let delta = bw.raw(choice, "delta")
+    if delta.starts_with("{") { chat_message(mut r, delta, true)? }
+    else { chat_message(mut r, bw.raw(choice, "message"), false)? }
+    let reason = bw.text(choice, "finish_reason")
+    stop_reason(mut r, reason)?
+    if !reason.is_empty() { r.terminal = true }
+    let usage = bw.raw(raw, "usage")
+    if usage != "null" { chat_usage(mut r.usage, usage) }
+}
+
+priv fn ollama_event(mut r: Reply, raw: str) fails { Error } {
+    let msg = bw.raw(raw, "message")
+    if msg.starts_with("{") {
+        r.attested = true
+        r.text.push(bw.text(msg, "content"))
+        for tool in bounded_items(bw.raw(msg, "tool_calls"), MAX_TOOLS)? {
+            let f = bw.raw(tool, "function")
+            let index = r.tools.len()
+            add_call(mut r, index, bw.text(tool, "id"), bw.text(f, "name"), argument_text(bw.raw(f, "arguments")), false)?
+        }
+    }
+    if bw.flag(raw, "done") {
+        r.terminal = true
+        stop_reason(mut r, bw.text(raw, "done_reason"))?
+    }
+    r.usage.input = count(raw, "prompt_eval_count", r.usage.input)
+    r.usage.output = count(raw, "eval_count", r.usage.output)
+}
+
+priv fn gemini_event(mut r: Reply, raw: str) fails { Error } {
+    let feedback = bw.raw(raw, "promptFeedback")
+    if !bw.text(feedback, "blockReason").is_empty() { fail problem("Google blocked the prompt.") }
+    let candidate = bw.at(bw.raw(raw, "candidates"), 0)
+    if candidate.starts_with("{") { r.attested = true }
+    let parts = bw.raw(bw.raw(candidate, "content"), "parts")
+    for part in bounded_items(parts, MAX_PARTS)? {
+        if bw.flag(part, "thought") { continue }
+        r.text.push(bw.text(part, "text"))
+        let f = bw.raw(part, "functionCall")
+        if f == "null" { continue }
+        let args = bw.raw(f, "args")
+        if bw.raw(f, "partialArgs") != "null" { fail problem("Google returned an incomplete function call.") }
+        let slot = r.tools.len()
+        let input = if args == "null" { "{}" } else { args.clone() }
+        add_call(mut r, slot, bw.text(f, "id"), bw.text(f, "name"), input, false)?
+        r.tools[slot].signature = bw.text(part, "thoughtSignature")
+    }
+    let reason = bw.text(candidate, "finishReason")
+    stop_reason(mut r, reason)?
+    if !reason.is_empty() { r.terminal = true }
+    let usage = bw.raw(raw, "usageMetadata")
+    if usage != "null" { gemini_usage(mut r.usage, usage) }
+}
+
+priv fn anthropic_block(mut r: Reply, block: str, slot: u64, start: bool) fails { Error } {
+    match bw.text(block, "type") {
+        "text" | "text_delta" => r.text.push(bw.text(block, "text")),
+        "tool_use" => {
+            let input = bw.raw(block, "input")
+            let empty = start && (input == "{}" || input == "null")
+            let args = if empty { "" } else { input.clone() }
+            add_call(mut r, slot, bw.text(block, "id"), bw.text(block, "name"), args, false)?
+            let i = tool_slot(mut r, slot)?
+            r.tools[i].empty_input = empty && input == "{}"
+        },
+        "input_json_delta" => add_call(mut r, slot, "", "", bw.text(block, "partial_json"), true)?,
+        _ => (),
+    }
+}
+
+priv fn anthropic_event(mut r: Reply, raw: str, event: str) fails { Error } {
+    match event {
+        "message_start" => {
+            let message = bw.raw(raw, "message")
+            anthropic_usage(mut r.usage, bw.raw(message, "usage"))
+            r.attested = message.starts_with("{")
+        },
+        "content_block_start" | "content_block_delta" => {
+            let start = event == "content_block_start"
+            let key = if start { "content_block" } else { "delta" }
+            anthropic_block(mut r, bw.raw(raw, key), bw.num(raw, "index"), start)?
+            r.attested = true
+        },
+        "message_delta" => {
+            stop_reason(mut r, bw.text(bw.raw(raw, "delta"), "stop_reason"))?
+            anthropic_usage(mut r.usage, bw.raw(raw, "usage"))
+        },
+        "message_stop" => r.terminal = true,
+        "message" | "" => {
+            let blocks = bounded_items(bw.raw(raw, "content"), MAX_PARTS)?
+            for i in 0..blocks.len() { anthropic_block(mut r, blocks[i], i, false)? }
+            stop_reason(mut r, bw.text(raw, "stop_reason"))?
+            anthropic_usage(mut r.usage, bw.raw(raw, "usage"))
+            r.attested = bw.raw(raw, "content").starts_with("[")
+        },
+        _ => (),
+    }
+}

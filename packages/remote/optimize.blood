@@ -1,0 +1,184 @@
+namespace remote
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Optimization {
+    before_bytes: u64,
+    after_bytes: u64 = 0,
+    saved_bytes: u64 = 0,
+    previews_migrated: u64 = 0,
+    agents_compressed: u64 = 0,
+    turns_compressed: u64 = 0,
+    preview_assets_removed: u64 = 0,
+    duration_ms: u64 = 0,
+}
+
+priv fn file_present(base: str, key: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let path = blob_path(base, key, true)?
+    maybe_stat(path)?.is_some()
+}
+
+/// Publish and read back the compressed file before any source can be
+/// removed. An existing incompatible file wins and aborts the conversion.
+priv fn ensure_gzip(base: str, key: str, data: Vec<u8>) -> u64 needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if !file_present(base, key)? {
+        let gz = std.compress.gzip.compress(data)
+        blob_save(base, key, gz)?
+    }
+    let copy = blob_read(base, key, LOCAL_LIMIT + 1_048_576)?
+    let check = std.compress.gzip.decompress(copy, LOCAL_LIMIT) catch { _ => fail problem("Invalid compressed asset. Original retained.") }
+    if check != data { fail problem("A compressed file already exists with different content. Original retained.") }
+    copy.len()
+}
+
+priv fn turn_index(raw: str, name: str, bytes: u64) -> str fails { Error } {
+    let bad = "Invalid turn index. Original patches retained."
+    let turns = bw.raw(raw, "turns")
+    if !object(raw) || bw.num(raw, "version") != 1 || !array(turns) { fail problem(bad) }
+    let updated: Vec<str> = []
+    for turn in bw.items(turns) {
+        let repos = bw.raw(turn, "repos")
+        if !object(repos) { fail problem(bad) }
+        let next = repos.clone()
+        for key in bw.keys(repos) {
+            let repo = bw.raw(repos, key)
+            if bw.text(repo, "patch") == name {
+                let patched = bw.put(bw.put(repo, "patch", bw.q("$name.gz")), "bytes", "$bytes")
+                next = bw.put(next, key, patched)
+            }
+        }
+        updated.push(bw.put(turn, "repos", next))
+    }
+    let items = std.text.join(updated, ",")
+    bw.put(raw, "turns", "[$items]")
+}
+
+priv fn compress_one(file: Blob, patch: bool) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let data = blob_read(file.base, file.key, LOCAL_LIMIT)?
+    let size = ensure_gzip(file.base, "${file.key}.gz", data)?
+    if patch {
+        let parts = file.key.split("/")
+        let index = "threads/${parts[1]}/index.json"
+        if file_present(file.base, index)? {
+            let raw = std.bytes.to_str(blob_read(file.base, index, LOCAL_LIMIT)?) ?? ""
+            let next = turn_index(raw, parts[2], size)?
+            if next != raw { blob_save(file.base, index, next)? }
+        }
+    }
+    if blob_read(file.base, file.key, LOCAL_LIMIT)? != data { fail problem(BLOB_IO) }
+    blob_remove(file.base, file.key)?
+}
+
+priv fn preview_prefix(key: str) -> str {
+    let parts = key.split("/")
+    if parts.len() < 5 || parts[0] != "threads" || parts[2] != "previews" || parts[3].ends_with(".thumbs") {
+        return ""
+    }
+    "threads/${parts[1]}/previews/${parts[3]}"
+}
+
+/// Build content-addressed files first, atomically commit the manifest,
+/// then retire only unchanged inputs. An interrupted run keeps readable data.
+priv fn migrate_preview(base: str, prefix: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Error }
+{
+    let manifest = "$prefix/manifest.json"
+    if file_present(base, manifest)? { return false }
+    let files: Vec<Blob> = []
+    collect_blobs(base, prefix, 4, mut files)?
+    if files.is_empty() { return false }
+    let entries: Vec<str> = []
+    let hashes: Vec<str> = []
+    for file in files {
+        let bytes = blob_read(base, file.key, LOCAL_LIMIT)?
+        let hash = digest(bytes)?
+        let _ = ensure_gzip(base, "preview-assets/$hash.gz", bytes)?
+        let name = file.key[prefix.len() + 1..].clone()
+        entries.push("${bw.q(name)}:{\"sha256\":\"$hash\",\"size\":${bytes.len()}}")
+        hashes.push(hash)
+    }
+    let members = std.text.join(entries, ",")
+    let raw = "{\"version\":1,\"files\":{$members}}"
+    if !object(raw) || raw.len() > LOCAL_LIMIT || file_present(base, manifest)? { fail problem(BLOB_IO) }
+    blob_save(base, manifest, raw)?
+    for i in 0..files.len() {
+        let bytes = blob_read(base, files[i].key, LOCAL_LIMIT)?
+        if digest(bytes)? != hashes[i] { fail problem(BLOB_IO) }
+        blob_remove(base, files[i].key)?
+    }
+    true
+}
+
+/// If a manifest cannot be decoded, do not guess which assets are unused.
+priv fn referenced_assets(base: str, files: Vec<Blob>) -> Set<str> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let refs: Set<str> = []
+    let bad = "A preview manifest is unreadable. No preview assets were removed."
+    for file in files {
+        let prefix = preview_prefix(file.key)
+        if prefix.is_empty() || file.key != "$prefix/manifest.json" { continue }
+        let manifest = std.bytes.to_str(blob_read(base, file.key, LOCAL_LIMIT)?) ?? ""
+        let entries = bw.raw(manifest, "files")
+        if !object(manifest) || bw.num(manifest, "version") != 1 || !object(entries) ||
+            field_count(manifest, "files") != 1 { fail problem(bad) }
+        let seen: Set<str> = []
+        for rel in bw.keys(entries) {
+            let entry = bw.raw(entries, rel)
+            let hash = bw.text(entry, "sha256")
+            if !seen.insert(rel.clone()) || hash.len() != 64 || !std.enc.is_lower_hex(hash) ||
+                field_count(entry, "sha256") != 1 { fail problem(bad) }
+            let _ = refs.insert(hash)
+        }
+    }
+    refs
+}
+
+priv fn sweep_assets(base: str, now: u64) -> u64 needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let files = blob_files(base)?
+    let keep = referenced_assets(base, files)?
+    let removed: u64 = 0
+    for file in files {
+        if !file.key.starts_with("preview-assets/") || !file.key.ends_with(".gz") { continue }
+        let path = file.key.split("/")
+        if path.len() != 2 || path[1].len() != 67 || !path[1].is_char_boundary(64) { continue }
+        let hash = path[1][0..64].clone()
+        if !std.enc.is_lower_hex(hash) || keep.contains(hash) { continue }
+        if file.modified < 0 || (file.modified.to_u64() / 1_000_000).saturating_add(300_000) >= now { continue }
+        let full = blob_path(base, file.key, false)?
+        let .Some(info) = maybe_stat(full)? else { continue }
+        if info.modified.ns != file.modified || info.len != file.size { continue }
+        blob_remove(base, file.key)?
+        removed += 1
+    }
+    removed
+}
+
+priv fn optimize(root: str, dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { Error } {
+    let start = std.sys.Clock.now()
+    let report = Optimization { before_bytes: storage_bytes(root, dir)? }
+    let base = std.path.join(dir, "blobs")
+    let previews: Set<str> = []
+    for file in blob_files(base)? {
+        let parts = file.key.split("/")
+        if parts[0] != "threads" { continue }
+        let prefix = preview_prefix(file.key)
+        if !prefix.is_empty() {
+            let _ = previews.insert(prefix)
+        } else if parts.len() == 3 {
+            if parts[1].ends_with(".agents") && parts[2].ends_with(".json") {
+                compress_one(file, false)?
+                report.agents_compressed += 1
+            } else if parts[1].ends_with(".turns") && parts[2].ends_with(".patch") {
+                compress_one(file, true)?
+                report.turns_compressed += 1
+            }
+        }
+    }
+    for prefix in previews.items_view() {
+        if migrate_preview(base, prefix)? { report.previews_migrated += 1 }
+    }
+    report.preview_assets_removed = sweep_assets(base, bw.now())?
+    report.after_bytes = storage_bytes(root, dir)?
+    report.saved_bytes = report.before_bytes.saturating_sub(report.after_bytes)
+    report.duration_ms = std.sys.Clock.now().saturating_sub(start) / 1_000_000
+    std.json.encode(report)
+}

@@ -1,0 +1,265 @@
+/// Review comments are line selections on either side of a diff. Page pin
+/// threads have their own storage and RPCs in files.
+namespace review
+
+// Entry zero is the line before a file. A run of deletions can tie several
+// old lines to the same current line, including zero at the start of a file.
+priv fn old_anchors(a: Vec<str>, b: Vec<str>) -> Vec<u64> {
+    let anchors: Vec<u64> = [0]
+    let current: u64 = 0
+    for op in align(a, b) {
+        if op != '-' { current += 1 }
+        if op != '+' { anchors.push(current) }
+    }
+    anchors
+}
+
+priv fn require_text(c: Change) fails { Problem } {
+    require(c.error.is_empty() && !c.diff.binary, "This diff has no readable source lines.")?
+}
+
+priv fn timestamp() -> std.json.Number needs { std.sys.Clock } {
+    std.json.Number { text: "${bw.now()}" }
+}
+
+priv fn make_comment(c: Change, request: str, scope: Option<Scope>) -> Comment needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    require_text(c)?
+    let side = bw.text(request, "side")
+    let first = bw.num(request, "startLine")
+    let last = bw.num(request, "endLine")
+    let text = named(bw.raw(request, "text"), "comment text", 20_000)?
+    require((side == "old" || side == "new") && valid_range(first, last), "Invalid comment selection.")?
+    let code = if side == "new" { excerpt(c.diff.modified, first, last)? } else { excerpt(c.diff.original, first, last)? }
+    require(fits(code, 50_000), "The selected code is too long for a comment.")?
+    let anchor = if side == "old" {
+        old_anchors(source_lines(c.diff.original, false), source_lines(c.diff.modified, false))[last]
+    } else { last }
+    let result = Comment {
+        id: uid()?, path: c.path.clone(), side: side.clone(), start_line: first, end_line: last,
+        anchor, code: move code, text: move text, at: .Some(timestamp())
+    }
+    if scope is .Some(branch) {
+        result.stage = .Some("branch")
+        result.base = .Some(branch.base.clone())
+        result.head = branch.head.clone()
+    } else if present(request, "stage") {
+        let stage = bw.text(request, "stage")
+        require(stage == "staged" || stage == "unstaged", "Expected a staged or unstaged comment.")?
+        result.stage = .Some(move stage)
+    }
+    require(valid_comment(result), "Invalid review comment.")?
+    result
+}
+
+priv fn remove_comment(mut s: State, id: str) {
+    s.comments = s.comments.filter { c => c.id != id }
+}
+
+priv fn finding_scope(dir: str, state: State, fingerprint: str, raw: str) -> Option<Scope> needs { std.sys.Fs } fails { Problem } {
+    let requested = scope_of(raw)?
+    if state.agent_review is .Some(run) && run.fingerprint == fingerprint && exists("$dir/reviewer.json") {
+        let captured = run_info(dir, run.review_thread_id)?.scope
+        if requested.is_some() {
+            require(std.json.encode(captured) == std.json.encode(requested), "The finding belongs to another comparison.")?
+        }
+        return captured
+    }
+    requested
+}
+
+priv fn review_decision(dir: str, mut state: State, op: str, diff: str) needs { Services } fails { Problem } {
+    let id = named(bw.raw(op, "id"), "finding id", 100)?
+    let decision = bw.text(op, "decision")
+    require(decision == "added" || decision == "dismissed" || decision == "undo", "Invalid decision.")?
+    let .Some(report) = state.findings else { fail problem("No findings to decide.") }
+    if present(op, "fingerprint") {
+        require(bw.text(op, "fingerprint") == report.fingerprint, "The review has been replaced.")?
+    }
+    let updated = report.clone()
+    let found = false
+    for f in mut updated.findings {
+        if f.id != id { continue }
+        found = true
+        if f.comment_id is .Some(previous) { remove_comment(mut state, previous) }
+        f.decision = .None
+        f.comment_id = .None
+        if decision == "undo" { break }
+        f.decision = .Some(decision.clone())
+        if decision == "dismissed" { break }
+        let text = "${f.title}. ${f.comment}"
+        if f.suggestion is .Some(suggestion) && !suggestion.trim().is_empty() {
+            text.push("\n\nSuggested change:\n${fenced(suggestion, "")}")
+        }
+        let request = "{\"side\":\"new\",\"startLine\":${f.start_line},\"endLine\":${f.end_line},\"text\":${bw.q(text)}}"
+        let scope = finding_scope(dir, state, report.fingerprint, bw.raw(op, "scope"))?
+        let comment = make_comment(change(f.path, diff)?, request, scope)?
+        f.comment_id = .Some(comment.id.clone())
+        state.comments.push(move comment)
+        break
+    }
+    require(found, "That finding no longer exists.")?
+    state.findings = .Some(move updated)
+}
+
+priv fn ask_comment(ask: Ask) -> Comment needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    let .Some(path) = ask.path else { fail problem("The question is not attached to a file.") }
+    let first = ask.start_line ?? 1
+    let last = ask.end_line ?? first
+    let question = ask.question.clone()
+    let log = "Q: $question\nA: ${ask.answer ?? "(no answer)"}"
+    if ask.replies is .Some(replies) {
+        for reply in replies {
+            question = reply.question.clone()
+            log.push("\n\nQ: $question\nA: ${reply.answer ?? "(no answer)"}")
+        }
+    }
+    let comment = Comment {
+        id: uid()?, path: path.clone(), side: (ask.side ?? "new").clone(),
+        start_line: first, end_line: last, anchor: ask.anchor ?? last, code: (ask.code ?? "").clone(),
+        text: "$question\n\n(What I asked while reviewing, and the answers I got:\n$log)", at: .Some(timestamp())
+    }
+    if ask.stage == .Some("branch") {
+        comment.stage = .Some("branch")
+        comment.base = ask.base.clone()
+        comment.head = ask.head.clone()
+    }
+    require(valid_comment(comment), "Question exceeds the comment limits.")?
+    comment
+}
+
+priv fn edit_comment(dir: str, op: str, diff: str) -> str needs { Services } fails { Problem } {
+    let lock = exclusive(dir)?
+    defer std.os.close_quiet(move lock)
+    let state = read_state(dir)
+    let id = bw.text(op, "id")
+    match bw.text(op, "op") {
+        "add" => {
+            let path = named(bw.raw(op, "path"), "file path", 4096)?
+            let c = change(path, diff)?
+            let comment = make_comment(c, op, scope_of(bw.raw(op, "scope"))?)?
+            state.comments.push(move comment)
+        },
+        "edit" => {
+            let changed = false
+            for c in mut state.comments {
+                if c.id != id { continue }
+                c.text = named(bw.raw(op, "text"), "comment text", 20_000)?
+                changed = true
+            }
+            require(changed, "That comment no longer exists.")?
+        },
+        "delete" => {
+            remove_comment(mut state, id)
+            if state.findings is .Some(report) {
+                let updated = report.clone()
+                for f in mut updated.findings {
+                    if f.comment_id == .Some(id.clone()) {
+                        f.comment_id = .None
+                        f.decision = .None
+                    }
+                }
+                state.findings = .Some(move updated)
+            }
+        },
+        "fromAsk" => {
+            let comment = for ask in state.asks {
+                if ask.id == id { break ask_comment(ask)? }
+            } else { fail problem("That question no longer exists.") }
+            state.comments.push(move comment)
+        },
+        "decide" => review_decision(dir, mut state, op, diff)?,
+        _ => fail problem("Invalid review comment operation.")
+    }
+    write_state(dir, state)?
+    std.json.encode(state)
+}
+
+// Exact placements compare only the captured rows. Build one sparse line
+// index per side on demand for moved anchors. A repeated selection cannot
+// move automatically, even when the first occurrence is an attractive match.
+priv struct Locations {
+    positions: Map<str, Vec<u64>>
+    remaining: u64 = 4_000_000
+}
+
+priv fn matches_at(lines: Vec<str>, target: Vec<str>, start: u64) -> bool {
+    if start >= lines.len() || lines.len() - start < target.len() { return false }
+    for j in 0..target.len() {
+        if lines[start+j] != target[j] { return false }
+    }
+    true
+}
+
+priv fn locate(lines: Vec<str>, note: Comment, mut index: Locations) -> u64 {
+    let count = note.end_line - note.start_line + 1
+    if count > lines.len() { return 0 }
+    let target = note.code.split("\n")
+    if target.len() != count { return 0 }
+    if matches_at(lines, target, note.start_line-1) { return note.start_line }
+    if note.code.trim().is_empty() || index.remaining == 0 { return 0 }
+    if index.positions.is_empty() {
+        for i in 0..lines.len() {
+            if !lines[i].is_empty() && lines[i].len() <= 200000 {
+                index.positions.push_entry(lines[i].clone(), i)
+            }
+        }
+    }
+    let pivot: u64 = 0
+    for i in 1..target.len() { if target[i].len() > target[pivot].len() { pivot = i } }
+    let .Some(candidates) = index.positions.get_view(target[pivot]) else { return 0 }
+    let found: u64 = 0
+    for at in candidates {
+        if at < pivot { continue }
+        if index.remaining < count { index.remaining = 0; return 0 }
+        index.remaining -= count
+        let start = at - pivot
+        if !matches_at(lines, target, start) { continue }
+        if found != 0 { return 0 }
+        found = start + 1
+    }
+    found
+}
+
+priv fn same_comparison(c: Comment, scope: Option<Scope>) -> bool {
+    if scope is .Some(branch) {
+        if c.stage != .Some("branch") || c.base != .Some(branch.base.clone()) { return false }
+        if c.head.is_some() && branch.head.is_some() && c.head != branch.head { return false }
+        return true
+    }
+    c.stage != .Some("branch")
+}
+
+priv fn annotations(s: State, c: Change, scope: Option<Scope>) -> str fails { Problem } {
+    require_text(c)?
+    let out: Vec<str> = []
+    let a = source_lines(c.diff.original, false)
+    let b = source_lines(c.diff.modified, false)
+    let old = Locations { positions: Map.new() }
+    let new_side = Locations { positions: Map.new() }
+    let anchors: Vec<u64> = []
+    for note in s.comments {
+        if note.path != c.path { continue }
+        let length = note.end_line - note.start_line + 1
+        let at: u64 = 0
+        let placement = "outdated"
+        if !same_comparison(note, scope) { placement = "other-comparison" }
+        else {
+            at = if note.side == "old" { locate(a, note, mut old) } else { locate(b, note, mut new_side) }
+            if at != 0 { placement = if at == note.start_line { "exact" } else { "moved" } }
+            else if (note.side == "old" && old.remaining == 0) || (note.side == "new" && new_side.remaining == 0) {
+                placement = "unresolved"
+            }
+        }
+        let location = "null"
+        if at > 0 {
+            let end = at + length - 1
+            let anchor = if note.side == "old" {
+                if anchors.is_empty() { anchors = old_anchors(a, b) }
+                anchors[end]
+            } else { end }
+            location = "{\"startLine\":$at,\"endLine\":$end,\"anchor\":$anchor}"
+        }
+        out.push("{\"comment\":${std.json.encode(note)},\"placement\":${bw.q(placement)},\"location\":$location}")
+    }
+    quoted_list(out)
+}

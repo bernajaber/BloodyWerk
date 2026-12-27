@@ -1,0 +1,123 @@
+namespace gitops
+
+priv fn conflicted(r: Repo) -> Vec<Entry> needs { GitIO } fails { Problem } {
+    let raw = git(r, ["status", "--porcelain=v1", "-z", "--untracked-files=no"])?
+    parse_status(raw).filter { entry => unmerged(entry.code) }
+}
+
+// During a rebase Git calls the branch being rebased onto "ours". The UI calls the user's branch "mine".
+priv fn deleted_side(code: str, op: str) -> str {
+    if code == "DD" { return "both" }
+    if code == "DU" { return if op == "rebase" { "theirs" } else { "mine" } }
+    if code == "UD" { return if op == "rebase" { "mine" } else { "theirs" } }
+    ""
+}
+
+priv fn conflict_text(r: Repo, rel: str) -> str needs { std.sys.Fs } {
+    let data = disk_blob(r, rel, COUNT_LIMIT) catch { Problem { .. } => return "null" }
+    if data.missing || data.binary { return "null" }
+    bw.q(data.value)
+}
+
+priv fn conflict_state(r: Repo) -> str needs { Disk } fails { Problem } {
+    let op = operation(r)?
+    let items: Vec<str> = []
+    for entry in conflicted(r)? {
+        let data = conflict_text(r, entry.path)
+        let deleted = deleted_side(entry.code, op)
+        items.push("{\"path\":${bw.q(entry.path)},\"deletedBy\":${nullable(deleted)},\"text\":$data}")
+    }
+    if op == "" && items.is_empty() { return "{\"checkouts\":[]}" }
+    let uid = short_id(r.dir)
+    let name = leaf(r.dir)
+    "{\"checkouts\":[{\"id\":${bw.q(uid)},\"name\":${bw.q(name)},\"operation\":${nullable(op)},\"files\":${array(items)}}]}"
+}
+
+// A conflict may be an executable script or a private file. Preserve its existing
+// permissions when replacing it, without ever writing through a symlink.
+priv fn write_resolution(full: str, contents: str) needs { std.sys.Fs } fails { Problem } {
+    let st = std.sys.Fs.stat(full) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if !bw.save(full, contents) { fail problem("Could not save the conflict resolution.") }
+            return
+        },
+        e => fail io_problem(e),
+    }
+    if !(st.kind is .File) { fail problem("Text resolutions require a regular file.") }
+    let mode = (st.mode & 511).to_u32()
+    let temp = std.sys.AtomicFile.create(full, mode) catch { e => fail io_problem(e) }
+    temp.write_all(contents) catch {
+        e => {
+            std.sys.AtomicFile.abort(move temp)
+            fail io_problem(e)
+        },
+    }
+    std.sys.AtomicFile.commit(move temp) catch { e => fail io_problem(e) }
+}
+
+priv fn resolve_file(r: Repo, input: str) needs { Disk } fails { Problem } {
+    object(input, ["checkout", "path", "resolution"])?
+    if bw.text(input, "checkout") != short_id(r.dir) { fail problem("That folder isn't part of this checkout.") }
+    let path = string(bw.raw(input, "path"), 1, 4096)?
+    let res = bw.raw(input, "resolution")
+    let kind = bw.text(res, "kind")
+    let found = false
+    for entry in conflicted(r)? { if entry.path == path { found = true } }
+    if !found { fail problem("That file no longer has conflicts.") }
+    guard_path(r, path)?
+    if kind == "text" {
+        object(res, ["kind", "text"])?
+        let contents = string(bw.raw(res, "text"), 0, 10_000_000)?
+        write_resolution("${r.dir}/$path", contents)?
+    } else {
+        object(res, ["kind"])?
+        if kind != "mine" && kind != "theirs" { fail problem("Unknown conflict resolution.") }
+        let ours = (kind == "mine") == (operation(r)? != "rebase")
+        let flag = if ours { "--ours" } else { "--theirs" }
+        let stage = if ours { " 2\t" } else { " 3\t" }
+        let versions = records(git(r, ["ls-files", "-u", "-z", "--", path.clone()])?)
+        if versions.is_empty() { fail problem("That file no longer has conflicts.") }
+        let present = false
+        for row in versions { if row.ends_with("$stage$path") { present = true } }
+        // Only absence of this stage in the unmerged index authorizes deletion.
+        if !present {
+            let _ = git(r, ["rm", "-q", "--", path.clone()])?
+            return
+        }
+        let _ = git(r, ["checkout", flag, "--", path.clone()])?
+    }
+    let _ = git(r, ["add", "--", path.clone()])?
+}
+
+priv fn finish_conflicts(r: Repo) needs { Disk } fails { Problem } {
+    let files = unresolved(r)?
+    if files.len() == 1 { fail problem("1 file still has conflicts to resolve first.") }
+    if files.len() > 1 { fail problem("${files.len()} files still have conflicts to resolve first.") }
+    let op = operation(r)?
+    if op == "merge" { let _ = git(r, ["commit", "--no-edit"])? }
+    if op == "rebase" {
+        if !succeeds(r, ["rebase", "--continue"]) && unresolved(r)?.is_empty() {
+            fail problem("Git could not continue the rebase.")
+        }
+    }
+}
+
+priv fn conflicts_rpc(here: Repo, state: str, name: str, a: Vec<str>) -> str needs { Disk } fails { Problem } {
+    let n: u64 = if name == "resolveConflict" { 2 } else { 1 }
+    arity(a, n, n)?
+    place(a[0])?
+    let location = resolve_checkout(here, state, a[0])?
+    let top = repo_top(location)
+    if top == "" { fail problem("This folder is not a Git repository.") }
+    let r = repo(top)
+    if name == "getConflicts" { return conflict_state(r)? }
+    let lock = lock_repo(r, state)?
+    defer std.sys.Fs.Lock.release(move lock)
+    match name {
+        "resolveConflict" => resolve_file(r, a[1])?,
+        "finishConflicts" => finish_conflicts(r)?,
+        "abortConflicts" => abort_operation(r, operation(r)?)?,
+        _ => fail problem("Unknown method"),
+    }
+    conflict_state(r)?
+}

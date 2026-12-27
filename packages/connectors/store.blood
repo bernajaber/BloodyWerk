@@ -1,0 +1,163 @@
+/// Global writes and trust updates are serialized. Project files are read-only.
+namespace connectors
+
+priv struct Definition {
+    config: str,
+    server: Server,
+    disabled: bool
+}
+
+priv struct ConfigFile {
+    path: str,
+    global: bool,
+    trusted: bool,
+    hash: str,
+    entries: Vec<Definition>,
+    error: str
+}
+
+priv fn global_path(root: str) -> str { std.path.join(root, "mcp.json") }
+priv fn trust_path(root: str) -> str { std.path.join(root, "trusted-mcp.json") }
+priv fn pending_path(root: str) -> str { std.path.join(root, "pending-mcp-install.json") }
+
+priv fn settings_error() -> Problem {
+    Problem { message: "Invalid MCP settings file. Fix it before making changes." }
+}
+
+priv fn as_settings(text: str) -> str fails { Problem } {
+    let data = checked(text, true) catch { Problem { .. } => fail settings_error() }
+    if !is_object(data) || (has(data, "mcpServers") && !is_object(bw.raw(data, "mcpServers"))) { fail settings_error() }
+    data
+}
+
+priv fn trust_store(root: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let data = checked(document(trust_path(root), MAX_SETTINGS, true)?, false)?
+    if !is_object(data) { fail Problem { message: "Invalid MCP trust store." } }
+    data
+}
+
+priv fn config_file(path: str, global: bool, trust: str) -> ConfigFile needs { std.sys.Fs } {
+    let file = ConfigFile { path: path.clone(), global, trusted: global, hash: "", entries: [], error: "" }
+    let source = document(path, MAX_SETTINGS, true) catch {
+        Problem { message, .. } => { file.error = message; return file }
+    }
+    file.hash = digest(source)
+    file.trusted = global || bw.text(trust, path) == file.hash
+    let data = as_settings(source) catch {
+        Problem { message, .. } => { file.error = message; return file }
+    }
+    let entries = bw.raw(data, "mcpServers")
+    for name in bw.keys(entries) {
+        let config = bw.raw(entries, name)
+        let server = parse_server(name, config, false, true) catch {
+            Problem { .. } => { file.error = "Invalid MCP server name, transport or grants."; continue }
+        }
+        let disabled = bw.flag(config, "disabled")
+        file.entries.push(Definition { config, server, disabled })
+    }
+    file
+}
+
+priv fn files_for(root: str, dirs: Vec<str>) -> Vec<ConfigFile> needs { std.sys.Fs } {
+    let trust = trust_store(root) ?? "{}"
+    let out: Vec<ConfigFile> = [config_file(global_path(root), true, trust)]
+    for dir in dirs {
+        out.push(config_file(std.path.join(dir, ".mcp.json"), false, trust))
+    }
+    out
+}
+
+priv fn bad_request() -> Problem { Problem { message: "Invalid MCP request." } }
+
+priv fn project_dirs(request: str, cwd: str) -> Vec<str> fails { Problem } {
+    let draft = has(request, "projectDirs")
+    let project = has(request, "projectId")
+    let worktree = has(request, "worktreeId")
+    let kind = bw.text(request, "type")
+    if project && bw.text(request, "projectId").is_empty() { fail bad_request() }
+    if worktree && (!project || draft || bw.text(request, "worktreeId").is_empty()) { fail bad_request() }
+    if !draft {
+        if !project { return [] }
+        if !std.path.is_abs(cwd) || cwd.contains("\0") { fail bad_request() }
+        return [std.path.normalize(cwd)]
+    }
+    if kind != "mcp.list" && kind != "mcp.trust" { fail bad_request() }
+    let values = bw.raw(request, "projectDirs")
+    let dirs = bw.items(values)
+    if !values.starts_with("[") || dirs.len() > 100 { fail bad_request() }
+    let out: Vec<str> = []
+    for raw in dirs {
+        let dir = bw.unquote(raw).trim()
+        if !std.path.is_abs(dir) || dir.contains("\0") || dir.len() > 4096 { fail bad_request() }
+        remember(mut out, std.path.normalize(dir))
+    }
+    out
+}
+
+priv fn write_settings(path: str, data: str) needs { std.sys.Fs } fails { Problem } {
+    let contents = "$data\n"
+    if contents.len() > MAX_SETTINGS || !bw.valid(contents) || !bw.save(path, contents) {
+        fail Problem { message: "Could not save MCP settings." }
+    }
+}
+
+priv fn edit_servers(root: str, request: str) needs { std.sys.Fs } fails { Problem } {
+    let name = bw.text(request, "name")
+    if !valid_name(name, false) { fail bad_request() }
+    let path = global_path(root)
+    let data = as_settings(document(path, MAX_SETTINGS, true)?)?
+    let entries = if has(data, "mcpServers") { bw.raw(data, "mcpServers") } else { "{}" }
+    match bw.text(request, "type") {
+        "mcp.save" => {
+            let config = bw.raw(request, "config")
+            let _ = parse_server(name, config, false, true) catch {
+                Problem { .. } => fail Problem { message: "Invalid MCP server name, transport or grants." }
+            }
+            entries = bw.put(entries, name, config)
+        }
+        "mcp.remove" => entries = without(entries, name),
+        "mcp.setDisabled" => {
+            if !is_bool(bw.raw(request, "disabled")) { fail bad_request() }
+            let config = bw.raw(entries, name)
+            if !is_object(config) { fail Problem { message: "MCP server not found." } }
+            let next = if bw.flag(request, "disabled") { bw.put(config, "disabled", "true") }
+                else { without(config, "disabled") }
+            entries = bw.put(entries, name, next)
+        }
+        _ => fail bad_request()
+    }
+    write_settings(path, bw.put(data, "mcpServers", entries))?
+}
+
+/// Validate every pair against the current checkout before writing anything.
+/// A subsequent edit cannot inherit the approval, even a whitespace edit.
+priv fn approve(root: str, dirs: Vec<str>, request: str) needs { std.sys.Fs } fails { Problem } {
+    let pairs = bw.items(bw.raw(request, "files"))
+    if bw.text(request, "projectId").is_empty() || pairs.is_empty() || pairs.len() > 50 { fail bad_request() }
+    let trust = trust_store(root)?
+    let files = files_for(root, dirs)
+    for pair in pairs {
+        let path = bw.text(pair, "file")
+        let hash = bw.text(pair, "hash")
+        let valid = for file in files {
+            if !file.global && !file.entries.is_empty() && file.error.is_empty() && file.path == path && file.hash == hash {
+                break true
+            }
+        } else { false }
+        if !valid { fail Problem { message: "MCP config missing, changed, invalid or outside this project." } }
+        trust = bw.put(trust, path, bw.q(hash))
+    }
+    write_settings(trust_path(root), trust)?
+}
+
+priv fn apply_edit(root: str, dirs: Vec<str>, request: str) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail settings_error() }
+    let lock = std.path.join(root, "mcp.lock")
+    std.sys.Fs.with_lock(lock, .Exclusive, || -> () {
+        if bw.text(request, "type") == "mcp.trust" { approve(root, dirs, request)? }
+        else { edit_servers(root, request)? }
+    }) catch {
+        std.sys.IoError { .. } => fail Problem { message: "Could not lock MCP settings." },
+        e => fail e
+    }
+}

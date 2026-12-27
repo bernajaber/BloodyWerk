@@ -1,0 +1,167 @@
+namespace files
+
+@derive(std.Json)
+priv struct Stamp {
+    path: str,
+    value: str,
+}
+
+@derive(std.Json)
+priv struct Index {
+    cwd: str,
+    scope: str,
+    built: u64,
+    paths: Vec<str> = [],
+    stamps: Vec<Stamp> = [],
+}
+
+@derive(Copy)
+priv enum Walk { IndexFiles, Code, Watch }
+
+priv struct Scan {
+    mode: Walk,
+    hidden: bool,
+    remaining: u64 = MAX_ENTRIES,
+    budget: u64 = 12_582_912,
+    index: Index,
+}
+
+priv fn stamp(st: std.sys.Stat) -> str {
+    "${st.dev}/${st.inode}/${st.modified.ns}/${st.changed.ns}/${st.len}"
+}
+
+priv fn watch_ignored(name: str) -> bool {
+    match name {
+        ".git" | "node_modules" | ".DS_Store" | ".turbo" | "dist" | ".next" | ".nuxt" |
+        ".vite" | ".cache" | ".vitest" | "coverage" | ".pnpm-store" | ".parcel-cache" |
+        ".svelte-kit" | "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => true,
+        _ => false,
+    }
+}
+
+priv fn charge(mut scan: Scan, amount: u64) fails { Error } {
+    if amount > scan.budget { fail problem("File index exceeds its memory budget.") }
+    scan.budget -= amount
+}
+
+priv fn add_stamp(mut scan: Scan, path: str, value: str) fails { Error } {
+    charge(mut scan, path.len() + value.len() + 40)?
+    scan.index.stamps.push(Stamp { path: path.clone(), value: value.clone() })
+}
+
+/// The directory stamp detects new and removed rules. Existing files need
+/// their own stamp for edits that leave the parent directory unchanged.
+priv fn stamp_rules(dir: std.os.DirFd, rel: str, mut scan: Scan) needs { std.os.Libc } fails { Error } {
+    let stat = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => fail io_failure(code)
+    }
+    add_stamp(mut scan, rel, stamp(std.sys.stat_meta(stat)))?
+    for file in [".gitignore", ".ignore", ".rgignore"] {
+        if (at_info(dir, file) ?? .None) is .Some(info) {
+            add_stamp(mut scan, child(rel, file), stamp(info))?
+        }
+    }
+}
+
+priv fn walk_dir(dir: std.os.DirFd, rel: str, local: str, depth: u64, mut rules: Vec<Rule>, mut scan: Scan)
+    needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if depth > 64 || rel.len() > 4096 { fail problem("Directory tree is too deep.") }
+    let watch = scan.mode is .Watch
+    let count = rules.len()
+    defer rules.truncate(count)
+    let fingerprint = ""
+    if !watch {
+        if scan.mode is .IndexFiles { stamp_rules(dir, rel, mut scan)? }
+        add_rules(dir, rel, false, mut rules)?
+    }
+    let names = names_in(dir, scan.remaining)?
+    scan.remaining -= names.len()
+    for name in names {
+        if std.text.ascii_lower_str(name) == ".git" || !is_leaf(name) { continue }
+        if watch && watch_ignored(name) { continue }
+        if !watch && !scan.hidden && name.starts_with(".") { continue }
+        let .Some(st) = (at_info(dir, name) ?? .None) else { continue }
+        let sub = child(rel, name)
+        let path = child(local, name)
+        let folder = st.kind is .Dir
+        if !watch && ignored(rules, sub, folder) {
+            if !(scan.mode is .IndexFiles && scan.hidden && !folder && name.starts_with(".env")) { continue }
+        }
+        if watch {
+            fingerprint.push("${bw.q(name)}:")
+            if folder { fingerprint.push("d${st.inode}\n") }
+            else { fingerprint.push("f${stamp(st)}\n") }
+            if fingerprint.len() > STATE_LIMIT { fail problem("Watched folder is too large.") }
+        }
+        if folder {
+            let handle = open_child(dir, name, false)?
+            defer handle.close_quiet()
+            walk_dir(handle, sub, path, depth + 1, mut rules, mut scan)?
+        } else if !watch {
+            charge(mut scan, path.len() + 4)?
+            scan.index.paths.push(path)
+        }
+    }
+    if watch { add_stamp(mut scan, local, std.enc.hex_32(std.crypto.sha256(fingerprint)))? }
+}
+
+priv fn scan_tree(cwd: str, scope: str, mode: Walk) -> Index
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Error } {
+    let dir = directory(cwd, scope, false)?
+    defer dir.close_quiet()
+    let watch = mode is .Watch
+    let hidden = watch || has_repo(cwd, scope)?
+    let scan = Scan {
+        mode, hidden,
+        index: Index { cwd: cwd.clone(), scope: scope.clone(), built: bw.now() },
+    }
+    let rules: Vec<Rule> = []
+    if !watch && !scope.is_empty() {
+        let prefix = ""
+        for part in scope.split("/") {
+            let ancestor = directory(cwd, prefix, false)?
+            defer ancestor.close_quiet()
+            if mode is .IndexFiles { stamp_rules(ancestor, prefix, mut scan)? }
+            add_rules(ancestor, prefix, false, mut rules)?
+            prefix = child(prefix, part)
+        }
+    }
+    walk_dir(dir, scope, "", 0, mut rules, mut scan)?
+    scan.index
+}
+
+priv fn cache_valid(cwd: str, scope: str, index: Index) -> bool
+    needs { std.sys.Clock, std.os.Libc } {
+    let now = bw.now()
+    if index.cwd != cwd || index.scope != scope || now < index.built ||
+        now - index.built > 15000 || index.stamps.is_empty() || index.paths.len() > MAX_ENTRIES {
+        return false
+    }
+    for entry in index.stamps {
+        if (relative_name(entry.path) ?? "!") != entry.path { return false }
+        let .Some(st) = (inspect(cwd, entry.path) ?? .None) else { return false }
+        if stamp(st) != entry.value { return false }
+    }
+    for path in index.paths {
+        if path.is_empty() || (relative_name(path) ?? "") != path { return false }
+    }
+    true
+}
+
+priv fn file_index(root: str, cwd: str, scope: str, warm: bool) -> Index
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Error } {
+    if !warm {
+        let saved = load_state(root, "index.json", "null") ?? "null"
+        if (try std.json.decode<Index>(saved)) is .Ok(cached) {
+            if cache_valid(cwd, scope, cached) { return cached }
+        }
+    }
+    let index = scan_tree(cwd, scope, .IndexFiles)?
+    let encoded = std.json.encode(index)
+    if encoded.len() <= STATE_LIMIT {
+        let lock = state_lock(root)?
+        defer lock.release()
+        save_state(root, "index.json", encoded)?
+    }
+    index
+}

@@ -1,0 +1,117 @@
+/// Full-duplex stdio with no shell, no inherited credentials, bounded lines
+/// and an independently enforced deadline for every operation.
+namespace connectors
+
+priv fn io_problem(kind: std.sys.IoKind) -> Problem {
+    if kind is .TimedOut { timeout() } else { transport_error() }
+}
+
+priv fn spawn(command: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { Problem } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    std.sys.spawn_io(command, options) catch {
+        std.sys.IoError { kind, .. } => fail io_problem(kind)
+    }
+}
+
+priv fn send(mut child: std.sys.IoChild, bytes: [u8], limit: u64) needs { std.sys.Clock } fails { Problem } {
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let left = remaining(limit)?
+        let n = child.write_some(bytes[offset..bytes.len()]) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.nanos(std.num.min(left, 1_000_000)))
+                    continue
+                }
+                fail io_problem(kind)
+            }
+        }
+        if n == 0 { fail transport_error() }
+        offset += n
+    }
+}
+
+priv fn receive(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, limit: u64) -> u64
+    needs { std.sys.Clock } fails { Problem } {
+    let left = remaining(limit)?
+    let n = child.read_stdout_within(mut pending, left) catch {
+        std.sys.IoError { kind, .. } => fail io_problem(kind)
+    }
+    if pending.len() > MAX_MESSAGE + 65536 { fail malformed() }
+    n
+}
+
+priv fn next_line(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, limit: u64) -> str
+    needs { std.sys.Clock } fails { Problem } {
+    let scan: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(pending.view_of(), scan, pending.len(), '\n')
+        if end > MAX_MESSAGE { fail malformed() }
+        if end < pending.len() {
+            let line = std.bytes.to_str(pending.view_of()[0..end]) catch { std.Malformed { .. } => fail malformed() }
+            pending.consume(end + 1)
+            return line.trim()
+        }
+        scan = end
+        if receive(mut child, mut pending, limit)? == 0 { fail transport_error() }
+    }
+}
+
+priv fn server_request(msg: str) -> str fails { Problem } {
+    if bw.text(msg, "jsonrpc") != "2.0" || !is_string(bw.raw(msg, "method")) { fail malformed() }
+    if !has(msg, "id") { return "" }
+    let id = bw.raw(msg, "id")
+    let numeric: Option<i64> = try std.num.parse_i64(id)
+    if !is_string(id) && numeric.is_none() { fail malformed() }
+    let result = if bw.text(msg, "method") == "ping" { r#""result":{}"# }
+        else { r#""error":{"code":-32601,"message":"Method not found"}"# }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,$result}\n"
+}
+
+priv fn locate(mut launch: Launch) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let program = launch.server.command.clone()
+    if program.is_empty() || std.path.is_abs(program) { return }
+    if program.contains("/") { fail invalid() }
+    let .Some(path) = std.sys.which(program, .BinaryOnly) else { fail transport_error() }
+    if !std.path.is_abs(path) { fail transport_error() }
+    launch.server.command = path
+}
+
+priv fn exchange_stdio(launch: Launch, target: str, input: str, secrets: Vec<str>, expected: str = "") -> str
+    needs { std.sys.Clock, std.sys.Process } fails { Problem } {
+    let x = begin(launch.server, target, input, expected)?
+    if !std.path.is_abs(launch.server.command) { fail invalid() }
+    let command = std.sys.command(launch.server.command)
+    command.cwd = launch.cwd.clone()
+    command.args = launch.server.args.clone()
+    command.env = .Some(launch.env.clone())
+    command.timeout_ns = launch.server.timeout_ms * 2_000_000
+    let child = spawn(command)?
+    defer child.abort()
+    let pending = std.bytes.Bytes.new()
+    while x.phase != .Done {
+        send(mut child, "${outbound(x)}\n", x.limit)?
+        if x.phase == .Notify {
+            x.phase = .List
+            continue
+        }
+        loop {
+            let _ = remaining(x.limit)?
+            let line = next_line(mut child, mut pending, x.limit)?
+            if line.is_empty() { continue }
+            let msg = checked(line, false)?
+            if has(msg, "method") {
+                let answer = server_request(msg)?
+                if !answer.is_empty() { send(mut child, answer, x.limit)? }
+                continue
+            }
+            accept(mut x, launch.server, msg, secrets)?
+            break
+        }
+    }
+    child.close_stdin()
+    // The deferred abort also reaps a peer that ignores EOF.
+    let _ = child.wait_within(50_000_000) ?? .None
+    x.output
+}

@@ -1,0 +1,342 @@
+/// Commands are parsed to an argument vector, never handed to a shell. Only
+/// enumerated system utilities and understood argument shapes are executable.
+namespace sandbox
+
+@derive(Copy, Eq)
+priv enum Access { Inspect, Ordinary, Destructive }
+
+priv struct Invocation {
+    program: str,
+    args: Vec<str>,
+    paths: Vec<str> = [],
+    access: Access = .Inspect,
+}
+
+priv fn push_word(mut words: Vec<str>, mut part: std.bytes.Bytes) fails { Refusal } {
+    if words.len() >= 128 || part.len() > 8192 { fail refused("Command has too many or oversized arguments") }
+    let word = part.to_str() catch { std.Malformed {} => fail refused("Invalid command encoding") }
+    words.push(move word)
+    part.clear()
+}
+
+priv fn tokenize(command: str) -> Vec<str> fails { Refusal } {
+    let part = std.bytes.Bytes.new()
+    let words: Vec<str> = []
+    let quote: u8 = 0
+    let active = false
+    let i: u64 = 0
+    while i < command.len() {
+        let b = command.byte(i)
+        i += 1
+        if (b < 32 && b != '\t') || b == 127 { fail refused("Only single-line commands are supported") }
+        if quote == 0 && (b == ' ' || b == '\t') {
+            if active { push_word(mut words, mut part)? }
+            active = false
+            continue
+        }
+        active = true
+        if b == quote {
+            quote = 0
+        } else if quote == 0 && (b == '\'' || b == '"') {
+            quote = b
+        } else if b == '\\' && quote != '\'' {
+            if i == command.len() { fail refused("Trailing command escape") }
+            let next = command.byte(i)
+            if next < 32 || next == 127 { fail refused("Invalid command escape") }
+            if quote == '"' && next != '"' && next != '\\' && next != '$' && next != '`' {
+                part.push_byte(b)
+            }
+            part.push_byte(next)
+            i += 1
+        } else if (quote != '\'' && (b == '$' || b == '`')) ||
+            (quote == 0 && (b == ';' || b == '&' || b == '|' || b == '<' || b == '>' ||
+             b == '(' || b == ')' || b == '{' || b == '}' || b == '*' || b == '?' || b == '[' || b == '~' || b == '#')) {
+            fail refused("Shell operators, expansion and redirection are disabled. Use a single command.")
+        } else {
+            part.push_byte(b)
+        }
+    }
+    if quote != 0 { fail refused("Unclosed command quote") }
+    if active { push_word(mut words, mut part)? }
+    if words.is_empty() || words[0] == "" { fail refused("Empty command") }
+    words
+}
+
+priv fn flags(arg: str, allowed: str) -> bool {
+    if arg.len() < 2 || arg.byte(0) != '-' { return false }
+    for i in 1..arg.len() {
+        let b = arg.byte(i)
+        if std.bytes.find_byte(allowed, 0, allowed.len(), b) == allowed.len() { return false }
+    }
+    true
+}
+
+priv fn digits(s: view str) -> bool {
+    if s.is_empty() || s.len() > 9 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn head_count(s: view str) -> bool {
+    // Some tail implementations allocate a ring sized by the requested lines
+    // before consuming any input. A process deadline alone cannot bound it.
+    s.len() <= 6 && digits(s)
+}
+
+priv fn check_printf(args: Vec<str>) fails { Refusal } {
+    let index: u64 = if !args.is_empty() && args[0] == "--" { 1 } else { 0 }
+    if args.len() <= index { fail refused("printf requires a format") }
+    let fmt = args[index]
+    let at: u64 = 0
+    while at < fmt.len() {
+        let b = fmt.byte(at)
+        at += 1
+        if b != '%' { continue }
+        if at < fmt.len() && fmt.byte(at) == '%' { at += 1; continue }
+        while at < fmt.len() {
+            let flag = fmt.byte(at)
+            if flag != '+' && flag != '-' && flag != ' ' && flag != '#' { break }
+            at += 1
+        }
+        let digits_start = at
+        while at < fmt.len() && std.text.is_ascii_digit(fmt.byte(at)) { at += 1 }
+        if at - digits_start > 4 { fail refused("printf width is too large") }
+        if at < fmt.len() && fmt.byte(at) == '.' {
+            at += 1
+            let start = at
+            while at < fmt.len() && std.text.is_ascii_digit(fmt.byte(at)) { at += 1 }
+            if at - start > 4 { fail refused("printf precision is too large") }
+        }
+        let allowed = "bcsdiouxXeEfFgG"
+        if at == fmt.len() || std.bytes.find_byte(allowed, 0, allowed.len(), fmt.byte(at)) == allowed.len() {
+            fail refused("Unsupported printf conversion")
+        }
+        at += 1
+    }
+}
+
+priv fn switches(name: str) -> str {
+    match name {
+        "ls" => "1aACdfFgGhiklmnopqrstux",
+        "cat" => "benstuvET",
+        "wc" => "clmwL",
+        "head" | "tail" => "qv",
+        "stat" => "lsx",
+        "sort" => "bdfginru",
+        "uniq" => "cdiu",
+        "grep" => "EFGchilnqsvwx",
+        "diff" => "abBdiqsuw",
+        "cmp" => "ls",
+        "du" => "ahkmsx",
+        "nl" => "p",
+        "od" => "abcdfhilosvx",
+        _ => "",
+    }
+}
+
+priv fn add_operand(mut call: Invocation, path: str) fails { Refusal } {
+    if path == "" || path.starts_with("/") || path.starts_with("~") || path.contains("\\") ||
+        path.len() > MAX_PATH || drive_path(path) {
+        fail refused("Command file arguments must be relative to the working directory")
+    }
+    let canonical = components(path, true)?
+    call.paths.push(if canonical == "" { "." } else { move canonical })
+}
+
+priv fn inspection(mut call: Invocation) fails { Refusal } {
+    let name = call.program.clone()
+    let allowed = switches(name)
+    let opts = true
+    let pattern = false
+    let operands: u64 = 0
+    let i: u64 = 0
+    while i < call.args.len() {
+        let a = call.args[i]
+        i += 1
+        if opts && a == "--" { opts = false; continue }
+        if opts && a.starts_with("-") && a != "-" {
+            // GNU getopt may permute options after operands. In particular
+            // 'grep PATH -e expr' would turn the apparent pattern into a file.
+            if operands != 0 { fail refused("Put options before command operands") }
+            if flags(a, allowed) { continue }
+            if name == "head" || name == "tail" {
+                if a == "-n" || a == "-c" {
+                    if i == call.args.len() || !head_count(call.args[i]) { fail refused("Expected a count up to 999999") }
+                    i += 1
+                    continue
+                }
+                if head_count(a[1..a.len()]) || ((a.starts_with("-n") || a.starts_with("-c")) && head_count(a[2..a.len()])) {
+                    continue
+                }
+            }
+            if name == "grep" && a == "-e" && i < call.args.len() {
+                i += 1
+                pattern = true
+                continue
+            }
+            fail refused("Unsupported or unsafe command option")
+        }
+        operands += 1
+        if name == "grep" && !pattern {
+            pattern = true
+        } else if a != "-" {
+            add_operand(mut call, a)?
+        }
+    }
+    if name == "grep" && !pattern { fail refused("Missing search pattern") }
+    if name == "uniq" && operands > 1 {
+        fail refused("uniq may not write an output file")
+    }
+}
+
+// Restrict sed to a single numeric print address. The general sed language
+// has commands that open files and invoke interpreters.
+priv fn print_range(mut call: Invocation) fails { Refusal } {
+    let args = call.args.clone()
+    if args.len() != 3 || args[0] != "-n" || !args[1].ends_with("p") || args[2].starts_with("-") {
+        fail refused("Use sed -n '1,20p' file or read_file")
+    }
+    let address = args[1].strip_suffix("p") ?? ""
+    if address != "" {
+        let parts = address.split(",")
+        if parts.len() > 2 { fail refused("Invalid sed print range") }
+        for part in parts {
+            if part != "$$" && !digits(part) { fail refused("Only numeric sed print ranges are supported") }
+        }
+    }
+    add_operand(mut call, args[2])?
+}
+
+priv fn cut_fields(mut call: Invocation) fails { Refusal } {
+    let args = call.args.clone()
+    let i: u64 = 0
+    let columns = false
+    while i < args.len() && args[i].starts_with("-") {
+        let flag = args[i]
+        i += 1
+        if flag == "--" { break }
+        if flag == "-s" { continue }
+        if !flag.starts_with("-d") && !flag.starts_with("-f") && !flag.starts_with("-c") && !flag.starts_with("-b") {
+            fail refused("Unsupported cut option")
+        }
+        let value = if flag.len() == 2 {
+            if i == args.len() { fail refused("Missing cut option value") }
+            i += 1
+            args[i - 1].clone()
+        } else { flag[2..flag.len()].clone() }
+        if flag.starts_with("-d") && value.len() == 1 { continue }
+        if flag.starts_with("-d") || value == "" { fail refused("Invalid cut delimiter or range") }
+        let places: u64 = 0
+        for j in 0..value.len() {
+            let b = value.byte(j)
+            if b == '-' || b == ',' { places = 0; continue }
+            places += 1
+            if !std.text.is_ascii_digit(b) || places > 6 { fail refused("Invalid or oversized cut range") }
+        }
+        columns = true
+    }
+    if !columns { fail refused("Specify cut columns or fields") }
+    while i < args.len() {
+        if args[i].starts_with("-") { fail refused("Unexpected cut argument") }
+        add_operand(mut call, args[i])?
+        i += 1
+    }
+}
+
+priv fn find_args(mut call: Invocation) fails { Refusal } {
+    let args = call.args.clone()
+    if args.is_empty() || args[0].starts_with("-") { fail refused("find requires a starting directory") }
+    add_operand(mut call, args[0])?
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "-print" || flag == "-empty" { continue }
+        if i >= args.len() { fail refused("Unsupported find option") }
+        let arg = args[i]
+        if flag == "-type" && (arg == "f" || arg == "d") { i += 1; continue }
+        if flag == "-name" || flag == "-iname" { i += 1; continue }
+        fail refused("Only file inspection predicates are allowed in find")
+    }
+}
+
+priv fn mutation(mut call: Invocation) fails { Refusal } {
+    let name = call.program.clone()
+    let args = call.args.clone()
+    let start: u64 = 0
+    if name == "rm" {
+        while start < args.len() && flags(args[start], "rfR") { start += 1 }
+    }
+    if start < args.len() && args[start] == "--" { start += 1 }
+    let count: u64 = if name == "mv" || name == "cp" { 2 } else { 1 }
+    if args.len() != start + count { fail refused("Unsupported file command arguments") }
+    for i in start..args.len() {
+        if args[i].starts_with("-") || args[i].ends_with("/") || args[i].ends_with("/.") ||
+            components(args[i], true)? == "" {
+            fail refused("Expected a file operand without options")
+        }
+        add_operand(mut call, args[i])?
+    }
+    if name == "rm" {
+        // Only regular files pass validation. Never pass a recursive option
+        // through to the OS even if a concurrent writer later swaps the leaf.
+        let force = false
+        for i in 0..start { if args[i].contains("f") { force = true } }
+        call.args = if force { ["-f", args[start].clone()] } else { [args[start].clone()] }
+    }
+    call.access = if name == "mkdir" || name == "touch" { .Ordinary } else { .Destructive }
+}
+
+priv fn command_plan(command: str) -> Invocation fails { Refusal } {
+    let words = tokenize(command)?
+    let name = std.path.file_name(words[0]) ?? ""
+    if words[0] != name && words[0] != system_binary(name) {
+        fail refused("Only trusted system utilities can be executed")
+    }
+    let call = Invocation { program: name.clone(), args: words.slice(1, words.len()) }
+    match name {
+        "echo" | "basename" | "dirname" | "true" | "false" | "yes" => {},
+        "printf" => check_printf(call.args)?,
+        "env" => {
+            if !call.args.is_empty() { fail refused("env accepts no arguments") }
+        },
+        "pwd" => {
+            for arg in call.args {
+                if arg != "-P" && arg != "-L" { fail refused("Unsupported pwd argument") }
+            }
+        },
+        "ls" | "cat" | "head" | "tail" | "wc" | "stat" | "sort" | "uniq" | "grep" |
+        "diff" | "cmp" | "nl" | "du" | "od" => inspection(mut call)?,
+        "sed" => print_range(mut call)?,
+        "cut" => cut_fields(mut call)?,
+        "find" => find_args(mut call)?,
+        "sleep" => {
+            if call.args.len() != 1 || !digits(call.args[0]) { fail refused("sleep expects whole seconds") }
+            call.access = .Ordinary
+        },
+        "mkdir" | "touch" | "mv" | "cp" | "rm" => mutation(mut call)?,
+        _ => fail refused("Command is outside the system utility allowlist"),
+    }
+    call
+}
+
+priv fn permission(name: str, req: Request, policy: str, review: bool) -> bool fails { Refusal } {
+    if !known_policy(policy) { fail refused("Unknown approval policy") }
+    let access: Access = if name == "run_command" {
+        command_plan(req.command)?.access
+    } else if writes(name) { .Ordinary } else { .Inspect }
+    if access is .Inspect { return false }
+    if review || policy == "read-only" { fail refused("Blocked by read-only policy") }
+    policy == "ask" || (policy == "auto" && access is .Destructive)
+}
+
+/// True means an otherwise admissible action needs explicit consent. A false
+/// answer is not a grant. Invalid or forbidden calls are refused by execute.
+pub fn requires_approval(name: str, input: str, policy: str) -> bool {
+    if !known_policy(policy) { return false }
+    let request: Option<Request> = try decode(name, input)
+    let .Some(req) = request else { return false }
+    permission(name, req, policy, false) ?? false
+}

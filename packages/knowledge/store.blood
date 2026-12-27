@@ -1,0 +1,275 @@
+namespace knowledge
+
+/// One atomic snapshot per change, including its revision and proposal decision.
+/// Never share a mutable process cache with a second desktop or CLI process.
+priv struct Store {
+    entries: Vec<str> = []
+    proposals: Vec<str> = []
+    history: Vec<str> = []
+    threads: Vec<str> = []
+    dismissed: Vec<str> = []
+    signals: Vec<str> = []
+    feedback: str = "{}"
+    projects: str = "{}"
+    dirty: bool = false
+}
+
+priv fn memory_path(root: str) -> str { std.path.join(root_dir(root), "memory.json") }
+
+priv fn records(doc: str, key: str) -> Vec<str> fails { Problem } {
+    if !has(doc, key) { return [] }
+    let values = elements(bw.raw(doc, key), 0, std.u64.MAX)?
+    for item in values { require(object(item), "Invalid knowledge record.")? }
+    values
+}
+
+priv fn table(doc: str, key: str) -> str fails { Problem } {
+    if !has(doc, key) { return "{}" }
+    let value = bw.raw(doc, key)
+    require(object(value), "Invalid knowledge index.")?
+    value
+}
+
+priv fn open_store(root: str, now: u64) -> Store needs { std.sys.Fs } fails { Problem } {
+    require(std.path.is_abs(root), "Expected an absolute state directory.")?
+    checked_path(root, memory_path(root))?
+    let doc = read_doc(memory_path(root), "{\"version\":2}")?
+    let version = bw.num(doc, "version")
+    require(version == 1 || version == 2, "Unknown knowledge data version.")?
+    let store = Store {
+        entries: records(doc, "entries")?,
+        proposals: records(doc, "proposals")?,
+        history: records(doc, "history")?,
+        threads: records(doc, "threads")?,
+        dismissed: records(doc, "dismissed")?,
+        signals: records(doc, "signals")?,
+        feedback: table(doc, "feedback")?,
+        projects: table(doc, "projects")?,
+        dirty: version < 2
+    }
+    for proposal in mut store.proposals {
+        let created = bw.num(proposal, "createdAt")
+        if bw.text(proposal, "status") == "pending" &&
+            ((version < 2 && bw.text(proposal, "origin") != "user") || (now > created && now - created > WEEK_MS)) {
+            proposal = bw.put(bw.put(proposal, "status", "\"expired\""), "decidedAt", "$now")
+            store.dirty = true
+        }
+    }
+    store
+}
+
+priv fn newest_decision(a: str, b: str) -> Ordering {
+    let left = bw.num(a, "decidedAt")
+    let right = bw.num(b, "decidedAt")
+    if left > right { .Less } else if left < right { .Greater } else { .Equal }
+}
+
+priv fn commit_store(root: str, store: Store) needs { std.sys.Fs } fails { Problem } {
+    if !store.dirty { return }
+    let pending: Vec<str> = []
+    let decided: Vec<str> = []
+    for p in store.proposals {
+        if bw.text(p, "status") == "pending" { pending.push(p.clone()) } else { decided.push(p.clone()) }
+    }
+    decided.sort_by { a, b => newest_decision(a, b) }
+    for i in 0..std.num.min(200, decided.len()) { pending.push(decided[i].clone()) }
+    let doc = "{\"version\":2,\"entries\":${array(store.entries)},\"proposals\":${array(pending)},\"history\":${array(store.history)},\"threads\":${array(store.threads)},\"dismissed\":${array(last_records(store.dismissed, 1000))},\"signals\":${array(last_records(store.signals, 400))},\"feedback\":${store.feedback},\"projects\":${store.projects}}"
+    save_doc(memory_path(root), doc)?
+}
+
+priv struct Author {
+    actor: str = "user"
+    source: str = "user"
+    origin: str = "user"
+    reason: str = ""
+}
+
+priv fn writer(before: str, fields: str, actor: str, now: u64) -> str {
+    let evidence = bw.raw(fields, "evidence")
+    let from = bw.text(evidence, "from")
+    let changed = before == "null" || (evidence != "null" && from != bw.text(bw.raw(before, "evidence"), "from"))
+    for key in ["text", "details", "artifact"] {
+        let value = bw.raw(fields, key)
+        if value != "null" && value != bw.raw(before, key) { changed = true }
+    }
+    if !changed { return bw.raw(before, "writer") }
+    "{\"actor\":${bw.q(actor)},\"at\":$now,\"cited\":${bw.q(source_kind(from))}}"
+}
+
+priv fn record(mut store: Store, before: str, after: str, author: Author, now: u64) {
+    let actor = author.actor
+    let reason = author.reason
+    let removed = after == "null"
+    let id = if removed { bw.text(before, "id") } else { bw.text(after, "id") }
+    let version = if removed { bw.num(before, "version") + 1 } else { bw.num(after, "version") }
+    let revision = "{\"entryId\":${bw.q(id)},\"version\":$version,\"before\":$before,\"after\":$after,\"actor\":${bw.q(actor)},\"at\":$now}"
+    if reason != "" { revision = bw.put(revision, "reason", bw.q(reason)) }
+    store.history.push(revision)
+    let index = index_by(store.entries, "id", id)
+    if removed {
+        store.entries = without_id(store.entries, id)
+    } else if index < store.entries.len() {
+        store.entries[index] = after.clone()
+    } else {
+        store.entries.push(after.clone())
+    }
+    store.dirty = true
+}
+
+priv fn suppress(mut store: Store, scope: str, body: str) {
+    let text = normalized(body)
+    if text == "" { return }
+    for item in store.dismissed {
+        if bw.raw(item, "scope") == scope && bw.text(item, "text") == text { return }
+    }
+    store.dismissed.push("{\"scope\":$scope,\"text\":${bw.q(text)}}")
+    store.dirty = true
+}
+
+priv fn target_entry(store: Store, scope: str, change: str) -> str fails { Problem } {
+    if bw.text(change, "kind") == "add" { return "null" }
+    let entry = by_id(store.entries, bw.text(change, "entryId"))
+    require(entry != "null" && bw.raw(entry, "scope") == scope, "Memory entry not found.")?
+    entry
+}
+
+/// The same transition for direct writes, review, cleanup and approval. Revalidate internal edits too.
+priv fn apply_change(mut store: Store, scope_raw: str, input: str, author: Author, now: u64) -> str
+    needs { std.sys.Random } fails { Problem } {
+    let scope = scope_of(scope_raw)?
+    let change = checked_change(input)?
+    let kind = bw.text(change, "kind")
+    let before = target_entry(store, scope, change)?
+    if kind == "remove" {
+        if author.actor == "user" { suppress(mut store, scope, bw.text(before, "text")) }
+        record(mut store, before, "null", author, now)
+        return "null"
+    }
+    let fields = bw.raw(change, "fields")
+    let group = bw.text(scope, "kind") == "group"
+    let after = if kind == "add" {
+        let id = uid("m_")?
+        let created = "{\"id\":${bw.q(id)},\"scope\":$scope,\"source\":${bw.q(author.source)},\"origin\":${bw.q(author.origin)},\"status\":\"active\",\"createdAt\":$now,\"topic\":\"general\"}"
+        merge(created, fields)
+    } else { merge(before, fields) }
+    if group {
+        let topic = if before == "null" { "project" } else { bw.text(before, "topic") }
+        after = bw.put(after, "topic", bw.q(topic))
+    }
+    if has(change, "status") { after = bw.put(after, "status", bw.raw(change, "status")) }
+    let next = bw.num(before, "version") + 1
+    let written = writer(before, fields, author.actor, now)
+    if written != "null" { after = bw.put(after, "writer", written) }
+    after = bw.put(bw.put(after, "version", "$next"), "updatedAt", "$now")
+    record(mut store, before, after, author, now)
+    after
+}
+
+priv fn revisions(store: Store, id: str) -> Vec<str> {
+    store.history.filter { rev => bw.text(rev, "entryId") == id }
+}
+
+priv fn restore(mut store: Store, id: str, version: u64, undo: bool, now: u64) -> str
+    needs { std.sys.Random } fails { Problem } {
+    let history = revisions(store, id)
+    let latest: u64 = 0
+    let revision = "null"
+    for item in history {
+        let v = bw.num(item, "version")
+        latest = std.num.max(latest, v)
+        if v == version { revision = item.clone() }
+    }
+    require(revision != "null", "That change is not in the history.")?
+    let target = bw.raw(revision, if undo { "before" } else { "after" })
+    let before = by_id(store.entries, id)
+    if undo && target == "null" {
+        if before == "null" { return "null" }
+        return apply_change(mut store, bw.raw(before, "scope"), remove_change(id), Author { reason: "Undone." }, now)?
+    }
+    require(target != "null" && latest < 9007199254740991, "That version of the entry is not in its history.")?
+    let _ = checked_fields(target, true)?
+    let restored = bw.put(bw.put(target, "updatedAt", "$now"), "version", "${latest + 1}")
+    let reason = "Reverted to version ${bw.num(target, "version")}."
+    record(mut store, before, restored, Author { reason }, now)
+    restored
+}
+
+priv fn propose(mut store: Store, scope_raw: str, input: str, author: Author, now: u64) -> str
+    needs { std.sys.Random } fails { Problem } {
+    let scope = scope_of(scope_raw)?
+    let change = checked_change(input)?
+    let _ = target_entry(store, scope, change)?
+    require(within(author.source, 1, 200) && one_of(author.origin, ["user", "agent", "tool"]), "Invalid memory provenance.")?
+    check_private(author.source)?
+    check_private(author.reason)?
+    let id = uid("mp_")?
+    let proposal = "{\"id\":${bw.q(id)},\"scope\":$scope,\"change\":$change,\"origin\":${bw.q(author.origin)},\"source\":${bw.q(author.source)},\"status\":\"pending\",\"createdAt\":$now}"
+    if author.reason != "" { proposal = bw.put(proposal, "reason", bw.q(cut(author.reason, 1000))) }
+    store.proposals.push(proposal.clone())
+    store.dirty = true
+    proposal
+}
+
+priv fn pending_proposals(store: Store, scopes: Vec<str>, filtered: bool) -> str {
+    let result: Vec<str> = []
+    for p in store.proposals {
+        if bw.text(p, "status") == "pending" && (!filtered || scopes.contains(bw.raw(p, "scope"))) {
+            result.push(p.clone())
+        }
+    }
+    array(result)
+}
+
+priv fn stale_proposal(store: Store, proposal: str) -> str {
+    let scope = bw.raw(proposal, "scope")
+    if bw.text(proposal, "status") != "pending" { return bw.text(proposal, "rejectedBecause") }
+    let source = bw.text(proposal, "source")
+    if bw.text(scope, "kind") != "group" || !source.starts_with("thread:") { return "" }
+    let thread = by_id(store.threads, source[7..source.len()])
+    if bw.text(thread, "projectId") != bw.text(scope, "projectId") || bw.text(thread, "groupId") != bw.text(scope, "groupId") {
+        return "the thread that proposed it is no longer in that project."
+    }
+    ""
+}
+
+priv fn proposal_view(store: Store, id: str) -> str {
+    let proposal = by_id(store.proposals, id)
+    if proposal == "null" { return "null" }
+    let card = bw.put("{}", "proposal", proposal)
+    let stale = stale_proposal(store, proposal)
+    if stale != "" { card = bw.put(card, "stale", bw.q(stale)) }
+    let change = bw.raw(proposal, "change")
+    if bw.text(change, "kind") != "add" {
+        let entry = by_id(store.entries, bw.text(change, "entryId"))
+        if entry != "null" { card = bw.put(card, "current", bw.raw(entry, "text")) }
+    }
+    card
+}
+
+priv fn decide(mut store: Store, id: str, approve: bool, revised: str, now: u64) -> str
+    needs { std.sys.Random } fails { Problem } {
+    let proposal = by_id(store.proposals, id)
+    require(bw.text(proposal, "status") == "pending", "That proposal was already decided or no longer exists.")?
+    let scope = bw.raw(proposal, "scope")
+    let change = if revised == "" { bw.raw(proposal, "change") } else { checked_change(revised)? }
+    let result = "null"
+    let stale = stale_proposal(store, proposal)
+    if approve && stale == "" {
+        let author = Author {
+            source: bw.text(proposal, "source"), origin: bw.text(proposal, "origin"), reason: bw.text(proposal, "reason")
+        }
+        result = apply_change(mut store, scope, change, author, now)?
+        proposal = bw.put(bw.put(proposal, "change", change), "status", "\"approved\"")
+    } else {
+        proposal = bw.put(proposal, "status", "\"rejected\"")
+        if approve {
+            proposal = bw.put(proposal, "rejectedBecause", bw.q(stale))
+        } else if bw.text(change, "kind") == "add" {
+            suppress(mut store, scope, bw.text(bw.raw(change, "fields"), "text"))
+        }
+    }
+    let index = index_by(store.proposals, "id", id)
+    store.proposals[index] = bw.put(proposal, "decidedAt", "$now")
+    store.dirty = true
+    result
+}

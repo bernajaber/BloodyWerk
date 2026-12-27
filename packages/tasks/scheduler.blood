@@ -1,0 +1,252 @@
+/// The parent owns execution. This package claims pending work atomically and
+/// records only outcomes reported by the runner. No timer or task is spawned.
+namespace tasks
+
+priv fn outcome_object(raw: str) -> str {
+    if !bw.valid(raw) { return "{\"text\":${bw.q(raw)}}" }
+    let value = raw.trim()
+    if value.starts_with("\"") { return "{\"text\":$value}" }
+    if bw.flag(value, "ok") && bw.raw(value, "value").starts_with("{") {
+        return copy_fields(bw.raw(value, "value"), value, ["threadId", "projectId", "status"])
+    }
+    if value.starts_with("{") { return value }
+    "{\"result\":$value}"
+}
+
+priv fn awaiting_input(status: str) -> bool {
+    status == "awaiting-approval" || status == "waiting" || status == "needs-input"
+}
+
+priv fn outcome_status(result: str) -> str {
+    if bw.raw(result, "ok") == "false" { return "failed" }
+    let status = bw.text(result, "status")
+    if !status.is_empty() { return status }
+    if !bw.text(result, "error").is_empty() || (has(result, "exitCode") && bw.raw(result, "exitCode") != "0") { return "failed" }
+    let events = bw.items(bw.raw(result, "events"))
+    let latest = ""
+    for event in events {
+        if bw.text(event, "type") == "turn.finished" { latest = bw.text(event, "status") }
+    }
+    if !latest.is_empty() { return latest }
+    if bw.flag(result, "ok") || !first_text(result, ["text", "answer", "output", "message", "threadId"]).is_empty() {
+        return "completed"
+    }
+    "failed"
+}
+
+priv fn last_rows(rows: Vec<str>, count: u64, budget: u64) -> Vec<str> {
+    let from = rows.len()
+    let size: u64 = 0
+    while from > 0 && rows.len() - from < count {
+        let n = rows[from - 1].len()
+        if from < rows.len() && size + n > budget { break }
+        size += n
+        from -= 1
+    }
+    rows.slice(from, rows.len())
+}
+
+priv fn record_meta(mut db: State, job: str, result: str, status: str, now: u64) fails { Error } {
+    let key = bw.text(job, "taskThreadId")
+    let meta = thread_meta(db, key)
+    if meta == "null" { fail bad("Dispatch conversation no longer exists.") }
+    let bound = bw.text(meta, "workspaceThreadId")
+    let returned = bw.text(result, "threadId")
+    if !returned.is_empty() {
+        if units(returned) > 200 || (!bound.is_empty() && bound != returned) || (thread_meta(db, returned) != "null" && thread_key(db, returned) != key) {
+            fail bad("Runner returned a mismatched thread ID.")
+        }
+        meta = bw.put(meta, "workspaceThreadId", bw.q(returned))
+    }
+    if !bw.text(result, "projectId").is_empty() && bw.text(meta, "projectId").is_empty() {
+        meta = bw.put(meta, "projectId", bw.raw(result, "projectId"))
+    }
+    let events = bw.items(bw.raw(meta, "events"))
+    let latest = bw.items(bw.raw(result, "events"))
+    // Approval resumes may return a complete session log. The session's
+    // sequence numbers distinguish that replay from an incremental event list.
+    let max_seq: Map<str, u64> = Map.new()
+    if !latest.is_empty() {
+        for prior in events {
+            let session = bw.text(prior, "sessionId")
+            if !session.is_empty() && has(prior, "seq") { max_seq.insert(session, bw.num(prior, "seq")) }
+        }
+    }
+    let first = true
+    for event in latest {
+        if !event.starts_with("{") { continue }
+        if max_seq.lookup(bw.text(event, "sessionId")) is .Some(last) {
+            if has(event, "seq") && bw.num(event, "seq") <= last { continue }
+        }
+        if first && bw.text(event, "type") == "turn.started" {
+            first = false
+            if bw.raw(event, "intent") == "null" && has(job, "intent") {
+                events.push(bw.put(event, "intent", bw.raw(job, "intent")))
+                continue
+            }
+        }
+        events.push(event.clone())
+    }
+    if !latest.is_empty() { meta = bw.put(meta, "events", array(last_rows(events, 4000, 2_097_152))) }
+    let text = first_text(result, ["text", "answer", "output", "message"])
+    if text.trim().is_empty() { text = event_answer(latest) }
+    if text.trim().is_empty() { text = bw.text(result, "error") }
+    let last = if text.trim().is_empty() { answer_line(bw.text(job, "prompt")) } else { answer_line(text) }
+    let wait = awaiting_input(status)
+    let active = if wait { "waiting" } else if status == "running" { "running" } else { "idle" }
+    meta = without(meta, ["statusSummary"])
+    meta = bw.put(meta, "updatedAt", "$now")
+    meta = bw.put(meta, "status", bw.q(active))
+    meta = bw.put(meta, "contextFull", std.json.encode(status == "context-full"))
+    meta = bw.put(meta, "failed", std.json.encode(status == "failed" || status == "step-limit"))
+    meta = bw.put(meta, "unread", std.json.encode(status == "completed"))
+    meta = bw.put(meta, "last", bw.q(last))
+    meta = bw.put(meta, "summary", bw.q(clip(text.trim(), 1000)))
+    upsert(mut db.threads, meta)
+}
+
+priv fn thread_event(mut db: State, key: str, event_type: str, status: str, extra: str, now: u64)
+    needs { std.sys.Random } fails { Error } {
+    let meta = thread_meta(db, key)
+    if bw.flag(meta, "deleted") || bw.text(meta, "origin") == "bot" || !bw.text(meta, "reviewOf").is_empty() { return }
+    let title = bw.unquote(get_or(meta, "title", bw.q(key)))
+    let project = project_for(db, key)
+    let lines = thread_details(db, key, project)
+    let fields = "{\"project\":${bw.q(project)}}"
+    let words = match event_type {
+        "thread.created" => {
+            let message = extra.trim().replace("\n\n", "\n")
+            if !message.is_empty() {
+                let brief = if units(message) > 1000 { "${clip(message, 1000)}…" } else { message.clone() }
+                lines.push(detail("First message", brief))
+            }
+            "was started"
+        },
+        "thread.archived" => "was archived",
+        "thread.needs-you" => {
+            fields = bw.put(fields, "kind", bw.q(status))
+            if !extra.is_empty() { lines.push(detail("It asks to", extra)) }
+            if status == "question" { "has a question" } else { "needs your OK" }
+        },
+        _ => {
+            fields = bw.put(fields, "status", bw.q(status))
+            if !extra.is_empty() { lines.push(detail("Error", extra)) }
+            if !bw.text(meta, "last").is_empty() { lines.push(detail("Its last words", bw.text(meta, "last"))) }
+            match status {
+                "completed" => "finished",
+                "failed" => "failed",
+                "cancelled" => "was stopped",
+                "step-limit" => "ran out of steps",
+                _ => return,
+            }
+        },
+    }
+    let summary = "\"$title\" $words"
+    let event = "{\"source\":\"loop\",\"type\":${bw.q(event_type)},\"at\":$now,\"fields\":$fields,\"summary\":${bw.q(summary)},\"details\":${array(lines)},\"threadId\":${bw.q(key)}}"
+    let _ = fire_event(mut db, event)?
+}
+
+priv fn process_finished(mut db: State, id: str, raw_result: str, now: u64) -> str
+    needs { std.sys.Random } fails { Error } {
+    let job = by_id(db.queue, id)
+    if job == "null" {
+        let prior = by_id(db.history, id)
+        if prior != "null" { return prior }
+        fail bad("Unknown task dispatch.")
+    }
+    let before = bw.text(job, "status")
+    if before != "running" && before != "waiting" { fail bad("Dispatch has not been claimed.") }
+    let result = outcome_object(raw_result)
+    object(result, "Task result")?
+    optional_string(result, "threadId", 1, 200, true)?
+    optional_string(result, "projectId", 1, 200, true)?
+    let status = outcome_status(result)
+    let phases: Vec<str> = ["completed", "failed", "cancelled", "interrupted", "step-limit", "context-full", "running"]
+    if !phases.contains(status) && !awaiting_input(status) { fail bad("Unrecognized runner status.") }
+    let key = bw.text(job, "taskThreadId")
+    let at = std.num.max(now, bw.num(job, "startedAt"))
+    let recorded = if bw.valid(raw_result) { raw_result.clone() } else { bw.q(raw_result) }
+    if has(job, "result") && recorded == bw.raw(job, "result") { return job }
+    record_meta(mut db, job, result, status, at)?
+    if awaiting_input(status) || status == "running" {
+        let phase = if status == "running" { "running" } else { "waiting" }
+        let entry = bw.put(bw.put(bw.put(job, "status", bw.q(phase)), "progressAt", "$at"), "result", recorded)
+        upsert(mut db.queue, entry)
+        if phase == "waiting" && !has(job, "botId") {
+            let action = bw.raw(bw.raw(result, "pending"), "action")
+            let kind = if bw.text(action, "kind") == "question" { "question" } else { "approval" }
+            thread_event(mut db, key, "thread.needs-you", kind, first_text(action, ["summary", "question", "kind"]), at)?
+        }
+        return entry
+    }
+    let _ = drop_row(mut db.queue, id)
+    let entry = bw.put(bw.put(bw.put(job, "status", bw.q(status)), "finishedAt", "$at"), "result", recorded)
+    db.history.push(entry.clone())
+    if db.history.len() > 1 {
+        db.history = last_rows(db.history, 256, 16_777_216)
+    }
+    if has(job, "botId") {
+        if status == "completed" { finish_review(mut db, job, result, at)? }
+    } else {
+        thread_event(mut db, key, "thread.finished", status, bw.text(result, "error"), at)?
+        if status == "completed" { start_review(mut db, job, at)? }
+    }
+    entry
+}
+
+priv fn process_due(mut db: State, cwd: str, now: u64) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    if now > LAST_MS { fail bad("Timestamp is outside the supported calendar.") }
+    refresh_reviews(mut db)
+    collect_routines(mut db, now)?
+    flush_gathered(mut db, now)?
+    reconcile_reviews(mut db, now)?
+    let claims = claim_jobs(mut db, cwd, now)
+    for job in bw.items(claims) {
+        let key = bw.text(job, "taskThreadId")
+        let meta = thread_meta(db, key)
+        if bw.flag(meta, "started") || bw.text(meta, "origin") == "workspace" || has(job, "botId") { continue }
+        upsert(mut db.threads, bw.put(meta, "started", "true"))
+        thread_event(mut db, key, "thread.created", "", bw.text(job, "prompt"), now)?
+    }
+    claims
+}
+
+priv fn retry_job(mut db: State, id: str, now: u64) -> str needs { std.sys.Random } fails { Error } {
+    let job = by_id(db.queue, id)
+    let recovering = job != "null"
+    if recovering {
+        if bw.text(job, "status") != "running" { fail bad("This dispatch is already queued.") }
+    } else {
+        job = by_id(db.history, id)
+        let status = bw.text(job, "status")
+        if has(job, "replacedBy") { fail bad("This dispatch has already been retried.") }
+        if status != "failed" && status != "interrupted" && status != "step-limit" {
+            fail bad("Only failed or unacknowledged dispatches can be retried.")
+        }
+    }
+    let key = bw.text(job, "taskThreadId")
+    let meta = thread_meta(db, key)
+    if meta == "null" || held(db, key) { fail bad("The target conversation is absent or busy.") }
+    for other in db.queue {
+        if bw.text(other, "taskThreadId") == key && bw.text(other, "status") != "queued" && bw.text(other, "id") != id {
+            fail bad("Another dispatch is already running in this conversation.")
+        }
+    }
+    let retry = enqueue(mut db, key, bw.text(job, "kind"), bw.text(job, "prompt"), job, now)?
+    // A reply already waiting behind a lost claim must stay behind its retry.
+    let row = db.queue.remove(db.queue.len() - 1) catch { NotFound => fail bad("Could not recover this dispatch.") }
+    let _ = drop_row(mut db.queue, id)
+    let index = db.queue.len()
+    for i in 0..db.queue.len() {
+        if bw.text(db.queue[i], "taskThreadId") == key { index = i; break }
+    }
+    db.queue.insert(index, row) catch { NotFound => fail bad("Could not queue the retry.") }
+    let prior = bw.put(job, "replacedBy", bw.raw(retry, "id"))
+    if recovering {
+        prior = bw.put(bw.put(prior, "status", "\"interrupted\""), "finishedAt", "$now")
+    }
+    upsert(mut db.history, prior)
+    db.history = last_rows(db.history, 256, 16_777_216)
+    retry
+}

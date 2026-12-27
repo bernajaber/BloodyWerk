@@ -1,0 +1,258 @@
+namespace bundles
+
+priv struct Built {
+    wire: Vec<u8>,
+    summary: str,
+}
+
+priv fn model_id(session: str) -> str {
+    let direct = bw.text(session, "modelId")
+    if !direct.is_empty() { return direct }
+    let model = bw.raw(session, "model")
+    if is_string(model) { return bw.unquote(model) }
+    bw.text(model, "id")
+}
+
+priv fn raw_id(session: str) -> str {
+    let id = bw.text(session, "id")
+    if id.is_empty() { bw.text(session, "threadId") } else { id }
+}
+
+priv fn part_group(name: str) -> str {
+    if name.starts_with("attachments/") { return "Attachments" }
+    if name.starts_with("agents/") { return "Subagents" }
+    if name.starts_with("pages/") || name.starts_with("previews/") { return "Pages" }
+    if name.starts_with("turns/") { return "File changes" }
+    if name.starts_with("logs/") { return "Logs" }
+    if name == "context/runtime.json" { return "Settings" }
+    if name.starts_with("origin/") || name.starts_with("context/") { return "Context" }
+    "Conversation"
+}
+
+priv fn parts_summary(files: Vec<Part>) -> str {
+    let sizes: Map<str, u64> = Map.new()
+    for file in files {
+        let key = part_group(file.name)
+        let size = (sizes.get(key) ?? 0) + file.bytes.len()
+        sizes.insert(move key, size)
+    }
+    let items: Vec<str> = []
+    for key in sizes.keys_view() {
+        items.push("{\"label\":${bw.q(key)},\"bytes\":${sizes.get(key) ?? 0}}")
+    }
+    array(items)
+}
+
+priv fn add_note(raw: str, note: str, mut scrub: Scrub) -> str fails { Problem } {
+    let text = note.trim()
+    if text.is_empty() { return raw.clone() }
+    if units(text) > 10000 { fail problem("An export note can have at most 10000 characters.") }
+    let masked = prefix(clean(text, "note", mut scrub), 10000)
+    let updated = bw.put(raw, "note", bw.q(masked))
+    bw.put(updated, "secretsRedacted", std.json.encode(scrub.secrets))
+}
+
+priv fn open_turn_start(events: Vec<str>) -> u64 {
+    let i = events.len()
+    while i > 0 {
+        i -= 1
+        let kind = bw.text(events[i], "type")
+        if kind == "turn.finished" { break }
+        if kind == "turn.started" { return i }
+    }
+    events.len()
+}
+
+priv fn prepare(session: str, folders: Folders, extras: Vec<Part>) -> Built
+    needs { std.sys.Clock, std.sys.Env } fails { Problem } {
+    if session.len() > MAX_ZIP || !unique_fields(session) { fail problem(BAD_THREAD) }
+    let id = raw_id(session)
+    if id.is_empty() || units(id) > 200 { fail problem("Missing or invalid thread ID.") }
+    let events = retag(events_of(bw.raw(session, "events"))?, id)?
+    let supplied = bw.raw(session, "history")
+    let history = if supplied == "null" { history_from(events) } else { history_of(supplied)? }
+    let known = if present(session, "knownSecrets") {
+        std.json.decode<Vec<str>>(bw.raw(session, "knownSecrets")) catch { std.json.Bad { .. } => fail problem(BAD_THREAD) }
+    } else { [] }
+    if known.len() > 128 { fail problem(TOO_LARGE) }
+    let scrub = Scrub { folders: folders.clone(), known }
+    let files: Vec<Part> = []
+    let journal = bw.raw(session, "journal")
+    // The workspace keeps one continuous log. A native bundle keeps active
+    // turns in a journal, so a receiver sees an interrupted historical turn.
+    let start = open_turn_start(events)
+    if (journal == "null" || journal == "[]") && start < events.len() {
+        let current = events.slice(start, events.len())
+        events.truncate(start)
+        let record = "{\"events\":${array(current)}}"
+        if supplied == "null" {
+            history = history_from(events)
+            let pending = array(history_from(current))
+            record = bw.put(record, "checkpoint", "{\"at\":${history.len()},\"messages\":$pending,\"pending\":[]}")
+        }
+        journal = "[$record]"
+    }
+    let saved = "{\"history\":${array(history)},\"events\":${array(events)}}"
+    files.push(text_part("thread.json", map_json(saved, "thread.json", mut scrub, false)?))
+    let turns = turn_count(events)
+    let running = false
+    if journal != "null" {
+        let lines: Vec<str> = []
+        for record in rows(journal, MAX_EVENTS)? {
+            let delta = events_of(bw.raw(record, "events"))?
+            turns += turn_count(delta)
+            let compact = map_json(record, "journal.jsonl", mut scrub, false)?
+            lines.push(compact.replace("\n", "").replace("\r", ""))
+        }
+        if !lines.is_empty() {
+            running = true
+            files.push(text_part("journal.jsonl", std.text.join(lines, "\n")))
+        }
+    }
+    let title = bw.text(session, "title")
+    if units(title) > 10000 { fail problem("Thread title is too long.") }
+    let model = model_id(session)
+    let model_json = if model.is_empty() { "null" } else { bw.q(model) }
+    let placement = if bw.text(session, "placement") == "cloud" { "cloud" } else { "local" }
+    let meta = "{\"title\":${bw.q(title)},\"modelId\":$model_json,\"createdAt\":${bw.num(session, "createdAt")},\"updatedAt\":${bw.num(session, "updatedAt")},\"placement\":${bw.q(placement)},\"worktree\":${!bw.text(session, "worktreeId").is_empty()}}"
+    for key in ["contextLimit", "inheritedTurns"] {
+        let v = bw.raw(session, key)
+        if number(v) { meta = bw.put(meta, key, v) }
+    }
+    if valid_id(bw.text(session, "forkedFrom")) { meta = bw.put(meta, "forkedFrom", bw.raw(session, "forkedFrom")) }
+    files.push(text_part("meta.json", map_json(meta, "meta.json", mut scrub, false)?))
+    let missing: Vec<str> = []
+    if bw.flag(session, "attachmentsMissing") { missing.push("Attachments (unavailable or too large)") }
+    let runtime = runtime_projection(bw.raw(session, "runtime"))
+    if runtime != "null" {
+        files.push(text_part("context/runtime.json", map_json(runtime, "context/runtime.json", mut scrub, false)?))
+    }
+    let context = bw.raw(session, "threadContext")
+    if unique_fields(context) && (is_string(bw.raw(context, "system")) || bw.raw(context, "messages").starts_with("[") ||
+       bw.text(context, "messagesIn") == "thread.json history") {
+        let snapshot = project_context(context, if running { "" } else { array(history) })
+        files.push(text_part("context/thread-context.json", map_json(snapshot, "context/thread-context.json", mut scrub, false)?))
+    }
+    let origin = attach_extras(mut files, extras, mut scrub)?
+    if member(files, "context/thread-context.json").is_none() { missing.push("Context page") }
+    if member(files, "context/runtime.json").is_none() { missing.push("settings") }
+    let repos: Vec<Repo> = []
+    let sources = bw.items(bw.raw(session, "repos"))
+    for i in 0..folders.projects.len() {
+        let repo = sources.get(i) ?? "{}"
+        let branch = bw.text(repo, "branch")
+        let commit = bw.text(repo, "commit")
+        repos.push(Repo {
+            folder: project_mark(i),
+            branch: if branch.is_empty() { .None } else { .Some(clean(branch, "repos", mut scrub)) },
+            commit: if commit.is_empty() { .None } else { .Some(clean(commit, "repos", mut scrub)) },
+            remote: remote(bw.text(repo, "remote")),
+        })
+    }
+    let safe_title = clean(title, "title", mut scrub)
+    let thread_id = clean(id, "threadId", mut scrub)
+    let manifest_data = Manifest {
+        format_version: 1, app: local_app("0.1.0"), exported_at: bw.now(), thread_id,
+        title: safe_title.clone(), turns, running, repos, secrets_redacted: scrub.secrets, missing: missing.clone(),
+    }
+    let raw = std.json.encode(manifest_data)
+    if !origin.is_empty() { raw = bw.put(raw, "importedFrom", origin) }
+    let _ = projected_manifest(raw)?
+    let groups = parts_summary(files)
+    files.push(text_part("manifest.json", raw))
+    let wire = zip(files)?
+    let summary = "{\"title\":${bw.q(safe_title)},\"bytes\":${wire.len()},\"parts\":$groups,\"secretsRedacted\":${scrub.secrets},\"personal\":${array(scrub.personal)},\"missing\":${std.json.encode(missing)},\"running\":$running}"
+    Built { wire, summary }
+}
+
+priv fn project_context(context: str, saved: str) -> str {
+    let out = "{}"
+    for key in ["system", "tools", "catalog", "usage", "memory", "leads", "pricing", "memoryPricing"] {
+        if present(context, key) { out = bw.put(out, key, bw.raw(context, key)) }
+    }
+    let messages = bw.raw(context, "messages")
+    if messages == saved || bw.text(context, "messagesIn") == "thread.json history" {
+        return bw.put(out, "messagesIn", bw.q("thread.json history"))
+    }
+    if messages.starts_with("[") { bw.put(out, "messages", messages) } else { out }
+}
+
+/// CLI bridge. Only the explicitly supplied session is exported. Never follow
+/// file paths mentioned in messages, model configuration or tool arguments.
+pub fn export_file(path: str, session: str, cwd: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !direct_destination(path) || !absolute(cwd) { return bw.err(INVALID_PATH) }
+    let folders = Folders { home: home_folder(), projects: [cwd.clone()] }
+    let built = prepare(session, folders, []) catch { Problem { reason } => return bw.err(reason) }
+    write_bytes(path, built.wire) catch { Problem { reason } => return bw.err(reason) }
+    bw.ok(bw.q(path))
+}
+
+priv fn allocated_name(path: str, mut names: Set<str>) -> str fails { Problem } {
+    if !safe_name(path) { fail problem(UNSAFE) }
+    if names.insert(std.text.lower(path)) { return path.clone() }
+    let dot = path.len()
+    let i = path.len()
+    while i > 1 {
+        i -= 1
+        if path.byte(i) == '/' { break }
+        if path.byte(i) == '.' && path.byte(i - 1) != '/' {
+            dot = i
+            break
+        }
+    }
+    for n in 2..=MAX_ENTRIES {
+        let key = "${path[..dot]}-$n${path[dot..]}"
+        if !safe_name(key) { fail problem(UNSAFE) }
+        if names.insert(std.text.lower(key)) { return key }
+    }
+    fail problem(TOO_LARGE)
+}
+
+/// Re-export only bundle-owned sidecars. Never traverse a checkout, an
+/// attachment path in JSON, a settings store, or the user's logs.
+priv fn attach_extras(mut files: Vec<Part>, extras: Vec<Part>, mut scrub: Scrub) -> str fails { Problem } {
+    let origin = ""
+    let names: Set<str> = Set.new()
+    for file in extras {
+        if file.name == "manifest.json" {
+            let source = projected_manifest(std.bytes.to_str(file.bytes) ?? "")?
+            let first = if present(source, "importedFrom") { bw.raw(source, "importedFrom") } else { source.clone() }
+            origin = map_json(first, "origin", mut scrub, false)?
+            files.push(text_part("origin/manifest.json", map_json(source, "origin/manifest.json", mut scrub, false)?))
+            continue
+        }
+        if part_group(file.name) == "Conversation" && file.name != "meta.json" { continue }
+        let old = file.name == "meta.json" || file.name.starts_with("context/") ||
+                  file.name.starts_with("logs/") || file.name.starts_with("origin/")
+        let rel = if old { "origin/${file.name}" } else { file.name.clone() }
+        let safe = clean(rel, "filename", mut scrub)
+            .replace("[REDACTED:email]", "[redacted-email]")
+            .replace("[REDACTED:card]", "[redacted-card]")
+        let name = allocated_name(safe, mut names)?
+        if name.ends_with("/context/runtime.json") {
+            let snap = runtime_projection((std.bytes.to_str(file.bytes) ?? "").trim())
+            if snap != "null" { files.push(text_part(name, map_json(snap, "origin", mut scrub, false)?)) }
+            continue
+        }
+        if name.ends_with("/manifest.json") && name.starts_with("origin/") {
+            let projected = projected_manifest((std.bytes.to_str(file.bytes) ?? "").trim()) ?? ""
+            if !projected.is_empty() { files.push(text_part(name, map_json(projected, "origin", mut scrub, false)?)) }
+            continue
+        }
+        if !file.bytes.contains(0) {
+            let decoded = try std.bytes.to_str(file.bytes)
+            if decoded is .Ok(text) {
+                let mapped = if name.ends_with(".json") && bw.valid(text) {
+                    map_json(text, "sidecar", mut scrub, false)?
+                } else {
+                    clean(text, "sidecar", mut scrub)
+                }
+                files.push(text_part(name, mapped))
+                continue
+            }
+        }
+        files.push(Part { name, bytes: file.bytes.clone() })
+    }
+    origin
+}

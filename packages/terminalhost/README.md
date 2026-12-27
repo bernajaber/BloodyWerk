@@ -1,0 +1,162 @@
+# terminalhost
+
+Persistent local terminals, project scripts, event hooks, scoped listener controls, pane handoff and terminal preferences for Blood 0.0.25.
+
+## Packaging
+
+Build **one additional executable** and install it beside the host CLI. From the workspace root, with the destination directory already created, run
+
+```sh
+blood build packages/terminalhost --release -o /absolute/bin/bloodywerk-terminal
+```
+
+The package declares `terminalhost.worker.main` as its entry. Passing that full symbol to `blood build` also works. An alternative install location can be specified by setting `BLOODYWERK_TERMINAL_WORKER` to the **absolute path of a trusted executable**. Keep it outside the checkout and in a protected directory. The file must be owned by the current user or root, executable, free of set-ID bits and unwritable by group or world.
+
+The host library depends only on `bw`. In a local workspace the dispatching package may use `ffi: Ffi {}` and `Dep { name: "terminalhost", allow_ffi: true }`. The code is Blood, with POSIX operations through the standard library and six system bindings for FIFOs, process sessions and PTY control. No C source, service installation or listening socket is needed.
+
+* `terminalhost.methods()` lists supported names.
+* `terminalhost.call(name, args, root, cwd)` returns a JSON string containing `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. Unknown methods return `bw.err("Unknown method")`. `args` is one JSON argument array with distinct object keys, up to 8 MiB.
+* The call needs `std.sys.Fs`, `std.sys.Env`, `std.sys.Process`, `std.sys.Clock`, `std.sys.Random` and `std.os.Libc`. The native main or test supplies the services. A host that denies native spawning also denies mutation and live job controls.
+* For a standalone local client, `bloodywerk-terminal --rpc` accepts **one** JSON object on stdin through EOF. Fields are `method`, `args` (an array), `root` and `cwd`. It writes the envelope on stdout. Exit status 0 means success, 1 means RPC error, 64 means usage error, 65 means bad or oversized transport input and 74 means I/O failure. The stdin transport has a 6,300,000-byte limit. Its root and cwd are trusted launcher inputs. Do not expose this entry to a network client.
+
+The library starts the executable with `--launch`, sends a private payload over stdin and waits for the launcher to exit. The launcher starts the same binary detached with `--supervise`. Each supervisor owns exactly one live session and reaps its child. The extra launch step lets a long-lived host reap its direct child. Only these fixed flags are supplied on the worker command line. The library awaits the supervisor's ready acknowledgement. Callers do not start a service manually.
+
+## Routing and trust
+
+`root` is an absolute per-user application state directory. `cwd` is the absolute local folder resolved by the host for the requested project and worktree. Resolve membership, placement, thread permissions and any product-specific approvals **before** dispatch. A script or shell has the local user's permissions, including filesystem access. This package does not sandbox a user-approved command.
+
+A `place` is `{"projectId":"demo","worktreeId":null,"placement":"local"}`. Supply a worktree ID in place of null for a worktree. Placement may be omitted. Cloud targets are rejected. The first mutation binds a project and worktree pair to the canonical cwd. The pairing is checked on later calls. Script definitions are project-wide and created, updated and deleted from the base project folder. Run state is checkout-specific. Only the caller-resolved folder at index 0 is available.
+
+Treat a live `terminalId` as a bearer capability. It is distinct from the tab's `id` and required together with the same state root and canonical cwd. To route an ID-only request from a different base directory, call `terminalPlace([terminalId])` in the same state root. Resolve the returned place through the workspace's ordinary folder and permission checks. Then call the requested operation with that resolved cwd. The lookup returns null for an unknown or revoked ID and never returns a filesystem path.
+
+## Terminal and tab calls
+
+Each row gives the argument array and the successful value.
+
+| Method | Arguments | Value |
+| --- | --- | --- |
+| `getTabs` | `[place]` | Terminal tabs in order |
+| `openTerminalTab` | `[place, owner, 0?]` | New tab, awaiting its first size |
+| `restartTab` | `[place, tabId]` | Same tab ID, fresh terminal ID |
+| `renameTab` | `[place, tabId, title]` | null |
+| `closeTab` | `[place, tabId]` | null after teardown, also for a missing tab |
+| `adoptTabs` | `[place, fromOwner, toOwner]` | null |
+| `terminalSnapshot` | `[terminalId]` | `{data,end}` or null |
+| `terminalWrite` | `[terminalId, data]` | null after the worker accepts the input |
+| `terminalResize` | `[terminalId, cols, rows]` | null |
+| `terminalClear` | `[terminalId]` | null |
+| `terminalShellConfig` | `[]` | `{shell,args,startupCommand,env}` |
+| `setTerminalShellConfig` | `[config]` | Validated local configuration |
+| `listInstalledFonts` | `[]` | `[{family,monospace}]` |
+| `terminalAppearance` | `[]` | `{profiles,recommended}` |
+| `terminalPlace` (internal) | `[terminalId]` | Saved local place or null |
+| `terminalRead` (internal) | `[terminalId, afterEnd?]` | Incremental output and exit state, or null |
+
+Start by opening a tab, then send its first resize. This allocates a real controlling PTY and starts the configured shell at the supplied dimensions. Writes before the first resize queue behind the startup command. Columns range from 1 to 2000 and rows from 1 to 1000. A write may contain up to one million UTF-16 units, with a bounded pending byte queue. Clearing the buffer retains the current line and the cumulative offset. Normal shell exit keeps the last snapshot until restart or close.
+
+`terminalRead` returns `{data,start,end,truncated,exited,status,exitCode,reason?}`. Pass the previous `end` as `afterEnd`, defaulting to 0. Offsets use UTF-16 code units. `truncated` means earlier output was discarded by scrollback trimming or clear. An offset past the end or between surrogate halves is rejected. Status is `waiting`, `running`, `succeeded`, `failed` or `stopped`. Exit code is null when no numeric exit status is available.
+
+All four shell configuration fields are required. Use an absolute shell path or the empty string for the host's absolute `SHELL` with `/bin/sh` fallback. Empty args default to `-l`. Quoted arguments are split without expansion. Use `env: [{key,value}]` for explicit shell settings. Invalid or duplicate names, loader variables and shell startup controls such as `BASH_ENV` are rejected. Shell arguments are visible to the OS. Keep credentials out of them. Child environments are built from a restricted baseline, project metadata and explicit settings. The shell's own login files can still affect its environment.
+
+## Scripts, hooks and teardown
+
+| Method | Arguments | Value |
+| --- | --- | --- |
+| `listScripts` | `[place]` | `{scripts,hooks,runs}` with runs keyed by definition ID |
+| `createScript` | `[projectId,{name,command}]` | `{id,name,command}` |
+| `updateScript` | `[projectId,{id,name?,command?}]` | Updated script |
+| `deleteScript` | `[projectId,id]` | null after removing the definition and its runs |
+| `createHook` | `[projectId,{trigger,command,enabled?}]` | `{id,trigger,command,enabled}` |
+| `updateHook` | `[projectId,{id,trigger?,command?,enabled?}]` | Updated hook |
+| `deleteHook` | `[projectId,id]` | null after removing the definition and its runs |
+| `runScript` | `[place,{id,kind}]` | Initial run state |
+| `stopScript` | `[place,{id,kind}]` | true if stopped, false if already inactive |
+| `runHooksForTrigger` (internal) | `[place,trigger,extraEnv?]` | IDs of hooks started or enqueued |
+| `stopTerminalPlace` (internal) | `[place]` | null after stopping and removing tabs and runs there |
+| `stopTerminalProject` (internal) | `[projectId]` | null after stopping and removing tabs and runs across the project |
+
+Use `"script"` or `"hook"` for `kind`. Names have a 120-unit limit and commands a 4,000-unit limit after trimming. Both must be nonempty. Manual runs replace the previous run of that definition in the checkout and may run a disabled hook. Poll `listScripts` for `{id,kind,status,startedAt,finishedAt?,exitCode?,output}`. Times are Unix milliseconds. A successful start does not imply a zero exit code. The most recent run persists until replacement, deletion or teardown.
+
+The worker feeds the saved command to `/bin/sh -s` through stdin. Display names, paths and event fields are separate data. It merges stdout and stderr and removes terminal control sequences from script output. The worker skips the desktop's command echo header. It retains up to 500 lines and 262,144 UTF-16 units, clipping long lines after 4,096 units with a truncation marker. Use an interactive tab for commands that need a terminal.
+
+The host must call `runHooksForTrigger` when it emits a lifecycle event. The supported names are `worktree:create`, `worktree:archive`, `worktree:land`, `agent:start`, `agent:finished`, `thread:create`, `thread:archive` and `git:commit`. Hooks default to enabled. Disabled definitions are skipped during dispatch. A busy hook queues up to 32 more runs in order, dropping the oldest pending event when full. Explicit stop clears the queue. Archive dispatch waits up to 60 seconds for the workers to finish, outside the catalog lock. The returned IDs indicate delivery. Consult run state for success or failure.
+
+Jobs receive `WERK_WORKSPACE_PATH`, `WERK_PROJECT_PATH`, an optional `WERK_WORKTREE_ID` and the corresponding `LOOP_` names. Before the base is registered, the checkout path is the fallback project path. Events add `WERK_HOOK_TRIGGER` and `LOOP_HOOK_TRIGGER`. Optional `extraEnv` is an object of strings. Only the `WERK_` and `LOOP_` prefixes with `THREAD_ID`, `COMMIT_HASH`, `COMMIT_BRANCH` or `COMMIT_SUBJECT` are allowed. The caller supplies each alias it wants to set.
+
+Call the archive hook before teardown. Teardown must run while the checkout exists. It releases worktree path bindings and preserves the base folder binding and saved definitions. Use the project folder for project-wide teardown. If only worktrees have been registered, a known checkout of that project is required.
+
+## Ports
+
+| Method | Arguments | Value |
+| --- | --- | --- |
+| `listPorts` | `[place]` | Array of owned TCP listener records |
+| `stopPort` | `[place,{pid,port}]` | Whether the matching job was stopped or its foreground group was interrupted |
+
+The supervisor starts from its live, unreaped session leader and follows children through `proc_listchildpids` on macOS or the Linux proc filesystem. It runs the system `lsof` with explicit PIDs, numeric addresses, TCP and LISTEN filters. It checks session membership again and resolves each listener's working directory under the checkout. This opens no connections and makes no machine-wide port queries. A system `/usr/sbin/lsof` or `/usr/bin/lsof` is needed for active jobs. Missing tools, excessive job trees and query timeouts can result in RPC errors.
+
+Rows contain `{pid,port,processName,command,bindAddress,ownedByPlace,protocol}`. Command lines are private, so `command` is null. Even an unrelated process listening in the same checkout is excluded. `stopPort` repeats the query and checks the PID and port pair. For a listener in the owned leader's group it stops that job and any queued runs. For a separate PTY foreground group, it asks the kernel to interrupt that group. A successful interrupt does not guarantee that the program exits. Poll `listPorts` again to confirm. Background job-control groups and detached sessions cannot be individually stopped by port.
+
+## State, limits and recovery
+
+State lives in `root/terminalhost/`. The catalog, pane handoff and `job-<uuid>` directories are private to the OS user. A catalog lock serializes clients. The supervisor holds a lease and checks its directory, lock and FIFO identities. Commands use the private FIFO with per-request tickets and deadlines. There is no disk input queue. Catalog entries, shell environment values, commands, terminal echoes and output may contain sensitive text. Protect the state root and its backups. Credentials from the host environment are not forwarded automatically.
+
+| Trusted host setting | Default in milliseconds | Accepted range |
+| --- | --- | --- |
+| `BLOODYWERK_TERMINAL_TIMEOUT_MS` | 43,200,000 | 50 to 86,400,000 |
+| `BLOODYWERK_SCRIPT_TIMEOUT_MS` | 3,600,000 | 50 to 86,400,000 |
+| `BLOODYWERK_HOOK_TIMEOUT_MS` | 60,000 | 50 to 60,000 |
+
+A terminal has a waiting deadline and gets a fresh budget on first resize. Workers enforce monotonic timeouts even without RPC activity. Startup acknowledgement and each control request have five-second deadlines. Scrollback trims to 262,144 UTF-16 units after a 65,536-unit allowance. Catalog limits are 256 jobs including retained history, 1,024 definitions and 2,048 checkout bindings.
+
+A stop allows a short grace period for hangup or termination before escalating on the owned, unreaped process group. macOS also supports forced termination of a separate foreground job through the PTY. Linux has more limited PTY signals. An escaped process or a process that survives an abrupt supervisor loss may need separate attention. The host reports interrupted workers as failed and never sends a signal based on a PID saved in state.
+
+Poll `terminalRead`, `terminalSnapshot`, `getTabs` and `listScripts` for updates. This package has no push event transport, cloud worker, Windows backend or Git credential integration.
+
+## Pane handoff
+
+The workspace package owns persisted thread layouts. The host supplies the current renderer layout, trusted workspace settings, and the relevant thread and cwd for each operation. These methods accept the same `ThreadUiLayout` fields as Werk.
+
+| Method | Arguments | Value |
+| --- | --- | --- |
+| `terminalPaneContext` (internal) | `[layoutOrNull,options?]` | `{context,signature,note}`, with null note for no change |
+| `terminalPaneCommand` (internal) | `[threadId,layout,input,options?]` | Pending ticket |
+| `terminalPendingPaneCommands` (internal) | `[threadId]` | Commands claimed once by a renderer in the checkout |
+| `ackPaneCommand` | `[{requestId,ok,error?}]` | null after acknowledgement |
+| `terminalPaneStatus` (internal) | `[requestId]` | `{requestId,state,createdAt,expiresAt,error?}` |
+
+For context, supply optional `previous`, `agentTools` and `agentActionAt` (Unix milliseconds) to classify layout changes. Both context and commands accept `workspaceId`, `modsEnabled`, `modArtifacts` and `enabledWorkspaces`. Artifacts use `{modId,modName,id,title}`. The enabled-workspaces map is keyed by mod ID with arrays of permitted workspace IDs. A mod target requires explicitly enabled mods and an active matching artifact.
+
+Input follows the `werk_panes` tool. An `open` has a `target` (`file`, `artifact`, `browser` or `mod`) and optional `pane`, `split`, `keep_open` and `focus`. A `move` needs `tab_id` plus `pane` or `split`. A `close` needs `tab_id`. Chat cannot be closed. File paths must resolve to regular files inside the checkout both at submission and delivery.
+
+Opening a browser URL or closing a terminal requires a matching approval in the trusted host's `BLOODYWERK_APPROVED_PANE` environment for that call only. Use `{"threadId":"t1","action":"close","tabId":"term:1"}` for closure or `{"threadId":"t1","action":"open","url":"https://example.invalid/"}` for an exact HTTP(S) URL. Only the host should supply this value, the layout, and mod permissions. Restrict renderer polling and acknowledgements to an authorized renderer.
+
+Tickets stay `pending` until acknowledged as `succeeded` or `failed`, or until the renderer times out. The deadline is five seconds, extended to 35 seconds for browser targets. A missed deadline produces a failed ticket. Results are pruned lazily five minutes after expiry or earlier under the 256-record limit. There is no renderer in this package. Submission alone never reports a completed UI action.
+
+## Local appearance
+
+`terminalAppearance` reads visual and terminal behavior values from supported literal settings in Ghostty, kitty, Alacritty, WezTerm, Warp, Zed, VS Code, Cursor and, on macOS, Apple Terminal and iTerm2. The recommendation uses local terminal hints, explicit preferences and modification times. The parsers support 31 named palettes plus aliases. Config files are size limited. Relative includes must stay under their configuration root. The importer does not execute Lua, includes, profile commands or shell expansions. It excludes environment variables, launch settings and key bindings.
+
+This is a subset of the native applications' settings languages. Complex expressions, full TOML and Lua semantics, opaque Apple archives and non-sRGB iTerm colors can be omitted. Unsupported or absent settings may produce a partial profile or no profile. On macOS `listInstalledFonts` reads bounded SFNT metadata from standard system and user font directories. On Linux it uses `/usr/bin/fc-list`. Fixed-pitch classification falls back to name hints when metadata is absent.
+
+## Upstream sources
+
+Paths below are relative to the pinned Werk source tree.
+
+* `packages/host/src/terminals/{host-terminals,shells}.ts`, `scripts/script-runner.ts`, `panes/{layout-context,pane-tool}.ts` and `handlers/{terminal,scripts,ports}-handlers.ts` supply the behavior and method mapping.
+* `packages/protocol/src/host-api/{ipc,ipc-channels,scripts,ports,panes,types}.ts` supplies the wire shapes. The 25 terminal, tab, script and port methods plus `ackPaneCommand` use upstream names. The nine internal extensions above support polling, routing, teardown, event dispatch and pane delivery.
+* `apps/desktop/src/main/{terminals,fonts,terminal-appearance,terminal-profiles,ghostty-appearance,mac-terminal-appearance}.ts`, `apps/desktop/src/shared/terminal-themes.ts` and their tests guide the PTY, output and preference behavior.
+
+## Verification
+
+From this repository root, run the following commands sequentially.
+
+```sh
+mkdir -p .local/terminalhost
+.local/verify terminalhost check
+.local/verify terminalhost build packages/terminalhost --release -o "$PWD/.local/terminalhost/bloodywerk-terminal"
+BLOOD_NO_VERDICT_CACHE=1 BLOODYWERK_TERMINAL_WORKER="$PWD/.local/terminalhost/bloodywerk-terminal" \
+  .local/verify terminalhost test --release --show-output
+.local/verify terminalhost lint
+```
+
+The worker tests explicitly skip if the executable setting is absent. Use `--tag integration` to select native integration tests. They use temporary directories, synthetic preferences, real subprocesses and PTYs, and ephemeral loopback listener fixtures. The macOS plist fixtures use the system `plutil`. The Linux target has been checked through cross-compilation to IR only. Runtime verification was on macOS.

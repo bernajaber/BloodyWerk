@@ -1,0 +1,232 @@
+namespace remote
+
+priv const MANIFEST_ERROR: str = "The sync manifest is incomplete or invalid."
+priv const SNAPSHOT_ERROR: str = "The workspace snapshot is incomplete or invalid."
+priv const SYNC_SIZE_ERROR: str = "The workspace exceeds the supported sync limits."
+priv const THREAD_BATCH: u64 = 2 * 1024 * 1024
+priv const THREAD_LIMIT: u64 = 20 * 1024 * 1024
+priv const SNAPSHOT_LIMIT: u64 = 256 * 1024 * 1024
+priv const SYNC_BLOB_LIMIT: u64 = 2 * 1024 * 1024 * 1024
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ThreadInfo {
+    version: u64,
+    events: u64,
+    updated_at: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct BlobInfo {
+    size: u64,
+    sha256: Option<str> = .None,
+}
+
+priv struct Manifest {
+    threads: std.SecureMap<str, ThreadInfo>,
+    blobs: std.SecureMap<str, BlobInfo>,
+    deleted: std.SecureMap<str, u64>,
+    projects_deleted: std.SecureMap<str, u64>,
+}
+
+priv struct Snapshot {
+    projects: Vec<str>,
+    threads: Vec<str>,
+    logs: std.SecureMap<str, str>,
+    sizes: std.SecureMap<str, u64>,
+}
+
+priv fn secure_map<T>() -> std.SecureMap<str, T> needs { std.sys.Random } fails { Error } {
+    std.SecureMap.new<str, T>() catch { _ => fail problem("Secure random data is unavailable.") }
+}
+
+priv fn fields<T: std.Json>(raw: str) -> std.SecureMap<str, T> needs { std.sys.Random } fails { Error } {
+    let result = std.json.decode_secure_map<T>(raw) catch { _ => fail problem(MANIFEST_ERROR) }
+    if result.len() > FILE_LIMIT || bw.keys(raw).len() != result.len() { fail problem(MANIFEST_ERROR) }
+    result
+}
+
+priv fn tombstones(raw: str, kind: str) -> std.SecureMap<str, u64> needs { std.sys.Random } fails { Error } {
+    if field_count(raw, kind) > 1 { fail problem(MANIFEST_ERROR) }
+    let by_id = bw.raw(raw, kind)
+    if by_id == "null" { return secure_map<u64>()? }
+    let map = fields<u64>(by_id)?
+    for id in map.keys_view() {
+        if !valid_id(id) { fail problem(MANIFEST_ERROR) }
+    }
+    map
+}
+
+priv fn parse_manifest(raw: str) -> Manifest needs { std.sys.Random } fails { Error } {
+    if !object(raw) || bw.num(raw, "version") != 1 || field_count(raw, "version") != 1 ||
+        field_count(raw, "threads") != 1 || field_count(raw, "blobs") != 1 ||
+        field_count(raw, "tombstones") > 1 { fail problem(MANIFEST_ERROR) }
+    let tomb = bw.raw(raw, "tombstones")
+    if tomb != "null" && !object(tomb) { fail problem(MANIFEST_ERROR) }
+    let threads = fields<ThreadInfo>(bw.raw(raw, "threads"))?
+    let blobs = fields<BlobInfo>(bw.raw(raw, "blobs"))?
+    for id in threads.keys_view() {
+        if !valid_id(id) { fail problem(MANIFEST_ERROR) }
+    }
+    for key in blobs.keys_view() {
+        if !blob_key(key) { fail problem("Unsafe or private file in the sync manifest.") }
+    }
+    for info in blobs.values_view() {
+        if info.size > MAX_BLOB { fail problem(SYNC_SIZE_ERROR) }
+        if info.sha256 is .Some(hash) && (hash.len() != 64 || !std.enc.is_lower_hex(hash)) {
+            fail problem(MANIFEST_ERROR)
+        }
+    }
+    Manifest {
+        threads, blobs, deleted: tombstones(tomb, "threads")?, projects_deleted: tombstones(tomb, "projects")?,
+    }
+}
+
+/// Collect the raw JSON values in a single pass. Repeated field lookups on
+/// a multi-megabyte thread object would scan the full response for every ID.
+priv fn log_entries(raw: str) -> std.SecureMap<str, str> needs { std.sys.Random } fails { Error } {
+    if !object(raw) { fail problem(SNAPSHOT_ERROR) }
+    let out = secure_map<str>()?
+    let cursor = std.json.Cursor.new(raw)
+    loop {
+        let item = cursor.next_field() catch { _ => fail problem(SNAPSHOT_ERROR) }
+        let .Some(entry) = item else { break }
+        let id = entry.key_str() ?? ""
+        if !valid_id(id) || out.contains(id) || out.len() >= FILE_LIMIT { fail problem(SNAPSHOT_ERROR) }
+        let value = entry.value.raw() catch { _ => fail problem(SNAPSHOT_ERROR) }
+        if value.len() > THREAD_LIMIT { fail problem(SYNC_SIZE_ERROR) }
+        let log = std.bytes.to_str(value) ?? ""
+        if !object(log) || field_count(log, "events") != 1 { fail problem(SNAPSHOT_ERROR) }
+        out.insert(id, log)
+    }
+    out
+}
+
+priv fn event_count(log: str) -> u64 fails { Error } {
+    let events = bw.raw(log, "events")
+    if !array(events) { fail problem(SNAPSHOT_ERROR) }
+    let cursor = std.json.Cursor.new(events)
+    let count: u64 = 0
+    loop {
+        let record = cursor.next_elem() catch { _ => fail problem(SNAPSHOT_ERROR) }
+        if record.is_none() { break }
+        count += 1
+    }
+    count
+}
+
+/// Metadata is deliberately restricted to the workspace package's portable
+/// collections. No account, credential, settings or automation documents
+/// are read or imported here.
+priv fn rows(collections: str, kind: str) -> Vec<str> needs { std.sys.Random } fails { Error } {
+    let data = bw.raw(collections, kind)
+    if field_count(collections, kind) != 1 || !array(data) { fail problem(SNAPSHOT_ERROR) }
+    let records = bw.items(data)
+    if records.len() > FILE_LIMIT { fail problem(SYNC_SIZE_ERROR) }
+    let seen = secure_map<bool>()?
+    for record in records {
+        let id = bw.text(record, "id")
+        if !valid_id(id) || field_count(record, "id") != 1 || seen.contains(id) { fail problem(SNAPSHOT_ERROR) }
+        if kind == "threads" {
+            if !valid_id(bw.text(record, "projectId")) || field_count(record, "projectId") != 1 {
+                fail problem(SNAPSHOT_ERROR)
+            }
+            if bw.flag(record, "busy") || bw.text(record, "status") == "running" {
+                fail problem("Stop running threads before syncing the workspace.")
+            }
+        }
+        seen.insert(id, true)
+    }
+    records
+}
+
+priv fn parse_snapshot(raw: str) -> Snapshot needs { std.sys.Random } fails { Error } {
+    if raw.len() > SNAPSHOT_LIMIT { fail problem(SYNC_SIZE_ERROR) }
+    if !object(raw) || bw.num(raw, "version") != 1 { fail problem(SNAPSHOT_ERROR) }
+    if field_count(raw, "version") != 1 || field_count(raw, "collections") != 1 ||
+        field_count(raw, "threads") != 1 { fail problem(SNAPSHOT_ERROR) }
+    let collections = bw.raw(raw, "collections")
+    let projects = rows(collections, "projects")?
+    let threads = rows(collections, "threads")?
+    let logs = log_entries(bw.raw(raw, "threads"))?
+    let sizes = secure_map<u64>()?
+    for row in threads {
+        let id = bw.text(row, "id")
+        let .Some(log) = logs.get_view(id) else { fail problem(SNAPSHOT_ERROR) }
+        let count = event_count(log)?
+        sizes.insert(id, count)
+    }
+    if logs.len() != sizes.len() { fail problem(SNAPSHOT_ERROR) }
+    Snapshot { projects, threads, logs, sizes }
+}
+
+priv fn joined(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+priv fn members(items: Vec<str>) -> str { "{${std.text.join(items, ",")}}" }
+
+priv fn deleted_record(row: str, tomb: std.SecureMap<str, u64>) -> bool {
+    let .Some(at) = tomb.get_cloned(bw.text(row, "id")) else { return false }
+    at >= bw.num(row, "updatedAt")
+}
+
+priv struct UploadPlan {
+    projects: Vec<str> = [],
+    threads: Vec<str> = [],
+    send: Vec<str> = [],
+    skipped: u64 = 0,
+    allowed: std.SecureMap<str, bool>,
+}
+
+/// Respect destination tombstones and event counts in merge mode. The
+/// metadata commit must not resurrect a project or thread we skipped.
+priv fn upload_plan(local: Snapshot, remote: Manifest) -> UploadPlan needs { std.sys.Random } fails { Error } {
+    let projects = secure_map<bool>()?
+    let plan = UploadPlan { allowed: secure_map<bool>()? }
+    for p in local.projects {
+        if deleted_record(p, remote.projects_deleted) { continue }
+        projects.insert(bw.text(p, "id"), true)
+        plan.projects.push(p.clone())
+    }
+    let pending: Vec<(str, u64)> = []
+    for row in local.threads {
+        let id = bw.text(row, "id")
+        let dest = remote.threads.get_cloned(id)
+        if !projects.contains(bw.text(row, "projectId")) || (dest.is_none() && deleted_record(row, remote.deleted)) {
+            plan.skipped += 1
+            continue
+        }
+        plan.allowed.insert(id.clone(), true)
+        plan.threads.push(row.clone())
+        let count = local.sizes.get(id) ?? 0
+        if dest is .Some(info) && info.events >= count {
+            plan.skipped += 1
+        } else {
+            pending.push((id, bw.num(row, "updatedAt")))
+        }
+    }
+    pending.sort_by { a, b => b.1.cmp(a.1) }
+    for (id, _) in pending { plan.send.push(id.clone()) }
+    plan
+}
+
+priv fn download_ids(local: Snapshot, remote: Manifest) -> Vec<str> {
+    let ids: Vec<str> = []
+    for id in remote.threads.keys_view() {
+        let .Some(info) = remote.threads.get_view(id) else { continue }
+        if local.sizes.get_cloned(id) is .Some(count) && count >= info.events { continue }
+        ids.push(id.clone())
+    }
+    ids
+}
+
+priv fn blob_thread(key: str) -> str {
+    if !key.starts_with("threads/") { return "" }
+    let parts = key.split("/")
+    let part = parts.get_cloned(1) ?? ""
+    // Attachment paths always use the literal thread ID, even if it ends
+    // in the suffix of one of the legacy sibling directories.
+    if parts.len() >= 3 && parts[2] == "attachments" { return part }
+    for suffix in [".turns", ".agents", ".imported"] {
+        if part.ends_with(suffix) { return part[0..part.len() - suffix.len()].clone() }
+    }
+    part
+}

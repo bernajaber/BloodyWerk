@@ -1,0 +1,208 @@
+/// Desktop-only credential persistence. The settings file contains opaque
+/// references, while the OS owns the values. No shell, secrets on argv, or
+/// plaintext fallback. The run-scoped configuration never uses these records.
+namespace connectors
+
+priv const SERVICE: str = "app.bloodywerk.connectors"
+priv const PART_SIZE: u64 = 720
+
+priv service Keyring {
+    fn available() -> bool
+    fn read(account: str) -> str from {}
+    fn store(account: str, data: str) -> bool
+    fn erase(account: str) -> bool
+}
+
+priv fn keyring_program() -> str {
+    if std.os.macos() { "/usr/bin/security" }
+    else if std.os.linux() { "/usr/bin/secret-tool" }
+    else { "" }
+}
+
+priv fn keyring_command(args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(keyring_program())
+    cmd.args = args.clone()
+    cmd.cwd = "/"
+    cmd.stderr = .Null
+    cmd.timeout_ns = 15_000_000_000
+    let env: Vec<str> = []
+    for key in ["HOME", "USER", "LOGNAME", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DISPLAY"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    cmd.env = .Some(move env)
+    cmd
+}
+
+priv fn run_keyring(cmd: std.sys.Command, input: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    if input.is_empty() { return std.sys.Process.run_status(cmd)? }
+    let child = std.sys.spawn_stdin(cmd)?
+    child.write_all(input) catch {
+        e => { child.abort(); fail e }
+    }
+    child.close()?
+}
+
+priv fn keyring_reply(args: Vec<str>, input: str) -> str needs { std.sys.Env, std.sys.Process } {
+    if keyring_program().is_empty() { return "" }
+    let reply = run_keyring(keyring_command(args), input) catch { std.sys.IoError { .. } => return "" }
+    if reply.timed_out || !(reply.status is .Code { code: 0 }) || reply.stdout.len() > 2048 { return "" }
+    let text = reply.stdout.trim()
+    if text.is_empty() { return "ok" }
+    text
+}
+
+priv fn os_read(account: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = if std.os.macos() {
+        ["find-generic-password", "-s", SERVICE, "-a", account.clone(), "-w"]
+    } else { ["lookup", "service", SERVICE, "account", account.clone()] }
+    let data = keyring_reply(args, "")
+    if !data.starts_with("x") || data.len() > PART_SIZE + 1 { return "" }
+    data[1..data.len()].clone()
+}
+
+priv fn os_write(account: str, part: str) -> (Vec<str>, str) {
+    // security -i reads its own command language from stdin. Both substituted
+    // fields have a fixed alphabet (SHA-256 hex and unpadded base64url).
+    if std.os.macos() {
+        return (["-i"], "add-generic-password -s $SERVICE -a $account -w x$part\n")
+    }
+    (["store", "--label=Bloodywerk MCP", "service", SERVICE, "account", account.clone()], "x$part")
+}
+
+priv layer SystemKeyring: Keyring needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    fn available() -> bool {
+        !keyring_program().is_empty() && (std.sys.Fs.exists(keyring_program()) ?? false)
+    }
+    fn read(account: str) -> str { os_read(account) }
+    fn store(account: str, data: str) -> bool {
+        let (args, input) = os_write(account, data)
+        !keyring_reply(args, input).is_empty() && os_read(account) == data
+    }
+    fn erase(account: str) -> bool {
+        let args: Vec<str> = if std.os.macos() {
+            ["delete-generic-password", "-s", SERVICE, "-a", account.clone()]
+        } else { ["clear", "service", SERVICE, "account", account.clone()] }
+        !keyring_reply(args, "").is_empty()
+    }
+}
+
+priv fn keyring_error() -> Problem {
+    Problem { message: "MCP credential storage unavailable. Unlock Keychain or Secret Service, or use an environment variable." }
+}
+
+priv fn index_path(root: str) -> str { std.path.join(root, "mcp-credentials.json") }
+
+priv fn credential_index(root: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let data = checked(document(index_path(root), MAX_SETTINGS, true)?, true)?
+    if !is_object(data) { fail keyring_error() }
+    for name in bw.keys(data) {
+        let slot = bw.raw(data, name)
+        let count = bw.num(slot, "count")
+        if bw.text(slot, "id").len() != 36 || count == 0 || count > 128 { fail keyring_error() }
+    }
+    data
+}
+
+priv fn account_id(root: str, slot: str, i: u64) -> str {
+    digest("bloodywerk/mcp/v1\n$root\n${bw.text(slot, "id")}\n$i")
+}
+
+priv fn read_slot(root: str, slot: str) -> str needs { Keyring } {
+    let count = bw.num(slot, "count")
+    if count == 0 || count > 128 { return "" }
+    let encoded = ""
+    for i in 0..count {
+        let part = Keyring.read(account_id(root, slot, i))
+        if part.is_empty() || (i + 1 < count && part.len() != PART_SIZE) { return "" }
+        encoded.push(part)
+    }
+    let bytes = std.enc.base64_decode_vec(encoded, .UrlNoPad) ?? []
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn erase_slot(root: str, slot: str) -> bool needs { Keyring } {
+    let count = bw.num(slot, "count")
+    if count > 128 { return false }
+    let ok = true
+    for i in 0..count {
+        if !Keyring.erase(account_id(root, slot, i)) { ok = false }
+    }
+    ok
+}
+
+priv fn store_slot(root: str, value: str) -> str needs { Keyring, std.sys.Random } fails { Problem } {
+    let id = bw.id()
+    let text = std.enc.base64_str(value, .UrlNoPad)
+    let count = (text.len() + PART_SIZE - 1) / PART_SIZE
+    if id.len() != 36 || count == 0 || count > 128 { fail keyring_error() }
+    let slot = "{\"id\":${bw.q(id)},\"count\":$count}"
+    for i in 0..count {
+        let start = i * PART_SIZE
+        let end = std.num.min(start + PART_SIZE, text.len())
+        let part = text[start..end].clone()
+        if !Keyring.store(account_id(root, slot, i), part) {
+            let _ = erase_slot(root, bw.put(slot, "count", "${i + 1}"))
+            fail keyring_error()
+        }
+    }
+    slot
+}
+
+priv fn cleanup(root: str, slots: Vec<str>) needs { Keyring } {
+    for slot in slots { let _ = erase_slot(root, slot) }
+}
+
+/// Stage all new slots before a single atomic index update. On failure the
+/// previous credential remains usable. A replaced slot is retired afterwards.
+priv fn update_secrets(root: str, changes: str) needs { std.sys.Fs, std.sys.Random, Keyring } fails { Problem } {
+    if !Keyring.available() { fail keyring_error() }
+    let index = credential_index(root)?
+    let staged: Vec<str> = []
+    let old: Vec<str> = []
+    errdefer cleanup(root, staged)
+    for key in bw.keys(changes) {
+        if has(index, key) { old.push(bw.raw(index, key)) }
+        if bw.raw(changes, key) == "null" { index = without(index, key) }
+        else {
+            let slot = store_slot(root, bw.text(changes, key))?
+            index = bw.put(index, key, slot)
+            staged.push(move slot)
+        }
+    }
+    write_settings(index_path(root), index)?
+    cleanup(root, old)
+}
+
+priv fn credential_change(root: str, changes: str) needs { std.sys.Fs, std.sys.Random, Keyring } fails { Problem } {
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail settings_error() }
+    let lock = std.path.join(root, "mcp.lock")
+    std.sys.Fs.with_lock(lock, .Exclusive, || -> () { update_secrets(root, changes)? }) catch {
+        std.sys.IoError { .. } => fail Problem { message: "Could not lock MCP settings." },
+        e => fail e
+    }
+}
+
+priv fn set_secret(root: str, request: str) needs { std.sys.Fs, std.sys.Random, Keyring } fails { Problem } {
+    let name = bw.text(request, "name")
+    let raw = bw.raw(request, "value")
+    if !variable(name) || name.len() > 100 || !has(request, "value") || (!is_string(raw) && raw != "null") { fail bad_request() }
+    let value = bw.unquote(raw)
+    if value.contains("\0") || std.text.char_count(value) > 10_000 { fail bad_request() }
+    let change = if value.is_empty() { "null" } else { raw.clone() }
+    credential_change(root, bw.put("{}", name, change))?
+}
+
+priv fn resolve_saved(server: Server, dir: str, root: str, index: str) -> Launch needs { std.sys.Env, Keyring } fails { Problem } {
+    let patch = std.sys.EnvPatch.new()
+    for name in bw.keys(index) {
+        if !variable(name) { continue }
+        let token = r"${"
+        token.push("$name}")
+        if !server.url.contains(token) && !server.values.contains(token) { continue }
+        let value = read_slot(root, bw.raw(index, name))
+        // An unreadable slot must not fall back to a different ambient account.
+        if value.is_empty() { patch = patch.unset(name) }
+        else { patch = patch.set(name, value) catch { std.Malformed { .. } => fail keyring_error() } }
+    }
+    provide { std.sys.Env.Overlay(move patch) } { resolve(server, dir, false)? }
+}

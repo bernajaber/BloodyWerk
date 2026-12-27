@@ -1,0 +1,165 @@
+namespace workspace
+
+priv const THREAD_CAP: u64 = 2000
+priv const DELTA_CAP: u64 = 200
+
+priv struct Row {
+    id: str,
+    raw: str,
+}
+
+priv struct View {
+    projects: Vec<Row> = [],
+    threads: Vec<Row> = [],
+    rest: Map<str, str>,
+}
+
+priv fn newest(db: Store) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..db.threads.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let left = db.threads[a].meta.updated_at
+        let right = db.threads[b].meta.updated_at
+        if left == right { a.cmp(b) } else { right.cmp(left) }
+    }
+    order
+}
+
+priv fn priority(t: Thread, active: Option<str>, project: Option<str>) -> bool {
+    let m = t.meta
+    active == .Some(m.id.clone()) || project == .Some(m.project_id.clone()) ||
+    m.unread || (m.pinned == .Some(true) && m.archived_at.is_none()) ||
+    m.interrupted || m.failed || m.status != "idle" || !t.queue.items.is_empty()
+}
+
+priv fn workspace_view(db: Store) -> View {
+    let out = View { rest: Map.new() }
+    for p in db.projects {
+        out.projects.push(Row { id: p.id.clone(), raw: std.json.encode(p) })
+    }
+    out.rest.insert("activeProjectId", std.json.encode(db.active_project))
+    out.rest.insert("activeThreadId", std.json.encode(db.active_thread))
+    out.rest.insert("activeWorktreeId", std.json.encode(db.draft_tree))
+    out.rest.insert("activeDraftParentId", "null")
+    out.rest.insert("activePlacement", "\"local\"")
+    out.rest.insert("placements", "[\"local\"]")
+    out.rest.insert("local", "true")
+    out.rest.insert("overview", std.json.encode(db.overview))
+    out.rest.insert("board", std.json.encode(db.board))
+    out.rest.insert("gitJobs", std.json.encode(db.git_jobs))
+    let total = db.threads.len()
+    let important: Set<u64> = Set.new()
+    if total > THREAD_CAP {
+        out.rest.insert("threadsTruncated", "true")
+        out.rest.insert("totalThreadCount", std.json.encode(total))
+        for i in 0..total {
+            if priority(db.threads[i], db.active_thread, db.active_project) { let _ = important.insert(i) }
+        }
+    }
+    let room = THREAD_CAP - std.num.min(important.len(), THREAD_CAP)
+    for idx in newest(db) {
+        if !important.contains(idx) {
+            if room == 0 { continue }
+            room -= 1
+        }
+        let m = db.threads[idx].meta
+        out.threads.push(Row { id: m.id.clone(), raw: std.json.encode(m) })
+    }
+    out
+}
+
+priv fn rows_json(rows: Vec<Row>) -> str {
+    let parts: Vec<str> = []
+    for row in rows { parts.push(row.raw.clone()) }
+    array(parts)
+}
+
+priv fn view_json(v: View) -> str {
+    let out = "{\"projects\":${rows_json(v.projects)},\"threads\":${rows_json(v.threads)}"
+    for k in v.rest.keys_view() {
+        out.push(",${bw.q(k)}:${v.rest.get(k) ?? "null"}")
+    }
+    out.push("}")
+    out
+}
+
+/// Applying puts and deletes preserves old rows in place and appends new ones.
+/// Only send a complete order if those operations cannot imply it.
+priv fn list_delta(before: Vec<Row>, after: Vec<Row>) -> Option<str> {
+    let indices: Map<str, u64> = Map.new()
+    for i in 0..before.len() { indices.insert(before[i].id.clone(), i) }
+    let present: Set<str> = Set.new()
+    let added: Vec<str> = []
+    let put: Vec<str> = []
+    let ids: Vec<str> = []
+    for row in after {
+        let _ = present.insert(row.id.clone())
+        ids.push(row.id.clone())
+        if indices.lookup(row.id) is .Some(i) {
+            if before[i].raw != row.raw { put.push(row.raw.clone()) }
+        } else {
+            put.push(row.raw.clone())
+            added.push(row.id.clone())
+        }
+    }
+    let removed: Vec<str> = []
+    let implied: Vec<str> = []
+    for row in before {
+        if present.contains(row.id) { implied.push(row.id.clone()) }
+        else { removed.push(row.id.clone()) }
+    }
+    for id in move added { implied.push(id) }
+    if put.is_empty() && removed.is_empty() && implied == ids { return .None }
+    let out = "{\"put\":${array(put)},\"delete\":${std.json.encode(removed)}"
+    if implied != ids { out.push(",\"order\":${std.json.encode(ids)}") }
+    out.push("}")
+    .Some(out)
+}
+
+priv fn cursor_json(epoch: str, seq: u64) -> str {
+    "{\"epoch\":${bw.q(epoch)},\"seq\":$seq}"
+}
+
+priv fn advance(mut db: Store, before: View) fails { Error } {
+    let after = workspace_view(db)
+    let diff = ""
+    if list_delta(before.projects, after.projects) is .Some(p) { diff.push(",\"projects\":$p") }
+    if list_delta(before.threads, after.threads) is .Some(t) { diff.push(",\"threads\":$t") }
+    let fields: Vec<str> = []
+    for key in after.rest.keys_view() {
+        let value = after.rest.get(key) ?? "null"
+        if (before.rest.get(key) ?? "") != value { fields.push("${bw.q(key)}:$value") }
+    }
+    for key in before.rest.keys_view() {
+        if !after.rest.contains(key) {
+            let default_value = if key == "threadsTruncated" { "false" } else { std.json.encode(after.threads.len()) }
+            fields.push("${bw.q(key)}:$default_value")
+        }
+    }
+    if !fields.is_empty() { diff.push(",\"set\":{${std.text.join(fields, ",")}}") }
+    if diff.is_empty() { return }
+    if db.seq >= 9007199254740991 { fail problem("Workspace revision limit reached.") }
+    let base = cursor_json(db.epoch, db.seq)
+    db.seq += 1
+    let cursor = cursor_json(db.epoch, db.seq)
+    let delta = "{\"kind\":\"delta\",\"base\":$base,\"cursor\":$cursor$diff}"
+    db.changes.push(delta)
+    if db.changes.len() > DELTA_CAP {
+        db.changes = db.changes.slice(db.changes.len() - DELTA_CAP, db.changes.len())
+    }
+}
+
+priv fn changes(db: Store, raw: str) -> str fails { Error } {
+    if raw != "null" {
+        require_object(raw, ["epoch", "seq"])?
+        let epoch = string_arg(bw.raw(raw, "epoch"), 0, 100, "cursor epoch")?
+        let seq = int_arg(bw.raw(raw, "seq"), 0, 9007199254740991, "cursor sequence")?
+        if epoch == db.epoch && seq <= db.seq && db.seq - seq <= db.changes.len() {
+            let start = db.changes.len() - (db.seq - seq)
+            return array(db.changes.slice(start, db.changes.len()))
+        }
+    }
+    let cursor = cursor_json(db.epoch, db.seq)
+    let ws = view_json(workspace_view(db))
+    "[{\"kind\":\"full\",\"cursor\":$cursor,\"workspace\":$ws}]"
+}

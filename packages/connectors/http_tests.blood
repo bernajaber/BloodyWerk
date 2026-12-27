@@ -1,0 +1,220 @@
+/// Real wire tests. Only a numeric loopback address and an OS-assigned port.
+namespace connectors
+
+priv fn fixture_read(peer: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let end = deadline(2000)
+    while std.sys.Clock.now() < end && buf.len() < MAX_MESSAGE {
+        let n = std.sys.Net.recv(peer, mut buf) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue
+                }
+                return ""
+            }
+        }
+        if n == 0 { break }
+        let text = buf.to_str() ?? ""
+        let boundary = text.find("\r\n\r\n") catch { NotFound { .. } => continue }
+        let length: u64 = 0
+        for line in text[0..boundary].lines() {
+            if std.text.ascii_lower_str(line).starts_with("content-length:") {
+                length = std.num.parse_u64(line[15..line.len()].trim()) ?? 0
+            }
+        }
+        if text.len() >= boundary + 4 + length { return text }
+    }
+    ""
+}
+
+priv fn fixture_http(status: str, headers: str, body: str) -> str {
+    "HTTP/1.1 $status\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn fixture_answer(raw: str) -> str {
+    if raw.starts_with("DELETE ") { return fixture_http("204 No Content", "", "") }
+    if raw.starts_with("GET /v0/servers?") {
+        return fixture_http("200 OK", "Content-Type: application/json\r\n", registry_fixture())
+    }
+    if raw.starts_with("GET ") {
+        return fixture_http("200 OK", "Content-Type: application/json\r\n",
+            r#"{"resource":"https://example.invalid/proxy/mcp-server/http"}"#)
+    }
+    if raw.starts_with("POST /broken ") { return fixture_http("500 Failed", "", "fixture-secret") }
+    if raw.starts_with("POST /redirect ") {
+        return fixture_http("302 Found", "Location: /mcp\r\n", "")
+    }
+    let boundary = raw.find("\r\n\r\n") catch { NotFound { .. } => return "" }
+    let msg = raw[(boundary + 4)..raw.len()].clone()
+    let method = bw.text(msg, "method")
+    let id = bw.num(msg, "id")
+    let params = bw.raw(msg, "params")
+    let modern = raw.starts_with("POST /modern ")
+    let head = "Content-Type: application/json; charset=utf-8\r\n"
+    let result = match method {
+        "initialize" => {
+            if modern { return fixture_http("400 Bad Request", "", "") }
+            head.push("McP-Session-Id: run-fixture\r\n")
+            initialized()
+        }
+        "server/discover" => r#"{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}"#,
+        "notifications/initialized" => return fixture_http("202 Accepted", "", ""),
+        "tools/list" => {
+            if bw.text(params, "cursor") == "page2" { example_page() }
+            else { r#"{"tools":[],"nextCursor":"page2"}"# }
+        }
+        "tools/call" => {
+            let echo = bw.text(bw.raw(params, "arguments"), "q")
+            let value = bw.q("response $echo fixture-secret")
+            "{\"content\":[{\"type\":\"text\",\"text\":$value}]}"
+        }
+        _ => return fixture_http("400 Bad Request", "", "")
+    }
+    if modern { result = bw.put(result, "resultType", bw.q("complete")) }
+    let body = reply(id, result)
+    if method == "tools/call" {
+        let events = ": heartbeat\n\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\r\ndata: $body\r\n\r\n"
+        return fixture_http("200 OK", "Content-Type: text/event-stream\r\n", events)
+    }
+    fixture_http("200 OK", head, body)
+}
+
+priv fn serve_fixture(listener: std.os.Fd, stop: std.sync.Atomic<u32>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock } {
+    let seen: Vec<str> = []
+    let versions: u64 = 0
+    let end = deadline(25_000)
+    while stop.load(std.sync.Ordering.Acquire) == 0 && std.sys.Clock.now() < end {
+        let peer = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        let raw = fixture_read(peer)
+        if raw.starts_with("POST /slow ") { std.sys.Clock.sleep(std.time.millis(350)) }
+        if raw.starts_with("POST /delay-call ") && raw.contains("tools/call") {
+            std.sys.Clock.sleep(std.time.millis(1400))
+        }
+        if raw.starts_with("POST /changed ") && raw.contains("\"method\":\"initialize\"") { versions += 1 }
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let reply = oauth_fixture(raw, port)
+        if raw.starts_with("POST /changed ") && versions >= 2 {
+            reply = reply.replace("x-fixture-secret", "y-fixture-secret")
+        }
+        let _ = try std.sys.Net.send(peer, reply)
+        seen.push(move raw)
+    }
+    seen
+}
+
+priv fn loopback_config(port: u16, path: str) -> str {
+    let config = bw.put(example_config(), "url", bw.q("http://127.0.0.1:$port/$path"))
+    config = bw.put(config, "headers", r#"{"Authorization":"Bearer ${WERK_MCP_FIXTURE}"}"#)
+    bw.put(config, "timeoutMs", "3000")
+}
+
+test "MCP HTTP negotiates versions, carries sessions, paginates and parses SSE on loopback" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new<u32>(0)
+        let (launch, other) = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("WERK_MCP_FIXTURE", "fixture-secret")
+            let a = resolve_run(manifest(loopback_config(port, "mcp")), "/tmp", false)?[0].clone()
+            let b = resolve_run(manifest(loopback_config(port, "modern")), "/tmp", false)?[0].clone()
+            (a, b)
+        }
+        let (legacy, modern, seen) = scope {
+            let srv = fork { serve_fixture(listener, stop) }
+            let args = r#"{"q":"\\quoted\" line\nbreak ☃"}"#
+            let a = exchange_http(launch, "lookup", args, launch.secrets) catch { Problem { message, .. } => message }
+            let b = exchange_http(other, "lookup", args, other.secrets) catch { Problem { message, .. } => message }
+            stop.store(1, std.sync.Ordering.Release)
+            let result = std.tasks.Task.join<Vec<str>, std.tasks.NoError>(move srv)
+            (a, b, result.ok() ?? [])
+        }
+        assert legacy.contains("[redacted]") && !legacy.contains("fixture-secret")
+        assert modern.contains("[redacted]") && !modern.contains("fixture-secret")
+        assert bw.text(bw.at(bw.raw(legacy, "content"), 0), "text") == "response \\quoted\" line\nbreak ☃ [redacted]"
+        assert seen.len() == 11
+        for request in seen { assert request.contains("Authorization: Bearer fixture-secret") }
+        assert seen[0].starts_with("POST /mcp ")
+        assert seen[1].contains("notifications/initialized")
+        assert seen[3].contains("page2")
+        assert seen[4].contains("tools/call")
+        assert seen[5].starts_with("DELETE /mcp ")
+        for i in 1..6 {
+            assert seen[i].contains("Mcp-Session-Id: run-fixture")
+            assert seen[i].contains("MCP-Protocol-Version: $LEGACY")
+        }
+        assert seen[7].contains("server/discover")
+        assert seen[8].contains("MCP-Protocol-Version: $MODERN")
+    }
+}
+
+priv fn barrier_accept(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { Problem } {
+    let until = deadline(2500)
+    while std.sys.Clock.now() < until {
+        let peer = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { fail transport_error() }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+        }
+        return move peer
+    }
+    fail timeout()
+}
+
+/// Each connection waits until the other has initialized. A serial startup
+/// cannot get past this point, regardless of the host's load or clock speed.
+priv fn simultaneous_starts(listener: std.os.Fd, stop: std.sync.Atomic<u32>) -> bool
+    needs { std.sys.Net, std.sys.Clock } {
+    let first = barrier_accept(listener) catch { Problem { .. } => return false }
+    defer std.sys.Net.close_quiet(move first)
+    let a = fixture_read(first)
+    let second = barrier_accept(listener) catch { Problem { .. } => return false }
+    defer std.sys.Net.close_quiet(move second)
+    let b = fixture_read(second)
+    if !a.contains("initialize") || !b.contains("initialize") || a.split(" ")[1] == b.split(" ")[1] { return false }
+    std.sys.Net.send(second, fixture_answer(b)) catch { std.sys.IoError { .. } => return false }
+    std.sys.Net.send(first, fixture_answer(a)) catch { std.sys.IoError { .. } => return false }
+    serve_fixture(listener, stop).len() == 8
+}
+
+test "MCP concurrent startup uses PoolTasks and preserves input order across reversed HTTP responses" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-concurrent")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let path = dir.join("run.json")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let left = without(loopback_config(port, "first"), "headers")
+        let right = without(loopback_config(port, "second"), "headers")
+        assert bw.save(path, "{\"mcpServers\":{\"alpha\":$left,\"beta\":$right}}")
+        let stop = std.sync.Atomic.new<u32>(0)
+        let (catalog, concurrent) = scope {
+            let srv = fork { simultaneous_starts(listener, stop) }
+            let tools = prepare(root, root, path, true, "read-only")
+            stop.store(1, std.sync.Ordering.Release)
+            let result = std.tasks.Task.join<bool, std.tasks.NoError>(move srv)
+            (tools, result.ok() ?? false)
+        }
+        assert concurrent
+        let tools = bw.items(bw.raw(catalog, "value"))
+        assert bw.flag(catalog, "ok") && tools.len() == 2
+        assert bw.text(tools[0], "namespace") == "alpha"
+        assert bw.text(tools[1], "namespace") == "beta"
+    }
+}

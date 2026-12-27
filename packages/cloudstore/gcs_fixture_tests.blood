@@ -1,0 +1,244 @@
+/// Stateful loopback-only GCS JSON API fixture for the actual curl client.
+/// It retains raw object bytes, applies ifGenerationMatch and emits generations
+/// beyond JavaScript's safe integer range as decimal strings like the service.
+namespace cloudstore
+
+priv struct WireRequest {
+    target: str
+    headers: str
+    data: Vec<u8>
+}
+
+priv struct Versioned {
+    generation: u64
+    bytes: Vec<u8>
+}
+
+priv struct Bucket {
+    generation: u64 = 9007199254740992
+    files: Map<str, Versioned> = Map.new()
+    writes: u64 = 0
+    conflicts: u64 = 0
+    denied: u64 = 0
+    rotated: u64 = 0
+}
+
+priv fn fixture_read(fd: std.os.Fd, deadline: u64) -> Option<WireRequest> needs { std.sys.Net, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    let body: u64 = 0
+    let size: u64 = 0
+    let target = ""
+    let headers = ""
+    while std.sys.Clock.now() < deadline && bytes.len() <= OBJECT_LIMIT + 65536 {
+        let n = std.sys.Net.recv_upto(fd, mut bytes, 65536) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)); continue }
+                return .None
+            }
+        }
+        if n == 0 { return .None }
+        if body == 0 {
+            let boundary = std.bytes.find(bytes.view_of(), 0, bytes.len(), b"\r\n\r\n")
+            if boundary == bytes.len() { continue }
+            body = boundary + 4
+            headers = std.bytes.to_str(bytes.view_of()[0..body]) ?? return .None
+            let lines = headers.lines()
+            if lines.is_empty() { return .None }
+            target = lines[0].clone()
+            for line in lines {
+                if line.lower().starts_with("content-length:") {
+                    size = std.num.parse_u64(line[15..].trim()) ?? return .None
+                }
+            }
+        }
+        if size > OBJECT_LIMIT { return .None }
+        if bytes.len() < body + size { continue }
+        let data: Vec<u8> = []
+        data.push_bytes(bytes.view_of()[body..body+size])
+        return .Some(WireRequest { target, headers, data })
+    }
+    .None
+}
+
+priv fn response_bytes(status: u64, extra: str, data: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.of_str("HTTP/1.1 $status Fixture\r\n${extra}Content-Length: ${data.len()}\r\nConnection: close\r\n\r\n")
+    bytes.push_bytes(data)
+    bytes
+}
+
+priv fn fixture_error(status: u64) -> Vec<u8> {
+    response_bytes(status, "", r#"{"error":{"message":"Private upstream response fixture"}}"#)
+}
+
+priv fn fixture_reply(mut bucket: Bucket, req: WireRequest) -> Vec<u8> {
+    if req.headers.contains("Authorization: Bearer loopback-rotated\r\n") {
+        bucket.rotated += 1
+    } else if !req.headers.contains("Authorization: Bearer loopback-only\r\n") {
+        bucket.denied += 1
+        return fixture_error(401)
+    }
+    if req.target.contains("/b/redirect-bucket/") {
+        return response_bytes(302, "Location: /must-never-follow\r\n", "")
+    }
+    if req.target.contains("/b/unavailable-bucket/") { return fixture_error(503) }
+    if req.target.contains("/b/corrupt-bucket/") {
+        return response_bytes(200, "X-Goog-Generation: 4\r\nX-Goog-Hash: crc32c=AAAAAA==\r\n", "{}")
+    }
+    if req.target.contains("/b/no-generation/") { return response_bytes(200, "", "{}") }
+    if req.target.contains("/b/bad-registry/") {
+        return response_bytes(200, "X-Goog-Generation: 4\r\n", r#"{"version":1,"version":2}"#)
+    }
+    let target = req.target.split(" ")
+    if target.len() != 3 { return fixture_error(400) }
+    let parts = target[1].split("?")
+    if parts.len() != 2 { return fixture_error(400) }
+    let prefix = "/storage/v1/b/fixture-bucket/o/"
+    if target[0] == "GET" && parts[0].starts_with(prefix) && parts[1] == "alt=media" {
+        let encoded = parts[0][prefix.len()..]
+        if !encoded.starts_with("bloodywerk%2Fv1%2F") || encoded.contains("/") { return fixture_error(400) }
+        let key = ""
+        std.url.decode_segment(encoded, mut key) catch { _ => return fixture_error(400) }
+        let .Some(file) = bucket.files.get_view(key) else { return fixture_error(404) }
+        let extra = "X-Goog-Generation: ${file.generation}\r\nX-Goog-Hash: crc32c=${crc32c(file.bytes)}\r\n"
+        return response_bytes(200, extra, file.bytes)
+    }
+    if target[0] != "POST" || parts[0] != "/upload/storage/v1/b/fixture-bucket/o" { return fixture_error(400) }
+    let params = parts[1]
+    if (std.url.query_param(params, "uploadType") ?? "") != "media" ||
+        (std.url.query_param(params, "fields") ?? "") != "name,generation,size,crc32c" {
+        return fixture_error(400)
+    }
+    let name = std.url.query_param(params, "name") ?? ""
+    if !name.starts_with("bloodywerk/v1/") || name.contains("..") { return fixture_error(400) }
+    let mime = if name.ends_with(".json") { "application/json" } else { "application/octet-stream" }
+    if !req.headers.contains("Content-Type: $mime\r\n") { return fixture_error(400) }
+    let expected = std.url.query_param(params, "ifGenerationMatch") ?? ""
+    let existing: u64 = if bucket.files.get_view(name) is .Some(file) { file.generation } else { 0 }
+    if expected != "$existing" {
+        bucket.conflicts += 1
+        return fixture_error(412)
+    }
+    bucket.generation += 1
+    bucket.writes += 1
+    bucket.files.insert(name.clone(), Versioned { generation: bucket.generation, bytes: req.data.clone() })
+    let info = "{\"name\":${bw.q(name)},\"generation\":\"${bucket.generation}\",\"size\":\"${req.data.len()}\",\"crc32c\":\"${crc32c(req.data)}\"}"
+    response_bytes(200, "Content-Type: application/json\r\n", info)
+}
+
+priv fn serve_bucket(listener: std.os.Fd, stop: std.sync.Atomic<u32>) -> Bucket needs { std.sys.Net, std.sys.Clock } {
+    let bucket = Bucket {}
+    let deadline = std.sys.Clock.now() + 25_000_000_000
+    while std.sys.Clock.now() < deadline && stop.load(std.sync.Ordering.Acquire) == 0 {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            _ => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let .Some(request) = fixture_read(fd, deadline) else { continue }
+        let response = fixture_reply(mut bucket, request)
+        std.sys.Net.set_nonblocking(fd, false) catch { _ => continue }
+        std.sys.Net.send(fd, response) catch { _ => continue }
+    }
+    bucket
+}
+
+priv fn fixture_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 12 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    move listener
+}
+
+priv fn gcs_round_trip(config: Config, size: u64) needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { Error } {
+    init(config)?
+    let missing = load(config, "")?
+    assert missing.revision == "" && missing.json == ""
+    let registry = r#"{"version":1,"accounts":[],"credentials":[]}"#
+    let revision = save(config, "", "", registry)?
+    assert revision == "9007199254740994"
+    let .Err(duplicate) = (try save(config, "", "", "{}")) else { assert false; return }
+    assert duplicate.status == 409
+    let updated = r#"{"version":1,"accounts":[{"name":"Máría"}],"credentials":[]}"#
+    let next = save(config, "", revision, updated)?
+    let .Err(stale) = (try save(config, "", revision, registry)) else { assert false; return }
+    assert stale.status == 409
+    let restored = load(config, "")?
+    assert restored.json == updated && restored.revision == next
+    let bytes: Vec<u8> = [0, 255, 13, 10, 10, 0, 255, 226, 140, 170, 0, 10]
+    let hash = digest(bytes)
+    put(config, TEST_ACCOUNT, hash, bytes)?
+    put(config, TEST_ACCOUNT, hash, bytes)?
+    put(config, TEST_ACCOUNT, digest(""), "")?
+    let manifest = "{\"version\":1,\"blobs\":{\"threads/t/image.png\":{\"sha256\":\"$hash\",\"size\":${bytes.len()}}}}"
+    let version = save(config, TEST_ACCOUNT, "", manifest)?
+    std.sys.write_text(config.token_file, "loopback-rotated\n") catch { _ => fail invalid_secret() }
+    init(config)?
+    let index = load(config, TEST_ACCOUNT)?
+    assert index.revision == version && index.json == manifest
+    assert get(config, TEST_ACCOUNT, hash, bytes.len())? == bytes
+    assert get(config, TEST_ACCOUNT, digest(""), 0)?.is_empty()
+    assert (try get(config, TEST_ACCOUNT, hash, bytes.len() + 1)).is_err()
+    assert (try get(config, OTHER_ACCOUNT, hash, bytes.len())).is_err()
+    assert load(config, OTHER_ACCOUNT)?.revision == ""
+    assert load(config, "")?.json == updated
+    large_round_trip(config, TEST_ACCOUNT, size)?
+}
+
+test "real curl GCS fixture verifies CAS, raw binary restore, tenant isolation and token rotation" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-gcs")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.write_text("$root/token", "loopback-only\n")?
+        let env = std.sys.EnvMap.from([
+            ("BLOODYWERK_GCS_ACCESS_TOKEN_FILE", "$root/token"),
+            ("N8N_LOOP_GCS_BUCKET", "fixture-bucket"),
+            ("N8N_WERK_GCS_API_BASE_URL", "http://127.0.0.1:$port")
+        ])?
+        let selected = provide { std.sys.Env.Fixed(move env) } { from_env()? }
+        let .Some(config) = selected else { assert false; return }
+        assert config.kind == "gcs" && config.identity.len() == 64 && config.token == ""
+        config.staging = "$root/upload"
+        let stop = std.sync.Atomic.new<u32>(0)
+        let size = fixture_size()
+        let (result, bucket) = scope {
+            let server = fork { serve_bucket(listener, stop) }
+            let result = try gcs_round_trip(config, size)
+            stop.store(1, std.sync.Ordering.Release)
+            (result, server.join_ok())
+        }
+        result?
+        assert bucket.conflicts == 3 && bucket.writes == 7 && bucket.files.len() == 6
+        assert bucket.denied == 0 && bucket.rotated >= 5
+        let files = std.sys.Fs.list(root)?
+        assert files.len() == 1 && files[0].name == "token"
+    }
+}
+
+test "GCS redirects, bad generations, corrupt replies and upstream failures cannot reset state" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = config_at(std.sys.Net.local_port(listener)?)
+        let stop = std.sync.Atomic.new<u32>(0)
+        let statuses: Vec<u64> = []
+        let bucket = scope {
+            let server = fork { serve_bucket(listener, stop) }
+            for name in ["redirect-bucket", "unavailable-bucket", "corrupt-bucket", "no-generation", "bad-registry", "fixture-bucket"] {
+                config.bucket = name.clone()
+                if name == "fixture-bucket" { config.token = "denied" }
+                let result = try load(config, "")
+                if result is .Err(err) {
+                    if err.message.contains("Private") || err.message.contains("denied") { statuses.push(0) }
+                    else { statuses.push(err.status) }
+                }
+            }
+            stop.store(1, std.sync.Ordering.Release)
+            server.join_ok()
+        }
+        assert statuses == [503, 503, 502, 502, 502, 503]
+        assert bucket.denied == 1 && bucket.files.is_empty()
+    }
+}

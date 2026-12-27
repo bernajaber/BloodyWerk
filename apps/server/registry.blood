@@ -1,0 +1,287 @@
+namespace server
+
+priv const MAX_IDENTITIES: u64 = 4096
+priv const REGISTRY_LIMIT: u64 = 8 * MIB
+
+@derive(std.Json)
+priv struct Account {
+    @std.Json(rename_all: "camelCase") id: str
+    email: str
+    name: str
+    created_at: u64
+}
+
+@derive(std.Json)
+priv struct Registered {
+    issuer: str
+    subject: str
+    account: Account
+}
+
+priv struct Login {
+    issuer: str
+    subject: str
+    email: str
+    name: str
+}
+
+/// Devices and account sessions use one credential format. The public shapes are built separately.
+@derive(std.Json)
+priv struct Credential {
+    @std.Json(rename_all: "camelCase") id: str
+    account_id: str
+    token_hash: str
+    device: str
+    created_at: u64
+    last_seen_at: u64
+}
+
+@derive(std.Json)
+priv struct Registry {
+    version: u64
+    accounts: Vec<Registered>
+    credentials: Vec<Credential>
+}
+
+priv struct Principal {
+    operator: bool = false
+    account: str = ""
+    id: str = ""
+}
+
+priv struct Pairing {
+    code: str
+    expires: u64
+}
+
+priv fn registry_file(config: Config) -> str { "${config.data}/server/registry.json" }
+
+priv fn account_root(config: Config, id: str) -> str {
+    // A change in the authorized folder must not bring forward old host bindings.
+    if id == "" && config.folders != "" { return "${config.data}/server/owner-${digest(config.folders)}" }
+    if id == "" { return "${config.data}/server/owner" }
+    "${config.data}/server/accounts/$id"
+}
+
+/// A remote caller can never supply a host root or working directory.
+priv fn host_paths(config: Config, account: str) -> (str, str) needs { std.sys.Fs } fails { Problem } {
+    if account != "" && !valid_id(account) { fail server_error() }
+    let root = account_root(config, account)
+    private_dir(root)?
+    if config.folders != "" && account == "" {
+        if (std.sys.Fs.resolve(config.folders) ?? "") != config.folders { fail server_error() }
+        let st = std.sys.Fs.stat(config.folders) catch { std.sys.IoError { .. } => fail server_error() }
+        if !(st.kind is .Dir) { fail server_error() }
+        return (root, config.folders.clone())
+    }
+    let owner = if account == "" { "owner" } else { account.clone() }
+    let cwd = "${config.data}/server/working/$owner"
+    private_dir(cwd)?
+    (root, cwd)
+}
+
+priv fn account_index(registry: Registry, id: str) -> Option<u64> {
+    for i in 0..registry.accounts.len() {
+        if registry.accounts[i].account.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn valid_registry(registry: Registry) -> bool {
+    if registry.version != 1 || registry.accounts.len() > MAX_IDENTITIES || registry.credentials.len() > MAX_IDENTITIES { return false }
+    let identities: Set<str> = Set.new()
+    let subjects: Set<str> = Set.new()
+    let hashes: Set<str> = Set.new()
+    let sessions: Set<str> = Set.new()
+    for registered in registry.accounts {
+        if !valid_id(registered.account.id) || !identities.insert(registered.account.id.clone()) { return false }
+        if registered.issuer == "" || registered.subject == "" || !subjects.insert("${registered.issuer}\n${registered.subject}") { return false }
+    }
+    for item in registry.credentials {
+        if !valid_id(item.id) || !sessions.insert(item.id.clone()) { return false }
+        if item.account_id != "" && !identities.contains(item.account_id) { return false }
+        if item.token_hash.len() != 64 || !std.enc.is_lower_hex(item.token_hash) || !hashes.insert(item.token_hash.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn commit_registry(config: Config, mut current: Registry, move next: Registry) needs { std.sys.Fs } fails { Problem } {
+    if !valid_registry(next) { fail server_error() }
+    let encoded = std.json.encode(next)
+    if encoded.len() > REGISTRY_LIMIT { fail problem(507, "The local registry is full.") }
+    // bw.save replaces atomically. Only the service user can enter the parent (0700).
+    if !bw.save(registry_file(config), encoded) { fail server_error() }
+    current = move next
+}
+
+priv fn open_registry(config: Config) -> Registry needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.make_dir_all(config.data) catch { std.sys.IoError { .. } => fail server_error() }
+    private_dir("${config.data}/server")?
+    private_dir("${config.data}/server/accounts")?
+    private_dir("${config.data}/server/working")?
+    let path = registry_file(config)
+    if !(std.sys.Fs.exists(path) ?? true) {
+        let empty = Registry { version: 1, accounts: [], credentials: [] }
+        if !bw.save(path, std.json.encode(empty)) { fail server_error() }
+        return empty
+    }
+    let error = problem(500, "Unable to load the local registry. Check its format and permissions.")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, REGISTRY_LIMIT) catch { _ => fail error }
+    let raw = bytes.to_str() catch { std.Malformed { .. } => fail error }
+    let saved = std.json.decode<Registry>(raw) catch { std.json.Bad { .. } => fail error }
+    if !valid_registry(saved) { fail error }
+    saved
+}
+
+priv fn usable(config: Config, registry: Registry, token_hash: str) -> Option<Principal> {
+    if token_hash.len() != 64 { return .None }
+    if std.crypto.ct_eq(config.operator_hash, token_hash) { return .Some(Principal { operator: true }) }
+    for record in registry.credentials {
+        if (config.sign_in == "pairing") != record.account_id.is_empty() { continue }
+        if !std.crypto.ct_eq(record.token_hash, token_hash) { continue }
+        if record.account_id != "" {
+            let .Some(i) = account_index(registry, record.account_id) else { return .None }
+            let login = registry.accounts[i]
+            if login.issuer != issuer_for(config) || !email_allowed(config, login.account.email) { return .None }
+        }
+        return .Some(Principal { id: record.id.clone(), account: record.account_id.clone() })
+    }
+    .None
+}
+
+priv fn authenticate(config: Config, mut registry: Registry, request: Request, now: u64) -> Principal
+    needs { std.sys.Fs } fails { Problem }
+{
+    let .Some(who) = usable(config, registry, request.bearer_hash) else {
+        fail problem(401, if config.sign_in == "pairing" { "Pair this device first." } else { "Sign in first." })
+    }
+    if !who.operator {
+        for i in 0..registry.credentials.len() {
+            if registry.credentials[i].id != who.id { continue }
+            let last = registry.credentials[i].last_seen_at
+            if last == 0 || (now > last && now - last > 60000) {
+                let next = registry.clone()
+                next.credentials[i].last_seen_at = now
+                commit_registry(config, mut registry, move next)?
+            }
+            break
+        }
+    }
+    who
+}
+
+priv fn shown(record: Credential) -> str {
+    let id = bw.q(record.id)
+    let name = bw.q(record.device)
+    let at = record.created_at
+    if record.account_id.is_empty() {
+        let last = if record.last_seen_at == 0 { "null" } else { "${record.last_seen_at}" }
+        return "{\"id\":$id,\"name\":$name,\"pairedAt\":$at,\"lastSeenAt\":$last}"
+    }
+    "{\"id\":$id,\"device\":$name,\"accountId\":${bw.q(record.account_id)},\"createdAt\":$at,\"lastSeenAt\":${record.last_seen_at}}"
+}
+
+priv fn devices(registry: Registry, account: str) -> str {
+    let items: Vec<str> = []
+    for record in registry.credentials {
+        if record.account_id == account { items.push(shown(record)) }
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn who_am_i(registry: Registry, who: Principal) -> Response fails { Problem } {
+    if who.account == "" { return json(200, r#"{"paired":true}"#) }
+    let .Some(index) = account_index(registry, who.account) else { fail server_error() }
+    for record in registry.credentials {
+        if record.id == who.id && record.account_id == who.account {
+            let user = std.json.encode(registry.accounts[index].account)
+            return json(200, "{\"account\":$user,\"session\":${shown(record)}}")
+        }
+    }
+    fail server_error()
+}
+
+priv fn revoke(config: Config, mut registry: Registry, account: str, id: str) -> Response
+    needs { std.sys.Fs } fails { Problem }
+{
+    let next = registry.clone()
+    next.credentials.retain { record => !(record.account_id == account && record.id == id) }
+    if next.credentials.len() == registry.credentials.len() { fail problem(404, "No such device or session.") }
+    commit_registry(config, mut registry, move next)?
+    json(200, r#"{"ok":true}"#)
+}
+
+priv fn issue_pairing(mut codes: Vec<Pairing>, now: u64) -> Response needs { std.sys.Random } fails { Problem } {
+    codes.retain { item => item.expires > now }
+    if codes.len() >= 32 { fail problem(429, "Too many pending pairing codes.") }
+    for _ in 0..16 {
+        let value = std.rand.below(1000000) catch { std.os.Errno { .. } => fail server_error() }
+        let padded = "${value + 1000000}"
+        let code = padded[1..].clone()
+        let exists = for item in codes {
+            if item.code == code { break true }
+        } else { false }
+        if exists { continue }
+        let expires = now + 600000
+        codes.push(Pairing { code: code.clone(), expires })
+        return json(200, "{\"code\":\"$code\",\"expiresAt\":$expires}")
+    }
+    fail problem(503, "Cannot issue a pairing code.")
+}
+
+priv fn make_credential(account_id: str, name: str, now: u64, token: str) -> Credential
+    needs { std.sys.Random } fails { Problem }
+{
+    Credential {
+        id: random_id()?, account_id: account_id.clone(), token_hash: digest(token),
+        device: label(name, "Device"), created_at: now, last_seen_at: if account_id == "" { 0 } else { now }
+    }
+}
+
+priv fn pair(config: Config, mut registry: Registry, mut codes: Vec<Pairing>, body: str, now: u64) -> Response
+    needs { std.sys.Fs, std.sys.Random } fails { Problem }
+{
+    let code = bw.text(body, "code").trim()
+    let error = problem(403, "That code is wrong or has expired.")
+    if code.len() != 6 || !digits(code) { fail error }
+    let count = codes.len()
+    codes.retain { item => !(item.expires > now && std.crypto.ct_eq(item.code, code)) }
+    if codes.len() == count { fail error }
+    let token = random_token(32)?
+    let record = make_credential("", bw.text(body, "name"), now, token)?
+    let public_device = shown(record)
+    let next = registry.clone()
+    next.credentials.push(move record)
+    commit_registry(config, mut registry, move next)?
+    json(200, "{\"token\":${bw.q(token)},\"device\":$public_device}")
+}
+
+/// Commit the account update and its new session together.
+priv fn sign_in(config: Config, mut registry: Registry, login: Login, device: str, now: u64) -> Response
+    needs { std.sys.Fs, std.sys.Random } fails { Problem }
+{
+    let next = registry.clone()
+    let found = false
+    let account = Account { id: "", email: login.email.clone(), name: login.name.clone(), created_at: now }
+    for entry in mut next.accounts {
+        if entry.issuer == login.issuer && entry.subject == login.subject {
+            account.id = entry.account.id.clone()
+            account.created_at = entry.account.created_at
+            entry.account = account.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        account.id = random_id()?
+        next.accounts.push(Registered { issuer: login.issuer.clone(), subject: login.subject.clone(), account: account.clone() })
+    }
+    let token = random_token(32)?
+    let record = make_credential(account.id, device, now, token)?
+    let session = shown(record)
+    next.credentials.push(move record)
+    commit_registry(config, mut registry, move next)?
+    json(200, "{\"token\":${bw.q(token)},\"account\":${std.json.encode(account)},\"session\":$session}")
+}

@@ -1,0 +1,242 @@
+/// Workspace I/O has a fixed translation into sandbox operations. Script data
+/// cannot supply a policy, an approval bit, a workspace, or a tool name.
+namespace scriptkit
+
+priv struct Outcome {
+    value: str,
+    count: Option<u64> = .None,
+    output: str = "",
+    status: str = "ok",
+}
+
+priv fn natural(raw: str, fallback: u64, low: u64, high: u64, name: str) -> u64 fails { Fault } {
+    if raw == "" { return fallback }
+    let n = std.num.parse_u64(raw) catch {
+        std.Malformed {} => fail problem("Expected an integer for $name"),
+        std.Overflow {} => fail problem("$name is too large"),
+    }
+    if n < low || n > high { fail problem("Invalid $name (expected $low to $high)") }
+    n
+}
+
+priv fn boolean(raw: str, fallback: bool, name: str) -> bool fails { Fault } {
+    if raw == "" { return fallback }
+    if raw == "false" || raw == "true" { return raw == "true" }
+    fail problem("Expected a boolean for $name")
+}
+
+priv fn string_option(raw: str, fallback: str, name: str) -> str fails { Fault } {
+    if raw == "" { return fallback.clone() }
+    if !raw.starts_with("\"") { fail problem("Expected a string for $name") }
+    bw.unquote(raw)
+}
+
+priv fn unwrapped(response: str) -> str fails { Fault } {
+    if !bw.flag(response, "ok") { fail problem(bw.text(response, "error")) }
+    bw.raw(response, "value")
+}
+
+priv fn numbered(text: str, start: u64) -> str fails { Fault } {
+    let lines = text.splitn("\n", MAX_ITEMS + 1)
+    if lines.len() > MAX_ITEMS { fail stopped("Too many numbered lines. Specify offset and limit.") }
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        append(mut out, "${start + i}|${lines[i]}")?
+    }
+    out
+}
+
+priv fn checked_path(path: str) -> str fails { Fault } {
+    if path.is_empty() || path.len() > 4096 || path.contains("\0") { fail problem("Invalid file path") }
+    path.clone()
+}
+
+priv fn read_location(program: Program, path: str) -> (str, str) fails { Fault } {
+    let dir = program.spill_dir
+    if dir != "" && path.starts_with("$dir/") {
+        let leaf = path.strip_prefix("$dir/") ?? ""
+        let id = leaf.strip_suffix(".json") ?? ""
+        if id.len() == 36 && (try std.Uuid.parse(id)).is_ok() { return (dir.clone(), leaf) }
+        fail stopped("Invalid script output path")
+    }
+    (program.cwd.clone(), path.clone())
+}
+
+priv fn line_number(opts: str, key: str, fallback: u64) -> u64 fails { Fault } {
+    let raw = get_field(opts, key)
+    if raw == "" { return fallback }
+    if value_type(raw) != "number" { fail problem("Invalid arguments for fs.read: expected numeric $key") }
+    let n = numeric(raw)?.floor()
+    if n > 4294967295.0 { fail problem("Invalid arguments for fs.read: $key is too large") }
+    if n < 1.0 { 1 } else { n.to_u64() }
+}
+
+priv fn read_result(program: Program, mut r: Runtime, args: Vec<str>) -> Outcome
+    needs { SandboxServices } fails { Fault } {
+    arity("fs.read", args.len(), 1, 2)?
+    let path = checked_path(text_arg(args, 0, "fs.read")?)?
+    let opts = if argument(args, 1) == "" { "{}" } else { args[1].clone() }
+    keys_checked(opts, ["offset", "limit", "lineNumbers", "line_numbers"])?
+    let start = line_number(opts, "offset", 1)?
+    let requested = line_number(opts, "limit", 0)?
+    let limit: u64 = if program.review && (requested == 0 || requested > 200) { 200 } else { requested }
+    let numbers = boolean(opt(opts, "lineNumbers", "line_numbers"), false, "lineNumbers")?
+    let (base, leaf) = read_location(program, path)?
+    let page: u64 = if limit == 0 { 2000 } else { std.num.min<u64>(2000, limit) }
+    let input = "{\"path\":${bw.q(leaf)},\"offset\":$start,\"limit\":$page}"
+    let file = unwrapped(sandbox.execute("read_file", input, base, program.policy, false, program.review))?
+    let meta = bw.raw(file, "meta")
+    let total = bw.num(meta, "total")
+    let last = bw.num(bw.raw(meta, "readRange"), "endLine")
+    let final_newline = bw.flag(meta, "finalNewline")
+    let available: u64 = if total < start { 0 } else { total - start + 1 }
+    let wanted = if limit == 0 { available } else { std.num.min(available, limit) }
+    let empty_tail = start == total + 1 && (total == 0 || final_newline)
+    let text = ""
+    if wanted > 0 {
+        let trailing = final_newline && (limit == 0 || limit > available)
+        if bw.flag(meta, "lineClipped") || last < start + wanted - 1 {
+            // The model-facing preview can clip a line or stop at 40k. Fetch
+            // raw text through the same path and review boundary in that case.
+            let raw = sandbox.read_text(leaf, base, program.policy, program.review, start, limit)
+            text = bw.unquote(unwrapped(raw)?)
+            if !trailing && text.ends_with("\n") { text = text.strip_suffix("\n") ?? "" }
+        } else {
+            let lines = bw.text(file, "output").split("\n")
+            if lines.len() < wanted { fail problem("Incomplete read_file response") }
+            for i in 0..wanted {
+                if i != 0 { text.push("\n") }
+                let line = lines[i].strip_prefix("${start + i}|") catch {
+                    NotFound {} => fail problem("Unexpected read_file line"),
+                }
+                text.push(line)
+            }
+            if trailing { text.push("\n") }
+        }
+    }
+    if numbers && (wanted > 0 || empty_tail) { text = numbered(text, start)? }
+    if program.review && limit < available && (requested == 0 || requested > limit) {
+        log_line(mut r, "[reviewProfile] fs.read(${bw.q(path)}): returned lines $start-${start + wanted - 1} of $total. Continue with offset ${start + wanted}.")
+    }
+    let count = text.count("\n") + (if text.is_empty() || text.ends_with("\n") { 0 } else { 1 })
+    let value = bw.q(text)
+    if r.calls == 1 {
+        r.first_path = path.clone()
+        r.first_line = start
+        r.first_read = value.clone()
+    }
+    Outcome { value: move value, count: .Some(count) }
+}
+
+priv fn list_prefix(dir: str, cwd: str) -> str {
+    let relative = if dir.starts_with("/") {
+        let base = cwd.strip_prefix("/private/") ?? cwd.clone()
+        let abs = dir.strip_prefix("/private/") ?? dir.clone()
+        let clean = base.strip_prefix("/") ?? base.clone()
+        let input = abs.strip_prefix("/") ?? abs.clone()
+        input.strip_prefix(clean) ?? dir.clone()
+    } else { dir.clone() }
+    let out = ""
+    for part in relative.split("/") {
+        if part == "" || part == "." { continue }
+        out.push("$part/")
+    }
+    out
+}
+
+priv fn list_result(program: Program, mut r: Runtime, args: Vec<str>) -> Outcome
+    needs { SandboxServices } fails { Fault } {
+    arity("fs.list", args.len(), 0, 2)?
+    let dir = checked_path(string_option(argument(args, 0), ".", "fs.list path")?)?
+    let glob = string_option(argument(args, 1), "", "fs.list glob")?
+    let extra = if glob == "" { "" } else { ",\"glob\":${bw.q(glob)}" }
+    let prefix = list_prefix(dir, program.cwd)
+    let files: Vec<str> = []
+    let summary = ""
+    let kept: u64 = 0
+    let size: u64 = 0
+    let total: u64 = 0
+    for page in 0..16 {
+        let offset = files.len()
+        if offset >= MAX_ITEMS { break }
+        if page > 0 {
+            if r.extra_pages >= 64 { break }
+            r.extra_pages += 1
+            check_time(mut r)?
+        }
+        let limit = std.num.min<u64>(2000, MAX_ITEMS - offset)
+        let input = "{\"path\":${bw.q(dir)},\"offset\":$offset,\"limit\":$limit$extra}"
+        let response = unwrapped(sandbox.execute("list_files", input, program.cwd, program.policy, false, program.review))?
+        let meta = bw.raw(response, "meta")
+        if page > 0 && total != bw.num(meta, "total") { fail problem("Directory changed while listing. Retry fs.list.") }
+        total = bw.num(meta, "total")
+        let count = bw.num(meta, "shown")
+        let lines = bw.text(response, "output").split("\n")
+        if lines.len() < count { fail problem("Incomplete list_files response") }
+        for i in 0..count {
+            let path = "$prefix${lines[i]}"
+            size += path.len()
+            bounded(size)?
+            if kept == files.len() && summary.len() + path.len() + 1 <= 2000 {
+                if kept > 0 { summary.push("\n") }
+                summary.push(path)
+                kept += 1
+            }
+            files.push(move path)
+        }
+        if !bw.flag(meta, "truncated") || count == 0 { break }
+    }
+    let count = files.len()
+    if count > kept { summary.push("\n[${count - kept} more files not shown]") }
+    if count < total { log_line(mut r, "fs.list returned $count of $total files. Narrow the directory or glob.") }
+    Outcome { value: std.json.encode(files), count: .Some(count), output: move summary }
+}
+
+priv fn search_result(program: Program, mut r: Runtime, args: Vec<str>) -> Outcome
+    needs { SandboxServices } fails { Fault } {
+    arity("fs.search", args.len(), 1, 3)?
+    let pattern = text_arg(args, 0, "fs.search")?
+    let short = args.len() == 2 && args[1].starts_with("{")
+    let dir = if short { "." } else { checked_path(string_option(argument(args, 1), ".", "fs.search path")?)? }
+    let opts = if short { args[1].clone() } else if argument(args, 2) == "" { "{}" } else { args[2].clone() }
+    keys_checked(opts, ["glob", "ignoreCase", "ignore_case", "literal", "maxResults", "max_results", "filesOnly", "files_only"])?
+    let glob = string_option(get_field(opts, "glob"), "", "glob")?
+    let ignore = boolean(opt(opts, "ignoreCase", "ignore_case"), false, "ignoreCase")?
+    let literal = boolean(get_field(opts, "literal"), false, "literal")?
+    let files = boolean(opt(opts, "filesOnly", "files_only"), false, "filesOnly")?
+    let cap = natural(opt(opts, "maxResults", "max_results"), 2000, 1, 2000, "maxResults")?
+    let extra = if glob == "" { "" } else { ",\"glob\":${bw.q(glob)}" }
+    let (base, target) = read_location(program, dir)?
+    let input = "{\"pattern\":${bw.q(pattern)},\"path\":${bw.q(target)},\"ignore_case\":$ignore,\"literal\":$literal,\"files_only\":$files,\"max_results\":$cap$extra}"
+    let response = unwrapped(sandbox.execute("search", input, base, program.policy, false, program.review))?
+    if r.searches.len() < MAX_STEPS {
+        r.searches.push("[${bw.q(pattern)},${bw.q(dir)},${bw.q(glob)},$ignore,$literal,$files]")
+    }
+    let meta = bw.raw(response, "meta")
+    let count = bw.num(meta, "count")
+    if bw.flag(meta, "truncated") {
+        let prefix = if program.review { "[reviewProfile] " } else { "" }
+        log_line(mut r, "${prefix}fs.search(${bw.q(pattern)}) stopped at $count results. Narrow the path or glob.")
+    }
+    if bw.flag(meta, "lineClipped") { log_line(mut r, "fs.search clipped long matches. Use fs.read for the original text.") }
+    let records = bw.raw(meta, if files { "files" } else { "matches" })
+    let rows = elements(records)?
+    if rows.len() != count { fail problem("Incomplete search response") }
+    if base != program.cwd {
+        // A reopened spill is a single authorized file. Return its original
+        // path so a search hit can be passed directly to another fs.read.
+        for i in 0..rows.len() {
+            rows[i] = if files { bw.q(dir) } else { bw.put(rows[i], "path", bw.q(dir)) }
+        }
+        records = array(rows)?
+    }
+    let output = ""
+    for item in rows {
+        if output.len() >= 2000 { break }
+        if output != "" { output.push("\n") }
+        if files { output.push(bw.unquote(item)) }
+        else { output.push("${bw.text(item, "path")}:${bw.num(item, "line")}:${bw.text(item, "text")}") }
+    }
+    Outcome { value: move records, count: .Some(count), output: move output }
+}

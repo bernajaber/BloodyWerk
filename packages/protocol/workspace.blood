@@ -1,0 +1,281 @@
+// Workspace v2 sends changed rows, removals and (only when needed) their order.
+// Use ordered trees for remote ids. Comparing fresh JSON by raw string would
+// count harmless differences in field order or escaping as changed records.
+namespace protocol
+
+priv fn same_json(a: str, b: str) -> bool {
+    if a == b { return true }
+    let left = std.json.Cursor.new(a)
+    let right = std.json.Cursor.new(b)
+    let kind = json_kind(left)
+    if kind != json_kind(right) { return false }
+    match kind {
+        .Null => true,
+        .Bool => (left.as_bool() ?? false) == (right.as_bool() ?? false),
+        .Number => (left.as_f64() ?? 0.0) == (right.as_f64() ?? 0.0),
+        .Str => (left.as_str() ?? "") == (right.as_str() ?? ""),
+        .Array => {
+            while (left.next_elem() ?? .None) is .Some(item) {
+                let .Some(other) = (right.next_elem() ?? .None) else { return false }
+                if !same_json(json_text(item), json_text(other)) { return false }
+            }
+            (right.next_elem() ?? .None).is_none()
+        },
+        .Object => {
+            let fields: std.BTreeMap<str, str> = std.BTreeMap.new()
+            while (left.next_field() ?? .None) is .Some(entry) {
+                fields.insert(entry.key_str() ?? "", json_text(entry.value))
+            }
+            while (right.next_field() ?? .None) is .Some(entry) {
+                let .Some(value) = fields.remove(entry.key_str() ?? "") else { return false }
+                if !same_json(value, json_text(entry.value)) { return false }
+            }
+            fields.is_empty()
+        },
+    }
+}
+
+priv struct Rows {
+    priv ids: Vec<str> = []
+    priv records: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+priv fn workspace_rows(list: str) -> Rows fails { Invalid } {
+    if !list.starts_with("[") { fail invalid("Expected an array of workspace records") }
+    let rows = Rows {}
+    for row in bw.items(list) {
+        let id = std.json.decode<str>(bw.raw(row, "id")) catch {
+            std.json.Bad { .. } => fail invalid("Workspace records need string IDs")
+        }
+        if rows.records.contains(id) { fail invalid("Duplicate workspace record ID") }
+        rows.ids.push(id.clone())
+        rows.records.insert(id, row.clone())
+    }
+    rows
+}
+
+priv fn diff_list(prev: str, next: str) -> str fails { Invalid } {
+    let before = workspace_rows(prev)?
+    let after = workspace_rows(next)?
+    let put: Vec<str> = []
+    let deleted: Vec<str> = []
+    let implied: Vec<str> = []
+    for id in before.ids {
+        if after.records.contains(id) { implied.push(id.clone()) } else { deleted.push(id.clone()) }
+    }
+    for id in after.ids {
+        let .Some(row) = after.records.get_view(id) else { continue }
+        if before.records.get_view(id) is .Some(old) {
+            if !same_json(old, row) { put.push(row.to_owned()) }
+        } else {
+            implied.push(id.clone())
+            put.push(row.to_owned())
+        }
+    }
+    let moved = implied != after.ids
+    if put.is_empty() && deleted.is_empty() && !moved { return "" }
+    let result = "{\"put\":${array_json(put)},\"delete\":${std.json.encode(deleted)}"
+    if moved { result.push(",\"order\":${std.json.encode(after.ids)}") }
+    result.push("}")
+    result
+}
+
+priv fn check_json_object(raw: str) fails { Invalid } {
+    let cursor = document(raw)?
+    if !(json_kind(cursor) is .Object) { fail invalid("Expected a JSON object") }
+    let _ = visit_wire(cursor, false)?
+}
+
+priv fn workspace_diff(prev: str, next: str) -> Option<str> fails { Invalid } {
+    check_json_object(prev)?
+    check_json_object(next)?
+    let out = "{"
+    for key in ["projects", "threads"] {
+        let change = diff_list(bw.raw(prev, key), bw.raw(next, key))?
+        if !change.is_empty() { push_property(mut out, key, change) }
+    }
+    let fields = "{"
+    let old_keys = bw.keys(prev)
+    let new_keys = bw.keys(next)
+    for key in old_keys {
+        // JSON cannot carry JS undefined. A full update can remove an
+        // optional field without confusing its absence with explicit null.
+        if !new_keys.contains(key) { fail invalid("Removed workspace field requires a full update") }
+    }
+    for key in new_keys {
+        if key == "projects" || key == "threads" { continue }
+        let current = bw.raw(next, key)
+        if !old_keys.contains(key) || !same_json(bw.raw(prev, key), current) {
+            push_property(mut fields, key, current)
+        }
+    }
+    if fields.len() > 1 {
+        fields.push("}")
+        push_property(mut out, "set", fields)
+    }
+    if out.len() == 1 { return .None }
+    out.push("}")
+    .Some(out)
+}
+
+/// .Ok(.None) means no changes. The delta omits kind, base and cursor.
+pub fn diff_workspace(prev: str, next: str) -> Result<Option<str>, str> {
+    try { .Ok(workspace_diff(prev, next)?) } catch { Invalid { message } => .Err(message) }
+}
+
+priv fn id_list(delta: str, key: str) -> Vec<str> fails { Invalid } {
+    std.json.decode<Vec<str>>(bw.raw(delta, key)) catch {
+        std.json.Bad { .. } => fail invalid("Expected workspace $key to be an array of string IDs")
+    }
+}
+
+priv fn apply_list(list: str, delta: str) -> str fails { Invalid } {
+    let rows = workspace_rows(list)?
+    if delta == "null" { return list.clone() }
+    let updates = workspace_rows(bw.raw(delta, "put"))?
+    for id in id_list(delta, "delete")? { let _ = rows.records.remove(id) }
+    let ids: Vec<str> = []
+    for id in rows.ids { if rows.records.contains(id) { ids.push(id.clone()) } }
+    for id in updates.ids {
+        if !rows.records.contains(id) { ids.push(id.clone()) }
+        let .Some(new_value) = updates.records.remove(id) else { continue }
+        rows.records.insert(id.clone(), new_value)
+    }
+    if bw.keys(delta).contains("order") { ids = id_list(delta, "order")? }
+    let out: Vec<str> = []
+    for id in ids {
+        if rows.records.remove(id) is .Some(record) { out.push(record) }
+    }
+    array_json(out)
+}
+
+priv fn workspace_after(ws: str, delta: str) -> str fails { Invalid } {
+    check_json_object(ws)?
+    check_json_object(delta)?
+    let out = "{"
+    let fields = bw.raw(delta, "set")
+    if fields != "null" && !fields.starts_with("{") { fail invalid("Expected an object of workspace changes") }
+    let changed = bw.keys(fields)
+    let original = std.json.Cursor.new(ws)
+    while (original.next_field() ?? .None) is .Some(entry) {
+        let key = entry.key_str() ?? ""
+        if key == "projects" || key == "threads" { continue }
+        if !changed.contains(key) { push_property(mut out, key, json_text(entry.value)) }
+    }
+    for key in changed {
+        if key != "projects" && key != "threads" { push_property(mut out, key, bw.raw(fields, key)) }
+    }
+    for key in ["projects", "threads"] {
+        let value = apply_list(bw.raw(ws, key), bw.raw(delta, key))?
+        push_property(mut out, key, value)
+    }
+    out.push("}")
+    out
+}
+
+pub fn apply_workspace_delta(ws: str, delta: str) -> Result<str, str> {
+    try { .Ok(workspace_after(ws, delta)?) } catch { Invalid { message } => .Err(message) }
+}
+
+pub struct WorkspaceMirror {
+    priv current: str = "null"
+    priv at: str = "null"
+}
+
+pub fn WorkspaceMirror.new() -> WorkspaceMirror { WorkspaceMirror {} }
+pub fn WorkspaceMirror.cursor(mirror: WorkspaceMirror) -> str { mirror.at.clone() }
+pub fn WorkspaceMirror.workspace(mirror: WorkspaceMirror) -> str { mirror.current.clone() }
+
+priv fn checked_cursor(update: str, key: str) -> str fails { Invalid } {
+    let raw = bw.raw(update, key)
+    let .Ok(cursor) = parse_schema("getWorkspaceChanges.arg0", raw) else {
+        fail invalid("Invalid workspace $key")
+    }
+    cursor
+}
+
+priv fn receive_update(mut mirror: WorkspaceMirror, update: str) fails { Invalid } {
+    check_json_object(update)?
+    let cursor = checked_cursor(update, "cursor")?
+    match bw.text(update, "kind") {
+        "full" => {
+            let workspace = bw.raw(update, "workspace")
+            let _ = workspace_rows(bw.raw(workspace, "threads"))?
+            let _ = workspace_rows(bw.raw(workspace, "projects"))?
+            mirror.current = workspace
+        },
+        "delta" => {
+            if same_json(mirror.at, cursor) { return }
+            let base = checked_cursor(update, "base")?
+            if !same_json(mirror.at, base) { fail invalid("stale") }
+            mirror.current = workspace_after(mirror.current, update)?
+        },
+        _ => fail invalid("Unknown workspace update kind"),
+    }
+    mirror.at = cursor
+}
+
+/// Accept one update or an ordered batch. A gap retains the last good cursor
+/// so the transport can ask getWorkspaceChanges for just the missing updates.
+pub fn WorkspaceMirror.receive(mut mirror: WorkspaceMirror, updates: str) -> Result<str, str> {
+    if !bw.valid(updates) { return .Err("Invalid workspace update JSON") }
+    try {
+        if trimmed(updates).starts_with("[") {
+            for update in bw.items(updates) { receive_update(mut mirror, update)? }
+        } else { receive_update(mut mirror, updates)? }
+        if mirror.current == "null" { return .Err("stale") }
+        .Ok(mirror.current.clone())
+    } catch { Invalid { message } => .Err(message) }
+}
+
+/// A client returns Fetch with a JSON cursor or null. The caller owns the
+/// getWorkspaceChanges request and fans its eventual result out to waiters.
+pub enum WorkspaceStep {
+    Fetch(str)
+    Waiting
+    Ready(str)
+    Failed(str)
+}
+
+pub struct WorkspaceClient {
+    priv mirror: WorkspaceMirror = WorkspaceMirror.new()
+    priv pending: bool = false
+    priv retrying: bool = false
+}
+
+pub fn WorkspaceClient.new() -> WorkspaceClient { WorkspaceClient {} }
+
+pub fn WorkspaceClient.get(mut client: WorkspaceClient) -> WorkspaceStep {
+    if client.pending { return .Waiting }
+    client.pending = true
+    client.retrying = false
+    .Fetch(client.mirror.cursor())
+}
+
+pub fn WorkspaceClient.received(mut client: WorkspaceClient, update: str) -> WorkspaceStep {
+    match client.mirror.receive(update) {
+        .Ok(workspace) => .Ready(workspace.clone()),
+        .Err("stale") => client.get(),
+        .Err(message) => .Failed(message.clone()),
+    }
+}
+
+pub fn WorkspaceClient.fetched(mut client: WorkspaceClient, changes: str) -> WorkspaceStep {
+    if !client.pending { return .Failed("No workspace request is waiting.") }
+    let result = client.mirror.receive(changes)
+    if result is .Err("stale") && !client.retrying {
+        client.retrying = true
+        return .Fetch("null")
+    }
+    client.pending = false
+    match result {
+        .Ok(workspace) => .Ready(workspace.clone()),
+        .Err("stale") => .Failed("The host sent no workspace."),
+        .Err(message) => .Failed(message.clone()),
+    }
+}
+
+pub fn WorkspaceClient.failed(mut client: WorkspaceClient, reason: str) -> WorkspaceStep {
+    client.pending = false
+    .Failed(reason.clone())
+}

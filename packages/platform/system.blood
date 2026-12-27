@@ -1,0 +1,191 @@
+/// User-local CLI management. No privilege escalation, shell startup, or
+/// caller-supplied target path. Check the filesystem again after every change.
+namespace platform
+
+priv struct Cli {
+    os: std.os.Os
+    home: str
+    launcher: str
+    search: str
+}
+
+priv fn cli_env() -> Cli needs { std.sys.Env, std.sys.Process } {
+    let host = std.sys.Process.self_path() ?? ""
+    let dir = std.path.parent(host) ?? ""
+    let configured = std.sys.Env.var("BLOODYWERK_CLI") ?? ""
+    let launcher = if !configured.is_empty() { configured } else if dir.starts_with("/") {
+        std.path.join(dir, "werk")
+    } else { "" }
+    Cli {
+        os: std.os.target()
+        home: std.sys.home_dir() ?? ""
+        launcher
+        search: std.sys.Env.var("PATH") ?? ""
+    }
+}
+
+priv fn executable(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") || has_control(path) { return false }
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    info.kind == .File && (info.mode & 0o111) != 0
+}
+
+priv fn cli_target(env: Cli) -> str {
+    std.path.join(env.home, ".local/bin/werk")
+}
+
+priv fn shadow(env: Cli) -> str needs { std.sys.Fs } {
+    let target = cli_target(env)
+    for dir in env.search.split(":") {
+        if !dir.starts_with("/") || has_control(dir) { continue }
+        let file = std.path.normalize(std.path.join(dir, "werk"))
+        if file == target { break }
+        if executable(file) { return file }
+    }
+    ""
+}
+
+priv fn cli_supported(env: Cli) -> bool needs { std.sys.Fs } {
+    if (env.os != .Linux && env.os != .MacOs) || !env.home.starts_with("/") ||
+        env.home == "/" || std.path.normalize(env.home) != env.home ||
+        has_control(env.home) || !is_dir(env.home) || !env.launcher.ends_with("/werk") ||
+        std.path.normalize(env.launcher) != env.launcher || !executable(env.launcher) { return false }
+    let info = std.sys.Fs.lstat(env.launcher) catch { std.sys.IoError { .. } => return false }
+    info.kind == .File && (info.mode & 0o022) == 0
+}
+
+priv fn cli_dirs(env: Cli, create: bool) needs { std.sys.Fs } fails { Error } {
+    for path in ["${env.home}/.local", "${env.home}/.local/bin"] {
+        if create { ensure_dir(path)? }
+        else if exists(path)? && !is_dir(path) {
+            fail problem("The user-local CLI directory must be a real directory.")
+        }
+    }
+}
+
+priv fn cli_status(env: Cli) -> str needs { std.sys.Fs } fails { Error } {
+    if env.os != .MacOs && env.os != .Linux { return r#"{"state":"unavailable","reason":"not-mac"}"# }
+    if !cli_supported(env) { return r#"{"state":"unavailable","reason":"not-packaged"}"# }
+    cli_dirs(env, false)?
+    let path = cli_target(env)
+    let out = "{\"path\":${bw.q(path)}}"
+    if !exists(path)? { return bw.put(out, "state", bw.q("missing")) }
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => fail storage() }
+    let link = if info.kind == .Symlink {
+        std.sys.Fs.read_link(path) catch { std.sys.IoError { .. } => fail storage() }
+    } else { "" }
+    if link != env.launcher && path != env.launcher {
+        let other = bw.put(out, "state", bw.q("other"))
+        if link.is_empty() { return other }
+        return bw.put(other, "target", bw.q(link))
+    }
+    let result = bw.put(out, "state", bw.q("installed"))
+    let first = shadow(env)
+    if !first.is_empty() { result = bw.put(result, "shadowedBy", bw.q(first)) }
+    let dir = std.path.parent(path) ?? ""
+    result = bw.put(result, "onPath", std.json.encode(env.search.split(":").contains(dir)))
+    bw.put(result, "managed", std.json.encode(info.kind == .Symlink && link == env.launcher))
+}
+
+priv fn link_identity(path: str, target: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if info.kind != .Symlink || target.is_empty() || (std.sys.Fs.read_link(path) ?? "") != target { return .None }
+    info.file_id()
+}
+
+/// The sibling lock serializes cooperating installers only. Move the existing
+/// entry into a fresh private directory before deciding whether it is safe to
+/// unlink. A competing file or directory is always preserved for recovery.
+priv fn change_link(env: Cli, expected: str, replace: bool) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let path = cli_target(env)
+    let .Some(id) = link_identity(path, expected) else {
+        fail problem("Only an existing, unchanged werk symlink can be replaced or removed.")
+    }
+    let dir = "${env.home}/.local/bin/.werk-${new_id()?}"
+    std.sys.Fs.create_dir_mode(dir, 448) catch { std.sys.IoError { .. } => fail storage() }
+    defer std.sys.Fs.remove(dir) ?? ()
+    let old = "$dir/previous"
+    if replace {
+        std.sys.Fs.symlink(env.launcher, old) catch { std.sys.IoError { .. } => fail storage() }
+        std.sys.Fs.exchange(old, path) catch { std.sys.IoError { .. } => {
+            std.sys.Fs.remove(old) ?? ()
+            fail problem("This filesystem could not atomically replace the werk link.")
+        } }
+    } else {
+        std.sys.Fs.rename(path, old) catch { std.sys.IoError { .. } => fail storage() }
+    }
+    if link_identity(old, expected) != .Some(id) {
+        fail problem("The CLI entry changed during the operation. The displaced entry was preserved at $old.")
+    }
+    std.sys.Fs.remove(old) catch { std.sys.IoError { .. } => {
+        fail problem("The CLI changed, but the previous link could not be removed from $old.")
+    } }
+}
+
+priv fn cli(name: str, args: Vec<str>, env: Cli) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if name == "cliInstallStatus" {
+        if !args.is_empty() { fail invalid() }
+        return cli_status(env)?
+    }
+    if name == "uninstallCli" && (args.len() != 1 || args[0] != "true") {
+        fail problem("Confirm removal of the managed CLI link with [true].")
+    }
+    if args.len() != 1 { fail invalid() }
+    let replace = bool_arg(args[0])?
+    let before = cli_status(env)?
+    let state = bw.text(before, "state")
+    if state == "unavailable" { fail problem("A packaged werk executable and local home directory are required.") }
+    if name == "uninstallCli" && state == "missing" { return before }
+    if name == "installCli" && state == "installed" { return before }
+    cli_dirs(env, true)?
+    let path = cli_target(env)
+    let guard = lock(path)?
+    defer std.sys.Fs.Lock.release(move guard)
+    let current = cli_status(env)?
+    let kind = bw.text(current, "state")
+    match name {
+        "installCli" => {
+            if kind == "installed" { return current }
+            if kind == "other" && !replace { fail problem("A different werk already exists. Confirm replacement of its link first.") }
+            if kind != "other" && kind != "missing" { fail problem("CLI installation is unavailable.") }
+            if kind == "other" {
+                change_link(env, bw.text(current, "target"), true)?
+            } else {
+                // symlink is exclusive, even if another installer raced this call.
+                std.sys.Fs.symlink(env.launcher, path) catch { std.sys.IoError { .. } => fail storage() }
+            }
+        }
+        "uninstallCli" => {
+            if kind == "missing" { return current }
+            if !bw.flag(current, "managed") || (std.sys.Fs.read_link(path) ?? "") != env.launcher {
+                fail problem("Only this app's managed werk link can be removed.")
+            }
+            change_link(env, env.launcher, false)?
+        }
+        _ => fail problem("Unknown method")
+    }
+    let result = cli_status(env)?
+    let expected = if name == "installCli" { "installed" } else { "missing" }
+    if bw.text(result, "state") != expected { fail problem("The CLI link changed during the operation.") }
+    result
+}
+
+/// Match the desktop's no-prompt macOS probe. Open and close only. Never read,
+/// parse or log any database contents.
+priv fn full_disk(os: std.os.Os, home: str) -> bool needs { std.sys.Fs } {
+    if os != .MacOs || !home.starts_with("/") || has_control(home) { return false }
+    let path = std.path.join(home, "Library/Application Support/com.apple.TCC/TCC.db")
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move file)
+    let info = std.sys.Fs.stat_fd(file) catch { std.sys.IoError { .. } => return false }
+    info.kind == .File
+}
+
+priv fn open_privacy(os: std.os.Os, mic: bool) needs { Desktop } fails { Error } {
+    if os != .MacOs { fail problem("These System Settings are only available on macOS.") }
+    let section = if mic { "Microphone" } else { "AllFiles" }
+    Desktop.launch("x-apple.systempreferences:com.apple.preference.security?Privacy_$section")?
+}

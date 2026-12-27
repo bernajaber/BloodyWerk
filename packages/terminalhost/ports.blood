@@ -1,0 +1,192 @@
+/// Listener checks are local kernel metadata lookups restricted to PIDs
+/// owned by the current worker. No socket is opened or probed.
+namespace terminalhost
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Listener {
+    pid: u64
+    port: u64
+    process_name: Option<str>
+    bind_address: str
+    // Never expose arbitrary process arguments or environment values.
+    command: Option<str> = .None
+    owned_by_place: bool = true
+    protocol: str = "TCP"
+}
+
+priv fn parse_listeners(text: str) -> Vec<Listener> {
+    let seen: Set<str> = Set.new()
+    let pid: u64 = 0
+    let name: Option<str> = .None
+    let rows: Vec<Listener> = []
+    for line in text.lines() {
+        if line.starts_with("p") {
+            pid = std.num.parse_u64(line[1..line.len()]) ?? 0
+            name = .None
+        } else if line.starts_with("c") {
+            let command = line[1..line.len()].trim()
+            if plain(command, 255) { name = .Some(command.clone()) }
+        } else if line.starts_with("n") && pid > 1 && pid <= std.sys.PID_MAX {
+            let value = line[1..line.len()].trim()
+            if value.ends_with(" (LISTEN)") { value = value[0..value.len() - 9].trim() }
+            if value.contains("->") { continue }
+            let split = value.rsplit_once(":") catch { NotFound {} => continue }
+            let port = std.num.parse_u64(split.after) ?? 0
+            if port == 0 || port > 65535 || !seen.insert("$pid:$port") { continue }
+            let address = if split.before.is_empty() { "*" } else { split.before.clone() }
+            if !plain(address, 255) { continue }
+            rows.push(Listener { pid, port, process_name: name.clone(), bind_address: move address })
+        }
+    }
+    rows
+}
+
+priv fn belongs(cwd: str, root: str) -> bool {
+    cwd.starts_with("/") && root.starts_with("/") &&
+        (cwd == root || root == "/" || cwd.starts_with("$root/"))
+}
+
+priv fn cwd_map(text: str) -> Map<u64, str> {
+    let result: Map<u64, str> = Map.new()
+    let pid: u64 = 0
+    for line in text.lines() {
+        if line.starts_with("p") { pid = std.num.parse_u64(line[1..line.len()]) ?? 0 }
+        else if line.starts_with("n/") && pid > 1 { result.insert(pid, line[1..line.len()].clone()) }
+    }
+    result
+}
+
+priv fn owned_ids(child: Child) -> Vec<i32> needs { Native, std.sys.Fs, std.sys.ProcSys } fails { Problem } {
+    if child.pid <= 1 || exited(child)? || Native.getsid(child.pid) != child.pid { return [] }
+    let pids: Vec<i32> = [child.pid]
+    let index: u64 = 0
+    while index < pids.len() {
+        if pids.len() >= 256 { fail problem("Too many descendants for a scoped port query.") }
+        let parent = pids[index]
+        index += 1
+        if Native.getsid(parent) != child.pid { continue }
+        if std.os.target() is .MacOs {
+            let buf: [i32; 256] = [0; 256]
+            let count = Native.children(parent, mut buf, 1024)
+            if count < 0 { continue }
+            for i in 0..std.num.min(count.to_u64(), 256) {
+                let next = buf[i]
+                if next > 1 && !pids.contains(next) && Native.getsid(next) == child.pid { pids.push(next) }
+            }
+        } else if std.os.target() is .Linux {
+            let children = bw.load("/proc/$parent/task/$parent/children", "")
+            for id in children.trim().split(" ") {
+                let next = std.num.parse_u64(id) ?? 0
+                if next <= 1 || next > std.sys.PID_MAX { continue }
+                if !pids.contains(next.to_i32()) && Native.getsid(next.to_i32()) == child.pid { pids.push(next.to_i32()) }
+            }
+        }
+    }
+    pids
+}
+
+priv fn scoped_lsof(pids: Vec<i32>, cwd: bool) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    if pids.is_empty() { return "" }
+    let ids: Vec<str> = []
+    for pid in pids {
+        if pid <= 1 { fail problem("Invalid job PID.") }
+        ids.push("$pid")
+    }
+    let path = if std.sys.Fs.exists("/usr/sbin/lsof") ?? false { "/usr/sbin/lsof" } else { "/usr/bin/lsof" }
+    let cmd = std.sys.command(path)
+    cmd.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=C"])
+    cmd.timeout_ns = 1_500_000_000
+    cmd.args = ["-nP", "-a", "-p", std.text.join(ids, ",")]
+    if cwd { cmd.args.push("-d"); cmd.args.push("cwd"); cmd.args.push("-Fn") }
+    else { cmd.args.push("-iTCP"); cmd.args.push("-sTCP:LISTEN"); cmd.args.push("-Fpcn") }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail problem("Cannot query job descriptors. A system installation of lsof is required.")
+    }
+    if out.timed_out || (out.status != .Code(0) && out.status != .Code(1)) ||
+        (out.status == .Code(1) && out.stdout.is_empty() && !out.stderr.trim().is_empty()) ||
+        out.stdout.len() > 1_000_000 {
+        fail problem("The scoped descriptor query failed or exceeded its limit.")
+    }
+    out.stdout
+}
+
+priv fn task_listeners(child: Child, scope: Scope) -> Vec<Listener>
+    needs { std.sys.Process, std.sys.Fs, std.sys.ProcSys, Native } fails { Problem } {
+    let ids = owned_ids(child)?
+    if ids.is_empty() { return [] }
+    let listeners = parse_listeners(scoped_lsof(ids, false)?)
+    if listeners.is_empty() { return [] }
+    let cwd_by_pid = cwd_map(scoped_lsof(ids, true)?)
+    let rows: Vec<Listener> = []
+    for row in listeners {
+        let pid = row.pid.to_i32()
+        if !ids.contains(pid) || Native.getsid(pid) != child.pid { continue }
+        let .Some(dir) = cwd_by_pid.lookup(row.pid) else { continue }
+        let real = std.sys.Fs.resolve(dir) ?? ""
+        if belongs(real, scope.cwd) { rows.push(row.clone()) }
+    }
+    if exited(child)? { return [] }
+    rows
+}
+
+priv fn port_request(job: Job, mut w: Worker, request: Request) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.ProcSys, Native } fails { Problem } {
+    let rows = task_listeners(w.child, job.scope)?
+    if request.op == "ports" { return std.json.encode(rows) }
+    for row in rows {
+        if row.pid != request.pid || row.port != request.port { continue }
+        let pid = row.pid.to_i32()
+        let group = Native.getpgid(pid)
+        if group <= 1 || Native.getsid(pid) != w.child.pid || exited(w.child)? { return "false" }
+        if group == w.child.pid {
+            // The worker owns this unreaped process group. No caller-supplied
+            // pid is ever forwarded to kill(2).
+            w.stop = true
+            w.queue.clear()
+            w.stop_ticket = request.ticket.clone()
+            return "true"
+        }
+        // Interrupt only the PTY foreground job, leaving the shell usable.
+        if signal_foreground(w.child, group, 2) { return "true" }
+    }
+    "false"
+}
+
+priv fn ports_rpc(name: str, args: Vec<str>, dir: str, cwd: str, db: Catalog) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError } {
+    let stopping = name == "stopPort"
+    let count: u64 = if stopping { 2 } else { 1 }
+    argument_count(args, count, count)?
+    let scope = place(args[0], cwd)?
+    let _ = authorize(db, scope)?
+    let request = Request { op: if stopping { "stopPort" } else { "ports" } }
+    if stopping {
+        fields(args[1], ["pid", "port"])?
+        request.pid = integer(bw.raw(args[1], "pid"), 1, std.sys.PID_MAX)?
+        request.port = integer(bw.raw(args[1], "port"), 1, 65535)?
+        if request.pid == 1 { return "false" }
+    }
+    let collected: Vec<str> = []
+    let end = now_ms() + 10_000
+    for job in db.jobs {
+        if job.scope != scope { continue }
+        if now_ms() >= end { fail problem("Scoped port query exceeded its deadline.") }
+        let report = read_report(dir, job)?
+        if report.status != "running" { continue }
+        let response = control(dir, job, request.clone()) catch {
+            Problem { message } => {
+                if !leased(job_dir(dir, job.key)?)? { continue }
+                fail problem(message)
+            },
+            std.sys.IoError { .. } => fail problem("Could not query the job's listeners."),
+        }
+        if stopping {
+            if response == "true" { return "true" }
+        } else {
+            for row in bw.items(response) { collected.push(row.clone()) }
+        }
+    }
+    if stopping { "false" } else { "[${std.text.join(collected, ",")}]" }
+}

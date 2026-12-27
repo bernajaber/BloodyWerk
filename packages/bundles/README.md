@@ -1,0 +1,100 @@
+# Thread bundles and local imports
+
+The `bundles` namespace implements 14 Werk IPC methods and the CLI session exporter in Blood 0.0.25. It uses `bw`, `workspace`, `settings`, `connectors` and the Blood standard library. No archive utility is required in production. The package has no direct FFI. The connector dependency needs its own FFI permission.
+
+## Host integration
+
+`bundles.methods()` lists the case-sensitive RPC names. Pass `bundles.call(name, args, root, cwd)` an encoded JSON **array**, the absolute private application directory and the absolute active checkout. The reply is JSON text, either `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. Void methods return JSON `null`. Unknown names return `Unknown method`. The dispatcher needs `std.sys.Fs`, `Env`, `Clock`, `Process`, `Random` and `Net`. The settings and connector APIs require the last capability. These handlers do not fetch URLs, start MCP servers or send messages to model providers.
+
+| Method | Arguments | Success value |
+| --- | --- | --- |
+| `prepareThreadExport` | `[threadId]` | A token, title, compressed byte count, uncompressed parts, redaction count, masked review hits, missing items and running flag |
+| `saveThreadExport` | `[token, note]` | Absolute path to the saved file |
+| `readThreadExport` | `[token]` | ZIP bytes as an array of integers from 0 to 255 |
+| `discardThreadExport` | `[token]` | `null` |
+| `openThreadImport` | `[]` or `["devhub"]` | Preview with token, provenance, matching project IDs and model comparison, or `null` for no pending file |
+| `importThread` | `[token, projectId]` | `null` after creating and opening a new local thread |
+| `discardThreadImport` | `[token]` | `null` |
+| `listAgentSessions` | `[place, scope]` | Sessions sorted by most recently modified, including ID, agent, title, cwd, path and update time |
+| `searchAgentSessions` | `[place, scope, query]` | Body matches with ID, agent and a snippet. The caller can filter titles separately. |
+| `revealAgentSessionFile` | `[filePath]` | `null` after asking the desktop file manager to show the file or folder |
+| `readAgentSessionTranscript` | `[filePath, agent]` | `{entries, truncated}` with user and assistant text and collapsed tool names |
+| `importAgentSession` | `[filePath, agent, projectId]` | `{threadId}` for a new Claude Code thread |
+| `scanImports` | `[]` | `{apps, connections, projects, skills}` with item IDs, source apps and existing flags |
+| `runImport` | `[{connections, projects, skills}]` | Imported counts, `signIns` and item-level `problems` |
+
+`place` is `{projectId, worktreeId}` with `null` for the main checkout. `scope` is `"checkout"` or `"all"` within the selected import home. `agent` is `"claude"` or `"codex"`. Both support discovery, search, transcript and reveal. The upstream handler only converts Claude Code sessions into threads. Codex conversion returns an explicit error. Each `runImport` selection field is a required array of at most 1,000 IDs of up to 4,096 UTF-16 units each. The handler rescans, ignores stale IDs and skips existing items. The client cannot submit a server definition, executable or skill directory directly.
+
+### CLI bridge
+
+`bundles.export_file(path, session, cwd)` uses only `std.sys.Fs`, `Env` and `Clock`. It takes an explicit absolute `.loopthread` path, a JSON object encoded as text and an absolute checkout. It returns `bw.ok(bw.q(path))` on success or `bw.err(message)`. An example of the input follows.
+
+```json
+{
+  "id": "sample",
+  "title": "Check the parser",
+  "model": "local",
+  "projectId": "demo",
+  "createdAt": 1,
+  "updatedAt": 2,
+  "events": [
+    {"type": "turn.started", "text": "Review the parser"},
+    {"type": "assistant.delta", "text": "Done"},
+    {"type": "turn.finished", "status": "completed", "usage": {"inputTokens": 8, "outputTokens": 1}}
+  ]
+}
+```
+
+The workspace aliases `threadId` and `modelId` also work. The exporter accepts optional `history`, `journal` (an array of native journal records), `threadContext`, `runtime`, `repos` and `knownSecrets` (up to 128 extra strings, masked from eight bytes). It omits `knownSecrets` and the local project ID from the archive. Without native model history, it reconstructs user and assistant text from events. It reads no attachment, agent, log or other path from the supplied JSON. The CLI destination can be outside the checkout. Archive files are created with owner-only permissions (mode `0600` before umask). An existing singly linked regular file there can be atomically replaced. Symlink redirection is refused, with the standard macOS temporary path aliases recognized.
+
+### Headless file selection and workspace state
+
+- The standard save operation creates `root/bundles/exports/<token>.loopthread`. A host stages the normal picker input at `root/bundles/inbox.loopthread`. The original remains in place. A trusted desktop handoff may stage `root/bundles/devhub.loopthread`. A successful DevHub preview consumes that handoff and marks its local source as Conveyor. A manifest cannot claim this source.
+- Direct package callers can also pass `openThreadImport([path])` or a third argument `path` to `saveThreadExport`. Use an absolute, normalized `.loopthread` file in the active checkout or exports directory. The save extension accepts `null` for cancellation and refuses overwrites. The host IPC schema only exposes the standard forms above.
+- A private cross-process cache holds up to four imports and four exports. Tokens expire after 30 minutes. Bundle calls prune stale entries under an exclusive lock. A SHA-256 digest detects changed cached bytes. Reading, saving, confirming or discarding consumes that token. A failed project selection leaves the import available for retry.
+- RPC export uses `workspace.call` with `getSession`, `getWorkspace`, `resolveCwd` and `threadEventsSince [id,-1]` to obtain the complete compacted log. Import uses `newThread`, `appendEvents`, `renameThread` and `workspace.change_settings`. It allocates a fresh ID, restores placeholders and retags events. Failed imports attempt to roll back the thread and newly created files. The local model is the matching enabled model or a local fallback. With no enabled model a thread can still be opened for offline review. Its model selection stays empty.
+- `root/bundles/threads/<id>` holds imported history, original bundle bytes, projected manifest and import metadata, including inherited turn count. Pages, legacy previews, subagents and turn files stay inert in this private area. Imported pages never write into the checkout. The workspace has no public setter for inherited usage or bundle provenance, so those remain in the sidecar for re-export. Sequence numbers track the original boundary across compaction. Rewinding into those inherited turns detaches the old history and archive files from future exports.
+- The shared `files` and `context` attachment contract is `root/threads/<threadId>/<attachmentId>`. Only attachment IDs referenced by user events are eligible for reading or publishing, with a 20 MiB per-file limit. A fresh directory is published by rename. Arbitrary attachment `path` fields and neighboring thread directories are never followed. Other archive attachments remain private to the bundle.
+
+## Format, privacy and limits
+
+Exports are classic single-disk ZIPs with a version 1 `manifest.json`, `thread.json` and `meta.json`. The reader supports stored and raw DEFLATE members, including streamed bit-3 descriptors with or without the signature. It checks local and central headers, offsets, lengths, CRC-32 and bounded inflation. It rejects encryption, ZIP64, split archives, link entries, duplicate or case-colliding paths, files used as directories, traversal and invalid UTF-8 names. Limits are 64 MiB for the ZIP, 32 MiB per member, 128 MiB expanded, 4,096 entries, 1,024 bytes per archive path and 64 path components. The manifest and optional runtime are each limited to 1 MiB. Conversation events, history and journal records are capped at 200,000 each. Notes allow 10,000 UTF-16 units.
+
+An active turn is written to `journal.jsonl`. Import skips committed sequence numbers, stops at a missing checkpoint, keeps completed tool results, closes unanswered calls and accounts for interrupted usage. Re-export preserves the original manifest under `importedFrom` and earlier metadata under `origin/`. Historical commands, URLs and tool events are data only. The importer never adopts a remote endpoint, policy, network setting or credential. It may restore a valid context cap when the same local model is available.
+
+The scrubber replaces recognized project, thread and home prefixes with `$project`, `$project2` and subsequent slots, `$thread` and `~`. It scans decoded JSON strings, text sidecars, filenames and notes for known credential shapes, assignments, authorization values and URL credentials. Structured credential fields are masked too. The headless exporter also masks recognized email addresses and Luhn-valid payment cards, even in the review list, which contains at most 50 hits. Scanning is heuristic. Opaque binary attachments and arbitrary prose may still contain private information. Review files before sharing. The original imported ZIP is private local state and is not rewritten in place.
+
+The host exports the available event log, settings display metadata and referenced attachments. Full prompt context is available only when supplied by the caller. Live application logs, memory stores, page trees and agent folders are not collected. Repository matching requires folder-source `repo.remote` metadata. Missing repository identities produce no match. No Git command or remote lookup is performed. Unknown manifest and runtime fields are dropped when projecting data for display or re-export.
+
+## Local session and setup sources
+
+The default source is `root/bundles/home`. The host can explicitly select another absolute directory with `BLOODYWERK_IMPORT_HOME`. Discovery never defaults to the ambient user home. `HOME` is used for path placeholders during export and restoration. The selected root and application state should be trusted local directories. Paths are checked for normalization, containment and links. Keep these directories private and stable during an operation, since path checks do not lock out another process changing parent directories.
+
+Claude Code files live under `.claude/projects/<bucket>/<id>.jsonl` and Codex files under `.codex/sessions/**/rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl`. Discovery lists up to 300 sessions. Search returns up to 50 body matches for queries up to 500 UTF-16 units. Transcript reading stops at 500 entries, 5,000 lines or 16 MiB. Claude conversion requires a full bounded read of at most 32 MiB. Tool calls become historical events. Reasoning and tool payloads are excluded from display transcripts. Reveal invokes `/usr/bin/open -R` on macOS or `/usr/bin/xdg-open` on the containing directory on Linux, using structured arguments.
+
+Setup discovery recognizes Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Kiro, Gemini CLI, opencode, Orca and T3 Code. It handles JSON with comments, the relevant subset of Codex TOML, local workspace records, linked worktree markers and skill frontmatter. Project candidates must exist under the selected source home. The scanner filters hidden paths and dependency directories and coalesces duplicate targets. Skills are copied into `.agents/skills` inside this home, with a 16 MiB total, 4 MiB per file, 2,048 entries and a depth limit of 32. Copying stages the complete tree and skips existing skills. Scripts are never run.
+
+The optional system `/usr/bin/sqlite3` must support read-only, safe, no-follow and JSON modes for opencode, Orca and T3 Code project metadata. Use a clean staged database snapshot. A missing CLI, an unsupported schema or a nonempty WAL or rollback journal marks that source unreadable. The scanner uses immutable reads and fixed queries. It does not alter databases.
+
+Connections go through `connectors.call("mcp", ...)` for list and save only. The scan reports metadata and omits configuration. Recognized inline credentials in headers or environment values become variable references. Credential-bearing arguments and URLs that cannot be stored safely cause a per-item problem. No credentials are fetched, tested or transferred to a secret store. Projects go through `workspace.call("createProject", ...)`.
+
+## Upstream mapping and verification
+
+| Werk source under `.local/werk/packages` | Blood implementation |
+| --- | --- |
+| `host/src/thread-bundle/{zip,export,import,runtime,scrub}.ts` and `host/src/secret-scan.ts` | `archive`, `manifest`, `export`, `import`, `runtime`, `privacy` and `secrets` |
+| `host/src/threads/thread-recovery.ts` and the thread export/import handlers | `conversation`, `attachments`, `held`, `workspace` and `rpc` |
+| `host/src/handlers/agent-sessions-{handlers,scan,import}.ts` | `sessions`, `transcript`, `agent_import` and `rpc` |
+| `host/src/import-sources.ts` and `host/src/handlers/import-handlers.ts` | `setup_*` |
+| `protocol/src/host-api/{ipc,thread-bundle,agent-sessions,imports}.ts` | Method shapes, v1 wire fields, scan and selection projections |
+
+Run these commands from the repository root.
+
+```sh
+export EXTRA_PKGS="workspace gitops knowledge settings models connectors"
+.local/verify bundles check
+.local/verify bundles lint
+.local/verify bundles test -k 'bundles.'
+```
+
+Tests use isolated synthetic inputs, including real temporary workspace state, staged JSONL and setup trees, and fixture SQLite databases. An embedded independently written Python ZIP fixture exercises the streamed native layout. The system `/usr/bin/unzip` also checks Blood-produced files and reads their JSON. Full integration coverage requires both system tools. It does not launch a file manager, contact a service or run the upstream Electron/TypeScript app.

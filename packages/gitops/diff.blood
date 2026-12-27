@@ -1,0 +1,273 @@
+namespace gitops
+
+@derive(Copy)
+priv struct Counts {
+    additions: u64 = 0
+    deletions: u64 = 0
+    binary: bool = false
+}
+
+priv fn count_fields(c: Counts) -> str {
+    "\"additions\":${c.additions},\"deletions\":${c.deletions}"
+}
+
+priv fn line_json(c: Counts) -> str {
+    if c.binary { "null" } else { "{${count_fields(c)}}" }
+}
+
+priv fn parse_numstat(out: str) -> Map<str, Counts> {
+    let counts: Map<str, Counts> = Map.new()
+    for record in out.split("\0") {
+        let first = record.find("\t") catch { NotFound => continue }
+        let second = record.find_from("\t", first + 1) catch { NotFound => continue }
+        if second + 1 >= record.len() { continue }
+        let a = record[..first]
+        let d = record[first + 1..second]
+        let c = Counts { additions: number(a), deletions: number(d), binary: a == "-" || d == "-" }
+        counts.insert(record[second + 1..].clone(), c)
+    }
+    counts
+}
+
+priv fn diff_output(r: Repo, format: str, revs: Vec<str>) -> str needs { GitIO } fails { Problem } {
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-z", "--relative", format.clone()]
+    for rev in revs { args.push(rev.clone()) }
+    args.push("--")
+    git(r, args)?
+}
+
+priv fn untracked(r: Repo) -> Vec<str> needs { GitIO } fails { Problem } {
+    records(git(r, ["ls-files", "--others", "--exclude-standard", "-z", "--"])?)
+}
+
+priv fn fresh_count(r: Repo, path: str) -> Counts needs { std.sys.Fs } {
+    let b = disk_blob(r, path, COUNT_LIMIT) catch { Problem { .. } => return Counts { binary: true } }
+    Counts { additions: line_count(b.value), binary: b.binary }
+}
+
+priv fn kind(letter: str) -> str {
+    match letter {
+        "A" => "new",
+        "D" => "deleted",
+        _ => "modified",
+    }
+}
+
+priv fn changed_files(r: Repo, named: Map<str, str>, revs: Vec<str>) -> str needs { Disk } fails { Problem } {
+    let fields = records(diff_output(r, "--name-status", revs)?)
+    let counts = parse_numstat(diff_output(r, "--numstat", revs)?)
+    let staged = revs.contains("--cached")
+    let partial: Set<str> = Set.new()
+    if staged && !fields.is_empty() {
+        for rel in records(diff_output(r, "--name-only", [])?) { let _ = partial.insert(rel.clone()) }
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let letter = fields[i]
+        let rel = fields[i + 1]
+        i += 2
+        if !seen.insert(rel.clone()) { continue }
+        let name = named.get(rel) ?? rel.clone()
+        let lines = line_json(counts.get(rel) ?? Counts { binary: true })
+        let extra = if staged { ",\"partial\":${partial.contains(rel)}" } else { "" }
+        out.push("{\"path\":${bw.q(name)},\"status\":${bw.q(kind(letter))},\"lines\":$lines$extra}")
+    }
+    if revs.is_empty() {
+        for rel in untracked(r)? {
+            let name = named.get(rel) ?? rel.clone()
+            let lines = line_json(fresh_count(r, rel))
+            out.push("{\"path\":${bw.q(name)},\"status\":\"new\",\"lines\":$lines}")
+        }
+    }
+    array(out)
+}
+
+priv fn branch_lines(r: Repo, fork: str) -> str needs { Disk } fails { Problem } {
+    if fork == "" { return "null" }
+    let out = git(r, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-M", "--relative", fork.clone(), "--"])?
+    let result = Counts {}
+    for row in out.lines() {
+        let cols = row.split("\t")
+        if cols.len() < 2 { continue }
+        result.additions += number(cols[0])
+        result.deletions += number(cols[1])
+    }
+    for rel in untracked(r)? { result.additions += fresh_count(r, rel).additions }
+    line_json(result)
+}
+
+priv struct Diff {
+    before: str
+    after: str
+    stats: Map<str, Counts>
+}
+
+priv fn diff_scope(r: Repo, stage: str, base: str, head: str) -> Diff needs { GitIO } fails { Problem } {
+    let before = ""
+    let after = ""
+    let revs: Vec<str> = []
+    match stage {
+        "branch" => {
+            if base == "" { fail problem("A branch diff needs a base.") }
+            validate_ref(base)?
+            if head != "" && !valid_sha(head) { fail problem("Expected a full commit SHA.") }
+            let base_sha = tip(r, base)
+            after = tip(r, if head == "" { "HEAD" } else { head.clone() })
+            if base_sha == "" || after == "" { fail problem("The requested branch or commit is missing.") }
+            before = optional(r, ["merge-base", base_sha, after.clone()])
+            if !valid_sha(before) { fail problem("The branches have no common commit.") }
+            revs = [before.clone(), after.clone()]
+        },
+        "staged" => {
+            before = tip(r, "HEAD")
+            after = ":"
+            revs = ["--cached"]
+        },
+        "unstaged" => { before = ":" },
+        "" => {
+            before = tip(r, "HEAD")
+            // Thread edits outside Git are additions against an empty baseline.
+            if before == "" && repo_top(r) == "" {
+                return Diff { before: "", after: "", stats: Map.new() }
+            }
+            if before != "" { revs = [before.clone()] }
+        },
+        _ => fail problem("Unknown diff stage."),
+    }
+    let stats = parse_numstat(diff_output(r, "--numstat", revs)?)
+    Diff { before: move before, after: move after, stats: move stats }
+}
+
+priv fn file_json(a: Blob, b: Blob, stat: Counts, excluded: bool) -> str {
+    if a.binary || b.binary || stat.binary {
+        return "{\"original\":\"\",\"modified\":\"\",\"additions\":0,\"deletions\":0,\"binary\":true}"
+    }
+    let c = if a.value.is_empty() {
+        Counts { additions: line_count(b.value) }
+    } else if b.value.is_empty() {
+        Counts { deletions: line_count(a.value) }
+    } else { stat }
+    let more = if excluded { ",\"othersExcluded\":true" } else { "" }
+    "{\"original\":${bw.q(a.value)},\"modified\":${bw.q(b.value)},${count_fields(c)}$more}"
+}
+
+priv fn diff_one(r: Repo, file: File, comparison: Diff) -> str needs { Disk } fails { Problem } {
+    let c = comparison.stats.get(file.rel) ?? Counts {}
+    if c.binary { return file_json(Blob {}, Blob {}, c, false) }
+    let before = blob(r, comparison.before, file.rel)?
+    let after = if comparison.after == "" { disk_blob(r, file.rel, MAX_TEXT)? } else { blob(r, comparison.after, file.rel)? }
+    file_json(before, after, c, false)
+}
+
+priv fn file_error(message: str) -> str { "{\"error\":${bw.q(message)}}" }
+
+// Parse a bounded batch by byte length. Newlines inside file contents never delimit records.
+// On a malformed response, re-read individually so a single invalid UTF-8 blob cannot shift the other paths.
+priv fn cat_batch(r: Repo, specs: Vec<str>) -> Vec<Blob> needs { GitIO } fails { Problem } {
+    if specs.is_empty() { return [] }
+    let result = feed(r, ["cat-file", "--batch"], "${std.text.join(specs, "\n")}\n")?
+    let out: Vec<Blob> = []
+    let cursor: u64 = 0
+    for spec in specs {
+        let end = result.find_from("\n", cursor) catch { NotFound => fail problem("Incomplete Git blob batch.") }
+        let header = result[cursor..end].clone()
+        cursor = end + 1
+        if header == "$spec missing" {
+            out.push(Blob { missing: true })
+            continue
+        }
+        let fields = header.split(" ")
+        if fields.len() != 3 || fields[1] != "blob" { fail problem("Expected a Git blob.") }
+        let n = number(fields[2])
+        if n > MAX_TEXT || cursor + n >= result.len() || result.byte(cursor + n) != '\n' {
+            fail problem("Invalid or oversized Git blob.")
+        }
+        let text = result[cursor..cursor + n]
+        if text.contains("\0") { out.push(Blob { binary: true }) }
+        else { out.push(Blob { value: text.clone() }) }
+        cursor += n + 1
+    }
+    if cursor != result.len() { fail problem("Unexpected Git batch data.") }
+    out
+}
+
+priv struct Batch {
+    base: str = ""
+    head: str = ""
+    state: str = ""
+    at: str = ""
+}
+
+priv fn diff_many(r: Repo, paths: Vec<str>, query: Batch) -> str needs { Disk, std.sys.Random } fails { Problem } {
+    let stage = if query.base != "" { "branch" } else { "" }
+    let d = diff_scope(r, stage, query.base, query.head) catch {
+        Problem { message } => return array(Vec.filled(paths.len(), file_error(message))),
+    }
+    let out: Vec<str> = []
+    let histories = if query.state != "" { threads(query.state, r)? } else { Vec.new<Thread>() }
+    let pos: u64 = 0
+    let size: u64 = 0
+    while pos < paths.len() {
+        let end = std.num.min(pos + 32, paths.len())
+        let specs: Vec<str> = []
+        let offsets: Map<str, u64> = Map.new()
+        let files: Map<str, File> = Map.new()
+        for i in pos..end {
+            let f = locate(r, paths[i]) catch { Problem { .. } => continue }
+            if f.rel.contains("\n") || f.rel.contains("\r") { continue }
+            let c = d.stats.get(f.rel) ?? Counts {}
+            if !c.binary && d.before != "" && !offsets.contains(f.rel) {
+                offsets.insert(f.rel.clone(), specs.len())
+                specs.push("${d.before}:./${f.rel}")
+                if d.after != "" { specs.push("${d.after}:./${f.rel}") }
+            }
+            files.insert(paths[i].clone(), move f)
+        }
+        let blobs = cat_batch(r, specs) ?? []
+        for i in pos..end {
+            let path = paths[i]
+            if stage == "branch" && (path.contains("\n") || path.contains("\r")) {
+                out.push(file_error("A path containing a newline cannot be diffed in a branch batch."))
+                continue
+            }
+            let f = files.get(path) catch {
+                NotFound => locate(r, path) catch {
+                    Problem { message } => {
+                        out.push(file_error(message))
+                        continue
+                    }
+                }
+            }
+            let c = d.stats.get(f.rel) ?? Counts {}
+            if !histories.is_empty() {
+                let own = own_diff(query.state, r, query.at, f, histories) catch { Problem { message } => .Some(file_error(message)) }
+                if own is .Some(json) {
+                    size += json.len()
+                    if size > 67_108_864 { fail problem("The combined diff exceeds 64 MiB. Request fewer paths.") }
+                    out.push(json.clone())
+                    continue
+                }
+            }
+            let at = offsets.get(f.rel) ?? blobs.len()
+            let json = if at < blobs.len() {
+                let after = if d.after != "" { blobs[at + 1].clone() }
+                else {
+                    disk_blob(r, f.rel, MAX_TEXT) catch {
+                        Problem { message } => {
+                            out.push(file_error(message))
+                            continue
+                        }
+                    }
+                }
+                file_json(blobs[at], after, c, false)
+            } else { diff_one(r, f, d) catch { Problem { message } => file_error(message) } }
+            size += json.len()
+            if size > 67_108_864 { fail problem("The combined diff exceeds 64 MiB. Request fewer paths.") }
+            out.push(move json)
+        }
+        pos = end
+    }
+    array(out)
+}

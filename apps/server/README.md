@@ -1,0 +1,118 @@
+# Bloodywerk server
+
+`server.main` is the Blood port of Werk’s single-process HTTP server. It listens on `127.0.0.1:4317` by default. A local registry owns paired devices or signed-in accounts. Calls reach the shared Blood host. Account sync uses local files, with an independent store per account.
+
+Every request except `GET` or `HEAD` on `/healthz` and `/api/health` needs an `Authorization: Bearer …` header. This includes sign-in, pairing redemption, OAuth metadata, web files and event streams. No default token is built in. Query parameters, cookies, legacy device tickets and forwarded identity headers do not authenticate requests.
+
+See [API.md](API.md) for HTTP examples, sync formats, storage operations and compatibility limits.
+
+## Build and verify
+
+Use Blood 0.0.25 from the workspace root. The build uses the workspace members `apps/server`, `packages/bw`, `packages/protocol`, `packages/workspace`, `packages/host` and the host’s transitive workspace dependencies.
+
+```sh
+blood check apps/server
+blood lint apps/server
+BLOOD_NO_VERDICT_CACHE=1 blood test apps/server --engine native
+mkdir -p apps/server/dist
+blood build server.main -o ./apps/server/dist/server
+apps/server/scripts/smoke-headless.sh "$PWD/apps/server/dist/server"
+```
+
+The smoke script accepts `BLOOD=/path/to/blood`. By default it prefers the repository’s local toolchain if present. It runs a Blood client against the specified executable, using a temporary home, a random test bearer and an OS-assigned IPv4 loopback port. It tests anonymous readiness, header auth, local PKCE login, authenticated host and sync calls, revocation, the exclusive state lock and SIGTERM shutdown. The regular test suite also uses real loopback sockets, temporary directories and an isolated OAuth transport. It makes no live provider requests.
+
+The package declares `ffi: Ffi {}` and grants its `host` dependency `allow_ffi: true`. There are no extra registry packages or global workspace grants. The executable provides `std.sys.Host`, `std.os.Libc`, pooled tasks and then `std.sys.Env.Snapshot` for workers. The listener needs networking, polling, clock, randomness, filesystem access, signal handling and standard I/O. Preview reads use the standard library’s descriptor-relative filesystem APIs. The host also needs DNS, subprocesses, environment and tasks. Run as a dedicated unprivileged OS user, with a minimal service environment and a private home.
+
+## Start on loopback
+
+Use a new private service directory and a high-entropy bearer. The example creates the token once and avoids printing it or passing it on a command line. Run the server in the foreground.
+
+```sh
+umask 077
+service_dir="$HOME/.bloodywerk-service"
+mkdir -p "$service_dir"
+export BLOODYWERK_TOKEN_FILE="$service_dir/operator.token"
+export BLOODYWERK_DATA_DIR="$service_dir/state"
+if ! test -e "$BLOODYWERK_TOKEN_FILE"; then
+    (set -C; openssl rand -hex 32 > "$BLOODYWERK_TOKEN_FILE") || exit 1
+fi
+apps/server/dist/server
+```
+
+From a second shell, set `BLOODYWERK_TOKEN_FILE` to the same path. For account modes use a session bearer file in the second command after sign-in.
+
+```sh
+/usr/bin/curl --disable --noproxy '*' --fail --silent --show-error http://127.0.0.1:4317/healthz
+{ printf 'Authorization: Bearer '; cat "$BLOODYWERK_TOKEN_FILE"; printf '\n'; } |
+    /usr/bin/curl --disable --noproxy '*' --fail --silent --show-error --header @- \
+    --header 'Content-Type: application/json' --header 'X-N8N-Loop-API: 2' \
+    --data '{"name":"getWorkspace","args":[]}' http://127.0.0.1:4317/api/call
+```
+
+Send SIGINT or SIGTERM to stop. Only one instance may use a data directory. Restart after changing configuration. Rotating the operator bearer does not invalidate existing devices or account sessions. Revoke those separately through the API. Back up the entire data directory with the process stopped. Protect backups, working trees and provider credentials separately.
+
+## Configuration
+
+The table gives suffixes for `BLOODYWERK_`. Empty values fall through to `N8N_WERK_`, `N8N_LOOP_` and `ROKURA_` in that order. Variables are read at startup. The executable does not load a dotenv file.
+
+| Suffix | Meaning |
+| --- | --- |
+| `TOKEN_FILE` or `TOKEN` | Required operator bearer. Prefer a private regular file of at most 1 KiB. Token length is 32–512 ASCII bearer characters. `SERVER_TOKEN` is a fallback for `TOKEN`. Use only one source. |
+| `HOST` | `127.0.0.1` by default. `localhost` and `::1` also select loopback. See the proxy restrictions below for `0.0.0.0`. |
+| `PORT` | Defaults to the unprefixed `PORT`, then 4317. Zero requests an ephemeral port printed at startup. |
+| `DATA_DIR` | Defaults to the first existing `~/.n8n-werk-server`, `~/.n8n-loop-server` or `~/.rokura-server`, otherwise the first path. Use a new explicit directory for this build. |
+| `SIGN_IN` | `pairing` by default. `local` is an unverified email flow for isolated HTTP loopback tests. `google` enables account sign-in. |
+| `PUBLIC_URL` | Canonical origin, default `http://localhost:<port>`. Use an HTTPS origin for a proxy. No user info, base path, query or fragment. |
+| `ALLOWED_EMAILS` and `ALLOWED_DOMAINS` | Comma-separated, case-insensitive. A match in either list allows the address. Empty lists allow every address accepted by the configured sign-in provider. |
+| `LOGIN_TOKEN_FILE` or `LOGIN_TOKEN` | Optional, independent Google sign-in bearer restricted to `/auth/`. It must differ from the operator token. |
+| `FOLDERS` | Existing directory shared with all paired devices. Pairing mode only. Without it the server creates an isolated working directory and rejects machine-local project sources. |
+| `WEB_DIR` | Optional existing directory containing trusted web files and any `kit/` resources. Leave unset for a headless service. |
+| `EXTRA_METHODS` | Comma-separated upstream remote invoke names. Only the operator in pairing mode can use this extension. Leave empty unless the host methods and their side effects have been reviewed. |
+| `BIND_BEHIND_TLS_PROXY` | `1` explicitly acknowledges a private reverse-proxy network when binding `0.0.0.0`. An HTTPS `PUBLIC_URL` is also required. |
+
+Keep `WEB_DIR`, `FOLDERS` and `DATA_DIR` separate. The server rejects overlap and bearer files under web content, workspace folders or `DATA_DIR/server`. Keep secret files outside all three trees, readable only by the service account. Use a fresh service home with no personal CLI credentials or project configuration. The service cannot isolate untrusted tenants from the privileges of its OS user.
+
+## Authentication and TLS
+
+**Pairing** gives authorized devices the same owner workspace and privileges on files under `FOLDERS`. An authorized client requests and redeems a short-lived pairing code with its bearer. A trusted operator can do both steps locally and provision the returned device token over a secure channel. A six-digit code alone grants no access. Only share a folder dedicated to this service. Creating a project can create missing subdirectories beneath it. A change to the canonical shared folder selects a separate owner profile. Headless file deletion is permanent.
+
+**Account modes** separate host profiles, work directories and sync stores. The operator can discover capabilities and bootstrap login. Workspace and storage access then require the issued account session. Local sign-in never proves email ownership. Use a separate throwaway data directory for it, never a production service.
+
+**Google** requires a fixed port, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and a registered redirect URI of `<PUBLIC_URL>/auth/google/callback`. Unprefixed Google variables take precedence over their prefixed forms. Specify an email or domain allowlist for a private service. The login uses S256 PKCE, state and a nonce. The server accepts the ID token only from Google’s fixed token endpoint over verified system TLS. It checks the algorithm field, issuer, audience, authorized party if present, expiry, nonce, subject and verified email. It relies on the authenticated direct token exchange for authenticity and performs no independent offline JWT signature check. Do not accept ID tokens from clients.
+
+The listener speaks HTTP. Keep it on loopback behind a trusted HTTPS reverse proxy, or restrict an explicitly enabled wildcard bind to a private proxy network with a firewall. The proxy flag cannot verify the network or provide encryption. Preserve `Host` and bearer headers, turn off event-stream buffering, set stream timeouts above 25 seconds and limit request rates. Exclude secrets, query strings, request bodies and login redirects from logs. Never forward a bearer across origins.
+
+A normal external browser cannot attach a custom bearer on top-level navigations. For a Google desktop login, supply a separate `LOGIN_TOKEN_FILE` and use a trusted HTTPS proxy that authenticates access, strips supplied credentials on the login routes and injects only this login bearer on `GET /auth/start`, `GET /auth/google/callback` and `POST /auth/token`. The proxy must cover both the browser and the desktop token exchange. Never inject the operator bearer. Forward each client’s own session on the other routes. Web pages, assets and previews also need a bearer-aware client or an authenticated gateway that maps each request to the correct user session. Anonymous browser and cookie-only flows are unsupported.
+
+**MCP OAuth** is optional. Set `MCP_OAUTH_CLIENTS` through your service’s secret manager to an object keyed by `google`, `asana`, `hubspot`, `slack` or `github`. Each entry needs `client_id` and `client_secret`. The unprefixed variable takes priority. OAuth requests use `/usr/bin/curl` with the system trust store, TLS 1.2 or newer, fixed HTTPS destinations, an empty environment, no user curl configuration, no proxy and no redirect following. Forms and authorization headers go over stdin. Avoid live credentials in tests. These configuration variables are sensitive even when no bearer token appears on argv.
+
+## Data and deployment
+
+The service creates `DATA_DIR/server` with mode 0700. It stores a versioned `registry.json` with account metadata and SHA-256 bearer digests, the owner profile in `owner/` (or `owner-<folder-digest>/` when a shared folder is configured), signed-in profiles in `accounts/<id>/`, isolated working directories in `working/`, and portable data in `sync/<id>/`. The registry allows 4,096 accounts and 4,096 device/session credentials with an 8 MiB limit. Tokens persist until revoked. Pending pairing codes and login attempts live only in memory. The process rejects malformed registries and insecure state directory modes. Local data, including conversations, is sensitive and is stored in plaintext. Secret-bearing settings require the host’s OS credential vault. The supplied container has no unlocked vault, so settings that require a Keychain or Secret Service entry can fail there. Use OS access controls and encrypted storage.
+
+The packaged runtime targets **Linux with glibc**. Build `dist/server` on a compatible Linux host and architecture using the command above. A macOS executable cannot run in these images. The Docker context contains only the executable. Review the image base and dependency versions before production use.
+
+- `Dockerfile` creates a non-root Debian runtime with UID/GID 10001, system certificates, curl, Git, a loopback readiness check and a writable state directory.
+- `docker-compose.yml` uses Linux host networking to bind the host’s loopback address. It drops capabilities, mounts a named state volume and a read-only operator secret, and uses a read-only root filesystem. Set `BLOODYWERK_OPERATOR_FILE` to an absolute path readable by UID 10001. Compose file-backed secrets can retain the original host ownership. Check access without making the file public. `.env.example` lists the interpolation variables.
+- `Dockerfile.headless` is an extract-only image with `/opt/bloodywerk/server`. The target must supply a compatible runtime and platform tools. Verify the extracted executable with the smoke script before installing it.
+
+The following commands build locally and check the Compose configuration. They do not start a service.
+
+```sh
+docker build -t bloodywerk-server:local apps/server
+docker build -f apps/server/Dockerfile.headless -t bloodywerk-headless:local apps/server
+BLOODYWERK_OPERATOR_FILE="$BLOODYWERK_TOKEN_FILE" docker compose -f apps/server/docker-compose.yml config --quiet
+```
+
+## Port map and scope
+
+| Upstream `apps/server/src` | Blood implementation |
+| --- | --- |
+| `main.ts`, `env.ts` | `main.blood` and `config.blood` handle startup, lock, configuration and service layers |
+| `http.ts`, `respond.ts`, `server.ts` | `http.blood`, `network.blood`, `routes.blood`, `rpc.blood` and `assets.blood` implement HTTP, SSE, API dispatch and file serving |
+| `accounts.ts`, `account-gate.ts`, `account-hosts.ts`, `devices.ts`, `device-gate.ts` | `registry.blood` and `routes.blood` select identities, credentials and host roots |
+| `sign-in.ts`, `mcp-oauth-proxy.ts` | `sign_in.blood` and `oauth.blood` implement login and provider exchanges |
+| Storage and sync adapters used by `server.ts` | `store.blood`, `sync.blood`, `meta.blood`, `blobs.blood`, `workspace.blood`, `storage.blood`, `records.blood`, `thread_log.blood`, `patch.blood`, `search.blood` and `recovery.blood` |
+| `no-app.ts` and deployment files | Headless operation with optional trusted static files, local runtime images and native smoke checks |
+
+This port supports a single local writer. It has its own disk format and does not automatically import legacy files. It rejects configured legacy database or GCS storage. PostgreSQL, managed cloud sandboxes, distributed fanout, hosted telemetry and a bundled browser app are outside this build. Socket I/O is nonblocking, but host, store and OAuth operations run synchronously on the poll loop and can delay other clients. The HTTP interface exposes a reviewed subset of host methods. There is no public turn runner, automatic job dispatcher or live model-token stream. See [API.md](API.md) for workspace conflict behavior and protocol differences.

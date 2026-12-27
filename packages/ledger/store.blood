@@ -1,0 +1,149 @@
+namespace ledger
+
+priv const MAX_LINE: u64 = 1_048_576
+priv const CHUNK: u64 = 65_536
+
+priv fn timestamp(ms: u64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: (std.num.min(ms, MAX_MS) * 1_000_000).to_i64() }
+}
+
+priv fn day_key(ms: u64) -> str needs { std.sys.Clock } {
+    let t = timestamp(ms)
+    let local = std.time.local(t) ?? std.time.utc(t)
+    std.time.format_date(local.date)
+}
+
+priv fn month_name(name: str) -> bool {
+    if name.len() != 13 || !name.ends_with(".jsonl") || name.byte(4) != '-' { return false }
+    for i in 0..7 {
+        if i != 4 && !std.text.is_ascii_digit(name.byte(i)) { return false }
+    }
+    let month = std.num.parse_u64(name[5..7]) ?? 0
+    month >= 1 && month <= 12
+}
+
+priv fn plain_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let meta = std.sys.Fs.stat(dir) catch { std.sys.IoError { .. } => return false }
+    meta.kind == .Dir
+}
+
+priv fn make_dir(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false }
+    plain_dir(dir)
+}
+
+priv fn streams(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = std.path.join(root, "usage")
+    if root.is_empty() || !plain_dir(dir) { return [] }
+    let files = std.sys.Fs.list(dir) ?? []
+    let names: Vec<str> = []
+    for item in files {
+        if item.kind == .File && month_name(item.name) { names.push(item.name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+/// Lock the monthly stream itself. A file opened without truncation plus
+/// positional writes avoids replacing one producer's append with another's.
+/// Isolate a final partial line left by an interrupted writer.
+priv fn append_stream(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    let meta = std.sys.Fs.stat_fd(file)?
+    if meta.kind != .File || meta.nlink > 1 { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.lock(file, .Exclusive)?
+    let end = std.sys.Fs.size(file)?
+    let data = ""
+    if end > 0 {
+        let tail = std.sys.Fs.read_exact_at(file, end - 1, 1)?
+        if tail[0] != '\n' { data.push("\n") }
+    }
+    data.push(line)
+    data.push("\n")
+    let _ = std.sys.Fs.write_at(file, end, data)?
+    std.sys.Fs.sync(file, .Ordered)?
+}
+
+/// Validate and canonicalize to a single JSON line before any disk mutation.
+pub fn record(root: str, row: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if root.is_empty() || row.len() > MAX_LINE { return false }
+    let .Some(r) = read_record(row) else { return false }
+    let line = std.json.encode(r)
+    if line.len() > MAX_LINE { return false }
+    let dir = std.path.join(root, "usage")
+    if !make_dir(dir) { return false }
+    let day = day_key(r.at)
+    let path = std.path.join(dir, "${day[0..7]}.jsonl")
+    (try append_stream(path, line)).is_ok()
+}
+
+/// Read at most one record and one block beyond the caller's aggregation
+/// state. A corrupt, oversized or non-UTF8 line cannot hide its neighbors.
+priv fn scan_stream(path: str, visit: Record -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    if std.sys.Fs.stat_fd(file)?.kind != .File { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.lock(file, .Shared)?
+    let size = std.sys.Fs.size(file)?
+    let buffer = std.bytes.Bytes.new()
+    let skip = false
+    let offset: u64 = 0
+    while offset < size {
+        let from = buffer.len()
+        let n = std.sys.Fs.read_at(file, offset, std.num.min(CHUNK, size - offset), mut buffer)?
+        if n == 0 { break }
+        offset += n
+        let start: u64 = 0
+        let search = from
+        let end = buffer.len()
+        while search < end {
+            let nl = std.bytes.find_byte(buffer.view_of(), search, end, '\n')
+            if nl == end && offset < size { break }
+            if !skip && nl > start && nl - start <= MAX_LINE {
+                let raw = std.bytes.to_str(buffer.view_of()[start..nl]) ?? ""
+                if read_record(raw) is .Some(r) { visit(r) }
+            }
+            skip = false
+            start = std.num.min(nl + 1, end)
+            search = start
+        }
+        if skip || end - start > MAX_LINE {
+            buffer.clear()
+            skip = true
+        } else {
+            buffer.consume(start)
+        }
+    }
+}
+
+priv fn each_thread_row(root: str, thread_id: str, visit: Record -> ()) needs { std.sys.Fs } {
+    let dir = std.path.join(root, "usage")
+    let wanted = optional(thread_id)
+    for name in streams(root) {
+        // Preserve readable months if a stream disappears during a scan.
+        scan_stream(std.path.join(dir, name), { r =>
+            if r.thread_id == wanted { visit(r) }
+        }) catch { std.sys.IoError { .. } => continue }
+    }
+}
+
+/// Return exact thread matches, including memory and subagent calls. Empty
+/// thread id selects work with no owning thread.
+pub fn rows(root: str, thread_id: str) -> str needs { std.sys.Fs } {
+    let out = "["
+    each_thread_row(root, thread_id) { r =>
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(r))
+    }
+    out.push("]")
+    out
+}
+
+/// Host ThreadSpend, or null for a thread that has never made a call.
+pub fn spend(root: str, thread_id: str) -> str needs { std.sys.Fs } {
+    if thread_id.is_empty() { return "null" }
+    let sum = Spend { thread_id: thread_id.clone(), usage: Step {} }
+    each_thread_row(root, thread_id) { r => add_spend(mut sum, r) }
+    if sum.calls == 0 { "null" } else { std.json.encode(sum) }
+}

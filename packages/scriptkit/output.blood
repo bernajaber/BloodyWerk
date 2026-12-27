@@ -1,0 +1,105 @@
+namespace scriptkit
+
+priv const INLINE_BYTES: u64 = 24000
+priv const SPILL_FOLDER: str = ".bw-sandbox-scriptkit"
+
+priv fn digest(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }
+
+// The sandbox reserves ".bw-sandbox-*" from all workspace operations. Even
+// when the state directory lies in the workspace, a script can only reopen
+// a spill via the exact thread-specific directory and a UUID filename.
+priv fn output_directory(root: str, cwd: str, thread: str) -> str {
+    if !root.starts_with("/") || root == "/" || root.starts_with("//") || root.len() > 3500 ||
+        root.contains("\0") || thread.is_empty() || thread.len() > 8192 || cwd.len() > 4096 { return "" }
+    let scope = digest("${thread.len()}:$thread:$cwd")
+    std.path.join(std.path.join(root, SPILL_FOLDER), scope)
+}
+
+priv fn private_dir(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    std.os.mkdir(path, 448) catch {
+        std.os.Errno { code } => { if code != std.os.EEXIST { return false } },
+    }
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    info.kind is .Dir && (info.mode & 63) == 0
+}
+
+priv fn save_output(dir: str, payload: str) -> (str, u64) needs { std.sys.Fs, std.os.Libc, std.sys.Random } {
+    if dir == "" || payload.len() > MAX_VALUE { return ("", 0) }
+    let parent = std.path.parent(dir) ?? ""
+    let root = std.path.parent(parent) ?? ""
+    if root == "" || parent == "" { return ("", 0) }
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => return ("", 0) }
+    let info = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => return ("", 0) }
+    if !(info.kind is .Dir) || !private_dir(parent) || !private_dir(dir) { return ("", 0) }
+    let id = bw.id()
+    if id == "" { return ("", 0) }
+    let path = "$dir/$id.json"
+    let pretty = std.json.format_pretty_with(payload, std.json.PrettyOptions { indent: 2, max_output: MAX_VALUE }) ?? payload.clone()
+    if !bw.save(path, pretty) { return ("", 0) }
+    (path, pretty.len())
+}
+
+priv fn spill_preview(payload: str, path: str, bytes: u64, stats: str) -> str {
+    let hint = if path == "" {
+        "\"spillError\":\"Could not save the complete output. Return a smaller result.\""
+    } else {
+        "\"spill\":{\"path\":${bw.q(path)},\"bytes\":$bytes},\"hint\":\"Read this file with fs.read and return only the needed fields.\""
+    }
+    // Budget the encoded preview as well as its source. The final result
+    // remains a complete JSON document even when the source ends in escapes.
+    let n = std.num.min<u64>(payload.len(), 22000)
+    loop {
+        let out = "{\"truncated\":true,\"preview\":${bw.q(clip(payload, n))},$hint,\"meta\":$stats}"
+        if out.len() <= INLINE_BYTES || n == 0 { return out }
+        n /= 2
+    }
+}
+
+priv fn metadata(r: Runtime, value: str, path: str, bytes: u64, oversized: bool) -> str {
+    let extra = if path == "" { "" } else { ",\"path\":${bw.q(path)},\"bytes\":$bytes" }
+    let out = "{\"scriptSteps\":[${std.text.join(r.steps, ",")}],\"spill\":{\"maxChars\":24000$extra}"
+    if oversized { out.push(",\"truncated\":true") }
+    if r.calls > MAX_STEPS { out.push(",\"stepsTruncated\":true") }
+    if !r.searches.is_empty() { out.push(",\"scriptSearches\":${std.json.encode(r.searches)}") }
+    if !r.edits.is_empty() { out.push(",\"fileEdits\":[${std.text.join(r.edits, ",")}]") }
+    if !r.write_attempted && r.calls <= MAX_STEPS { out.push(",\"readOnly\":true") }
+    if r.calls == 1 && r.first_read != "" && r.first_read == value && r.logs.is_empty() && !r.timed_out {
+        let hash = digest(bw.unquote(value))
+        out.push(",\"scriptRead\":{\"path\":${bw.q(r.first_path)},\"startLine\":${r.first_line},\"hash\":\"$hash\"}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn finish(title: str, r: Runtime, value: str, dir: str) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let ms = elapsed(r)
+    let calls = r.calls
+    let stats = "{\"calls\":$calls,\"durationMs\":$ms}"
+    let summary = if r.timed_out { "$title (timed out after ${ms}ms, $calls calls)" } else { "$title ($calls calls, ${ms}ms)" }
+    let payload = "{"
+    if r.timed_out { payload.push("\"timedOut\":true,\"timeoutMs\":${r.timeout_ms},") }
+    else if value != "" { payload.push("\"result\":$value,") }
+    if !r.failed_edits.is_empty() { payload.push("\"failedEdits\":[${std.text.join(r.failed_edits, ",")}],") }
+    if r.timed_out || !r.logs.is_empty() { payload.push("\"logs\":${std.json.encode(r.logs)},") }
+    if r.logs_clipped { payload.push("\"logsTruncated\":true,") }
+    payload.push("\"meta\":$stats}")
+    if !bw.valid(payload) { return bw.err("Script result exceeds JSON nesting limits") }
+    let oversized = payload.len() > INLINE_BYTES
+    let saved: (str, u64) = if oversized { save_output(dir, payload) } else { ("", 0) }
+    let (path, bytes) = saved
+    let output = if oversized { spill_preview(payload, path, bytes, stats) } else { payload.clone() }
+    let meta = metadata(r, value, path, bytes, oversized)
+    bw.ok("{\"summary\":${bw.q(summary)},\"output\":${bw.q(output)},\"meta\":$meta}")
+}
+
+priv fn failed(title: str, message: str, where: str, r: Runtime) -> str {
+    let error = "run_script failed ($title): ${clip(message, 4000)}$where"
+    if !r.changed_paths.is_empty() {
+        let paths = clip(std.text.join(r.changed_paths, ", "), 4000)
+        let unit = if r.changed_paths.len() == 1 { "file" } else { "files" }
+        error.push("\nEdits already applied to disk before error (${r.changed_paths.len()} $unit): $paths")
+    }
+    if !r.logs.is_empty() { error.push("\nLogs before error:\n${clip(std.text.join(r.logs, "\n"), 12000)}") }
+    bw.err(error)
+}

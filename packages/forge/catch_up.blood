@@ -1,0 +1,154 @@
+/// Summaries use the upstream deterministic fallback, computed locally. No
+/// prompt, reply, reasoning, attachment, command or tool output is copied.
+namespace forge
+
+priv fn last_turn(events: Vec<str>) -> Vec<str> {
+    let index = events.len()
+    while index > 0 {
+        index -= 1
+        if bw.text(events[index], "type") == "turn.started" { return events.slice(index, events.len()) }
+    }
+    []
+}
+
+priv fn direct_question(events: Vec<str>) -> str {
+    let resolved: Set<str> = Set.new()
+    for event in events {
+        if bw.text(event, "type") == "approval.resolved" { let _ = resolved.insert(bw.text(event, "requestId")) }
+    }
+    let pending: Vec<str> = []
+    for event in last_turn(events) {
+        let kind = bw.text(event, "type")
+        if kind == "turn.finished" { return "null" }
+        if kind == "approval.request" && !resolved.contains(bw.text(event, "requestId")) { pending.push(event.clone()) }
+    }
+    if pending.len() != 1 { return "null" }
+    let request = bw.text(pending[0], "requestId")
+    let action = bw.raw(pending[0], "action")
+    let questions = bw.items(bw.raw(action, "questions"))
+    if request.is_empty() || bw.text(action, "kind") != "question" || questions.len() != 1 { return "null" }
+    let q = questions[0]
+    let prompt = bw.text(q, "prompt")
+    if prompt.is_empty() || !one_of(["text", "choice"], bw.text(q, "type")) { return "null" }
+    let details = bw.text(q, "details")
+    let lines: Vec<str> = []
+    for opt in bw.items(bw.raw(q, "options")) {
+        let label = bw.text(opt, "label")
+        if label.is_empty() { return "null" }
+        let line = "- $label"
+        if bw.text(q, "recommended") == label { line.push(" (recommended)") }
+        let desc = bw.text(opt, "description")
+        if !desc.is_empty() { line.push(": $desc") }
+        lines.push(line)
+    }
+    if !lines.is_empty() {
+        if !details.is_empty() { details.push("\n\n") }
+        details.push(std.text.join(lines, "\n"))
+    }
+    with_text("{\"requestId\":${bw.q(request)},\"prompt\":${bw.q(prompt)}}", "details", details)
+}
+
+priv fn waiting_row(id: str, events: Vec<str>) -> str {
+    let question = direct_question(events)
+    if question == "null" { return "{\"threadId\":${bw.q(id)},\"approval\":true}" }
+    "{\"threadId\":${bw.q(id)},\"question\":$question}"
+}
+
+priv fn outcome_for(events: Vec<str>, expected: str) -> str {
+    let turn = last_turn(events)
+    if turn.is_empty() || (expected != "null" && bw.raw(turn[0], "seq") != expected) { return "null" }
+    let intent = bw.raw(turn[0], "intent")
+    if intent != "null" && !one_of(["resume", "commit", "resolve"], bw.text(intent, "kind")) { return "null" }
+    let calls: u64 = 0
+    let failures: u64 = 0
+    let edits: u64 = 0
+    for event in turn {
+        let name = bw.text(event, "type")
+        if name == "tool.finished" {
+            calls += 1
+            if !bw.flag(event, "ok") { failures += 1 }
+            edits += bw.items(bw.raw(event, "fileEdits")).len()
+        }
+        if name != "turn.finished" { continue }
+        if bw.flag(event, "withdrawn") || bw.text(event, "errorSource") == "safety" { return "null" }
+        let title = match bw.text(event, "status") {
+            "completed" => "Turn completed", "failed" => "Turn failed",
+            "cancelled" => "Stopped by request", "interrupted" => "Turn interrupted",
+            "step-limit" => "Step limit reached", "context-full" => "Context window full",
+            _ => return "null",
+        }
+        let detail = if calls > 0 { "Tool calls: $calls. Failed: $failures. Recorded edits: $edits." }
+            else { "No tool calls were recorded for this turn." }
+        let kind = if edits > 0 { "change" } else { "other" }
+        return "{\"title\":${bw.q(title)},\"detail\":${bw.q(detail)},\"kind\":${bw.q(kind)}}"
+    }
+    "null"
+}
+
+priv fn outcome_key(thread: str) -> str {
+    digest(pick(thread, ["projectId", "id", "createdAt", "updatedAt", "lastTurnStatus", "catchUp"]))
+}
+
+priv fn activity_member(project: str, gid: str, thread: str) -> bool {
+    if !visible(thread, bw.text(project, "id"), "local") || group_for(project, thread) != gid { return false }
+    let tree_id = bw.text(thread, "worktreeId")
+    if tree_id.is_empty() { return true }
+    let tree = by_id(bw.items(bw.raw(project, "worktrees")), tree_id)
+    tree != "null" && bw.text(tree, "placement") != "cloud" && !bw.flag(tree, "cloudHidden")
+}
+
+priv fn eligible_outcome(project: str, thread: str) -> bool {
+    for key in ["startedBy", "unattended", "imported", "owner"] {
+        let v = bw.raw(thread, key)
+        if v != "null" && v != "false" && v != "\"\"" { return false }
+    }
+    bw.text(bw.raw(project, "cloud"), "setupThreadId") != bw.text(thread, "id")
+}
+
+priv fn checked_outcome(raw: str) -> str {
+    if bw.text(raw, "title").is_empty() || bw.text(raw, "detail").is_empty() || bw.text(raw, "kind").is_empty() { return "null" }
+    pick(raw, ["title", "detail", "next", "kind"])
+}
+
+priv fn catch_up(ctx: Context, pid: str, gid: str, resume: str) -> str
+    needs { Local, std.sys.Clock, std.sys.Fs } fails { Problem } {
+    let ws = workspace_view(ctx)?
+    let project = find_project(ws, pid)?
+    let _ = project_group(project, gid)?
+    let members = all_threads(ctx, ws, pid)?.filter { t => activity_member(project, gid, t) }
+    members.sort_by { a, b => bw.num(b, "updatedAt").cmp(bw.num(a, "updatedAt")) }
+    let now = bw.now()
+    let recent: u64 = 0
+    let rows: Vec<str> = []
+    for t in members {
+        let id = bw.text(t, "id")
+        let status = bw.text(t, "status")
+        if status == "waiting" {
+            rows.push(waiting_row(id, events_for(ctx, id) ?? []))
+            continue
+        }
+        if status != "idle" { continue }
+        let at = bw.num(t, "updatedAt")
+        let unread = bw.flag(t, "unread") && (now <= at || now - at <= 604800000)
+        let backfill = unread && recent < 3
+        if unread { recent += 1 }
+        let cached = bw.raw(t, "catchUp")
+        let outcome = checked_outcome(bw.raw(cached, "outcome"))
+        let file = std.path.join(ctx.root, "forge/activity/${digest("$pid\0$id")}.json")
+        let key = outcome_key(t)
+        if outcome == "null" && eligible_outcome(project, t) {
+            let saved = bw.load(file, "null")
+            if at > 0 && bw.valid(saved) && bw.text(saved, "key") == key {
+                outcome = checked_outcome(bw.raw(saved, "outcome"))
+            }
+            if outcome == "null" && (backfill || id == resume) {
+                outcome = outcome_for(events_for(ctx, id) ?? [], bw.raw(cached, "turn"))
+                if outcome != "null" && at > 0 {
+                    let _ = bw.save(file, "{\"key\":${bw.q(key)},\"outcome\":$outcome}")
+                }
+            }
+        }
+        if outcome != "null" { rows.push("{\"threadId\":${bw.q(id)},\"outcome\":$outcome}") }
+    }
+    array(rows)
+}

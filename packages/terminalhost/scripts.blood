@@ -1,0 +1,210 @@
+namespace terminalhost
+
+priv fn valid_trigger(trigger: str) -> bool {
+    let triggers: Vec<str> = ["worktree:create", "worktree:archive", "worktree:land", "agent:start",
+        "agent:finished", "thread:create", "thread:archive", "git:commit"]
+    triggers.contains(trigger)
+}
+
+priv fn item_value(item: Item) -> str {
+    let base = "{\"id\":${bw.q(item.id)},\"command\":${bw.q(item.command)}"
+    if item.kind == "hook" { base.push(",\"trigger\":${bw.q(item.trigger)},\"enabled\":${item.enabled}}") }
+    else { base.push(",\"name\":${bw.q(item.name)}}") }
+    base
+}
+
+priv fn run_value(job: Job, state: Report) -> str {
+    let value = "{\"id\":${bw.q(job.id)},\"kind\":${bw.q(job.kind)},\"status\":${bw.q(state.status)}"
+    value.push(",\"startedAt\":${state.started},\"output\":${std.json.encode(state.output)}")
+    if state.finished != 0 { value.push(",\"finishedAt\":${state.finished}") }
+    if state.status == "failed" || state.status == "succeeded" { value.push(",\"exitCode\":${std.json.encode(state.code)}") }
+    value.push("}")
+    value
+}
+
+priv fn scripts_view(dir: str, db: Catalog, scope: Scope) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { Problem, std.sys.IoError } {
+    let scripts: Vec<str> = []
+    let hooks: Vec<str> = []
+    let runs: Vec<str> = []
+    for item in db.items {
+        if item.project != scope.project { continue }
+        if item.kind == "hook" { hooks.push(item_value(item)) } else { scripts.push(item_value(item)) }
+    }
+    for job in db.jobs {
+        if job.scope != scope || job.kind == "terminal" { continue }
+        let state = read_report(dir, job)?
+        runs.push("${bw.q(job.id)}:${run_value(job, state)}")
+    }
+    "{\"scripts\":[${std.text.join(scripts, ",")}],\"hooks\":[${std.text.join(hooks, ",")}],\"runs\":{${std.text.join(runs, ",")}}}"
+}
+
+priv fn update_fields(mut item: Item, raw: str, create: bool) fails { Problem } {
+    let allowed: Vec<str> = if item.kind == "hook" { ["command", "enabled", "trigger"] } else { ["command", "name"] }
+    if !create { allowed.push("id") }
+    fields(raw, allowed)?
+    let present = bw.keys(raw)
+    if create || present.contains("command") {
+        let command = bw.text(raw, "command").trim()
+        if !bounded(command, 1, 4000) { fail problem("A nonempty command up to 4000 characters is required.") }
+        item.command = move command
+    }
+    if item.kind == "script" {
+        if create || present.contains("name") {
+            let name = bw.text(raw, "name").trim()
+            if !plain(name, 120) { fail problem("Invalid script name.") }
+            item.name = move name
+        }
+    } else {
+        if create || present.contains("trigger") {
+            let trigger = bw.text(raw, "trigger")
+            if !valid_trigger(trigger) { fail problem("Unknown hook trigger.") }
+            item.trigger = move trigger
+        }
+        if present.contains("enabled") { item.enabled = parse<bool>(bw.raw(raw, "enabled"))? }
+    }
+}
+
+priv fn definitions_rpc(name: str, args: Vec<str>, dir: str, cwd: str, mut db: Catalog) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError } {
+    argument_count(args, 2, 2)?
+    let project = id_value(args[0], 200)?
+    let scope = project_scope(project, cwd)
+    let _ = authorize(db, scope)?
+    let kind = if name.ends_with("Hook") { "hook" } else { "script" }
+    let raw = args[1]
+    if name.starts_with("create") {
+        let item = Item { id: fresh()?, project: project.clone(), kind: kind.clone(), command: "" }
+        update_fields(mut item, raw, true)?
+        register(mut db, scope)?
+        db.items.push(item.clone())
+        commit_catalog(dir, db)?
+        return item_value(item)
+    }
+    let deleting = name.starts_with("delete")
+    let id = if deleting { id_value(raw, 200)? } else { id_value(bw.raw(raw, "id"), 120)? }
+    let .Some(i) = find_item(db, project, id, kind) else { fail problem("Script or hook not found.") }
+    if deleting {
+        let removed: Vec<Job> = []
+        for job in db.jobs {
+            if job.scope.project == project && job.kind == kind && job.id == id { removed.push(job.clone()) }
+        }
+        db.items.retain { x => x.id != id }
+        drop_jobs(dir, mut db, removed)?
+        return "null"
+    }
+    update_fields(mut db.items[i], raw, false)?
+    commit_catalog(dir, db)?
+    item_value(db.items[i])
+}
+
+priv fn script_program(db: Catalog, scope: Scope, item: Item, extra: Vec<EnvEntry>) -> Program
+    needs { std.sys.Env } fails { Problem } {
+    Program {
+        command: item.command.clone(), timeout: timeout_for(item.kind)?,
+        env: task_env(scope, root_folder(db, scope), ShellConfig {}, "", extra),
+    }
+}
+
+priv fn new_run(scope: Scope, item: Item) -> Job needs { std.sys.Random } fails { Problem } {
+    Job { id: item.id.clone(), scope: scope.clone(), kind: item.kind.clone(), key: fresh()? }
+}
+
+priv fn run_rpc(name: str, args: Vec<str>, dir: str, cwd: str, mut db: Catalog) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.os.Libc }
+    fails { Problem, std.sys.IoError } {
+    let count: u64 = if name == "listScripts" { 1 } else { 2 }
+    argument_count(args, count, count)?
+    let scope = place(args[0], cwd)?
+    let _ = authorize(db, scope)?
+    if name == "listScripts" { return scripts_view(dir, db, scope)? }
+    fields(args[1], ["id", "kind"])?
+    let id = id_value(bw.raw(args[1], "id"), 120)?
+    let kind = bw.text(args[1], "kind")
+    if kind != "script" && kind != "hook" { fail problem("Unknown script type.") }
+    if name == "stopScript" {
+        let .Some(i) = find_job(db, scope, id, kind) else { return "false" }
+        return if stop_job(dir, db.jobs[i])? { "true" } else { "false" }
+    }
+    let .Some(i) = find_item(db, scope.project, id, kind) else { fail problem("Script or hook not found.") }
+    let item = db.items[i]
+    let program = script_program(db, scope, item, [])?
+    let job = new_run(scope, item)?
+    let started = replace_job(dir, mut db, job, program)?
+    run_value(job, Report {
+        key: job.key.clone(), scope: scope.clone(), id: job.id.clone(), status: "running", started,
+    })
+}
+
+/// Only event metadata is accepted. No arbitrary environment overrides,
+/// working directories or executable names are taken from an event.
+priv fn hook_env(trigger: str, raw: str) -> Vec<EnvEntry> fails { Problem } {
+    let allowed: Vec<str> = ["WERK_THREAD_ID", "LOOP_THREAD_ID", "WERK_COMMIT_HASH", "LOOP_COMMIT_HASH",
+        "WERK_COMMIT_BRANCH", "LOOP_COMMIT_BRANCH", "WERK_COMMIT_SUBJECT", "LOOP_COMMIT_SUBJECT"]
+    fields(raw, allowed)?
+    let result: Vec<EnvEntry> = [
+        EnvEntry { key: "WERK_HOOK_TRIGGER", value: trigger.clone() },
+        EnvEntry { key: "LOOP_HOOK_TRIGGER", value: trigger.clone() },
+    ]
+    for key in bw.keys(raw) {
+        let value = parse<str>(bw.raw(raw, key))?
+        if !bounded(value, 0, 4096) { fail problem("Invalid hook event value.") }
+        result.push(EnvEntry { key: key.clone(), value: move value })
+    }
+    result
+}
+
+priv fn enqueue_hook(dir: str, job: Job, program: Program) -> bool
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError } {
+    if !running(read_report(dir, job)?.status) { return false }
+    let result = control(dir, job, Request { op: "enqueue", next: .Some(program.clone()) }) catch {
+        Problem { message } => {
+            if !leased(job_dir(dir, job.key)?)? { return false }
+            fail problem(message)
+        },
+        std.sys.IoError { .. } => fail problem("Could not deliver the hook event."),
+    }
+    result == "true"
+}
+
+priv fn trigger_rpc(args: Vec<str>, dir: str, cwd: str, mut db: Catalog, mut archive: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.os.Libc }
+    fails { Problem, std.sys.IoError } {
+    argument_count(args, 2, 3)?
+    let scope = place(args[0], cwd)?
+    let _ = authorize(db, scope)?
+    let trigger = bw.unquote(args[1])
+    if !valid_trigger(trigger) { fail problem("Unknown lifecycle trigger.") }
+    let extra = hook_env(trigger, args.get_cloned(2) ?? "{}")?
+    let started: Vec<str> = []
+    for i in 0..db.items.len() {
+        let item = db.items[i].clone()
+        if item.project != scope.project || item.trigger != trigger || !item.enabled || item.kind != "hook" { continue }
+        let program = script_program(db, scope, item, extra)?
+        let queued = false
+        let key = ""
+        if find_job(db, scope, item.id, "hook") is .Some(index) {
+            let previous = db.jobs[index]
+            queued = enqueue_hook(dir, previous, program)?
+            key = previous.key.clone()
+        }
+        if !queued {
+            let job = new_run(scope, item)?
+            let _ = replace_job(dir, mut db, job, program)?
+            key = job.key.clone()
+        }
+        if trigger == "worktree:archive" { archive.push(job_dir(dir, key)?) }
+        started.push(item.id.clone())
+    }
+    std.json.encode(started)
+}
+
+priv fn await_archive(paths: Vec<str>, until: u64)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    for path in paths {
+        while leased(path)? {
+            if now_ms() >= until { fail problem("Worktree archive hook timed out.") }
+            pause_ms(10)
+        }
+    }
+}

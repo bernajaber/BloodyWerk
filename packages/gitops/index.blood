@@ -1,0 +1,185 @@
+namespace gitops
+
+priv struct Plan {
+    files: Vec<File>
+    partial: Map<str, str>
+}
+
+priv fn unstager(r: Repo, paths: Vec<str>) needs { GitIO } fails { Problem } {
+    if paths.is_empty() { return }
+    if tip(r, "HEAD") != "" { path_command(r, ["reset", "-q", "HEAD"], paths)? }
+    else { path_command(r, ["rm", "--cached", "-f", "-q", "--ignore-unmatch"], paths)? }
+}
+
+priv fn stage_whole(r: Repo, files: Vec<str>) needs { GitIO } fails { Problem } {
+    // git add may add valid files and still fail on an explicitly ignored one.
+    // A private commit index is thrown away on failure. Preflight real batches.
+    if r.index == "" && files.len() > 1 {
+        path_command(r, ["add", "--dry-run", "-A"], files)?
+    }
+    path_command(r, ["add", "-A"], files)?
+}
+
+priv fn stage(r: Repo, plan: Plan) needs { GitIO } fails { Problem } {
+    let whole: Vec<str> = []
+    for f in plan.files {
+        if !plan.partial.contains(f.rel) { whole.push(f.rel.clone()) }
+    }
+    stage_whole(r, whole)?
+    if plan.partial.is_empty() { return }
+    // cacheinfo takes a repository-relative entry even when Git runs in a subfolder.
+    let pre = prefix(r)?
+    for f in plan.files {
+        let .Some(text) = plan.partial.get_view(f.rel) else { continue }
+        let sha = line(feed(r, ["hash-object", "-w", "--stdin", "--path=${f.rel}"], text)?)
+        if !valid_sha(sha) { fail problem("Could not write the selected changes.") }
+        let entry = git(r, ["ls-files", "--stage", "-z", "--", f.rel.clone()])?
+        let mode = if entry.starts_with("100755 ") { "100755" } else { "100644" }
+        let _ = git(r, ["update-index", "--add", "--cacheinfo", "$mode,$sha,$pre${f.rel}"])?
+    }
+}
+
+priv fn staged_paths(r: Repo) -> Vec<str> needs { GitIO } fails { Problem } {
+    records(git(r, ["diff", "--cached", "--no-renames", "--name-only", "-z", "--"])?)
+}
+
+priv fn stage_for_agent(r: Repo, plan: Plan, others: str) -> str needs { Disk } fails { Problem } {
+    idle(r)?
+    if plan.files.is_empty() { fail problem("There is nothing to commit.") }
+    let pre = prefix(r)?
+    let names: Map<str, str> = Map.new()
+    for f in plan.files { names.insert("$pre${f.rel}", f.name.clone()) }
+    let top = repo(repo_top(r))
+    let extra: Vec<str> = []
+    for rel in staged_paths(top)? {
+        if !names.contains(rel) { extra.push(rel.clone()) }
+    }
+    if others == "" && !extra.is_empty() {
+        return "{\"staged\":[],\"otherStaged\":${qlist(extra)}}"
+    }
+    if others == "unstage" && pre != "" {
+        for rel in extra {
+            if !rel.starts_with(pre) { fail problem("Unstage files outside the project from the repository root.") }
+        }
+    }
+    stage(r, plan)?
+    let staged: Vec<str> = []
+    for rel in staged_paths(top)? {
+        if names.lookup(rel) is .Some(name) { staged.push(name.clone()) }
+        else if others == "include" { staged.push(rel.clone()) }
+    }
+    if staged.is_empty() { fail problem("There is nothing to commit.") }
+    // Do not disturb unrelated staged changes if preparation fails or finds no changes.
+    if others == "unstage" { unstager(top, extra)? }
+    "{\"staged\":${qlist(staged)},\"otherStaged\":[]}"
+}
+
+priv fn cleanup_file(path: str) needs { std.sys.Fs } {
+    // A failed preparation may leave no temporary file. Cleanup runs in defer, so it cannot throw.
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn temp_index(r: Repo, state: str) -> Repo needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let dir = "$state/indexes"
+    std.sys.Fs.make_dir_all(dir) catch { e => fail io_problem(e) }
+    let path = "$dir/${fresh_id()?}"
+    if exists(path) || canonical(dir)? != dir { fail problem("Cannot allocate a private Git index.") }
+    Repo { dir: r.dir.clone(), index: move path }
+}
+
+priv fn commit(r: Repo, message: str) needs { GitIO } fails { Problem } {
+    let _ = feed(r, ["commit", "-q", "-F", "-"], message)?
+}
+
+// A private index starts at HEAD, unlike a plain git commit. Only the selected paths are
+// reconciled into the real index afterwards, so unrelated staged content survives.
+priv fn commit_selected(r: Repo, state: str, plan: Plan, message: str)
+    needs { Disk, std.sys.Random } fails { Problem } {
+    idle(r)?
+    if plan.files.is_empty() { fail problem("There is nothing to commit.") }
+    let temp = temp_index(r, state)?
+    defer cleanup_file(temp.index)
+    let head = tip(r, "HEAD")
+    let _ = git(temp, ["read-tree", if head == "" { "--empty" } else { head.clone() }])?
+    stage(temp, plan)?
+    if staged_paths(temp)?.is_empty() { fail problem("There is nothing to commit.") }
+    if tip(r, "HEAD") != head { fail problem("HEAD changed while preparing the commit. Try again.") }
+    commit(temp, message)?
+    unstager(r, relatives(plan.files)) catch {
+        Problem { .. } => fail problem("The commit succeeded but Git could not refresh the selected paths in the index."),
+    }
+}
+
+// A project may be one folder within a larger repository. In that case, write the commit
+// from a copy of the index after putting back the parts outside that folder.
+priv fn commit_staged(r: Repo, state: str, message: str)
+    needs { Disk, std.sys.Random } fails { Problem } {
+    let pre = prefix(r)?
+    if records(diff_output(r, "--name-only", ["--cached"])?).is_empty() {
+        fail problem("Nothing is staged to commit.")
+    }
+    if pre == "" {
+        commit(r, message)?
+        return
+    }
+    idle(r)?
+    let top = repo(repo_top(r))
+    let other: Vec<str> = []
+    for path in staged_paths(top)? {
+        if !path.starts_with(pre) { other.push(path.clone()) }
+    }
+    if other.is_empty() {
+        commit(r, message)?
+        return
+    }
+    let copy = temp_index(top, state)?
+    defer cleanup_file(copy.index)
+    let real = line(git(top, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?)
+    let bytes = std.sys.Fs.read(real) catch { e => fail io_problem(e) }
+    std.sys.Fs.write(copy.index, bytes) catch { e => fail io_problem(e) }
+    unstager(copy, other)?
+    commit(copy, message)?
+}
+
+priv fn discard(r: Repo, files: Vec<File>, unstaged: bool) needs { Disk } fails { Problem } {
+    idle(r)?
+    let dirty = changed_paths(r)?
+    let indexed = records(git(r, ["ls-files", "-z", "--"])?)
+    let head = tip(r, "HEAD")
+    let tracked = if head == "" { Vec.new<str>() }
+        else { records(git(r, ["ls-tree", "-rz", "--name-only", head.clone(), "--"])? ) }
+    let restore: Vec<str> = []
+    let remove_index: Vec<str> = []
+    let clean: Vec<str> = []
+    for f in files {
+        if !dirty.contains(f.rel) { continue }
+        guard_path(r, f.rel)?
+        let in_head = tracked.contains(f.rel)
+        let in_index = indexed.contains(f.rel)
+        if (unstaged && in_index) || (!unstaged && in_head) {
+            restore.push(f.rel.clone())
+        } else if !in_head {
+            if in_index { remove_index.push(f.rel.clone()) }
+            if exists("${r.dir}/${f.rel}") { clean.push(f.rel.clone()) }
+        }
+    }
+    if unstaged { path_command(r, ["restore", "--worktree"], restore)? }
+    else { path_command(r, ["restore", "--source=HEAD", "--staged", "--worktree"], restore)? }
+    path_command(r, ["rm", "--cached", "-f", "-q", "--ignore-unmatch"], remove_index)?
+    // Never pass directories or -x/-d. Git re-checks that a candidate is untracked and not ignored.
+    for rel in clean {
+        guard_path(r, rel)?
+        let _ = git(r, ["clean", "-f", "-q", "--", rel.clone()])?
+    }
+}
+
+priv fn suggest(r: Repo) -> str needs { GitIO } fails { Problem } {
+    let fields = records(diff_output(r, "--name-status", ["--cached"])?)
+    if fields.len() < 2 { fail problem("Nothing is staged to commit.") }
+    let action = match fields[0] { "A" => "Add", "D" => "Remove", _ => "Update" }
+    let path = fields[1].replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let count = fields.len() / 2
+    if count == 1 { return bw.q("$action $path") }
+    if count == 2 { return bw.q("$action $path and one other file") }
+    bw.q("Update $count files including $path")
+}

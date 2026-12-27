@@ -1,0 +1,119 @@
+namespace sandbox
+
+priv fn line_end(text: str, at: u64) -> u64 { text.find_from("\n", at) ?? text.len() }
+
+priv fn read_page(text: str, rel: str, start: u64, limit: u64) -> str {
+    let newline = text.ends_with("\n")
+    let total = text.count("\n") + (if text.is_empty() || newline { 0 } else { 1 })
+    if start > total {
+        let note = if total == 0 { "(empty file)" } else { "(end of file)" }
+        return response(note, "Read $rel ($total lines)", "{\"total\":$total,\"finalNewline\":$newline,\"lineClipped\":false,\"truncated\":false}")
+    }
+    let at: u64 = 0
+    let line: u64 = 1
+    while line < start {
+        at = line_end(text, at) + 1
+        line += 1
+    }
+    let out = ""
+    let clipped = false
+    while line <= total && line - start < limit {
+        let end = line_end(text, at)
+        let preview = clip(text[at..end], 2000)
+        let numbered = "$line|$preview"
+        if out.len() + numbered.len() + 1 > MAX_PAGE { break }
+        if end - at > 2000 { clipped = true }
+        if line > start { out.push("\n") }
+        out.push(numbered)
+        line += 1
+        at = end + 1
+    }
+    let last = line - 1
+    let range = "{\"path\":${bw.q(rel)},\"startLine\":$start,\"endLine\":$last}"
+    let more = last < total
+    if more { out.push("\n\n[${total - last} more lines; continue with offset=$line]") }
+    let meta = "{\"readRange\":$range,\"total\":$total,\"finalNewline\":$newline,\"lineClipped\":$clipped,\"truncated\":${more || clipped}}"
+    response(out, "Read $rel (lines $start-$last of $total)", meta)
+}
+
+priv fn workspace_text(root: std.os.DirFd, path: str) -> str
+    needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let leaf = file_leaf(path)?
+    let dir = directory(root, parent_path(path), false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let .Some(st) = entry(dir, leaf)? else { fail refused("File not found") }
+    let bytes = read_bytes(dir, leaf, st, MAX_FILE)?
+    as_text(bytes)?
+}
+
+priv fn read_file(root: std.os.DirFd, path: str, req: Request, review: bool) -> str
+    needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let text = workspace_text(root, path)?
+    let limit: u64 = if req.limit == 0 { 2000 } else { req.limit }
+    read_page(text, path, req.offset, if review && limit > 200 { 200 } else { limit })
+}
+
+// Never open the destination for writing. Keep a private exclusive sibling,
+// compare the original snapshot again, then publish in one directory operation.
+priv fn publish(dir: std.os.DirFd, leaf: str, before: Option<std.sys.Stat>, text: str)
+    needs { std.os.Libc, std.sys.Random } fails { std.os.Errno, Refusal } {
+    if text.len() > MAX_FILE { fail refused("Result would exceed 4 MiB") }
+    let nonce = bw.id()
+    if nonce == "" { fail refused("Could not allocate a private staging name") }
+    let temp = ".bw-sandbox-$nonce"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(temp, flags, 384)?
+    defer std.os.close_quiet(move fd)
+    errdefer {
+        // Cleanup is best effort. Retain the original publish error.
+        let _ = (try dir.unlink_at(temp, 0)).ok()
+    }
+    std.os.write_all(fd, text)?
+    if before is .Some(st) {
+        // Retain ordinary permission bits only. Never copy a set-id flag.
+        std.os.fchmod(fd.borrow().raw_fd(), st.mode.to_u32() & 511)?
+    }
+    std.os.sync_ordered(fd)?
+    let snapshot = std.sys.stat_meta(fd.fstat()?)
+    regular(dir, snapshot)?
+    if entry(dir, temp)? != .Some(snapshot) || entry(dir, leaf)? != before {
+        fail refused("File changed concurrently. Read it again before editing.")
+    }
+    if before.is_some() {
+        dir.rename_at_bytes(temp, dir, leaf)?
+    } else {
+        // linkat fails if another writer created the destination first.
+        dir.link_at_bytes(temp, dir, leaf, 0)?
+        dir.unlink_at(temp, 0)?
+    }
+}
+
+priv fn write_file(root: std.os.DirFd, path: str, req: Request, name: str) -> str
+    needs { std.os.Libc, std.sys.Random } fails { std.os.Errno, Refusal } {
+    let leaf = file_leaf(path)?
+    let create = name == "write_file"
+    let dir = directory(root, parent_path(path), create)?
+    defer std.os.DirFd.close_quiet(move dir)
+    // A lock on the directory survives replacement of the target inode. Other
+    // callers fail promptly on contention. No lock files or stale PID cleanup.
+    let lock = dir.open_at_bytes(".", std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move lock)
+    std.os.flock(lock, .ExclusiveNonBlocking) catch {
+        std.os.Errno { .. } => fail refused("Workspace directory busy or locking unavailable"),
+    }
+    let before = entry(dir, leaf)?
+    if before is .Some(st) { regular(dir, st)? }
+    if create {
+        publish(dir, leaf, before, req.content)?
+        return response("Wrote $path.", "Wrote $path", "{\"bytes\":${req.content.len()}}")
+    }
+    let .Some(original) = before else { fail refused("File not found") }
+    let bytes = read_bytes(dir, leaf, original, MAX_FILE)?
+    let (text, count) = apply_edits(as_text(bytes)?, req.edits, if name == "edit_file" { path } else { "" })?
+    publish(dir, leaf, before, text)?
+    let n = req.edits.len()
+    let summary = "Edited $path"
+    let label = if name == "edit_file" { "" } else if n == 1 { "1 edit, " } else { "$n edits, " }
+    let suffix = if count == 1 { "replacement" } else { "replacements" }
+    response("$summary ($label$count $suffix).", summary, "{\"edits\":$n,\"replacements\":$count}")
+}

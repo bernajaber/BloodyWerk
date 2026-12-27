@@ -1,0 +1,220 @@
+/// Project only user text, assistant text, and paired tool parts from CoreEvent.
+/// In particular, there is no transcript entry for reasoning, provider state,
+/// approval payloads, memory contents, hidden context, or a withdrawn turn.
+namespace scriptkit
+
+priv const MAX_EVENTS_BYTES: u64 = 16777216
+priv const MAX_HISTORY_LINES: u64 = 250000
+
+priv struct Part {
+    role: str,
+    turn: u64 = 0,
+    step: u64 = 0,
+    text: str = "",
+    tool: str = "",
+    call_id: str = "",
+    input: str = "",
+    output_chars: Option<u64> = .None,
+}
+
+@derive(Copy)
+priv struct Window {
+    first: u64,
+    end: u64,
+    messages: u64 = 0,
+    steps: u64 = 0,
+    resume: u64 = 0,
+    active: bool = true,
+}
+
+priv struct Transcript {
+    turns: Vec<Window> = [],
+    parts: Vec<Part> = [],
+}
+
+priv struct Pending {
+    name: str,
+    id: str,
+    input: str,
+    output: str = "",
+    done: bool = false,
+}
+
+priv struct Batch {
+    text: str = "",
+    calls: Vec<Pending> = [],
+    waiting: u64 = 0,
+    queued: Vec<Part> = [],
+}
+
+priv fn strip_block(text: str, tag: str) -> str {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let out = ""
+    let pos: u64 = 0
+    while pos < text.len() {
+        let start = text.find_from(open, pos) catch { NotFound {} => break }
+        out.push(text[pos..start])
+        let end = text.find_from(close, start + open.len()) catch { NotFound {} => return out.trim() }
+        pos = end + close.len()
+    }
+    out.push(text[pos..text.len()])
+    out
+}
+
+priv fn user_text(text: str) -> str {
+    strip_block(strip_block(strip_block(text, "context"), "system_reminder"), "system-reminder").trim()
+}
+
+priv fn add_plain(mut h: Transcript, move part: Part) {
+    let i = h.turns.len() - 1
+    h.turns[i].steps += 1
+    h.turns[i].messages += 1
+    part.step = h.turns[i].steps
+    part.turn = i + 1
+    h.parts.push(move part)
+    h.turns[i].end = h.parts.len()
+}
+
+priv fn flush_batch(mut h: Transcript, mut batch: Batch, exclude_current: bool) {
+    if h.turns.is_empty() { return }
+    let i = h.turns.len() - 1
+    let step = h.turns[i].steps + 1
+    let initial = h.parts.len()
+    if batch.text != "" {
+        h.parts.push(Part { role: "assistant", turn: i + 1, step, text: batch.text.clone() })
+    }
+    for item in batch.calls {
+        // The caller's own in-progress tool input contains the search pattern.
+        if exclude_current && !item.done && (item.name == "run_script" || item.name == "read_history") { continue }
+        let length: Option<u64> = if item.done { .Some(item.output.char_count()) } else { .None }
+        h.parts.push(Part { role: "assistant", turn: i + 1, step, tool: item.name.clone(),
+            call_id: item.id.clone(), input: item.input.clone(), output_chars: length })
+    }
+    if h.parts.len() > initial {
+        h.turns[i].steps = step
+        h.turns[i].messages += 1
+    }
+    let after_calls = h.parts.len()
+    for item in batch.calls {
+        if !item.done { continue }
+        h.parts.push(Part { role: "tool", turn: i + 1, step, tool: item.name.clone(),
+            call_id: item.id.clone(), text: item.output.clone() })
+    }
+    if h.parts.len() > after_calls { h.turns[i].messages += 1 }
+    h.turns[i].end = h.parts.len()
+    for part in batch.queued { add_plain(mut h, part.clone()) }
+    batch.text = ""
+    batch.calls.clear()
+    batch.queued.clear()
+    batch.waiting = 0
+}
+
+priv fn pending_index(batch: Batch, id: str) -> Option<u64> {
+    for i in 0..batch.calls.len() { if batch.calls[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn start_tool(mut batch: Batch, event: str) fails { Fault } {
+    let id = bw.text(event, "callId")
+    let name = bw.text(event, "tool")
+    if id == "" || name == "" { return }
+    if id.len() > 8192 || name.len() > 512 { fail problem("Invalid history tool identifier") }
+    let input = get_field(event, "input")
+    if input.starts_with("\"") {
+        let raw = bw.unquote(input).trim()
+        if raw.starts_with("{") && bw.valid(raw) { input = move raw }
+    }
+    if pending_index(batch, id) is .Some(i) {
+        if !nullish(input) && !batch.calls[i].done {
+            batch.calls[i].name = move name
+            batch.calls[i].input = move input
+        }
+        return
+    }
+    if batch.calls.len() >= 256 { fail stopped("Too many parallel history calls") }
+    batch.waiting += 1
+    batch.calls.push(Pending { name, id, input })
+}
+
+priv fn finish_tool(mut batch: Batch, event: str, chunk: bool) {
+    let .Some(i) = pending_index(batch, bw.text(event, "callId")) else { return }
+    if batch.calls[i].done { return }
+    if chunk {
+        batch.calls[i].output.push(bw.text(event, "chunk"))
+        return
+    }
+    let output = get_field(event, "output")
+    if !nullish(output) { batch.calls[i].output = display(output) }
+    else if batch.calls[i].output == "" { batch.calls[i].output = bw.text(event, "summary") }
+    batch.calls[i].done = true
+    batch.waiting -= 1
+}
+
+priv fn transcript(events: str) -> Transcript fails { Fault } {
+    if events.len() > MAX_EVENTS_BYTES { fail stopped("History exceeds 16 MiB") }
+    let cursor = std.json.Cursor.new(events)
+    let h = Transcript {}
+    let batch = Batch {}
+    let count: u64 = 0
+    loop {
+        let next = cursor.next_elem() catch { std.json.Bad { .. } => fail problem("Expected an array of history events") }
+        let .Some(raw) = next else { break }
+        count += 1
+        if count > 100000 { fail stopped("History exceeds 100000 events") }
+        let data = raw.raw() catch { std.json.Bad { .. } => fail problem("Invalid history event") }
+        let event = std.bytes.to_str(data) ?? ""
+        if !event.starts_with("{") { fail problem("Expected a history event object") }
+        let kind = bw.text(event, "type")
+        if kind == "turn.started" {
+            if !h.turns.is_empty() {
+                flush_batch(mut h, mut batch, false)
+                let last = h.turns.len() - 1
+                h.turns[last].active = false
+            }
+            if h.turns.len() >= MAX_ITEMS { fail stopped("Too many history turns") }
+            h.turns.push(Window { first: h.parts.len(), end: h.parts.len() })
+            add_plain(mut h, Part { role: "user", text: user_text(bw.text(event, "text")) })
+            continue
+        }
+        if h.turns.is_empty() { continue }
+        let i = h.turns.len() - 1
+        if !h.turns[i].active { continue }
+        match kind {
+            "turn.steered" | "turn.replied" => {
+                let text = bw.text(event, "text")
+                let part = if kind == "turn.steered" { Part { role: "user", text: user_text(text) } }
+                    else { Part { role: "assistant", text: move text } }
+                if batch.waiting == 0 {
+                    flush_batch(mut h, mut batch, false)
+                    add_plain(mut h, move part)
+                } else { batch.queued.push(move part) }
+            },
+            "assistant.delta" | "tool.started" => {
+                if !batch.calls.is_empty() && batch.waiting == 0 { flush_batch(mut h, mut batch, false) }
+                if kind == "assistant.delta" { batch.text.push(bw.text(event, "text")) }
+                else { start_tool(mut batch, event)? }
+            },
+            "tool.output" | "tool.finished" => finish_tool(mut batch, event, kind == "tool.output"),
+            "memory.updated" => {
+                if bw.flag(event, "midTurn") && bw.text(event, "phase") == "resumed" && batch.waiting == 0 {
+                    flush_batch(mut h, mut batch, false)
+                    h.turns[i].resume = h.parts.len()
+                }
+            },
+            "turn.finished" => {
+                flush_batch(mut h, mut batch, false)
+                h.turns[i].active = false
+                if bw.flag(event, "withdrawn") {
+                    let first = h.turns[i].first
+                    h.parts.truncate(first)
+                    h.turns.truncate(i)
+                }
+            },
+            _ => {},
+        }
+    }
+    if !cursor.at_end() { fail problem("Invalid trailing history data") }
+    flush_batch(mut h, mut batch, true)
+    h
+}

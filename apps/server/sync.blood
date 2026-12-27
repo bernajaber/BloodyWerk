@@ -1,0 +1,148 @@
+namespace server
+
+priv fn event_count(raw: str) -> u64 fails { Problem } {
+    if !raw.starts_with("[") { fail invalid_storage() }
+    let cursor = std.json.Cursor.new(raw)
+    let count: u64 = 0
+    loop {
+        let item = cursor.next_elem() catch { _ => fail invalid_storage() }
+        if item.is_none() { break }
+        count += 1
+        if count > MAX_OBJECTS { fail too_large() }
+    }
+    count
+}
+
+/// Thread logs use the upstream history/events shape. The Blood workspace also
+/// calls the history array "messages", so accept that spelling on import.
+priv fn put_thread(mut store: Store, id: str, raw: str, replace: bool) -> bool fails { Problem } {
+    if !record_id(id) || !raw.starts_with("{") { fail invalid_storage() }
+    let events = bw.raw(raw, "events")
+    let count = event_count(events)?
+    let history = bw.raw(raw, "history")
+    if history == "null" { history = bw.raw(raw, "messages") }
+    if history == "null" { history = "[]" }
+    if !history.starts_with("[") { fail invalid_storage() }
+    if !replace {
+        if store.db.deleted.get_view("threads") is .Some(removed) {
+            if removed.contains(id) { return false }
+        }
+        if store.db.threads.get_view(id) is .Some(old) {
+            if old.events >= count { return false }
+        }
+    }
+    let normalized = "{\"history\":$history,\"events\":$events}"
+    if normalized.len() > MAX_THREAD_BYTES { fail too_large() }
+    let entry = stage(mut store, std.bytes.of_str(normalized), count)?
+    if store.db.threads.remove(id) is .Some(old) { let _ = store.obsolete.insert(old.sha256.clone()) }
+    store.db.threads.insert(id.clone(), move entry)
+    changed(mut store, "thread", id)
+    true
+}
+
+priv fn thread_data(store: Store, id: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !record_id(id) { fail invalid_key() }
+    let .Some(entry) = store.db.threads.lookup(id) else { return r#"{"history":[],"events":[]}"# }
+    let bytes = object_bytes(store, entry)?
+    let text = std.bytes.to_str(bytes) catch { _ => fail corrupt_store() }
+    if !bw.valid(text) || !bw.raw(text, "events").starts_with("[") || !bw.raw(text, "history").starts_with("[") {
+        fail corrupt_store()
+    }
+    text
+}
+
+priv fn import_threads(mut store: Store, data: str, replace: bool) -> (u64, u64) fails { Problem } {
+    let entries = fields(data)?
+    let written: u64 = 0
+    for id in entries.keys_view() {
+        let .Some(value) = entries.get_view(id) else { fail invalid_storage() }
+        if put_thread(mut store, id, value, replace)? { written += 1 }
+    }
+    (written, entries.len() - written)
+}
+
+priv fn fetch_threads(store: Store, ids: [str], limit: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    let result = "{"
+    let seen: Set<str> = Set.new()
+    for id in ids {
+        if !record_id(id) { fail invalid_key() }
+        if !seen.insert(id.clone()) { continue }
+        let .Some(entry) = store.db.threads.get_view(id) else { continue }
+        if result.len() + entry.size + id.len() + 4 > limit { fail too_large() }
+        json_field(mut result, id, thread_data(store, id)?)
+    }
+    result.push("}")
+    result
+}
+
+priv fn export_snapshot(store: Store) -> str needs { std.sys.Fs } fails { Problem } {
+    let raw = export_meta(store.db)
+    if raw.len() > 50 * MIB { fail too_large() }
+    let threads = fetch_threads(store, store.db.threads.keys_view(), 50 * MIB - raw.len())?
+    let blobs = export_blobs(store)?
+    let result = "${raw[0..raw.len() - 1]},\"threads\":$threads,\"blobs\":$blobs}"
+    if result.len() > 50 * MIB { fail too_large() }
+    result
+}
+
+priv fn import_snapshot(mut store: Store, data: str) -> str fails { Problem } {
+    let count = import_meta(mut store, data, false)?
+    let (threads, _) = import_threads(mut store, bw.raw(data, "threads"), false)?
+    let payload = bw.raw(data, "blobs")
+    let blobs: u64 = 0
+    if payload != "null" {
+        let (written, _) = import_blobs(mut store, payload, true)?
+        blobs = written
+    }
+    "{\"records\":${count.records},\"documents\":${count.documents},\"logEntries\":${count.logs},\"threads\":$threads,\"blobs\":$blobs}"
+}
+
+priv fn sync_request(mut store: Store, req: Request, body: [u8]) -> Response needs { std.sys.Fs } fails { Problem } {
+    if req.path == "/api/sync/blob" { return blob_route(mut store, req, body)? }
+    if req.method == "GET" {
+        match req.path {
+            "/api/sync/manifest" => return json(200, manifest(store.db))
+            "/api/sync/meta" => return json(200, export_meta(store.db))
+            "/api/snapshot" => return json(200, export_snapshot(store)?)
+            _ => fail not_found()
+        }
+    }
+    if req.method != "POST" { fail problem(405, "Method not allowed.") }
+    let data = json_object(body)?
+    if req.path == "/api/sync/threads/fetch" {
+        let ids = std.json.decode<Vec<str>>(bw.raw(data, "ids")) catch { _ => fail invalid_storage() }
+        if ids.len() > 500 { fail problem(400, "Expected ids array (max 500).") }
+        let threads = fetch_threads(store, ids, 96 * MIB)?
+        return json(200, "{\"version\":1,\"threads\":$threads}")
+    }
+    if bw.raw(data, "version") != "1" { fail problem(400, "Expected sync version 1.") }
+    let mode = bw.text(data, "mode")
+    if mode != "" && mode != "merge" && mode != "replace" { fail invalid_storage() }
+    let replace = mode == "replace"
+    match req.path {
+        "/api/snapshot" => json(200, import_snapshot(mut store, data)?)
+        "/api/sync/meta" => {
+            let count = import_meta(mut store, data, replace)?
+            json(200, "{\"records\":${count.records},\"documents\":${count.documents},\"logEntries\":${count.logs}}")
+        }
+        "/api/sync/threads" => {
+            let (written, skipped) = import_threads(mut store, bw.raw(data, "threads"), replace)?
+            json(200, "{\"written\":$written,\"skipped\":$skipped}")
+        }
+        "/api/sync/blobs-batch" => {
+            let (written, bytes) = import_blobs(mut store, bw.raw(data, "blobs"), false)?
+            json(200, "{\"written\":$written,\"bytes\":$bytes}")
+        }
+        _ => fail not_found()
+    }
+}
+
+priv fn sync_route(config: Config, who: Principal, req: Request, body: [u8], now: u64) -> Response
+    needs { std.sys.Fs } fails { Problem }
+{
+    let store = open_store(config, who.account, now)?
+    let reply = sync_request(mut store, req, body)?
+    commit_store(store)?
+    sync_push(mut reply, who.account, req.origin, store)
+    reply
+}

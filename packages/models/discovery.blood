@@ -1,0 +1,236 @@
+/// Live discovery reads only the model metadata it understands. API keys,
+/// deployment descriptions and unrelated proxy fields never enter a summary.
+namespace models
+
+priv fn context(value: u64, fallback: u64) -> u64 {
+    if value >= 1024 && value <= MAX_TOKENS { value } else { fallback }
+}
+
+priv fn advertised_window(raw: str, fallback: u64) -> u64 {
+    for key in ["loaded_context_length", "max_model_len", "context_length", "max_context_length", "inputTokenLimit", "max_input_tokens"] {
+        let n = context(bw.num(raw, key), 0)
+        if n != 0 { return n }
+    }
+    context(bw.num(bw.raw(raw, "meta"), "n_ctx_train"), fallback)
+}
+
+priv fn capability_fields(tools: str, vision: bool, pdf: bool, reasoning: bool, structured: bool) -> str {
+    let out = "{\"vision\":$vision,\"pdf\":$pdf,\"reasoning\":$reasoning,\"streaming\":true"
+    if tools == "true" || tools == "false" { out.push(",\"tools\":$tools") }
+    if structured { out.push(",\"structuredOutput\":true") }
+    out.push("}")
+    out
+}
+
+priv fn bool_or(raw: str, key: str, fallback: bool) -> bool {
+    match bw.raw(raw, key) {
+        "true" => true, "false" => false, _ => fallback,
+    }
+}
+
+priv fn base_model(catalog: Catalog, provider: str, id: str) -> (Model, bool) {
+    let local = local_provider(provider)
+    let fallback: u64 = if local { 32768 } else if provider == "bifrost" { 200000 } else { 128000 }
+    let found = match_model(catalog, provider, id)
+    let known = found.is_some()
+    let m = found ?? Model { id: id.clone(), name: leaf(id), window: fallback }
+    m.id = id.clone()
+    if m.lab.is_empty() { m.lab = infer_lab(id) }
+    if local {
+        m.name = leaf(id)
+        m.cost = "null"
+        m.fast_mode = "null"
+    }
+    (m, known)
+}
+
+priv fn lite_prices(info: str) -> str {
+    let values = "{}"
+    for pair in [
+        ("input_cost_per_token", "input"), ("output_cost_per_token", "output"),
+        ("cache_read_input_token_cost", "cacheRead"), ("cache_creation_input_token_cost", "cacheWrite"),
+    ] {
+        let (source, key) = pair.clone()
+        let rate = price_number(info, source, -1.0)
+        if rate < 0.0 { continue }
+        let millions = (rate * 1.0e12).round() / 1.0e6
+        values = bw.put(values, key, std.json.encode(millions))
+    }
+    if bw.raw(values, "input") == "null" || bw.raw(values, "output") == "null" { return "null" }
+    values
+}
+
+priv fn lite_info(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for record in (bounded_items(bw.raw(raw, "data"), 8192) ?? []) {
+        let name = bw.text(record, "model_name").trim()
+        let info = bw.raw(record, "model_info")
+        if valid_id(name) && !out.contains(name) && info.starts_with("{") { out.insert(name, info) }
+    }
+    out
+}
+
+priv fn item_list(payload: str, key: str) -> Vec<str> fails { Error } {
+    if !bw.valid(payload) { fail problem("Provider returned invalid discovery JSON.") }
+    let arr = if payload.trim().starts_with("[") { payload.trim() } else { bw.raw(payload, key) }
+    if !arr.starts_with("[") { fail problem("Provider did not return a model list.") }
+    bounded_items(arr, 8192)?
+}
+
+priv fn compatible_models(catalog: Catalog, t: Target, records: Vec<str>, info: str) -> Vec<Model> {
+    let metadata = lite_info(info)
+    let seen: Set<str> = Set.new()
+    let items: Vec<Model> = []
+    let local = local_provider(t.provider) || local_base(t.base)
+    for record in records {
+        let id = bw.text(record, "id").trim()
+        if t.protocol == .Gemini {
+            let methods = bw.raw(record, "supportedGenerationMethods")
+            if methods.starts_with("[") && !strings(methods).contains("generateContent") { continue }
+            id = bw.text(record, "name").trim()
+            if id.starts_with("publishers/google/") { id = id[18..id.len()].clone() }
+            if id.starts_with("models/") { id = id[7..id.len()].clone() }
+        }
+        if !is_chat_model(id) || !seen.insert(id.clone()) { continue }
+        let (m, known) = base_model(catalog, t.provider, id)
+        let proxy = metadata.lookup(id) ?? "null"
+        m.window = advertised_window(record, context(bw.num(proxy, "max_input_tokens"), m.window))
+        m.output = context(bw.num(proxy, "max_output_tokens"), count(record, "outputTokenLimit", m.output))
+        if !known {
+            let display = first(bw.text(record, "displayName"), bw.text(record, "display_name")).trim()
+            if !display.is_empty() && display.len() <= 600 {
+                let usable = for i in 0..display.len() {
+                    if display.byte(i) < 32 || display.byte(i) == 127 { break false }
+                } else { true }
+                if usable { m.name = display }
+            }
+        }
+        if t.provider != "bifrost" {
+            let price = lite_prices(proxy)
+            if price != "null" { m.cost = price }
+            let tools = bw.raw(proxy, "supports_function_calling")
+            if tools == "null" && known { tools = "true" }
+            let vision = bool_or(proxy, "supports_vision", if known { m.inputs.contains("image") } else { !local })
+            let thinking = bool_or(proxy, "supports_reasoning", m.reasoning != "null" || reasoning_name(id))
+            m.capabilities = capability_fields(tools, vision, m.inputs.contains("pdf"), thinking, local_provider(t.provider))
+            if t.protocol == .Chat && bw.text(m.reasoning, "via") != "effort" { m.reasoning = "null" }
+        }
+        items.push(m)
+    }
+    sort_models(mut items, local_provider(t.provider))
+    items
+}
+
+priv fn optional_json(url: str, headers: Vec<str>, body: str, seconds: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let response = send_http(url, headers, body, seconds) catch { Error { .. } => return "null" }
+    if success(response) && bw.valid(response.body) { response.body } else { "null" }
+}
+
+priv fn fallback_catalog(catalog: Catalog, provider: str) -> Option<Vec<Model>> {
+    for source in catalog.providers {
+        if source.id == provider && !source.models.is_empty() { return .Some(source.models.clone()) }
+    }
+    .None
+}
+
+/// Native paginated APIs return an opaque token. Never follow a next-page
+/// URL from the response or carry a credential to a different origin.
+priv fn next_page(protocol: Protocol, payload: str) -> str fails { Error } {
+    let key = if protocol == .Gemini { "nextPageToken" }
+        else if protocol == .Messages && bw.flag(payload, "has_more") { "last_id" }
+        else { return "" }
+    let token = string_field(payload, key)?
+    if token.is_empty() && protocol == .Gemini { return "" }
+    if token.is_empty() || token.len() > 2048 { fail problem("Invalid provider pagination token.") }
+    let query = if protocol == .Gemini { "?pageToken=" } else { "?after_id=" }
+    std.url.encode_component(mut query, token)
+    query
+}
+
+priv fn paged_records(t: Target, first_page: str, started: u64, seconds: u64) -> Vec<str>
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let field = if t.protocol != .Gemini { "data" }
+        else if t.provider == "google-vertex" && bw.raw(first_page, "publisherModels") != "null" { "publisherModels" }
+        else { "models" }
+    let result = item_list(first_page, field)?
+    let bytes = first_page.len()
+    let query = next_page(t.protocol, first_page)?
+    let seen: Set<str> = Set.new()
+    while !query.is_empty() {
+        if seen.len() >= 15 || !seen.insert(query.clone()) { fail problem("Provider pagination limit or repeated token.") }
+        let elapsed = (std.sys.Clock.now() - started) / 1_000_000_000
+        if elapsed >= seconds { fail problem("Provider discovery timed out.") }
+        let url = t.base.clone()
+        url.push("/models")
+        url.push(query)
+        let page = send_http(url, auth_headers(t), "", seconds - elapsed)?
+        if !success(page) { fail failure_for(page) }
+        bytes += page.body.len()
+        if bytes > MAX_RESPONSE { fail problem("Provider model list exceeded the size limit.") }
+        let batch = item_list(page.body, field)?
+        if result.len() + batch.len() > 8192 { fail problem("Provider listed too many models.") }
+        result.append_move(move batch)
+        query = next_page(t.protocol, page.body)?
+    }
+    result
+}
+
+priv fn discover_list(catalog: Catalog, t: Target, timeout: u64) -> Vec<Model>
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let headers = auth_headers(t)
+    let root = t.base.clone()
+    if local_provider(t.provider) {
+        let api = strip_suffix(strip_suffix(root, "/v1"), "/api")
+        let native = if t.provider == "lmstudio" { "$api/api/v0/models" } else { "$api/api/tags" }
+        let response = send_http(native, headers, "", timeout)?
+        if response.status == 401 { fail failure_for(response) }
+        if success(response) {
+            let key = if t.provider == "lmstudio" { "data" } else { "models" }
+            if (try item_list(response.body, key)) is .Ok(records) {
+                if t.provider == "lmstudio" { return studio_models(catalog, records) }
+                return ollama_models(catalog, records, api, headers, timeout)
+            }
+        }
+        if t.protocol == .Ollama { root = "$api/v1" }
+    }
+    let started = std.sys.Clock.now()
+    let response = send_http("$root/models", headers, "", timeout)?
+    if !success(response) {
+        if t.provider != "bifrost" && !local_provider(t.provider) &&
+            (response.status == 403 || response.status == 404 || response.status == 405 || response.status == 501) {
+            if fallback_catalog(catalog, t.provider) is .Some(models) { return models }
+        }
+        fail failure_for(response)
+    }
+    let records = paged_records(t, response.body, started, timeout)?
+    let proxy = if t.protocol == .Chat && t.provider != "bifrost" && !local_provider(t.provider) && !records.is_empty() {
+        optional_json("$root/model/info", headers, "", std.num.min<u64>(timeout, 3))
+    } else { "null" }
+    compatible_models(catalog, t, records, proxy)
+}
+
+priv fn discover_credential(config: str, catalog: Catalog) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    validate_config(config)?
+    if bw.raw(config, "usable") == "false" { fail problem("Credential unavailable on this device.") }
+    let provider = bw.text(config, "providerId")
+    if provider.is_empty() { fail problem("Discovery requires a resolved credential with a providerId.") }
+    let t = resolved_target(config, ModelId { provider, model: "discovery" }, bw.text(config, "apiKey"))?
+    if t.adc {
+        provide { NeverCancelled } { authorize_vertex(mut t)? }
+        t.base = default_base("google-vertex")
+    }
+    t.stream = false
+    let models = discover_list(catalog, t, 8)?
+    // Some proxy diagnostics echo authorization data in a successful JSON
+    // response. Never put that data in a public model ID or display label.
+    if !t.key.is_empty() {
+        for item in models {
+            if item.id == t.key || item.name == t.key ||
+                (t.key.len() >= 8 && (item.id.contains(t.key) || item.name.contains(t.key))) {
+                fail problem("The provider echoed credential data in its model list.")
+            }
+        }
+    }
+    summaries(models)
+}

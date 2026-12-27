@@ -1,0 +1,152 @@
+/// Manual and loopback flows share a bounded, single-use session. Only its
+/// identifier and expiry metadata are stored in the ordinary settings file.
+namespace settings
+
+priv struct Exchange {
+    id: str,
+    claim: str,
+    grant: Grant,
+    proof: str,
+    account: str,
+}
+
+priv fn proof_binding(session: str) -> str {
+    let fields = pick(session, ["id", "provider", "credentialId", "previous", "automatic", "expires"])
+    "oauth/$fields"
+}
+
+priv fn install_proof(mut store: Store, session: str, material: str) -> str
+    needs { std.sys.Random } fails { Error } {
+    let slot = stage(mut store, bw.text(session, "slot"), proof_binding(session), material)?
+    let next = bw.put(omit(session, "claim"), "slot", bw.q(slot))
+    let id = bw.text(session, "id")
+    let pos = index_by(store.sessions, "id", id)
+    if pos == store.sessions.len() { store.sessions.push(next) }
+    else { store.sessions[pos] = move next }
+    authorization_result(store.host, id, material)
+}
+
+priv fn start_chatgpt(root: str, target: str, redirect: str, automatic: bool)
+    -> str needs { AuthIO } fails { Error } {
+    require_local_plan()?
+    let lock = lock_store(root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let store = load_store(root)?
+    let session = new_session(mut store, "openai", target, automatic)?
+    let current = by_id(store.credentials, target)
+    let previous = credential_value(root, current)
+    if target != "" && bw.text(previous, "accountId") == "" {
+        fail problem("The previous ChatGPT connection is unavailable. Add a new connection.")
+    }
+    let material = proof(bw.text(previous, "clientId"), redirect, false)?
+    let result = install_proof(mut store, session, material)?
+    commit(root, mut store)?
+    result
+}
+
+priv fn claim_callback(root: str, id: str, callback: str, automatic: bool)
+    -> Exchange needs { AuthIO } fails { Error } {
+    require_local_plan()?
+    let lock = lock_store(root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let store = load_store(root)?
+    let pos = index_by(store.sessions, "id", id)
+    if pos == store.sessions.len() { fail expired_session() }
+    let session = store.sessions[pos].clone()
+    if bw.text(session, "provider") != "openai" || bw.flag(session, "automatic") != automatic || has(session, "claim") {
+        fail expired_session()
+    }
+    if bw.num(session, "expires") <= bw.now() {
+        drop_session(mut store, id)
+        commit(root, mut store)?
+        fail expired_session()
+    }
+    let c = validate_target(store, session)?
+    let previous = bw.text(credential_value(root, c), "accountId")
+    if c != "null" && previous == "" { fail expired_session() }
+    let material = read_secret(root, bw.text(session, "slot"), proof_binding(session))
+    if !bw.valid(material) || bw.text(material, "verifier") == "" || bw.text(material, "nonce") == "" {
+        fail expired_session()
+    }
+    let matched = false
+    let grant = parse_callback(material, callback, mut matched) catch {
+        Error { message } => {
+            if matched {
+                drop_session(mut store, id)
+                commit(root, mut store)?
+            }
+            fail problem(message)
+        }
+    }
+    let claim = new_id()?
+    store.sessions[pos] = bw.put(session, "claim", bw.q(claim))
+    commit(root, mut store)?
+    Exchange { id: id.clone(), claim, grant, proof: material, account: previous }
+}
+
+priv fn exchange_code(root: str, exchange: Exchange) -> str
+    needs { AuthIO, std.sys.Process } fails { Error } {
+    let proof = exchange.proof.clone()
+    let client = exchange.grant.client.clone()
+    let token = token_request([
+        ("grant_type", "authorization_code"),
+        ("client_id", client.clone()),
+        ("code", exchange.grant.code.clone()),
+        ("code_verifier", bw.text(proof, "verifier")),
+        ("redirect_uri", bw.text(proof, "redirect")),
+    ], !bw.flag(proof, "retry"), false)?
+    if token == "retry" { return token }
+    let identity = verify_identity(root, bw.text(token, "id_token"), client, bw.text(proof, "nonce"), bw.now() / 1000)?
+    if exchange.account != "" && bw.text(identity, "accountId") != exchange.account {
+        fail problem("That is a different ChatGPT account. Add it as a new connection instead.")
+    }
+    let auth = bw.put(identity, "type", bw.q("chatgpt_oauth"))
+    auth = bw.put(auth, "access", bw.raw(token, "access_token"))
+    auth = bw.put(auth, "refresh", bw.raw(token, "refresh_token"))
+    auth = bw.put(auth, "expires", "${bw.now() + bw.num(token, "expires_in") * 1000}")
+    auth = bw.put(auth, "clientId", bw.q(client))
+    bw.put(auth, "idToken", bw.raw(token, "id_token"))
+}
+
+priv fn finish_exchange(root: str, exchange: Exchange, result: Result<str, Error>) -> str
+    needs { AuthIO } fails { Error } {
+    require_local_plan()?
+    let lock = lock_store(root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let store = load_store(root)?
+    let saved = by_id(store.sessions, exchange.id)
+    if saved == "null" || bw.text(saved, "claim") != exchange.claim { fail problem("ChatGPT sign-in was canceled.") }
+    if bw.num(saved, "expires") <= bw.now() {
+        drop_session(mut store, exchange.id)
+        commit(root, mut store)?
+        fail expired_session()
+    }
+    let _ = validate_target(store, saved)?
+    let auth = match result {
+        .Ok(value) => value.clone(),
+        .Err(e) => {
+            drop_session(mut store, exchange.id)
+            commit(root, mut store)?
+            fail problem(e.message)
+        },
+    }
+    if auth == "retry" {
+        let next = proof(exchange.grant.client, bw.text(exchange.proof, "redirect"), true)?
+        let retry = install_proof(mut store, saved, next)?
+        commit(root, mut store)?
+        return retry
+    }
+    drop_session(mut store, exchange.id)
+    save_plan(root, mut store, "openai", bw.text(saved, "credentialId"), auth)?
+    commit(root, mut store)?
+    bw.put(r#"{"status":"connected"}"#, "settings", public_settings(root, store))
+}
+
+priv fn complete_chatgpt(root: str, id: str, callback: str, automatic: bool) -> str
+    needs { AuthIO, std.sys.Process } fails { Error } {
+    let exchange = claim_callback(root, id, callback, automatic)?
+    // Network calls run outside the lock. Cancellation, replacement and expiry
+    // are checked again when the response comes back.
+    let result = try exchange_code(root, exchange)
+    finish_exchange(root, exchange, result)?
+}

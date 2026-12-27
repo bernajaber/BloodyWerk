@@ -1,0 +1,133 @@
+/// Local full-text fallback. Derived rows live beside their immutable thread
+/// object and are discarded with it. The original history is never modified.
+namespace server
+
+@derive(std.Json)
+priv struct SearchRow {
+    idx: u64
+    turn: u64
+    text: str
+}
+
+priv fn clip_text(value: str, limit: u64) -> str {
+    if value.len() <= limit { return value.clone() }
+    value[0..value.floor_char_boundary(limit)].clone()
+}
+
+priv fn strip_blocks(value: str, tag: str) -> str {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let pos: u64 = 0
+    let result = ""
+    loop {
+        let start = value.find_from(open, pos) catch { std.NotFound {} => break }
+        result.push(value[pos..start])
+        let end = value.find_from(close, start + open.len()) catch { std.NotFound {} => return result }
+        result.push(" ")
+        pos = end + close.len()
+    }
+    result.push(value[pos..])
+    result
+}
+
+priv fn message_text(message: str) -> str {
+    let content = bw.raw(message, "content")
+    let value = bw.unquote(content)
+    if content.starts_with("[") {
+        let parts: Vec<str> = []
+        for part in bw.items(content) {
+            match bw.text(part, "type") {
+                "text" => parts.push(bw.text(part, "text"))
+                "tool-call" => {
+                    let input = bw.raw(part, "input")
+                    if input == "null" { input = bw.raw(part, "args") }
+                    parts.push(clip_text("${bw.text(part, "toolName")} $input", 1200))
+                }
+                "tool-result" => {
+                    let output = bw.raw(part, "output")
+                    if output == "null" { output = bw.raw(part, "result") }
+                    let raw = bw.text(output, "value")
+                    if raw == "" { raw = bw.unquote(output) }
+                    parts.push(clip_text("${bw.text(part, "toolName")} $raw", 2000))
+                }
+                _ => ()
+            }
+        }
+        value = std.text.join(parts, " ")
+    }
+    let text = strip_blocks(strip_blocks(value, "context"), "system_reminder")
+    clip_text(text.replace("\0", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ").trim(), 32000)
+}
+
+priv fn search_rows(store: Store, id: str, hash: str) -> (Vec<SearchRow>, bool) needs { std.sys.Fs } fails { Problem } {
+    if !object_key(hash) { fail corrupt_store() }
+    let path = "${store.dir}/search/$hash"
+    if std.sys.Fs.exists(path) ?? false {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_THREAD_BYTES) catch { _ => fail corrupt_store() }
+        let text = data.to_str() catch { _ => fail corrupt_store() }
+        let found = std.json.decode<Vec<SearchRow>>(text) catch { _ => fail corrupt_store() }
+        return (found, false)
+    }
+    let messages = rows(bw.raw(thread_data(store, id)?, "history"))?
+    let records: Vec<SearchRow> = []
+    let turn: u64 = 0
+    for i in 0..messages.len() {
+        let msg = messages[i]
+        if bw.text(msg, "role") == "user" { turn += 1 }
+        let text = message_text(msg)
+        records.push(SearchRow { idx: i, turn, text })
+    }
+    let encoded = std.json.encode(records)
+    if encoded.len() > MAX_THREAD_BYTES { fail too_large() }
+    if !bw.save(path, encoded) { fail server_error() }
+    (records, true)
+}
+
+priv fn search_history(store: Store, op: str, args: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let backfill = op == "threadLog.backfillSearchText"
+    let options = bw.at(args, 0)
+    let query = lower(bw.text(options, "query").trim())
+    if query.len() > 4096 { fail too_large() }
+    if query.is_empty() && !backfill { return "[]" }
+    let limit: u64 = 20
+    if bw.raw(options, "limit") != "null" { limit = std.num.clamp(uint_arg(bw.raw(options, "limit"))?, 1, 50) }
+    let ids: Set<str> = Set.new()
+    let selected = bw.raw(options, "threadIds") != "null"
+    if selected {
+        for id in strings(bw.raw(options, "threadIds"))? {
+            if !record_id(id) { fail invalid_key() }
+            let _ = ids.insert(id.clone())
+        }
+    }
+    let hits: Vec<str> = []
+    let built: u64 = 0
+    let scanned: u64 = 0
+    let all = store.db.threads.keys_view()
+    // Higher versions come last in this insertion-ordered index.
+    for offset in 0..all.len() {
+        let id = all[all.len() - offset - 1]
+        if selected && !ids.contains(id) { continue }
+        let .Some(info) = store.db.threads.get_view(id) else { fail corrupt_store() }
+        if backfill && (std.sys.Fs.exists("${store.dir}/search/${info.sha256}") ?? false) { continue }
+        scanned += info.size
+        if scanned > 128 * MIB {
+            if backfill { break }
+            fail problem(413, "Restrict the search to fewer threads.")
+        }
+        let (data, created) = search_rows(store, id, info.sha256)?
+        if created { built += data.len() }
+        if backfill { continue }
+        for row in data {
+            let start = lower(row.text).find(query) catch { std.NotFound {} => continue }
+            let at = row.text.floor_char_boundary(start - std.num.min(start, 100))
+            let snippet = clip_text(row.text[at..].clone(), 300)
+            let hit = "{\"threadId\":${bw.q(id)},\"idx\":${row.idx},\"snippet\":${bw.q(snippet)},\"rank\":1"
+            if row.turn > 0 { hit.push(",\"turn\":${row.turn}") }
+            hit.push("}")
+            hits.push(move hit)
+            if hits.len() >= limit { return raw_rows(hits) }
+        }
+    }
+    if backfill { return "$built" }
+    raw_rows(hits)
+}

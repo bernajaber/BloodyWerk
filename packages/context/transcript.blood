@@ -1,0 +1,269 @@
+/// Pair OpenAI tool calls before any windowing. The full wire data is kept
+/// alongside a lightweight index. Only the request view is compacted.
+namespace context
+
+priv struct BadChat { message: str }
+
+priv struct Row {
+    role: str,
+    wire: str,
+    chars: u64,
+    // Only populated for a tool response.
+    id: str = "",
+    name: str = "",
+    input: str = "",
+    output: str = "",
+    parts: bool = false,
+    // Equal consecutive versions of the same read share a positive run id.
+    run: u64 = 0,
+    // A caller may fit a previously fitted view. Keep the index of the
+    // original, not another copy of the potentially large result.
+    linked: bool = false,
+    alias: str = "",
+    alias_chars: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Batch {
+    start: u64,
+    end: u64,
+    pinned: bool,
+    user: bool,
+}
+
+priv struct Transcript {
+    rows: Vec<Row> = [],
+    batches: Vec<Batch> = [],
+    changed: bool = false,
+}
+
+priv fn read_only(name: str, result: str) -> bool {
+    let mark = bw.raw(result, "readOnly")
+    if mark == "null" { mark = bw.raw(bw.raw(result, "meta"), "readOnly") }
+    if mark == "null" { mark = bw.raw(bw.raw(bw.raw(result, "providerOptions"), "rokura"), "readOnly") }
+    if mark != "null" { return mark == "true" }
+    // OpenAI chat omits Werk's readOnly annotation. Only the known read
+    // tools are safe to infer in its absence. Scripts need an explicit mark.
+    match name {
+        "read_file" | "read_history" | "list_files" | "search" => true,
+        _ => false
+    }
+}
+
+priv fn read_marker(name: str, id: str) -> str {
+    "[Identical to the full result of ${label(name, 200)} with the same arguments above (toolCallId=\"${label(id, 256)}\").]"
+}
+
+priv fn index_read(chat: Transcript, mut previous: Map<str, u64>, mut row: Row, raw: str, shortened: bool) -> bool {
+    let reference = !row.parts && row.output.starts_with("[Identical to the full result of ")
+        && row.output.starts_with("[Identical to the full result of ${label(row.name, 200)} with the same arguments above (toolCallId=\"")
+        && row.output.ends_with("\").]")
+    let eligible = !row.parts && !shortened && (row.chars >= 2000 || reference) && !row.output.is_empty()
+        && !row.output.starts_with("Error:") && !row.output.contains("<system_reminder>")
+        && bw.raw(raw, "ok") != "false" && read_only(row.name, raw)
+        && row.id.len() <= 256 && row.name.len() <= 200 && bw.valid(row.input)
+    if !eligible && !reference && previous.is_empty() { return false }
+    let key = "[${bw.q(row.name)},${canonical(row.input)}]"
+    if reference {
+        if eligible && previous.lookup(key) is .Some(old) {
+            let run = chat.rows[old].run
+            if run != 0 && row.output == chat.rows[run - 1].alias {
+                row.linked = true
+                row.run = run
+                row.chars = chat.rows[run - 1].chars
+            }
+        }
+        if !row.linked {
+            row.output = "[The earlier read is no longer present. Read it again if needed.]"
+            row.wire = tool_response(row.id, row.output)
+            row.chars = units(row.output)
+            let _ = previous.remove(key)
+            return true
+        }
+    }
+    if !eligible {
+        let _ = previous.remove(key)
+        return false
+    }
+    let note = read_marker(row.name, row.id)
+    let cost = units(note)
+    if cost >= row.chars {
+        let _ = previous.remove(key)
+        return false
+    }
+    let i = chat.rows.len()
+    row.alias = note
+    row.alias_chars = cost
+    if row.linked { return true }
+    row.run = i + 1
+    if previous.lookup(key) is .Some(old) {
+        if chat.rows[old].output == row.output { row.run = chat.rows[old].run }
+    }
+    previous.insert(key, i)
+    false
+}
+
+priv fn valid_parts(content: str) -> bool {
+    let parts = bw.items(content)
+    if parts.is_empty() { return false }
+    for part in parts {
+        let kind = bw.text(part, "type")
+        if kind.is_empty() { return false }
+        if kind == "text" && !bw.raw(part, "text").starts_with("\"") { return false }
+        if kind == "image_url" && bw.text(bw.raw(part, "image_url"), "url").is_empty() { return false }
+    }
+    true
+}
+
+/// Share the byte allowance over text parts without moving, dropping or
+/// shortening an intervening image. Each part keeps its own diagnostic tail.
+priv fn shorten_parts(content: str, budget: u64) -> str {
+    let parts = bw.items(content)
+    let lengths: Vec<u64> = []
+    for part in parts {
+        lengths.push(if bw.text(part, "type") == "text" { bw.text(part, "text").len() } else { 0 })
+    }
+    let shares = allocate(budget, lengths)
+    for i in 0..parts.len() {
+        if lengths[i] <= shares[i] { continue }
+        let text = truncate_middle(bw.text(parts[i], "text"), shares[i])
+        let part = bw.put(parts[i], "text", bw.q(text))
+        parts[i] = part
+    }
+    json_array(parts)
+}
+
+priv fn tool_parts(id: str, content: str) -> str {
+    "{\"role\":\"tool\",\"tool_call_id\":${bw.q(id)},\"content\":$content}"
+}
+
+priv fn add_result(mut chat: Transcript, mut previous: Map<str, u64>, call: str, result: str)
+    fails { BadChat } {
+    let id = bw.text(call, "id")
+    let f = bw.raw(call, "function")
+    let name = bw.text(f, "name")
+    let input = bw.text(f, "arguments")
+    if id.is_empty() || name.is_empty() || !bw.raw(f, "arguments").starts_with("\"")
+        || (bw.raw(call, "type") != "null" && bw.text(call, "type") != "function") {
+        fail BadChat { message: "A tool call needs an ID, a function name and an arguments string." }
+    }
+    let raw = result.clone()
+    if raw.is_empty() {
+        let interrupted = EventCall { name: name.clone(), id: id.clone(), input: input.clone() }
+        raw = tool_response(id, unanswered(interrupted, "interrupted"))
+        chat.changed = true
+    }
+    let content = bw.raw(raw, "content")
+    let parts = content.starts_with("[")
+    if !content.starts_with("\"") && !(parts && valid_parts(content)) {
+        fail BadChat { message: "A tool response must contain text or content parts." }
+    }
+    let text = text_content(content)
+    let truncated = text.len() > SEND_CAP
+    if truncated {
+        if parts {
+            content = shorten_parts(content, SEND_CAP)
+            text = text_content(content)
+        } else { text = truncate_middle(text, SEND_CAP) }
+        chat.changed = true
+    }
+    // Extended annotations are for the reducer alone. Keep them off the wire.
+    let wire = if parts { tool_parts(id, content) } else { tool_response(id, text) }
+    let chars = if parts { message_chars(wire, true) } else { units(text) }
+    let row = Row { wire, role: "tool", chars, id, name, input, output: text, parts }
+    if index_read(chat, mut previous, mut row, raw, truncated) { chat.changed = true }
+    chat.rows.push(row)
+}
+
+priv fn add_batch(mut chat: Transcript, mut previous: Map<str, u64>, messages: Vec<str>, at: u64) -> u64
+    fails { BadChat } {
+    let msg = messages[at]
+    let role = bw.text(msg, "role")
+    if role == "tool" { fail BadChat { message: "Tool response without a matching assistant call." } }
+    let pinned = role == "system" || role == "developer"
+    if role != "user" && role != "assistant" && !pinned {
+        fail BadChat { message: "Expected OpenAI chat messages." }
+    }
+    let calls_raw = bw.raw(msg, "tool_calls")
+    if calls_raw != "null" && (role != "assistant" || !calls_raw.starts_with("[")) {
+        fail BadChat { message: "Only an assistant message may carry a tool call array." }
+    }
+    let calls = bw.items(calls_raw)
+    let content = bw.raw(msg, "content")
+    let empty_call = role == "assistant" && content == "null" && (!calls.is_empty() || !bw.text(msg, "refusal").is_empty())
+    if !content.starts_with("\"") && !(content.starts_with("[") && valid_parts(content)) && !empty_call {
+        fail BadChat { message: "A chat message is missing its content." }
+    }
+    let start = chat.rows.len()
+    chat.rows.push(Row { role: role.clone(), wire: msg.clone(), chars: message_chars(msg, true) })
+    let next = at + 1
+    if !calls.is_empty() {
+        let answers: Map<str, u64> = Map.new()
+        while next < messages.len() && bw.text(messages[next], "role") == "tool" {
+            let id = bw.text(messages[next], "tool_call_id")
+            if id.is_empty() || answers.contains(id) {
+                fail BadChat { message: "A tool response has a missing or duplicate call ID." }
+            }
+            answers.insert(id, next)
+            next += 1
+        }
+        let seen: Set<str> = Set.new()
+        for call in calls {
+            let id = bw.text(call, "id")
+            if !seen.insert(id.clone()) { fail BadChat { message: "Duplicate tool call ID in an assistant message." } }
+            if answers.remove(id) is .Some(index) {
+                add_result(mut chat, mut previous, call, messages[index])?
+            } else {
+                add_result(mut chat, mut previous, call, "")?
+            }
+        }
+        if !answers.is_empty() { fail BadChat { message: "Tool response for an unknown call." } }
+    }
+    chat.batches.push(Batch { start, end: chat.rows.len(), pinned, user: role == "user" })
+    next
+}
+
+priv fn index_messages(messages: Vec<str>, changed: bool) -> Transcript fails { BadChat } {
+    let chat = Transcript { changed }
+    let previous: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    while i < messages.len() { i = add_batch(mut chat, mut previous, messages, i)? }
+    chat
+}
+
+/// While walking backwards, moving the first visible copy of a run changes
+/// the referenced ID in *every* later alias. Use the new alias length for all
+/// of them. The forward emitter uses exactly the same first-visible rule.
+@derive(Copy)
+priv struct RepeatCost {
+    copies: u64 = 0,
+    price: u64 = 0,
+}
+
+priv fn suffix_costs(chat: Transcript) -> Vec<u64> {
+    let totals = Vec.filled<u64>(chat.batches.len() + 1, 0)
+    let reads = Vec.filled<RepeatCost>(chat.rows.len() + 1, RepeatCost {})
+    let cost: u64 = 0
+    let i = chat.batches.len()
+    while i > 0 {
+        i -= 1
+        let batch = chat.batches[i]
+        if !batch.pinned {
+            let pos = batch.end
+            while pos > batch.start {
+                pos -= 1
+                let row = chat.rows[pos]
+                if row.run == 0 { cost += row.chars; continue }
+                let count = reads[row.run].copies
+                if count == 0 { cost += row.chars }
+                else {
+                    cost -= (count - 1) * reads[row.run].price
+                    cost += count * row.alias_chars
+                }
+                reads[row.run] = RepeatCost { copies: count + 1, price: row.alias_chars }
+            }
+        }
+        totals[i] = cost
+    }
+    totals
+}

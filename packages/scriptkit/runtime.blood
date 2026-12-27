@@ -1,0 +1,183 @@
+namespace scriptkit
+
+// These are exactly sandbox.execute's services. Only the outer tool boundary
+// adds Fs, for private result storage. No script operation exposes Process.
+priv bundle SandboxServices = { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random }
+
+priv const MAX_OPERATIONS: u64 = 100000
+priv const MAX_CALLS: u64 = 300
+priv const MAX_MATERIALIZED: u64 = 67108864
+priv const MAX_STEPS: u64 = 64
+priv const MAX_LOG_BYTES: u64 = 262144
+
+/// Immutable host input. The only effects reachable from an AST call are the
+/// explicit entries in invoke(). Paths and policy are never read from locals.
+priv struct Program {
+    nodes: Vec<Node>,
+    cwd: str = "",
+    policy: str = "read-only",
+    review: bool = false,
+    events: str = "[]",
+    history_oversized: bool = false,
+    spill_dir: str = "",
+}
+
+priv struct Local {
+    name: str,
+    value: str,
+    fixed: bool,
+}
+
+priv struct Runtime {
+    started: u64,
+    timeout_ms: u64 = 120000,
+    timed_out: bool = false,
+    operations: u64 = 0,
+    materialized: u64 = 0,
+    depth: u64 = 0,
+    at: u64 = 0,
+    locals: Vec<Local> = [],
+    scope: u64 = 0,
+    calls: u64 = 0,
+    extra_pages: u64 = 0,
+    steps: Vec<str> = [],
+    searches: Vec<str> = [],
+    edits: Vec<str> = [],
+    edit_bytes: u64 = 0,
+    write_attempted: bool = false,
+    failed_edits: Vec<str> = [],
+    changed_paths: Vec<str> = [],
+    logs: Vec<str> = [],
+    log_bytes: u64 = 0,
+    logs_clipped: bool = false,
+    trace_left: u64 = 12000,
+    first_read: str = "",
+    first_path: str = "",
+    first_line: u64 = 1,
+}
+
+priv fn elapsed(r: Runtime) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now <= r.started { 0 } else { (now - r.started) / 1000000 }
+}
+
+priv fn check_time(mut r: Runtime) needs { std.sys.Clock } fails { Fault } {
+    if elapsed(r) >= r.timeout_ms {
+        r.timed_out = true
+        fail stopped("Script timed out")
+    }
+}
+
+priv fn step(mut r: Runtime, at: u64) needs { std.sys.Clock } fails { Fault } {
+    r.at = at
+    if r.operations >= MAX_OPERATIONS { fail stopped("Script operation limit reached") }
+    if r.depth >= 80 { fail stopped("Script evaluation nesting limit reached") }
+    r.operations += 1
+    if r.operations % 64 == 0 { check_time(mut r)? }
+}
+
+// Charge all intermediate results, even ones about to be discarded, so that
+// bounded iterations cannot allocate arbitrarily large temporary collections.
+priv fn charge(mut r: Runtime, size: u64) fails { Fault } {
+    if size > MAX_MATERIALIZED - r.materialized { fail stopped("Script data budget exceeded") }
+    r.materialized += size
+}
+
+priv fn log_line(mut r: Runtime, text: str) {
+    if r.logs.len() >= 200 || r.log_bytes >= MAX_LOG_BYTES { r.logs_clipped = true; return }
+    let kept = clip(text, MAX_LOG_BYTES - r.log_bytes)
+    if kept.len() != text.len() { r.logs_clipped = true }
+    r.log_bytes += kept.len()
+    r.logs.push(move kept)
+}
+
+priv fn enter(mut r: Runtime) -> u64 {
+    let previous = r.scope
+    r.scope = r.locals.len()
+    previous
+}
+
+priv fn leave(mut r: Runtime, previous: u64) {
+    r.locals.truncate(r.scope)
+    r.scope = previous
+}
+
+priv fn binding(r: Runtime, name: str) -> u64 fails { Fault } {
+    let i = r.locals.len()
+    while i != 0 {
+        i -= 1
+        if r.locals[i].name == name { return i }
+    }
+    fail problem("Unknown identifier '$name'")
+}
+
+priv fn reserved(name: str) -> bool {
+    match name {
+        "fs" | "history" | "Math" | "Object" | "JSON" | "Promise" | "Array" |
+        "String" | "Number" | "Boolean" | "Error" | "console" | "log" | "sh" |
+        "call" | "eval" | "Function" | "process" | "globalThis" | "require" |
+        "import" | "this" | "constructor" | "__proto__" | "prototype" |
+        "null" | "true" | "false" | "undefined" | "await" | "return" | "throw" |
+        "const" | "let" | "if" | "else" | "for" | "while" | "try" | "catch" |
+        "break" | "continue" | "new" | "typeof" | "async" => true,
+        _ => false,
+    }
+}
+
+priv fn define(mut r: Runtime, name: str, value: str, fixed: bool) fails { Fault } {
+    if reserved(name) { fail stopped("Cannot bind reserved name '$name'") }
+    if r.locals.len() >= 512 { fail stopped("Too many local variables") }
+    for i in r.scope..r.locals.len() {
+        if r.locals[i].name == name { fail problem("'$name' is already declared in this scope") }
+    }
+    charge(mut r, value.len())?
+    r.locals.push(Local { name: name.clone(), value: value.clone(), fixed })
+}
+
+priv fn bind_pattern(program: Program, mut r: Runtime, id: u64, value: str, fixed: bool) fails { Fault } {
+    let target = program.nodes[id]
+    match target.kind {
+        .Name => define(mut r, target.word, value, fixed)?,
+        .Array => {
+            let items = elements(value)?
+            for i in 0..target.kids.len() {
+                bind_pattern(program, mut r, target.kids[i], argument(items, i), fixed)?
+            }
+        },
+        .Object => {
+            if !value.starts_with("{") { fail problem("Cannot destructure a non-object") }
+            for field in target.kids {
+                let pair = program.nodes[field]
+                if !(pair.kind is .Pair) { fail problem("Invalid destructuring pattern") }
+                charge(mut r, value.len())?
+                bind_pattern(program, mut r, pair.kids[0], access(value, pair.word)?, fixed)?
+            }
+        },
+        _ => fail problem("Invalid binding pattern"),
+    }
+}
+
+priv fn iterable(value: str) -> Vec<str> fails { Fault } {
+    if value.starts_with("[") { return elements(value)? }
+    if !value.starts_with("\"") { fail problem("Expected an array or string") }
+    let text = bw.unquote(value)
+    let out: Vec<str> = []
+    for c: u32 in text.chars() {
+        if out.len() >= MAX_ITEMS { fail stopped("Iteration exceeds 16384 items") }
+        out.push(bw.q(std.text.from_scalar(c)))
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Control { Next, Return, Break, Continue }
+
+priv struct Flow {
+    control: Control = .Next,
+    value: str = "",
+}
+
+priv fn returned(flow: Flow) -> str fails { Fault } {
+    if flow.control is .Break | .Continue { fail problem("Loop control used outside a loop") }
+    flow.value.clone()
+}

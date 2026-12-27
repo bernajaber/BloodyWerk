@@ -1,0 +1,195 @@
+# scriptkit
+
+This package ports the useful local workflows in Werk's
+`packages/core/src/control/capabilities/tools/run-script.ts` and
+`packages/core/src/control/capabilities/history-tool.ts`. It uses the Blood
+standard library and the workspace packages `bw` and `sandbox`. The empty
+`Ffi` declaration and sandbox dependency permission enable the standard
+library's `std.os.Libc` service. There are no custom foreign symbols.
+
+## Host interface
+
+- `definitions(policy, review) -> str` returns an OpenAI Chat Completions
+  tools array containing `run_script`. Core supplies the separate
+  `read_history` descriptor. An unknown policy yields `[]`.
+- `execute(input, root, cwd, thread, events, policy, review) -> str` needs
+  `std.sys.Fs`, `std.os.Libc`, `std.sys.Clock`, `std.sys.Process` and
+  `std.sys.Random`. Pass a JSON object with `title` and `script`. Werk's
+  original `code` field is also accepted in place of `script`. The optional
+  `timeout_ms` ranges from 1,000 to 300,000 and defaults to 120,000.
+- `history(input, events) -> str` is pure. Both entry points take the
+  current conversation's `CoreEvent[]` as JSON in `events`. Only the host
+  chooses that event stream, the thread ID, project directory, app state
+  root, policy, and review flag.
+
+Both operations return `bw.ok({summary, output, meta})` or `bw.err(message)`.
+For scripts, `output` is a JSON **string** carrying the explicit `result`,
+optional `logs` and `failedEdits`, and `meta.calls` and `meta.durationMs`.
+No return or a return of `undefined` omits the result field. A timeout
+returns `timedOut`, `timeoutMs`, logs and timing. Uncaught errors include
+source line and column, earlier logs and any paths already changed.
+
+The outer `meta` carries `scriptSteps`, search signatures, file edits,
+spill information and a conservative `readOnly` marker. A sole unchanged
+file read with no logs adds `scriptRead` with path, first line and SHA-256
+of the returned UTF-8 text. Only list and search traces include samples of
+successful file operations. Reading a file does not copy its body to a trace.
+
+## Example
+
+The following script reads JSONL records, filters them and returns a total.
+The intermediate rows stay inside the interpreter.
+
+```js
+const paths = await fs.list('data', '*.jsonl');
+const docs = await Promise.all(paths.map(path => fs.read(path)));
+const rows = docs.flatMap(doc => doc.split(/\r?\n/).filter(Boolean).map(JSON.parse));
+const paid = rows.filter(row => row.status === 'paid');
+log('files', paths.length);
+return { count: paid.length, total: paid.reduce((n, row) => n + Number(row.amount), 0) };
+```
+
+## Script language
+
+The lexer and precedence parser build a bounded tree before any file call.
+The interpreter walks that tree directly. Values are JSON data with an
+internal marker for `undefined`. Locals are scoped to one invocation.
+
+```text
+body       = statement*
+statement  = block | declaration | expression | return [expression]
+           | if (expression) statement [else statement]
+           | while (expression) statement
+           | for (declaration of expression) statement
+           | for (init ; test ; update) statement
+           | break | continue | throw expression
+           | try block catch [(name)] block
+block      = { statement* }
+declaration= (const | let) binding [= expression] (, binding [= expression])*
+binding    = name | array pattern | object pattern
+callback   = [async] (name | (bindings)) => (expression | block)
+```
+
+Use semicolons or line breaks between statements. Expressions include
+single- and double-quoted strings, template interpolation, decimal numbers,
+booleans, `null`, arrays, objects, object shorthand, spread, member access,
+optional access, indexing, `await`, `typeof`, unary `! + -`, arithmetic
+`+ - * / % **`, comparisons, `&& || ??`, ternaries and local assignment
+including compound arithmetic assignment and postfix `++ --`.
+
+- Use inline arrows for `map`, `flatMap`, `filter`, `find`, `findIndex`,
+  `some`, `every`, `forEach`, `sort` and `reduce`. Direct callbacks are
+  limited to `Boolean`, `Number`, `String`, `JSON.parse`, `JSON.stringify` and
+  `fs.read`. Arrays support `at`, `slice`, `includes`, `indexOf`, `join`,
+  `concat`, single-level `flat`, `reverse` and local `push`.
+- String operations include case conversion, trimming, `at`, `charAt`,
+  `slice`, `substring`, `startsWith`, `endsWith`, `includes`, `indexOf`,
+  `repeat`, literal `replace` and `replaceAll`. `split` accepts strings or
+  `/\n/`, `/\r?\n/` and `/\s+/`. Regex `test` and history search use the
+  sandbox's bounded regular expression implementation.
+- Other helpers include `JSON.parse/stringify`, `Object.keys/values/entries`,
+  `Array.from/isArray`, finite numeric conversions, `parseInt`,
+  `parseFloat`, `toFixed`, basic `Math` operations, `log` and
+  `console.log/warn/error`. Use `throw Error(message)`, `try/catch` or
+  `await fs.read(path).catch(() => null)` for recoverable failures.
+  Policy denials and interpreter budget failures terminate evaluation.
+
+## File capabilities
+
+All workspace operations use fixed sandbox operations with `approved=false`.
+The script has no command, process, network or approval primitive.
+
+- `fs.list(dir?, glob?)` returns sorted workspace-relative filenames.
+  Additional pages are read internally up to 16 pages per list, 64 extra
+  pages per invocation, and the array and data budgets.
+- `fs.read(path, {offset?, limit?, lineNumbers?}?)` preserves UTF-8 text
+  including a final newline. Offsets are one-based. Explicit offsets and
+  limits are floored and clamped to at least one. For clipped previews the
+  raw sandbox read uses the same workspace boundary.
+- `fs.search(pattern, dir?, {glob?, ignoreCase?, literal?, maxResults?,
+  filesOnly?}?)` returns structured `{path, line, text}` matches or a list
+  of paths. The directory defaults to `.`. Limits and truncation follow
+  the sandbox. Review enforces 200 lines per read and 30 matches per search.
+- Only host policy `yolo` with review disabled permits `fs.write(path, text)`,
+  `fs.edit(path, old, replacement, {replaceAll?}?)`,
+  `fs.multiEdit(path, edits)` and `fs.batchEdit([{path, edits}])`.
+  Edits accept camelCase or snake_case keys. Each multi-edit is atomic for
+  one file. A batch can report partial success. Under `ask` and `auto`
+  use a separately approved direct tool. `read-only` and review reject writes.
+
+## History
+
+The standalone tool accepts `{}` to list turns, `turn` for one turn,
+`toolCallId` for a call with its result, or `search` / `query` for
+newest-first regular expression search. `offset` is a zero-based turn offset
+when listing and a Unicode scalar offset when reading. Long reads include a
+continuation after 30,000 scalars. Large tool results collapse by default.
+Use `include_tool_results` or `includeToolResults` to expand them.
+
+Within scripts, `history.list({turn?, offset?, limit?, tail?, tool?})`
+returns a turn list or the steps of one turn. Parallel calls share a step.
+`history.search(pattern, {role?, tool?, limit?, newestFirst?, includeCurrentTurn?})`
+returns structured hits. String patterns ignore case. Regex literals honor
+`i`. By default, multi-turn searches exclude the active tail after the latest
+mid-turn resume marker. `history.read({turn, steps?, includeToolResults?})`
+returns rendered text. Steps can be one number or an inclusive pair in
+either order. `history.read(id)` and `history.read({toolCallId})` return a
+record with the original input and output where available.
+
+Only visible user and assistant text and paired tool events are projected.
+Streaming fragments are combined, explicit finished output takes precedence
+over chunks, and withdrawn turns are removed. Both APIs reject cross-thread
+requests. The host must supply the actual history, including older events
+if they should remain searchable.
+
+## Bounds and differences from upstream
+
+| Resource | Limit |
+| --- | --- |
+| Script input | 512 KiB encoded, 65,536 bytes of source, 8,192 tokens including end |
+| Evaluation | 48 syntax levels, 80 evaluation levels, 100,000 steps, 512 locals |
+| Values | 4 MiB per encoded value, 64 MiB cumulative data budget, 16,384 items per materialized array |
+| Calls | 300 capability calls, 256 ordinary arguments, 64 trace entries |
+| Samples and logs | 256-byte subjects, 2,000 bytes per trace sample, 12,000 bytes total, 200 logs up to 256 KiB |
+| History | 16 MiB, 100,000 events, 250,000 searchable lines, 200 script hits |
+| Inline output | 24,000 UTF-8 bytes |
+| File edit metadata | 1 MiB and 1,000 records |
+
+The data budget counts intermediate expressions and callback results even
+when they are discarded. The array limit applies when building an array
+or extracting its elements. A larger array embedded in parsed JSON can
+pass through as encoded data within the byte limits.
+
+Oversized output produces a JSON preview with `truncated` and `spill.path`.
+Full payloads up to 4 MiB are saved atomically with `bw.save` under private
+directories in `root/.bw-sandbox-scriptkit/<scope>/<uuid>.json`. The scope
+binds the thread and workspace. Use `fs.read` or `fs.search` on the exact
+returned path. Supplying an empty state root disables persistence for
+ephemeral use. Unavailable storage produces `spillError` alongside the
+preview. The caller manages retention.
+
+`await` and `Promise.all` evaluate in deterministic order. Deadlines are
+cooperative between interpreter steps and sandbox operations. A blocking
+sandbox operation can finish after the script's deadline. Values have
+copy semantics, Unicode scalar indexing, finite numeric arithmetic and no
+prototype chain. This subset omits the host JavaScript VM, arbitrary
+functions, TypeScript annotations, dynamic imports, image attachments,
+persistent session state, external namespaces, shell commands, background
+jobs and cross-thread loading. Unsupported calls fail explicitly.
+
+## Verification
+
+Run these commands at the repository root. Filesystem tests use disposable
+`std.r#test.TempDir` fixtures. The timeout test drives Blood's test clock.
+
+```sh
+EXTRA_PKGS=sandbox .local/verify scriptkit test
+EXTRA_PKGS=sandbox .local/verify scriptkit check
+EXTRA_PKGS=sandbox .local/verify scriptkit lint
+EXTRA_PKGS=sandbox .local/verify scriptkit test packages/scriptkit --guard
+EXTRA_PKGS=sandbox .local/verify scriptkit test packages/scriptkit/syntax_tests.blood --seeds 128 --guard
+```
+
+The tests adapt cases from Werk's `packages/core/test/tools/run-script.test.ts`,
+`packages/core/test/session/memory.test.ts` and
+`packages/core/test/memory/unified-search-history.test.ts`.

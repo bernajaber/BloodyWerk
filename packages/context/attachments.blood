@@ -1,0 +1,269 @@
+/// Werk intelligence/attachments.ts (Apache-2.0), adapted for OpenAI chat
+/// content parts, selected workspace paths and the per-thread attachment store.
+namespace context
+
+priv const MAX_FILES: u64 = 10
+priv const MAX_INLINE_TEXT: u64 = 100000
+priv const MAX_MEDIA_BYTES: u64 = 20 * 1024 * 1024
+priv const REF: str = "rokura-attachment:"
+
+priv struct AttachmentError { message: str }
+
+/// Supplied by the trusted caller. No attachment item can change these.
+priv struct AttachmentStore {
+    root: str = "",
+    cwd: str = "",
+    thread: str = "",
+}
+
+priv struct AttachmentPath {
+    base: str,
+    relative: str,
+    name: str,
+    display: str,
+}
+
+priv fn invalid_path() -> AttachmentError {
+    AttachmentError { message: "Invalid attachment. Use a workspace file or a stored attachment ID." }
+}
+
+priv fn unavailable() -> AttachmentError {
+    AttachmentError { message: "Attachment unavailable. Select a readable regular file without symbolic links." }
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.len() > 111 || std.text.ascii_lower_str(id) == "comments.json" { return false }
+    let p = id.split(".")
+    if p.len() < 1 || p.len() > 2 || !ident(p[0], 100) { return false }
+    p.len() == 1 || (ident(p[1], 10) && !p[1].contains("-"))
+}
+
+priv fn absolute_root(s: str) -> str fails { AttachmentError } {
+    if s.len() > 4096 || !s.starts_with("/") || s.starts_with("//") || s.contains("\\")
+        || s.contains("\0") || s.split("/").contains("..") { fail invalid_path() }
+    let base = std.path.normalize(s)
+    if base == "/" { fail invalid_path() }
+    base
+}
+
+priv fn workspace_name(base: str, path: str) -> str fails { AttachmentError } {
+    if path.is_empty() || path.len() > 4096 || path.contains("\\") || path.contains("\0")
+        || path.contains("://") || path.ends_with("/") || (path.len() > 1 && path.byte(1) == ':') {
+        fail invalid_path()
+    }
+    let relative = if path.starts_with("$base/") {
+        path[base.len() + 1..path.len()].clone()
+    } else {
+        path.clone()
+    }
+    if relative.starts_with("/") { fail invalid_path() }
+    let parts: Vec<str> = []
+    for component in relative.split("/") {
+        if component == "." || component == "" { continue }
+        if component == ".." || component.len() > 255 || parts.len() >= 128
+            || std.text.ascii_lower_str(component) == ".git" { fail invalid_path() }
+        for c in component.chars() { if c < 32 || invisible(c) { fail invalid_path() } }
+        parts.push(component.clone())
+    }
+    if parts.is_empty() { fail invalid_path() }
+    std.text.join(parts, "/")
+}
+
+/// When app state is inside the selected workspace, a plain path must not
+/// turn into a way to select a different thread's stored file.
+priv fn stored_path(store: AttachmentStore, workspace: str, relative: str) -> bool {
+    let home = absolute_root(store.root) catch { AttachmentError { .. } => return false }
+    let parent = std.path.parent(home) ?? ""
+    if store.thread.is_empty() && (std.path.file_name(parent) ?? "") == "threads" {
+        home = std.path.parent(parent) ?? home
+    }
+    let file = std.text.ascii_lower_str("$workspace/$relative")
+    let state = std.text.ascii_lower_str(home)
+    file.starts_with("$state/threads/") || file.starts_with("$state/attachments/")
+}
+
+priv fn locate(item: str, store: AttachmentStore) -> AttachmentPath fails { AttachmentError } {
+    let id = bw.text(item, "id")
+    let path = bw.text(item, "path")
+    let name = bw.text(item, "name")
+    if item.starts_with("\"") {
+        let value = bw.unquote(item)
+        if value.starts_with(REF) { id = value[REF.len()..value.len()].clone() } else { path = value }
+    } else if !item.starts_with("{") || !unique_fields(item) {
+        fail invalid_path()
+    }
+    if name.len() > 500 || path.len() > 4096 { fail invalid_path() }
+    // A stored ID wins over the original disk path in Attachment metadata.
+    // Neither a supplied path nor a threadId in an item may switch stores.
+    if !id.is_empty() || bw.keys(item).contains("id") {
+        if !valid_id(id) { fail invalid_path() }
+        let base = absolute_root(store.root)?
+        let relative = "attachments/$id"
+        if !store.thread.is_empty() {
+            if !ident(store.thread, 200) { fail invalid_path() }
+            relative = "threads/${store.thread}/$id"
+        } else {
+            let parent = std.path.parent(base) ?? ""
+            if (std.path.file_name(parent) ?? "") == "threads" {
+                let leaf = std.path.file_name(base) ?? ""
+                if !ident(leaf, 200) { fail invalid_path() }
+                base = absolute_root(std.path.parent(parent) ?? "")?
+                relative = "threads/$leaf/$id"
+            }
+        }
+        return AttachmentPath { base, relative, name: if name.is_empty() { id } else { name }, display: "" }
+    }
+    let base = absolute_root(store.cwd)?
+    let relative = workspace_name(base, path)?
+    if stored_path(store, base, relative) { fail invalid_path() }
+    if name.is_empty() { name = std.path.file_name(relative) ?? "file" }
+    AttachmentPath { base, relative: relative.clone(), name, display: relative }
+}
+
+/// Hold each parent directory open until its child has been opened with
+/// O_NOFOLLOW. A rename between lookup and read cannot redirect a later step.
+priv fn open_attachment(source: AttachmentPath) -> std.os.Fd
+    needs { std.os.Libc } fails { AttachmentError } {
+    let parts = source.relative.split("/")
+    let dir = std.os.DirFd.open_dir_nofollow(source.base) catch { std.os.Errno { .. } => fail unavailable() }
+    for i in 0..parts.len() - 1 {
+        let next = dir.open_dir_at_nofollow(parts[i]) catch {
+            std.os.Errno { .. } => {
+                dir.close_quiet()
+                fail unavailable()
+            }
+        }
+        dir.close_quiet()
+        dir = next
+    }
+    defer dir.close_quiet()
+    let leaf = parts[parts.len() - 1]
+    let info = dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) catch { std.os.Errno { .. } => fail unavailable() }
+    if !(std.sys.stat_meta(info).kind is .File) { fail unavailable() }
+    dir.open_at_bytes(leaf, std.sys.open_flags(.ReadNonBlockNoFollow), 0) catch {
+        std.os.Errno { .. } => fail unavailable()
+    }
+}
+
+priv fn read_attachment(source: AttachmentPath, remaining: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.os.Libc } fails { AttachmentError } {
+    let fd = open_attachment(source)?
+    defer std.os.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => fail unavailable() }
+    if !(info.kind is .File) || info.nlink != 1 { fail unavailable() }
+    if info.len > remaining { fail AttachmentError { message: "Attachments exceed the 20 MiB request limit." } }
+    std.sys.Fs.read_regular_bounded_fd(fd, remaining) catch { std.sys.IoError { .. } => fail unavailable() }
+}
+
+priv fn media_type(data: [u8]) -> str {
+    if data.len >= 8 && data[0] == 137 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G'
+        && data[4] == 13 && data[5] == 10 && data[6] == 26 && data[7] == 10 { return "image/png" }
+    if data.len >= 3 && data[0] == 255 && data[1] == 216 && data[2] == 255 { return "image/jpeg" }
+    if data.len >= 6 && (data[0..6] == b"GIF87a" || data[0..6] == b"GIF89a") { return "image/gif" }
+    if data.len >= 12 && data[0..4] == b"RIFF" && data[8..12] == b"WEBP" { return "image/webp" }
+    if data.len >= 5 && data[0..5] == b"%PDF-" { return "application/pdf" }
+    ""
+}
+
+priv fn text_part(text: str) -> str { "{\"type\":\"text\",\"text\":${bw.q(text)}}" }
+
+priv fn attachment_part(source: AttachmentPath, data: std.bytes.Bytes) -> str {
+    let media = media_type(data.view_of())
+    let name = label(source.name, 500)
+    if !media.is_empty() {
+        let encoded = std.enc.base64_str(data.view_of(), .Standard)
+        if media == "application/pdf" {
+            return "{\"type\":\"file\",\"file\":{\"filename\":${bw.q(name)},\"file_data\":\"data:$media;base64,$encoded\"}}"
+        }
+        return "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:$media;base64,$encoded\"}}"
+    }
+    if data.len() <= MAX_INLINE_TEXT {
+        if (try data.to_str()).ok() is .Some(body) {
+            if !body.contains("\0") {
+                let hint = if source.display.is_empty() { "" } else { " path=\"${label(source.display, 4096)}\"" }
+                return text_part("<attachment name=\"$name\"$hint>\n${escaped(body, false)}\n</attachment>")
+            }
+        }
+    }
+    let location = if source.display.is_empty() { "" } else { " at ${label(source.display, 4096)}" }
+    text_part("[The user attached $name (${data.len()} bytes)$location. Its contents can't be shown here. Read it with your tools if you need it.]")
+}
+
+priv fn build_user(prompt: str, attachments: str, store: AttachmentStore) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { AttachmentError } {
+    if attachments.len() > 524288 { fail AttachmentError { message: "Attachment metadata is too large." } }
+    if attachments != "" && attachments != "null" && !is_array(attachments) {
+        fail AttachmentError { message: "Expected an attachment array." }
+    }
+    let items = bw.items(attachments)
+    if items.is_empty() {
+        if prompt.trim().is_empty() { fail AttachmentError { message: "A message needs text or an attachment." } }
+        return "{\"role\":\"user\",\"content\":${bw.q(prompt)}}"
+    }
+    if items.len() > MAX_FILES { fail AttachmentError { message: "A message may have at most ten attachments." } }
+    let parts: Vec<str> = []
+    if !prompt.trim().is_empty() { parts.push(text_part(prompt)) }
+    let remaining = MAX_MEDIA_BYTES
+    for item in items {
+        let source = locate(item, store)?
+        let data = read_attachment(source, remaining)?
+        remaining -= data.len()
+        parts.push(attachment_part(source, data))
+    }
+    "{\"role\":\"user\",\"content\":${json_array(parts)}}"
+}
+
+pub fn attachment_message(prompt: str, attachments: str, root: str, cwd: str) -> str
+    needs { std.sys.Fs, std.os.Libc } {
+    let store = AttachmentStore { root: root.clone(), cwd: cwd.clone() }
+    let message = build_user(prompt, attachments, store) catch {
+        AttachmentError { message } => return bw.err(message)
+    }
+    bw.ok(message)
+}
+
+pub fn thread_attachment_message(prompt: str, attachments: str, root: str, cwd: str, thread_id: str) -> str
+    needs { std.sys.Fs, std.os.Libc } {
+    if !ident(thread_id, 200) { return bw.err("Invalid thread ID.") }
+    let store = AttachmentStore { root: root.clone(), cwd: cwd.clone(), thread: thread_id.clone() }
+    let message = build_user(prompt, attachments, store) catch {
+        AttachmentError { message } => return bw.err(message)
+    }
+    bw.ok(message)
+}
+
+/// Replay stored attachments for one authorized thread. Work newest first,
+/// after withdrawal and pairing, with a single bounded read allowance. Old
+/// paths are never opened. Unreadable files keep their transcript note.
+pub fn thread_history(events: str, root: str, thread_id: str) -> str
+    needs { std.sys.Fs, std.os.Libc } {
+    if !ident(thread_id, 200) || (try absolute_root(root)).is_err() { return history(events) }
+    let store = AttachmentStore { root: root.clone(), thread: thread_id.clone() }
+    let rows = replay(events, true)
+    let remaining = MAX_MEDIA_BYTES
+    let attempts = MAX_IMAGES
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if bw.text(rows[i], "role") != "user" { continue }
+        let content = bw.raw(rows[i], "content")
+        if !content.starts_with("[") { continue }
+        let parts = bw.items(content)
+        let j = parts.len()
+        while j > 0 {
+            j -= 1
+            let entry = bw.raw(parts[j], "_attachment")
+            if entry == "null" { continue }
+            let note = bw.text(parts[j], "text")
+            parts[j] = text_part(note)
+            if attempts == 0 || remaining == 0 { continue }
+            attempts -= 1
+            let source = locate(entry, store) catch { AttachmentError { .. } => continue }
+            let bytes = read_attachment(source, remaining) catch { AttachmentError { .. } => continue }
+            remaining -= bytes.len()
+            parts[j] = attachment_part(source, bytes)
+        }
+        rows[i] = "{\"role\":\"user\",\"content\":${json_array(parts)}}"
+    }
+    json_array(rows)
+}

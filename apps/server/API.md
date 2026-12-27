@@ -1,0 +1,129 @@
+# Server HTTP API
+
+The server accepts origin-form HTTP/1 requests. Send one request per connection. All paths below require one `Authorization: Bearer <token>` header except the public health checks. For host calls and host events also send `X-N8N-Loop-API: 2`. A client below the minimum API version gets HTTP 426. The server returns the current version in the same header.
+
+Send UTF-8 JSON objects with distinct keys unless a route specifies a form or binary body. Prefer `Content-Type: application/json`. The HTTP error shape is `{"error":"…" }`. A missing or invalid bearer gets 401 with `WWW-Authenticate: Bearer`. Host and storage invocations can return HTTP 200 with `{"ok":false,"error":"…" }`. Always check `ok` on RPC results. Treat credentials, authorization codes, conversation records and response bodies as sensitive.
+
+## Health, identity and sessions
+
+| Method and path | Response or effect |
+| --- | --- |
+| `GET /healthz`, `GET /api/health` | Reads and validates the registry. Returns `{"ok":true}` or 503 with `{"ok":false}`. Both paths support `HEAD`. A valid operator, device or session can add `?verbose=1` for `apiVersion`, `signIn` and `storage`. |
+| `GET /api/capabilities` | Returns `local:false`, `telemetryDisabled:true` and `signIn`. Pairing adds `ownMachine:true` and optionally `serverFolders`. Account modes add `storageRpc:true`. |
+| `GET /api/me` | Returns `{"paired":true}` in pairing mode or `{"account":{…},"session":{…}}` for a signed-in account. |
+| `POST /api/sign-out` | Revokes the calling device or session and closes its event streams. Operator rotation is a configuration change. |
+| `POST /api/pairings` | Pairing mode only. Issues `{"code":"012345","expiresAt":…}`. Up to 32 codes may be pending. Each expires after 10 minutes and works once. |
+| `POST /api/pair` | Pairing mode only. With an existing bearer, send `{"code":"012345","name":"Laptop"}` to receive `{"token":"…","device":{…}}`. Store the new bearer securely. |
+| `GET /api/devices`, `DELETE /api/devices/<id>` | Pairing mode only. List paired devices or revoke one. Device fields are `id`, `name`, `pairedAt` and nullable `lastSeenAt`. |
+| `GET /api/sessions`, `DELETE /api/sessions/<id>` | Account modes only. List or revoke sessions belonging to this account. Fields are `id`, `accountId`, `device`, `createdAt` and `lastSeenAt`. |
+
+Times are Unix milliseconds. Last-seen updates are throttled to about once per minute. Only the pairing and sign-in responses return a new bearer. Neither device nor session listings include token digests.
+
+## Account login
+
+Use the operator bearer on the auth routes or the Google-only login bearer described in [README.md](README.md). Account sessions and paired devices cannot authorize new logins.
+
+1. Generate a fresh random PKCE verifier, 43–128 unreserved ASCII characters. Derive a base64url SHA-256 challenge without padding. Call `GET /auth/start?redirect=<url-encoded-return-uri>&challenge=<challenge>&device=<name>`. The redirect defaults to `/`. The return URI must be a single-slash local path or an HTTP callback at `localhost` or `127.0.0.1`. Fragments, credentials and existing `code` parameters are refused. Store an independent client state in the return URI and verify it on return.
+2. In Google mode follow the redirect to Google in a browser. Google returns to `GET /auth/google/callback?state=…&code=…`. In local test mode the response contains a form. Submit `state`, `email` and optionally `name` to `POST /auth/local` as `application/x-www-form-urlencoded`. Login state expires in 10 minutes.
+3. The server redirects to the supplied return URI with a fresh `code`. Within 60 seconds send `POST /auth/token` with `{"code":"…","verifier":"…"}`. A failed proof consumes the code. The reply contains `token`, `account` and `session`. Accounts are keyed by issuer and subject. Use the returned session bearer on subsequent requests.
+
+## Host calls and events
+
+`POST /api/call` accepts one case-sensitive method name and its positional argument array.
+
+```json
+{"name":"getWorkspace","args":[]}
+```
+
+The server checks `protocol.names()`, rejects `protocol.local_only(name)`, enforces the per-mode method policy, validates `protocol.parse_args` and passes the encoded argument array to `host.call(name,args,root,cwd)`. A successful call returns `{"ok":true,"value":…}`. A binary value uses `{"$bytes":"AQID"}` with standard base64. Clients cannot set `root` or `cwd`. The account or owner determines both paths.
+
+The exact default list is in `portable` and `workspace_mutation` in [rpc.blood](rpc.blood). It covers workspace and thread management, settings and catalog reads, local file and preview operations, scratchpad, reviews and selected knowledge operations. Upstream desktop-only calls and private host operations such as `appendEvents`, `runTurn` and automatic dispatch are inaccessible even through `EXTRA_METHODS`. Sending messages and starting processes are outside the default list. The operator can explicitly extend the list in pairing mode. Folder sources and custom worktree locations must stay within `FOLDERS`. Repository sources must be HTTPS URLs without inline credentials.
+
+Subscribe to `GET /api/events` using a client that supports bearer headers. The server starts a `text/event-stream` with `: connected` and sends `data: {"name":"workspaceChanged","payload":…}` frames for native workspace changes. Other names include `sessionChanged` and `settingsChanged`. A nonempty session event history is replaced with `events:[]` and `eventsOmitted:true`. Use `threadEventsSince` or `getSession` to refresh it.
+
+In account modes, `GET /api/sync/events` carries change notices such as `data: {"scope":"thread","threadId":"t1","origin":"laptop"}`. Scopes include `workspace`, `thread`, `documents` and `all`. Send a stable non-secret `X-Loop-Origin` header on the stream and writes to suppress the writer’s own notices. Each account sees only its own changes. Streams emit comment heartbeats about every 25 seconds. Reconnect and refresh state or the manifest after a disconnect. There is no event replay cursor.
+
+## Portable account sync
+
+These routes require a signed-in account session. Sync protocol version 1 is separate from host API version 2. For a resumable transfer, compare the manifest, send missing blobs and thread logs, send metadata, then read the manifest again. The server tolerates interrupted batches. Each accepted request checks all supplied entries before publishing its index.
+
+| Method and path | Payload or result |
+| --- | --- |
+| `GET /api/sync/manifest` | Returns `version:1`, `recordCounts`, `threads` keyed by ID with `version`, `events` count and `updatedAt`, `blobs` keyed by path with `size` and `sha256`, and optional `tombstones` grouped by collection and ID. |
+| `GET /api/sync/meta` | Returns `version:1`, `collections` with `projects` and `threads` arrays, `documents` mapping names to strings and `logs` mapping names to entry arrays. |
+| `POST /api/sync/meta` | Send `version:1` and `collections`, optionally `documents`, `logs` and `mode`. Returns counts named `records`, `documents` and `logEntries`. |
+| `POST /api/sync/threads` | Send `version:1` and `threads` keyed by ID, each with `history` and `events` arrays. The input also accepts `messages` in place of `history`. Returns `written` and `skipped` counts. |
+| `POST /api/sync/threads/fetch` | Send `{"ids":["t1","t2"]}`, up to 500 IDs. Returns `{"version":1,"threads":{…}}`, omitting missing IDs. Limit each response to 96 MiB of thread data. |
+| `PUT /api/sync/blob?key=<encoded-key>` | Send raw bytes to create or replace a blob. Returns `{"ok":true,"bytes":…}`. |
+| `GET /api/sync/blob?key=<encoded-key>` | Returns raw bytes or 404. |
+| `POST /api/sync/blobs-batch` | Send `{"version":1,"blobs":{"themes/demo/icon.png":"AQID"}}`. Returns `written` and `bytes`. Base64 must use the standard alphabet. |
+| `GET /api/snapshot`, `POST /api/snapshot` | A combined version 1 metadata object with `threads` and optional base64 `blobs`. POST merges missing or newer data and returns counts. Large blobs are omitted from export, so use the manifest and raw routes for a complete transfer. |
+
+A minimal merge can send these two requests in order.
+
+```json
+{"version":1,"mode":"merge","threads":{"t1":{"history":[],"events":[]}}}
+```
+
+```json
+{"version":1,"mode":"merge","collections":{"projects":[{"id":"p1","name":"Sample"}],"threads":[{"id":"t1","projectId":"p1","title":"First thread","updatedAt":1000}]},"documents":{},"logs":{}}
+```
+
+Merge is the default. Metadata updates compare `updatedAt` and respect tombstones. Existing records without timestamps, existing documents, and histories or logs of equal or greater length win ties. A merged history cannot revive a tombstoned thread. `mode:"replace"` on metadata replaces each supplied collection and tombstones missing rows in that collection. Supplied documents and nonempty logs overwrite their counterparts. On the thread route, replace overwrites supplied histories only. A snapshot import always merges.
+
+Blob keys must be safe relative paths under `threads/`, `themes/`, `skills/`, `bots/` or `preview-assets/`. Hidden components, traversal, credential filenames, thread browser data, thumbnail caches and top-level thread JSON or journal files are refused. Documents such as `auth.json` and `mod-secrets.json` are rejected. The server cannot identify arbitrary secrets in free text. Exclude credentials and machine-specific data before uploading.
+
+The local index publishes immutable SHA-256 objects through an atomic metadata replacement. Each read checks the object’s size and digest. Local sync limits are 64 MiB of index data, 100,000 stored thread and blob references, 2 GiB of referenced payloads per account, 64 MiB per normalized thread, 25 MiB per blob or decoded blob batch and 16 MiB per document. Inline snapshot blobs are capped at 10 MiB each and 32 MiB combined. Disk quotas must also account for derived search data, interrupted writes and the native host profile.
+
+### Native workspace integration
+
+On the next host workspace request, the server offers portable project and thread metadata plus event arrays to `workspace.restore`. Uploaded folder paths are never bound to the host. Model history, credentials, unrelated documents and scripts remain passive. Import is a merge. Deleting a synced row or replacing a collection does not command the native host to delete its own workspace or files. On incompatible records or divergent histories, reads show the existing workspace with `X-Bloodywerk-Workspace: conflict`. Workspace mutations are blocked until the uploaded data is reconciled. Inspect and preserve both histories before replacing any conflicting entry.
+
+Successful native workspace mutations export only changed rows and event histories to sync, retaining existing model history. The native workspace and the account index are separate commits. A storage failure after a native mutation can require reconciliation. Re-read the workspace and manifest before retrying a write.
+
+## Storage RPC
+
+Send `POST /api/storage` with `{"op":"workspace.load","args":["projects"]}`. Arguments are positional. An empty result is represented by `value:null`. The following operations are available in account modes.
+
+| Group | Operations and arguments |
+| --- | --- |
+| `workspace.` | `load(kind)`, `collectionVersion(kind)`, `write(batch)`, `nextEpoch()`, `flush()`. Kinds are `projects`, `threads` and device-local `selection`. Selection is omitted from portable metadata. Writes persist synchronously. |
+| `documents.` | `read(name)`, `version(name)`, `write(name,text)`, `setAside(name)`. Set-aside copies are excluded from portable metadata. |
+| `logs.` | `streams(prefix)`, `read(name)`, `append(name,entries)`, `replace(name,entries)`. |
+| `blobs.` | `list(prefix)`, `get(key)`, `put(key,{"$bytes":"AQID"})`, `delete(key)`, `deletePrefix(nonemptyPrefix)`. |
+| `threadLog.` | `ids()`, `read(id)`, `readHistory(id)`, `readEvents(id)`, `readEventsWithMeta(id)`, `readEventTail(id,limit)`, `readEventsBefore(id,seq,limit)`, `readEventsBySeqs(id,seqs)`, `version(id)`, `eventsVersion(id)`, `size(id)`, `remove(id)`. |
+| `threadLog.` writes | `write(id,data)`, `writeBatch([{id,data}])`, `writePatch(id,patch)`. Data contains `history` and `events`. Partial patches require `baseVersion`, `msgFrom`, `evtFrom`, `messages` with `body` values, and `events`. A stale patch returns `{"applied":false}`. |
+| `threadLog.` recovery | `journalIds()`, `journal(id)`, `appendJournal(id,entry)`, `clearJournal(id)`, `recover(id,options)`. Entries contain `events` and optionally `checkpoint:{at,messages,pending}`. Recovery honors `excludeLeaseOwner` and `eventsOnly`, preserves incomplete checkpoints and closes interrupted turns. |
+| `threadLog.` leases | `acquireLease(id,owner,ttlMs)`, `releaseLease(id,owner)`, `releaseOwnerLeases(owner)`, `leaseOwner(id)`, `leaseInfo(id)`, `writtenElsewhere(id,now,excludeOwner)`. The server uses its own clock. TTL is 1–3,600,000 ms. Leases coordinate writers within an account. |
+| `threadLog.` search | `search({query,threadIds?,limit?})` and `backfillSearchText({threadIds?})` use persisted derived text. Search uses local substring matching with a 128 MiB scan budget and at most 50 results. |
+| `scratchpad.` | `listPads`, `getPad`, `upsertPad`, `deletePad`, `readEntries`, `upsertEntry`, `appendEntry` and `deleteEntry` map to the corresponding public host methods with the same arguments. The host prunes expired entries. Separate `pruneExpired` and `snapshot` operations are unavailable. |
+| Other | `tombstones(kind?)`, `pruneTombstones(beforeMs)`, `compact()`. Compaction removes unreferenced object and search files. |
+
+A workspace write checks all `expectedRev` values before changing the index. A failed comparison returns `ok:false` with `code:"REV_CONFLICT"`, `kind`, `id`, `expected` and `actual`. A missing row has `actual:null`. Clients supply the new row revisions.
+
+```json
+{"op":"workspace.write","args":[{"projects":{"put":[{"id":"p1","name":"New title","rev":2}],"delete":[],"expectedRev":{"p1":1},"order":["p1"]}}]}
+```
+
+## OAuth, files and HTTP limits
+
+The MCP routes require a pairing-mode operator or device, or an account session. `GET` and `HEAD /oauth/mcp/client-metadata.json` return OAuth client metadata. `POST /oauth/mcp/<provider>/token` accepts URL-encoded `authorization_code` grants with `code`, `code_verifier` and an allowed `redirect_uri`, or `refresh_token` grants with `refresh_token` and optional `scope`. An optional `resource` is forwarded. The server supplies the configured client ID and secret. It forwards only selected fields to a fixed endpoint. `POST /oauth/mcp/github/revoke` takes `access_token` and optionally `refresh_token` and returns 204 on confirmation. Provider routes have a shared 30-request-per-minute limit and a 4 KiB form limit. The desktop callback is `http://127.0.0.1:33418/oauth/callback`. The host has no pending interactive MCP sign-in handler in this build, so `/oauth/mcp/callback` returns 404. Providers that require anonymous client metadata discovery cannot fetch the protected document directly.
+
+`GET` and `HEAD` serve files when `WEB_DIR` is set. Missing app routes fall back to `index.html` or `web.html`. Missing assets return 404. `/_preview/pending.attachments/<uuid>`, `/_preview/<thread-uuid>.attachments/<filename>` and `/_preview/<thread-uuid>.<preview-id>/<path>` serve staged files, allowed attachments and saved pages, with account-scoped blob fallback for saved content. Preview HTML has a sandbox CSP. `/_preview/kit/` maps `mermaid.js`, `elk.js` and `inter.woff2` to locally supplied `WEB_DIR/kit/mermaid.min.js`, `elk.bundled.js` and `inter-latin-wght-normal.woff2`, with the short names as fallbacks. No kit library is downloaded at runtime. Static files are limited to 50 MiB and support single byte ranges.
+
+`/api/cloud-provider` and its subpaths return 503 in account modes because this build has no managed sandbox provider.
+
+The server accepts up to 64 concurrent sockets, a 16 KiB request head, a 128 MiB aggregate socket buffer budget and a 4 MiB pending queue per event stream. Ordinary requests and responses have a 30-second deadline. HTTP/1.1 requires `Host`. Repeated headers, ambiguous body lengths, chunk extensions and trailers are rejected. `Expect: 100-continue` is honored after header authorization. Request size limits also apply to chunked transfers.
+
+| Request body | Wire limit | Gzip output limit |
+| --- | --- | --- |
+| `/api/call`, `/api/sync/blob` | 25 MiB | 25 MiB on calls. Raw blobs require identity encoding. |
+| `/api/storage`, `/api/sync/meta` | 25 MiB | 128 MiB |
+| `/api/sync/threads` | 30 MiB | 256 MiB |
+| `/api/sync/threads/fetch` | 1 MiB | 1 MiB |
+| `/api/sync/blobs-batch` | 25 MiB | 64 MiB |
+| `/api/snapshot` | 50 MiB | 50 MiB |
+| `/oauth/mcp/*` | 4 KiB | Identity only |
+| Other routes | 64 KiB | 64 KiB |
+
+To receive compressed API JSON responses of at least 1 KiB, send `Accept-Encoding: gzip`. To send a compressed body, set `Content-Encoding: gzip`. Split large batches after a 413. Account storage quota failures return 507.

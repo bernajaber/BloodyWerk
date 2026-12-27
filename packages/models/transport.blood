@@ -1,0 +1,278 @@
+/// System curl owns TLS verification. All request data (including the URL,
+/// headers, credentials and prompt) travels through a private pipe.
+namespace models
+
+priv const MAX_REQUEST: u64 = 64 * 1024 * 1024
+priv const MAX_RESPONSE: u64 = 32 * 1024 * 1024
+priv const MAX_TOOLS: u64 = 256
+priv const MAX_ARGS: u64 = 4 * 1024 * 1024
+
+priv struct HttpResponse {
+    status: u64,
+    body: str,
+    retry_after: u64 = 0,
+    network_failure: bool = false,
+}
+
+priv fn success(response: HttpResponse) -> bool { response.status >= 200 && response.status < 300 }
+
+priv fn quota_exhausted(body: str) -> bool {
+    let lower = std.text.ascii_lower_str(body)
+    lower.contains("quota") || lower.contains("credit") || lower.contains("balance") ||
+        lower.contains("billing") || lower.contains("insufficient")
+}
+
+/// Give the context manager a stable, safe classification without passing the
+/// provider's free-form error message or even a substring of it to the host.
+priv fn request_too_large(body: str) -> bool {
+    let lower = std.text.ascii_lower_str(body)
+    for marker in ["context_length_exceeded", "context window", "maximum context length", "context_window",
+        "prompt is too long", "input is too long", "too many tokens", "maximum number of tokens",
+        "request too large", "payload too large", "too many images", "exceeds the context"] {
+        if lower.contains(marker) { return true }
+    }
+    false
+}
+
+priv fn failure_for(response: HttpResponse) -> Error {
+    let code = response.status
+    // No raw provider body, curl stderr, URLs or request fragments escape into RPC.
+    if response.network_failure { return problem("Could not connect to the provider.") }
+    let detail = match code {
+        401 | 403 => "The provider rejected the key or denied access.",
+        402 => "The provider requires additional credits.",
+        404 => "The model or endpoint is unavailable.",
+        408 | 504 => "The provider request timed out.",
+        413 => "Request too large for the provider.",
+        400 | 422 if request_too_large(response.body) => "The input exceeded the model's context window.",
+        429 if quota_exhausted(response.body) => "The account is out of credits or quota.",
+        429 => "The provider is rate-limiting requests. Try again later.",
+        _ if code >= 500 => "The provider is temporarily unavailable.",
+        _ if code >= 300 && code < 400 => "The provider attempted to redirect the request.",
+        _ => "The provider refused the request. Check the model and its parameters.",
+    }
+    problem("$detail (HTTP $code)")
+}
+
+priv fn transient(response: HttpResponse) -> bool {
+    if response.network_failure { return true }
+    match response.status {
+        408 | 409 | 425 | 500 | 502 | 503 | 504 | 529 => true,
+        429 => !quota_exhausted(response.body),
+        _ => false,
+    }
+}
+
+priv fn auth_headers(t: Target) -> Vec<str> {
+    let headers: Vec<str> = []
+    if t.protocol == .Messages { headers.push("anthropic-version: 2023-06-01") }
+    if t.speed == .FastBeta { headers.push("anthropic-beta: fast-mode-2026-02-01") }
+    if !t.key.is_empty() {
+        let key = t.key.clone()
+        match t.protocol {
+            .Messages => headers.push("x-api-key: $key"),
+            .Gemini if !t.adc => headers.push("x-goog-api-key: $key"),
+            _ => headers.push("Authorization: Bearer $key"),
+        }
+        if t.provider == "bifrost" { headers.push("x-bf-vk: $key") }
+    }
+    if t.stream && t.protocol != .Ollama { headers.push("Accept: text/event-stream") }
+    else { headers.push("Accept: application/json") }
+    headers
+}
+
+priv fn curl_command(seconds: u64) -> std.sys.Command {
+    let command = std.sys.command("/usr/bin/curl")
+    // -q must be first. Do not inherit .curlrc, proxy credentials, key logs,
+    // CA overrides, provider keys, DYLD settings or the caller's PATH.
+    command.env = .Some(["LC_ALL=C"])
+    for arg in ["-q", "--silent", "--globoff", "--proto", "=https,http", "--noproxy", "*",
+        "--connect-timeout", "10", "--max-time", "$seconds", "--max-filesize", "$MAX_RESPONSE",
+        "--include", "--no-buffer", "--config", "-"] {
+        std.sys.arg(mut command, arg)
+    }
+    std.sys.timeout(mut command, (seconds + 1) * 1_000_000_000)
+    command
+}
+
+priv fn quoted_option(value: str) -> str {
+    // curl's double-quoted config strings recognize \\, \", \t, \r and \n.
+    // Only these controls can occur literally inside a validated JSON body.
+    let escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$escaped\""
+}
+
+/// A user-supplied base cannot contain query parameters. The only generated
+/// requests that need one are Gemini streaming and native model pagination.
+priv fn validate_endpoint(url: str) fails { Error } {
+    let at = url.find("?") catch { NotFound { .. } => return validate_base(url)? }
+    let endpoint = url[0..at].clone()
+    let query = url[at + 1..url.len()].clone()
+    validate_base(endpoint)?
+    if endpoint.ends_with(":streamGenerateContent") && query == "alt=sse" { return }
+    if endpoint.ends_with("/models") && query.len() <= 6154 {
+        for field in ["pageToken=", "after_id="] {
+            if !query.starts_with(field) || query.len() == field.len() { continue }
+            let value = query[field.len()..query.len()].clone()
+            let token = ""
+            std.url.decode_component(value, mut token) catch { std.Malformed { .. } => break }
+            let encoded = ""
+            std.url.encode_component(mut encoded, token)
+            if encoded == value && token.len() <= 2048 { return }
+        }
+    }
+    fail problem("Unexpected provider query parameters.")
+}
+
+priv fn curl_input(url: str, headers: Vec<str>, body: str) -> str fails { Error } {
+    validate_endpoint(url)?
+    let config = "url = ${quoted_option(url)}\n"
+    for header in headers {
+        if header.len() > 8192 || !header.contains(":") || header.starts_with("@") { fail problem("Invalid HTTP header.") }
+        for i in 0..header.len() {
+            let c = header.byte(i)
+            if c < 32 || c > 126 { fail problem("Invalid HTTP header.") }
+        }
+        config.push("header = ${quoted_option(header)}\n")
+    }
+    if !body.is_empty() {
+        if body.len() > MAX_REQUEST || !body.starts_with("{") || !bw.valid(body) {
+            fail problem("Invalid or oversized JSON request.")
+        }
+        config.push("header = \"Content-Type: application/json\"\nheader = \"Expect:\"\n")
+        config.push("data-raw = ${quoted_option(body)}\n")
+    }
+    config
+}
+
+priv const MAX_HEADERS: u64 = 128 * 1024
+
+@derive(Copy)
+priv struct HttpHead {
+    status: u64 = 0,
+    retry_after: u64 = 0,
+    offset: u64 = 0,
+    scanned: u64 = 0,
+    ready: bool = false,
+}
+
+/// --include provides the status before the body. A 4xx/5xx body must never
+/// reach Deltas, even if the body looks exactly like a valid SSE answer.
+priv fn read_headers(mut head: HttpHead, bytes: [u8]) fails { Error } {
+    while !head.ready && head.scanned < bytes.len() {
+        let end = std.bytes.find_byte(bytes, head.scanned, bytes.len(), '\n')
+        if end >= MAX_HEADERS { fail problem("The provider response headers exceeded the size limit.") }
+        if end == bytes.len() {
+            head.scanned = end
+            break
+        }
+        let start = head.offset
+        head.offset = end + 1
+        head.scanned = head.offset
+        let line = std.bytes.to_str(bytes[start..end]) ?? "-"
+        if head.status == 0 {
+            let gap = line.find(" ") ?? 0
+            if !line.starts_with("HTTP/") || gap < 6 || gap + 4 > line.len() {
+                fail problem("Missing HTTP status.")
+            }
+            let value = std.bytes.to_str(bytes[start + gap + 1..start + gap + 4]) ?? ""
+            let code = std.num.parse_u64(value) ?? 0
+            if code < 100 || code > 599 || code == 101 { fail problem("Invalid HTTP status.") }
+            head.status = code
+        } else if line.is_empty() || line == "\r" {
+            if head.status < 200 {
+                // 100 Continue / 103 Early Hints precede the real status.
+                head.status = 0
+                head.retry_after = 0
+            } else { head.ready = true }
+        } else if std.text.ascii_lower_str(line).starts_with("retry-after:") {
+            head.retry_after = std.num.parse_u64(line[12..line.len()].trim()) ?? 0
+        }
+    }
+}
+
+priv fn http_response(head: HttpHead, output: std.bytes.Bytes) -> HttpResponse fails { Error } {
+    if !head.ready || head.offset > output.len() { fail problem("Missing HTTP response headers.") }
+    if output.len() - head.offset > MAX_RESPONSE { fail problem("The provider response exceeded the size limit.") }
+    let body = output.to_str_range(head.offset, output.len()) catch {
+        std.Malformed { .. } => fail problem("Provider returned invalid UTF-8."),
+    }
+    HttpResponse { status: head.status, retry_after: head.retry_after, body }
+}
+
+priv fn transport_error(kind: std.sys.IoKind) -> Error {
+    if kind is .TimedOut { return problem("The provider request timed out.") }
+    problem("Failed to run system curl. Check installation and process permissions.")
+}
+
+priv fn send_http(url: str, headers: Vec<str>, body: str, seconds: u64) -> HttpResponse
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let live = Live {}
+    provide { NeverCancelled, Quiet } { send_cancellable(url, headers, body, seconds, mut live)? }
+}
+
+/// A timeout on an individual pipe read leaves the child alive. Recheck the
+/// outer budget each time so the command deadline cannot turn into a spin.
+priv fn transfer(mut child: std.sys.PipeChild, config: [u8], limit: u64, mut live: Live) -> (HttpHead, std.bytes.Bytes)
+    needs { std.sys.Clock, std.sys.Process, Cancellation, Deltas } fails { Error } {
+    let started = std.sys.Clock.now()
+    let offset: u64 = 0
+    while offset < config.len() {
+        checkpoint()?
+        let end = std.num.min(offset + 32_768, config.len())
+        child.write_all(config[offset..end]) catch {
+            std.sys.IoError { kind, .. } => fail transport_error(kind),
+        }
+        offset = end
+    }
+    child.close_stdin()
+    let output = std.bytes.Bytes.new()
+    let head = HttpHead {}
+    loop {
+        checkpoint()?
+        if std.sys.Clock.now() - started >= limit { fail problem("The provider request timed out.") }
+        let n = child.read_within(mut output, 50_000_000) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut { continue }
+                fail transport_error(kind)
+            },
+        }
+        if n == 0 { break }
+        if !head.ready { read_headers(mut head, output.view_of())? }
+        if !head.ready { continue }
+        if output.len() - head.offset > MAX_RESPONSE { fail problem("The provider response exceeded the size limit.") }
+        if live.enabled && head.status >= 200 && head.status < 300 {
+            decode_chunk(mut live, output.view_range(head.offset, output.len()))?
+        }
+        continue
+    }
+    (head, output)
+}
+
+priv fn send_cancellable(url: str, headers: Vec<str>, body: str, seconds: u64, mut live: Live) -> HttpResponse
+    needs { std.sys.Process, std.sys.Clock, Cancellation, Deltas } fails { Error } {
+    let config = curl_input(url, headers, body)?
+    let cmd = curl_command(std.num.clamp<u64>(seconds, 1, 180))
+    checkpoint()?
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { kind, .. } => fail transport_error(kind),
+    }
+    let (head, output) = transfer(mut child, config, cmd.timeout_ns, mut live) catch {
+        Error { message } => {
+            std.sys.PipeChild.abort(move child)
+            fail Error { message }
+        },
+    }
+    let status = std.sys.PipeChild.close_exit(move child) catch {
+        std.sys.IoError { kind, .. } => fail transport_error(kind),
+    }
+    let .Code(code) = status else { fail problem("System curl was interrupted.") }
+    match code {
+        0 => http_response(head, output)?,
+        6 | 7 => HttpResponse { status: 0, body: "", network_failure: true },
+        28 => fail problem("The provider request timed out."),
+        35 | 51 | 60 | 77 => fail problem("Provider TLS verification or negotiation failed."),
+        63 => fail problem("The provider response exceeded the size limit."),
+        _ => fail problem("Provider transfer failed (curl $code)."),
+    }
+}

@@ -1,0 +1,219 @@
+/// Reviews are tied to the full commit that was reviewed. No branch is
+/// fetched or moved to diagnose a stale review.
+namespace forge
+
+@derive(std.Json)
+priv struct Inline {
+    path: str,
+    @std.Json(omit_empty: true) start_line: Option<u64> = .None,
+    @std.Json(omit_empty: true) start_side: Option<str> = .None,
+    line: u64,
+    side: str,
+    body: str,
+}
+
+priv struct Review {
+    number: u64,
+    head: str,
+    event: str,
+    body: str,
+    comments: Vec<Inline>,
+}
+
+priv fn parse_inline(raw: str) -> Inline fails { Problem } {
+    shape(raw, ["path", "startLine", "line", "side", "body"])?
+    let path = string_arg(bw.raw(raw, "path"), 1, 4096)?
+    if path.starts_with("/") || path.contains("\\") || path.contains("\n") || path.contains("\r") {
+        fail problem("Use a relative PR file path.")
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { fail problem("Invalid PR file path.") }
+    }
+    let side = bw.text(raw, "side")
+    if side != "LEFT" && side != "RIGHT" { fail problem("Invalid side of the diff.") }
+    let line = positive(bw.raw(raw, "line"))?
+    let body = string_arg(bw.raw(raw, "body"), 1, 20000)?
+    if body.trim().is_empty() { fail problem("Enter an inline comment.") }
+    let result = Inline { path, line, side: side.clone(), body }
+    if has(raw, "startLine") {
+        let start = positive(bw.raw(raw, "startLine"))?
+        if start >= line { fail problem("startLine must come before line.") }
+        result.start_line = .Some(start)
+        result.start_side = .Some(side.clone())
+    }
+    result
+}
+
+priv fn parse_review(input: str) -> Review fails { Problem } {
+    shape(input, ["prNumber", "headSha", "event", "body", "comments"])?
+    let number = positive(bw.raw(input, "prNumber"))?
+    let head = bw.text(input, "headSha")
+    if !sha(head) { fail problem("Review requires a full commit SHA.") }
+    let event = bw.text(input, "event")
+    if !one_of(["COMMENT", "APPROVE", "REQUEST_CHANGES"], event) { fail problem("Invalid review event.") }
+    let body = string_arg(bw.raw(input, "body"), 0, 50000)?
+    let comments: Vec<Inline> = []
+    for raw in list(bw.raw(input, "comments"), 200)? { comments.push(parse_inline(raw)?) }
+    if body.trim().is_empty() && (event == "REQUEST_CHANGES" || (event == "COMMENT" && comments.is_empty())) {
+        fail problem("Enter a review summary.")
+    }
+    Review { number, head, event, body, comments }
+}
+
+priv fn review_payload(review: Review) -> str {
+    let result = "{\"commit_id\":${bw.q(review.head)},\"event\":${bw.q(review.event)}}"
+    if !review.body.trim().is_empty() { result = bw.put(result, "body", bw.q(review.body)) }
+    if !review.comments.is_empty() { result = bw.put(result, "comments", std.json.encode(review.comments)) }
+    result
+}
+
+@derive(Copy)
+priv struct Span {
+    start: u64 = 0,
+    count: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Hunk {
+    left: Span,
+    right: Span,
+}
+
+priv fn extent(value: str, prefix: str) -> Span fails { Problem } {
+    let rest = std.text.strip_prefix(value, prefix) catch { NotFound { .. } => fail problem("Invalid patch heading.") }
+    let parts = rest.split(",")
+    if parts.is_empty() || parts.len() > 2 || !digits(parts[0]) || (parts.len() == 2 && !digits(parts[1])) {
+        fail problem("Invalid patch line range.")
+    }
+    let start = std.num.parse_u64(parts[0]) ?? std.u64.MAX
+    let count: u64 = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? std.u64.MAX } else { 1 }
+    if start > 4294967295 || count > 4294967295 || (start == 0 && count != 0) { fail problem("Invalid patch bounds.") }
+    Span { start, count }
+}
+
+priv fn hunk_header(row: str) -> Hunk fails { Problem } {
+    let fields = row.split(" ")
+    if fields.len() < 4 || fields[0] != "@@" || fields[3] != "@@" { fail problem("Invalid GitHub patch.") }
+    Hunk { left: extent(fields[1], "-")?, right: extent(fields[2], "+")? }
+}
+
+// Store spans instead of expanding arbitrary user-provided line ranges.
+// A truncated hunk can authorize only lines that were actually in the patch.
+priv fn patch_hunks(patch: str) -> Vec<Hunk> fails { Problem } {
+    let hunks: Vec<Hunk> = []
+    let expected = Hunk { left: Span {}, right: Span {} }
+    let actual = expected
+    let active = false
+    for line in patch.split("\n") {
+        if line.starts_with("@@") {
+            if active { hunks.push(actual) }
+            expected = hunk_header(line)?
+            actual = Hunk { left: Span { start: expected.left.start }, right: Span { start: expected.right.start } }
+            active = true
+            continue
+        }
+        if line.is_empty() || line.starts_with("\\ No newline") { continue }
+        if !active { fail problem("Invalid patch contents.") }
+        match line.byte(0) {
+            '-' => { actual.left.count += 1 },
+            '+' => { actual.right.count += 1 },
+            ' ' => {
+                actual.left.count += 1
+                actual.right.count += 1
+            },
+            _ => fail problem("Invalid patch line."),
+        }
+        if actual.left.count > expected.left.count || actual.right.count > expected.right.count {
+            fail problem("Inconsistent patch line counts.")
+        }
+    }
+    if active { hunks.push(actual) }
+    hunks
+}
+
+priv fn in_diff(hunks: Vec<Hunk>, comment: Inline) -> bool {
+    let start = comment.start_line ?? comment.line
+    for h in hunks {
+        let span = if comment.side == "LEFT" { h.left } else { h.right }
+        if start >= span.start && comment.line < span.start + span.count { return true }
+    }
+    false
+}
+
+priv fn check_files(files: str, review: Review) fails { Problem } {
+    let matches: Vec<bool> = Vec.filled(review.comments.len(), false)
+    for row in files.lines() {
+        if row.trim().is_empty() { continue }
+        if !bw.valid(row) || !row.starts_with("[") { fail problem("Could not parse GitHub file metadata.") }
+        let name = bw.unquote(bw.at(row, 0))
+        let wanted: Vec<u64> = []
+        for i in 0..review.comments.len() {
+            if review.comments[i].path == name { wanted.push(i) }
+        }
+        if wanted.is_empty() { continue }
+        let patch = bw.at(row, 1)
+        let changes = std.json.decode<u64>(bw.at(row, 2)) ?? 0
+        // GitHub sometimes omits a large text patch. Like Werk, leave only
+        // these line checks to GitHub. Empty and binary files have no lines.
+        if patch == "null" && changes > 0 {
+            for i in wanted { matches[i] = true }
+            continue
+        }
+        let hunks = patch_hunks(bw.unquote(patch))?
+        for i in wanted { matches[i] = in_diff(hunks, review.comments[i]) }
+    }
+    let outside: Vec<str> = []
+    let n: u64 = 0
+    for i in 0..review.comments.len() {
+        if matches[i] { continue }
+        n += 1
+        if n <= 3 {
+            let c = review.comments[i]
+            let start = if c.start_line is .Some(from_line) { "$from_line-" } else { "" }
+            outside.push("${c.path}:$start${c.line}")
+        }
+    }
+    if n > 0 {
+        let more = if n > 3 { " and ${n - 3} more" } else { "" }
+        fail problem("Outside PR #${review.number}'s diff: ${std.text.join(outside, ", ")}$more. Nothing was posted.")
+    }
+}
+
+priv fn verify_head(dir: str, endpoint: str, review: Review) needs { Commands } fails { Problem } {
+    let live = github_api(dir, endpoint)
+    let head = lower(bw.text(bw.raw(live.output, "head"), "sha"))
+    if !live.ok || !bw.unique_json(live.output) || !sha(head) || bw.num(live.output, "number") != review.number ||
+        bw.text(live.output, "state") != "open" {
+        fail problem("Could not verify the open PR and its current head. Nothing was posted.")
+    }
+    if head != review.head {
+        let was = review.head[0..7].clone()
+        let now = head[0..7].clone()
+        fail problem("PR head changed from $was to $now. Update the checkout and review again. Nothing was posted.")
+    }
+}
+
+priv fn post_review(dir: str, review: Review) -> str needs { Commands, std.sys.Env } fails { Problem } {
+    let repo = write_repo(dir)?
+    let endpoint = "repos/${repo.slug}/pulls/${review.number}"
+    verify_head(dir, endpoint, review)?
+    if !review.comments.is_empty() {
+        let files = gh(dir, [
+            "api", "--hostname", "github.com", "--paginate", "$endpoint/files?per_page=100",
+            "--jq", ".[] | [.filename, .patch, .changes // 0] | @json",
+        ])
+        if !files.ok { fail problem("Could not read the PR's changed files. Nothing was posted.") }
+        check_files(files.output, review)?
+        // A paginated files read can take time. Check the live head again
+        // immediately before the one and only review submission.
+        verify_head(dir, endpoint, review)?
+    }
+    let response = github_api(dir, "$endpoint/reviews", .Post, review_payload(review))
+    let url = bw.text(response.output, "html_url")
+    let expected = pr_url(repo.slug, review.number)
+    let review_id = std.text.strip_prefix(lower(url), "${lower(expected)}#pullrequestreview-") ?? ""
+    if !response.ok || !bw.unique_json(response.output) || !digits(review_id) || (std.num.parse_u64(review_id) ?? 0) == 0 {
+        fail problem("Could not confirm the GitHub review. Check GitHub before retrying.")
+    }
+    bw.put("{}", "url", bw.q(url))
+}

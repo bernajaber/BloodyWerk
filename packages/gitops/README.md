@@ -1,0 +1,121 @@
+# Git operations
+
+This Blood package implements Werk's local Git RPCs with the installed Git CLI. It uses the standard library and the workspace `bw` package. No shell, GitHub client or background process is required. Start with a trusted local checkout and a private app data directory outside that checkout.
+
+## Calling the package
+
+```blood
+pub fn methods() -> Vec<str>
+pub fn call(name: str, args: str, root: str, cwd: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock }
+```
+
+Pass a case-sensitive method name and a **JSON array** of positional arguments. The return string contains either `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. Void methods return JSON null. For a successful `WorktreeResult`, inspect `blocked`, `queued`, `warnings` and `conflicts` before assuming the operation completed. A blocked operation needs the indicated consent before calling it again. Unknown methods report `Unknown method`.
+
+`root` is the absolute app data directory. `cwd` is an absolute, caller-authorized project directory. The caller owns project membership and the mapping between thread IDs and folders.
+
+- **Project operations** take the project's main folder as `cwd`. This includes worktree management, branch listing, switching, the Git queue, sync and merge.
+- **Thread operations** take the actual thread folder as `cwd`. Resolve the thread ID through the workspace's `resolveCwd([threadId])` first, including for a linked worktree. Pass the same ID in the Git argument array. Git uses that ID for edit ownership.
+- **Place operations** accept `{"projectId":"p","worktreeId":null}` for Local or a registered worktree ID in place of null. Optional `placement` must be `"local"`. Supply the main folder for Local. For a linked Place, supply the main folder or that worktree's already-resolved project folder. Both paths resolve through the project registry and Git's checkout list. Removed IDs fail with `Worktree not found.` and never fall back to Local.
+- **Checkout** means either a thread ID or a Place. With one invocation per repository, a multi-root host must select the correct folder before calling. A project at `/src/app/client` in the repository `/src/app` maps to `<linked-root>/client`. File changes are relative to that project folder. Branch switches, sync, merge and conflicts operate at repository scope.
+- Give file methods literal project-relative paths, absolute paths inside the project or paths prefixed by the project folder's basename. For ambiguity, use absolute paths. Submit files individually. Traversal, Git metadata, directory selections, nested repositories and symlinks in parent components are rejected. A symlink leaf represents the link itself. Conflict paths are relative to the checkout root and must be returned by `getConflicts`.
+
+For example, start with the main folder as `cwd`, call `createWorktree` with `["p",{"branch":"topic/one","from":"main"}]` and take the returned `value.worktreeId`. With the same `cwd`, pass `[{"projectId":"p","worktreeId":"<id>"}]` to `resolveGitCheckout`. Use the returned path as the working directory for a thread on that branch. Use `[{"projectId":"p","worktreeId":"<id>"},["src/main.blood"]]` with `stagePaths` to stage just that worktree's file.
+
+## Method reference
+
+These are the argument arrays for the 43 local Git channels. A trailing `?` denotes an optional argument. Use `null` for an omitted positional argument before another optional one. `project`, `thread` and `tree` are IDs. `paths` is an array of up to 10,000 strings and must be nonempty for file mutations. `placement` is local.
+
+| Checkout and file methods | Arguments | Value |
+| --- | --- | --- |
+| `getFileDiff` | `[checkout, path, stage?, base?]` | FileDiff |
+| `getFileDiffs` | `[checkout, paths, scope?]` | Ordered FileDiff or error per input |
+| `getGitState` | `[thread, paths]` | GitState |
+| `getBranchLog` | `[checkout, base?, prTarget?]` | BranchLog or null |
+| `getSharedChanges` | `[thread, paths]` | SharedFile array |
+| `getStagedChanges`, `getUnstagedChanges` | `[checkout, paths]` | All changed files on that side, using the supplied aliases where possible |
+| `stagePaths`, `unstagePaths` | `[checkout, paths]` | null |
+| `stageForAgent` | `[thread, paths, shared, others?]` | `{staged,otherStaged}` |
+| `commitChanges` | `[thread, paths, message, shared?]` | GitState |
+| `commitStaged` | `[checkout, message]` | null |
+| `suggestCommitMessage` | `[thread]` | Suggested subject from staged names |
+| `discardChanges` | `[checkout, paths, "unstaged"?]` | Skipped paths |
+| `pushChanges`, `pullChanges` | `[checkout, paths]` | GitState |
+| `watchCheckout`, `unwatchCheckout` | `[checkout]`, `[]` | null |
+
+A thread's default diff compares HEAD with disk and can exclude other threads' edits. Outside Git the baseline is empty. A Place requires a stage or scope. Single-file stages are `staged`, `unstaged` and `branch`. A branch diff needs a base. Batch scope is `{"stage":"branch","base":"main","head":"<full commit SHA>"}`, with optional `head` to pin a review. Branch logs show the latest 50 commits. Base selection considers an explicit ref, a supplied remote target, the branch's creation reflog and the default branch. Branch files reflect committed changes while aggregate lines include local changes.
+
+Selective commits build a private index from HEAD and refresh only the selected paths in the real index. A subfolder's staged commit leaves other folders' staged changes intact. The shared-file choices are `own` (default), `skip` and `all`. As in Werk, `own` splits a file only when edit replay accounts for its full disk contents. An inseparable file is included whole. Choose `skip` to omit it. `stageForAgent` first reports other staged files without changing them. Pass `include` or `unstage` to decide what to do with those paths. Discard skips known shared files and non-Git files.
+
+| Project and worktree methods | Arguments | Value |
+| --- | --- | --- |
+| `getWorktreeStatus` | `[project, placement?]` | WorktreeStatus |
+| `listLocalBranches` | `[project, placement?, repoName?]` | LocalBranch array |
+| `listBranches` | `[project, query, placement?]` | BranchChoice array |
+| `checkoutLocal` | `[project, branch, placement?, repoName?, create?]` | WorktreeResult |
+| `createWorktree` | `[project, input]` | WorktreeResult with worktreeId |
+| `listOutsideWorktrees` | `[project]` | Array of `{path,branch}` |
+| `importWorktrees`, `deleteOutsideWorktrees` | `[project, absolutePaths]` | WorktreeResult with per-path warnings |
+| `renameWorktree` | `[project, tree, name]` | null |
+| `reorderWorktrees` | `[project, treeIds]` | null |
+| `removeWorktree` | `[project, tree, {threads,force}]` | WorktreeResult |
+| `openPlace` | `[place, "reveal"]` | null |
+| `swapWithLocal` | `[project, tree]` | WorktreeResult |
+| `fetchBranches` | `[project, placement?]` | Boolean |
+| `checkDefaultBranch` | `[project, placement?, force?]` | `{fetched,pulled}` |
+| `pullCurrent` | `[project, placement?]` | WorktreeResult |
+| `syncCurrent`, `syncWorktree` | `[project, sync, placement?]`, `[project, tree, sync]` | WorktreeResult |
+| `mergeCurrent`, `mergeWorktree` | `[project, {commit}, placement?]`, `[project, tree, {commit,switchMain}]` | WorktreeResult |
+| `gitJob` | `[jobId, action]` | null |
+| `getConflicts`, `finishConflicts`, `abortConflicts` | `[place]` | ConflictState |
+| `resolveConflict` | `[place, {checkout,path,resolution}]` | ConflictState |
+
+For creation, supply a new `branch` with optional `from`, an `existing` local or remote branch, an absolute `adopt` path, or `{}` for an automatically named branch. Optional `name` and `placement` apply to each form. A new branch normally starts at the fetched origin default, falling back to a local default or current branch. An existing remote branch gets a same-named local tracking branch. Removal accepts `threads` set to `local` or `archive` and a boolean `force`. Force can discard uncommitted work in a managed checkout. Removing an adopted checkout only forgets its registration. Outside deletion requires the exact registered Git path, a clean checkout and no ignored files. Unmerged branches are retained.
+
+`checkoutLocal` can track an origin-only branch. Passing `true` as the fifth argument cuts a new branch and rejects collisions with either local or origin branches. Reordering a subset keeps unlisted worktrees in their existing slots. After moving the main folder on the same filesystem and running Git's worktree repair, registrations follow the Git common directory's filesystem identity. Moving a repository across volumes or replacing it with another clone requires rebinding.
+
+A sync input has `strategy` set to `merge` or `rebase` and a boolean `commit`. A true commit flag authorizes a preliminary work-in-progress commit. The commit stops if it would also include files outside a subfolder project. A true `switchMain` authorizes moving Local to the merge target. A successful worktree merge normally closes the source worktree. A conflict leaves the relevant checkout available for resolution. Use the opaque `checkout` ID and path from the returned conflict state. A resolution is `{"kind":"text","text":"..."}`, `{"kind":"mine"}` or `{"kind":"theirs"}`. During rebase, mine is the user's rebased branch. Either side may represent a deletion. Finish can stop again at another rebase conflict.
+
+## Host integration and limits
+
+Five additional RPCs connect the synchronous package to its host.
+
+| Helper | Caller responsibilities |
+| --- | --- |
+| `listGitWorktrees([project])` | Read the ordered Worktree array for workspace snapshots. An empty registry returns immediately without Git. |
+| `resolveGitCheckout([place])` | Get the absolute local project path, preserving its subfolder offset. |
+| `setGitThreads([[{id,title,events,busy?}, …]])` | Replace the active checkout's thread snapshot, using its resolved folder as `cwd`. Supply successful CoreEvent tool edits and refresh busy flags as turns change. Use `[[]]` to clear it. |
+| `listGitJobs([project])` | Read the pending GitJob array from the project's main folder. |
+| `pollCheckout([])` | Use the same `cwd` as `watchCheckout` and emit `checkoutChanged` when this returns true. There is one replaceable watch per profile. |
+
+The host owns thread creation, movement, archival, cancellation and notifications. Refresh thread snapshots in both the main and linked project folders before a merge or swap, and in the affected folder before a sync or removal. Without a thread snapshot, Git sees no shared ownership or busy turns. Queued operations are persisted until the host calls `gitJob` with `run` after affected turns stop, or `remove` to cancel. Jobs sharing a checkout run in request order. A worktree merge also holds Local. A queued pull is reused for repeated requests. Running is synchronous. A claimed job is removed before execution so a failed mutation is never automatically replayed. The host must refresh the checkout after a queued run or failure.
+
+State lives under `<root>/gitops/`. The `projects`, `jobs`, `threads` and `fetch` directories hold JSON records keyed by digests. Thread records retain edit text, titles and busy flags, so keep this directory private. `worktrees/<id>` contains managed checkouts. `indexes` and `diffs` hold short-lived private files, `locks` serializes app operations by Git common directory and `watch.json` stores the watch fingerprint. Default-branch refresh is throttled for five minutes. A clean idle default branch fast-forwards only if `options.json` contains `{"autoPullDefaultBranch":true}`. The host should mirror the user's preference there.
+
+- Only local, single-repository operations are included. The caller handles project discovery and multi-root aggregation. Cloud, issues, GitHub APIs, PRs and model-generated commit messages are outside this package.
+- Git runs with structured arguments, noninteractive prompting, disabled hooks and filesystem monitors, and no inherited Git routing variables. Repository and user Git configuration, credential helpers and configured remotes are trusted. Network methods operate on configured remotes only. A local transport is the only one exercised in tests.
+- `pullChanges` follows the configured pull policy or defaults to rebase on divergence. It aborts a conflicting integration it started. `pullCurrent` follows the Werk worktree service's rebase with autostash and leaves conflicts for the caller. Dirty sync blocks on overlapping paths even when an automatic text merge might succeed. Inspect returned stash warnings before continuing.
+- No ignored files are copied into new worktrees. Branch switching and Git configuration may affect the entire repository. Other processes can still change files and refs while an app operation runs.
+- Paths must be UTF-8 on a Unix-like host. There is no Windows/WSL path translation. Binary files omit textual previews. A branch batch reports a per-file error for a newline in a path. Text previews are capped at 16 MiB, conflict previews and untracked line counts at 2 MiB, and combined diff output at 64 MiB. The desktop opener uses `open` or `xdg-open`. Its rejection paths are tested without launching desktop apps.
+
+## Verification and upstream mapping
+
+From the workspace root, run the package in its isolated compiler shard.
+
+```sh
+.local/verify gitops test --show-output
+.local/verify gitops check
+.local/verify gitops lint
+```
+
+Run the same suite with `.local/verify gitops test --release` to exercise optimized code. The Blood tests use temporary repositories, fixture-only Git identities and an empty environment with Git restricted to file transport. A bare origin and second local clone exercise actual network-style branch, push, fetch and pull workflows offline. No test uses a developer checkout, account or live remote.
+
+The protocol reference is Werk's `packages/protocol/src/host-api/{ipc-channels,ipc,inputs,types}.ts`. Test cases are adapted from these sources under `packages/host`.
+
+| Blood tests | Werk behavior and test sources |
+| --- | --- |
+| `git_tests`, `safety_tests`, `checkout_tests` | `src/locate-file.ts`, `src/git/parse.ts`, thread handlers, `test/git-parse.test.ts`, `test/git-host.test.ts` |
+| `diff_tests`, `remote_tests` | `src/git/thread-git/local.ts`, `test/file-diffs.test.ts`, `test/branch-log.test.ts`, `test/thread-branches.test.ts` |
+| `index_tests`, `shared_tests` | `src/git/thread-commit.ts`, `test/thread-commit.test.ts` |
+| `worktrees_tests`, `integrate_tests`, `conflicts_tests` | `src/worktrees/worktrees.ts`, `src/worktrees/worktree-service.ts`, `src/git/conflicts.ts`, `test/worktrees.test.ts`, `test/worktree-service.test.ts`, and the stale-ID guard in `build/upstream/werk.patch` |
+| `jobs_tests` | `src/git/git-queue.ts`, `test/git-queue.test.ts` |

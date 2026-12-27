@@ -1,0 +1,222 @@
+/// Sans-I/O MCP client. One sequence number space and one startup budget cover
+/// initialization, the initialized notification and every tools/list page.
+namespace connectors
+
+priv const LEGACY: str = "2025-11-25"
+priv const MODERN: str = "2026-07-28"
+priv const CLIENT: str = r#"{"name":"bloodywerk","version":"0.1.0"}"#
+
+@derive(Copy, std.Eq)
+priv enum Phase {
+    Initialize,
+    Discover,
+    Notify,
+    List,
+    Call,
+    Done
+}
+
+priv struct Exchange {
+    phase: Phase,
+    id: u64,
+    version: str,
+    limit: u64,
+    cursors: Vec<str>,
+    tools: Vec<str>,
+    names: Vec<str>,
+    bytes: u64,
+    target: str,
+    expected: str = "",
+    input: str,
+    output: str
+}
+
+priv fn timeout() -> Problem { Problem { message: "MCP operation timed out." } }
+priv fn transport_error() -> Problem { Problem { message: "MCP transport failed." } }
+priv fn denied() -> Problem { Problem { message: "MCP tool not granted for this run." } }
+
+priv fn deadline(ms: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), ms * 1_000_000)
+}
+
+priv fn remaining(limit: u64) -> u64 needs { std.sys.Clock } fails { Problem } {
+    let now = std.sys.Clock.now()
+    if now >= limit { fail timeout() }
+    limit - now
+}
+
+priv fn begin(server: Server, target: str, input: str, expected: str = "") -> Exchange needs { std.sys.Clock } fails { Problem } {
+    if !target.is_empty() && access_for(server, target).is_empty() { fail denied() }
+    Exchange { phase: .Initialize, id: 1, version: "", limit: deadline(server.timeout_ms),
+        cursors: [], tools: [], names: [], bytes: 0, target: target.clone(), expected: expected.clone(),
+        input: input.clone(), output: "" }
+}
+
+priv fn outbound(x: Exchange) -> str {
+    let params = "{}"
+    let method = match x.phase {
+        .Initialize => {
+            params = "{\"protocolVersion\":\"$LEGACY\",\"capabilities\":{},\"clientInfo\":$CLIENT}"
+            "initialize"
+        }
+        .Discover => "server/discover",
+        .Notify => return r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        .List => {
+            if !x.cursors.is_empty() { params = bw.put(params, "cursor", bw.q(x.cursors[x.cursors.len() - 1])) }
+            "tools/list"
+        }
+        .Call => {
+            params = "{\"name\":${bw.q(x.target)},\"arguments\":${x.input}}"
+            "tools/call"
+        }
+        .Done => return ""
+    }
+    if x.version == MODERN {
+        let meta = "{\"io.modelcontextprotocol/protocolVersion\":\"$MODERN\",\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":$CLIENT}"
+        params = bw.put(params, "_meta", meta)
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${x.id},\"method\":\"$method\",\"params\":$params}"
+}
+
+priv fn legacy_version(value: str) -> bool {
+    value == LEGACY || value == "2025-06-18" || value == "2025-03-26" || value == "2024-11-05"
+}
+
+priv fn modern_discovery(mut x: Exchange) {
+    x.id += 1
+    x.phase = .Discover
+    x.version = MODERN
+}
+
+priv fn connected(mut x: Exchange, result: str) fails { Problem } {
+    if !is_object(bw.raw(bw.raw(result, "capabilities"), "tools")) {
+        fail Problem { message: "Server does not advertise MCP tools." }
+    }
+    if x.phase == .Discover {
+        let versions = bw.items(bw.raw(result, "supportedVersions"))
+        if !versions.contains(bw.q(MODERN)) { fail malformed() }
+        x.phase = .List
+    } else {
+        let version = bw.text(result, "protocolVersion")
+        if !legacy_version(version) { fail Problem { message: "Unsupported MCP protocol version." } }
+        x.version = version
+        x.phase = .Notify
+    }
+}
+
+priv fn descriptor(server: Server, item: str, name: str, access: str, secrets: Vec<str>) -> str fails { Problem } {
+    let schema = bw.raw(item, "inputSchema")
+    if bw.text(schema, "type") != "object" { fail malformed() }
+    let clean_schema = transform(schema, secrets, false, 0)?
+    let description = bw.text(item, "description")
+    if description.is_empty() { description = bw.text(item, "title") }
+    if description.is_empty() { description = "$name from the ${server.name} MCP server." }
+    let desc = bw.q(scrub(description, secrets))
+    "{\"namespace\":${bw.q(server.name)},\"tool\":${bw.q(name)},\"description\":$desc,\"inputSchema\":$clean_schema,\"access\":\"$access\"}"
+}
+
+priv fn list_page(mut x: Exchange, server: Server, result: str, secrets: Vec<str>) needs { std.sys.Clock } fails { Problem } {
+    let tools = bw.raw(result, "tools")
+    if !tools.starts_with("[") { fail malformed() }
+    for item in bw.items(tools) {
+        let name = bw.text(item, "name")
+        let access = access_for(server, name)
+        if access.is_empty() || name != scrub(name, secrets) { continue }
+        if x.names.contains(name) { fail Problem { message: "Ambiguous MCP tool name." } }
+        let raw = descriptor(server, item, name, access, secrets)?
+        if name == x.target && !x.expected.is_empty() && digest(raw) != x.expected {
+            fail Problem { message: "MCP tool definition changed after discovery." }
+        }
+        x.bytes += raw.len() + 1
+        if x.bytes > MAX_MESSAGE { fail malformed() }
+        x.tools.push(move raw)
+        x.names.push(move name)
+    }
+    if has(result, "nextCursor") && !is_string(bw.raw(result, "nextCursor")) { fail malformed() }
+    let cursor = bw.text(result, "nextCursor")
+    if !cursor.is_empty() {
+        if cursor.len() > 8192 || x.cursors.contains(cursor) || x.cursors.len() >= 127 { fail malformed() }
+        x.cursors.push(move cursor)
+        return
+    }
+    for grant in server.grants {
+        if grant.required && !x.names.contains(grant.tool) {
+            fail Problem { message: "Missing required MCP tool: ${scrub(grant.tool, secrets)}." }
+        }
+    }
+    if x.tools.is_empty() { fail Problem { message: "No granted MCP tools available." } }
+    let _ = remaining(x.limit)?
+    if x.target.is_empty() {
+        x.output = "[${std.text.join(x.tools, ",")}]"
+        x.phase = .Done
+    } else {
+        if !x.names.contains(x.target) { fail denied() }
+        x.limit = deadline(server.timeout_ms)
+        x.phase = .Call
+    }
+}
+
+priv fn safe_attachment(block: str, secrets: Vec<str>) -> bool {
+    if secrets.is_empty() { return true }
+    let kind = bw.text(block, "type")
+    if kind != "image" && kind != "audio" && kind != "resource" { return true }
+    let data = if kind == "resource" { bw.text(bw.raw(block, "resource"), "blob") }
+        else { bw.text(block, "data") }
+    if data.is_empty() { return true }
+    let decoded = std.enc.base64_decode_vec(data, .Standard) catch {
+        std.Malformed { .. } => return false
+    }
+    for secret in secrets {
+        if std.bytes.find(decoded, 0, decoded.len(), secret) < decoded.len() { return false }
+    }
+    true
+}
+
+priv fn complete_call(result: str, secrets: Vec<str>) -> str fails { Problem } {
+    if has(result, "isError") && !is_bool(bw.raw(result, "isError")) { fail malformed() }
+    if bw.flag(result, "isError") { fail Problem { message: "MCP tool reported an error.", completed_call: true } }
+    if !bw.raw(result, "content").starts_with("[") && !is_object(bw.raw(result, "structuredContent")) {
+        fail malformed()
+    }
+    if !secrets.is_empty() && has(result, "content") {
+        let safe: Vec<str> = []
+        for block in bw.items(bw.raw(result, "content")) {
+            if safe_attachment(block, secrets) { safe.push(block.clone()) }
+        }
+        let content = "[${std.text.join(safe, ",")}]"
+        return transform(bw.put(result, "content", content), secrets, false, 0)?
+    }
+    transform(result, secrets, false, 0)?
+}
+
+/// The transport calls this only for a matching reply. Never use reported
+/// readOnlyHint, aliases, or a server's later notifications as authorization.
+priv fn accept(mut x: Exchange, server: Server, response: str, secrets: Vec<str>) needs { std.sys.Clock } fails { Problem } {
+    let _ = remaining(x.limit)?
+    if bw.text(response, "jsonrpc") != "2.0" || bw.raw(response, "id") != "${x.id}" || has(response, "method") {
+        fail malformed()
+    }
+    if has(response, "error") {
+        if has(response, "result") { fail malformed() }
+        let code = bw.raw(bw.raw(response, "error"), "code")
+        if x.phase == .Initialize && (code == "-32601" || code == "-32022") {
+            modern_discovery(mut x)
+            return
+        }
+        fail Problem { message: "MCP request failed.", completed_call: x.phase == .Call }
+    }
+    let result = bw.raw(response, "result")
+    if !is_object(result) { fail malformed() }
+    if x.version == MODERN && bw.text(result, "resultType") != "complete" { fail malformed() }
+    match x.phase {
+        .Initialize | .Discover => connected(mut x, result)?,
+        .List => list_page(mut x, server, result, secrets)?,
+        .Call => {
+            x.output = complete_call(result, secrets)?
+            x.phase = .Done
+        }
+        .Done | .Notify => fail malformed()
+    }
+    x.id += 1
+    let _ = remaining(x.limit)?
+}

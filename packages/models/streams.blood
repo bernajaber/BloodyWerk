@@ -1,0 +1,195 @@
+namespace models
+
+/// Text can be repeated at the content, message and response levels. Track
+/// each output part so proxies that omit deltas or the full final snapshot
+/// still deliver every part once, including any suffix supplied only at done.
+priv fn response_text(mut r: Reply, slot: u64, part: u64, text: str, delta: bool) fails { Error } {
+    if text.is_empty() { return }
+    let key = "$slot/$part"
+    let prior = r.output_parts.remove(key) ?? ""
+    if r.output_parts.len() >= MAX_PARTS { fail problem("Too many response content parts.") }
+    if delta {
+        r.text.push(text)
+        prior.push(text)
+    } else if text.starts_with(prior) {
+        r.text.push(text[prior.len()..text.len()])
+        prior = text.clone()
+    } else if !prior.starts_with(text) {
+        fail problem("OpenAI replaced previously streamed text.")
+    }
+    r.output_parts.insert(key, prior)
+}
+
+priv fn response_message(mut r: Reply, slot: u64, content: str) fails { Error } {
+    if content.starts_with("\"") {
+        response_text(mut r, slot, 0, bw.unquote(content), false)?
+        return
+    }
+    let parts = bounded_items(content, MAX_PARTS)?
+    for i in 0..parts.len() {
+        match bw.text(parts[i], "type") {
+            "output_text" | "text" => response_text(mut r, slot, i, bw.text(parts[i], "text"), false)?,
+            "refusal" => fail problem("The provider declined this request."),
+            _ => (),
+        }
+    }
+}
+
+priv fn response_item(mut r: Reply, item: str, slot: u64, include_text: bool) fails { Error } {
+    match bw.text(item, "type") {
+        "function_call" => {
+            let id = first(bw.text(item, "call_id"), bw.text(item, "id"))
+            let args = argument_text(bw.raw(item, "arguments"))
+            add_call(mut r, slot, id, bw.text(item, "name"), args, false)?
+            r.attested = true
+        },
+        "message" => {
+            if include_text { response_message(mut r, slot, bw.raw(item, "content"))? }
+            r.attested = true
+        },
+        _ => (),
+    }
+}
+
+priv fn response_snapshot(mut r: Reply, raw: str) fails { Error } {
+    if bw.raw(raw, "error") != "null" { fail problem("OpenAI reported an error.") }
+    let status = bw.text(raw, "status")
+    if status == "in_progress" || status == "queued" { fail problem("OpenAI response is still pending.") }
+    if status == "incomplete" {
+        let reason = bw.text(bw.raw(raw, "incomplete_details"), "reason")
+        if reason != "max_output_tokens" { fail problem("OpenAI returned an incomplete response.") }
+        stop_reason(mut r, reason)?
+    } else { stop_reason(mut r, status)? }
+    let items = bounded_items(bw.raw(raw, "output"), MAX_PARTS)?
+    let final = Reply {}
+    for i in 0..items.len() { response_item(mut final, items[i], i, true)? }
+    // A completed response normally repeats every delta. Proxies sometimes
+    // only include usage, so retain the streamed values when absent.
+    let text = first(final.text, bw.text(raw, "output_text"))
+    if !text.is_empty() {
+        if !text.starts_with(r.text) { fail problem("OpenAI replaced previously streamed text.") }
+        r.text = text
+    }
+    if !final.tools.is_empty() { r.tools = final.tools }
+    if final.attested || !r.text.is_empty() || !items.is_empty() { r.attested = true }
+    let usage = bw.raw(raw, "usage")
+    if usage != "null" { chat_usage(mut r.usage, usage) }
+}
+
+priv fn responses_event(mut r: Reply, raw: str, event: str) fails { Error } {
+    let index = bw.num(raw, "output_index")
+    match event {
+        "response.output_text.delta" => {
+            response_text(mut r, index, bw.num(raw, "content_index"), bw.text(raw, "delta"), true)?
+            r.attested = true
+        },
+        "response.output_text.done" => {
+            response_text(mut r, index, bw.num(raw, "content_index"), bw.text(raw, "text"), false)?
+            r.attested = true
+        },
+        "response.output_item.added" | "response.output_item.done" => {
+            let include_text = event == "response.output_item.done"
+            response_item(mut r, bw.raw(raw, "item"), index, include_text)?
+        },
+        "response.function_call_arguments.delta" => add_call(mut r, index, "", "", bw.text(raw, "delta"), true)?,
+        "response.function_call_arguments.done" => {
+            add_call(mut r, index, bw.text(raw, "call_id"), bw.text(raw, "name"), bw.text(raw, "arguments"), false)?
+        },
+        "response.completed" | "response.incomplete" => {
+            let snapshot = bw.raw(raw, "response")
+            if !snapshot.starts_with("{") { fail problem("OpenAI omitted the final response.") }
+            response_snapshot(mut r, snapshot)?
+            r.terminal = true
+        },
+        "response.failed" | "response.cancelled" | "response.refusal.delta" | "response.refusal.done" =>
+            fail problem("OpenAI could not complete the request."),
+        "" | "response" => response_snapshot(mut r, raw)?,
+        _ => (),
+    }
+}
+
+priv fn process_event(mut reply: Reply, protocol: Protocol, payload: str, label: str) fails { Error } {
+    if payload == "[DONE]" {
+        if protocol == .Chat { reply.terminal = true }
+        return
+    }
+    if !payload.starts_with("{") || !bw.valid(payload) { fail problem("Invalid provider JSON event.") }
+    let kind = first(bw.text(payload, "type"), label)
+    if kind == "error" || label == "error" || bw.raw(payload, "error") != "null" {
+        if request_too_large(payload) { fail problem("The input exceeded the model's context window.") }
+        fail problem("The provider returned an error event.")
+    }
+    match protocol {
+        .Chat => chat_event(mut reply, payload)?,
+        .Responses => responses_event(mut reply, payload, kind)?,
+        .Messages => anthropic_event(mut reply, payload, kind)?,
+        .Gemini => gemini_event(mut reply, payload)?,
+        .Ollama => ollama_event(mut reply, payload)?,
+    }
+}
+
+priv struct Event {
+    data: str = "",
+    label: str = "",
+    lines: u64 = 0,
+}
+
+priv fn flush_event(mut reply: Reply, protocol: Protocol, mut event: Event) fails { Error } {
+    if !event.data.is_empty() { process_event(mut reply, protocol, event.data.trim(), event.label)? }
+    event.data.clear()
+    event.label.clear()
+}
+
+/// Each data line contributes to a single SSE event. Some compatible gateways
+/// omit the blank separator between two complete JSON events.
+priv fn stream_line(mut reply: Reply, protocol: Protocol, mut event: Event, raw: str) fails { Error } {
+    event.lines += 1
+    if event.lines > 500_000 { fail problem("Provider stream exceeded the event limit.") }
+    let line = raw.trim()
+    if line.is_empty() {
+        flush_event(mut reply, protocol, mut event)?
+    } else if line.starts_with("event:") {
+        if !event.data.is_empty() { flush_event(mut reply, protocol, mut event)? }
+        event.label = line[6..line.len()].trim()
+    } else if line.starts_with("data:") {
+        if !event.data.is_empty() {
+            if event.data == "[DONE]" || ((event.data.ends_with("}") || event.data.ends_with("]")) && bw.valid(event.data)) {
+                flush_event(mut reply, protocol, mut event)?
+            } else { event.data.push("\n") }
+        }
+        event.data.push(line[5..line.len()].trim())
+    } else if protocol == .Ollama && line.starts_with("{") {
+        process_event(mut reply, protocol, line, "")?
+    } else if !line.starts_with(":") && !line.starts_with("id:") && !line.starts_with("retry:") {
+        fail problem("Unrecognized provider stream.")
+    }
+}
+
+priv fn stream_events(mut reply: Reply, protocol: Protocol, text: str) fails { Error } {
+    let event = Event {}
+    let offset: u64 = 0
+    while offset < text.len() {
+        let end = text.find_from("\n", offset) ?? text.len()
+        stream_line(mut reply, protocol, mut event, text[offset..end])?
+        offset = end + 1
+    }
+    flush_event(mut reply, protocol, mut event)?
+}
+
+priv fn parse_response(t: Target, raw: str) -> str fails { Error } {
+    if raw.len() > MAX_RESPONSE { fail problem("The provider response exceeded the size limit.") }
+    let body = raw.trim()
+    let reply = Reply {}
+    let streamed = true
+    if body.starts_with("{") && bw.valid(body) {
+        process_event(mut reply, t.protocol, body, "")?
+        streamed = t.protocol == .Ollama || (t.protocol == .Chat && bw.raw(bw.at(bw.raw(body, "choices"), 0), "delta") != "null") ||
+            (t.protocol == .Responses && bw.text(body, "type").starts_with("response.")) ||
+            (t.protocol == .Messages && bw.text(body, "type") != "" && bw.text(body, "type") != "message")
+    } else if t.protocol == .Gemini && body.starts_with("[") && bw.valid(body) {
+        for payload in bounded_items(body, 100_000)? { process_event(mut reply, .Gemini, payload, "")? }
+    } else {
+        stream_events(mut reply, t.protocol, body)?
+    }
+    reply_json(mut reply, "${t.provider}/${t.model}", streamed)?
+}

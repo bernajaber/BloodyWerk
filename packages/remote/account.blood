@@ -1,0 +1,144 @@
+namespace remote
+
+priv struct Client {
+    dir: str,
+    config: Config,
+    session: Session,
+    marker: str = "",
+}
+
+priv fn client(dir: str, cfg: Config, marker: str) -> Client needs { Desktop } fails { Error } {
+    Client { dir: dir.clone(), config: cfg.clone(), session: read_session(cfg)?, marker: marker.clone() }
+}
+
+priv fn signed_request(c: Client, path: str) -> Request {
+    Request { base: c.session.server_url.clone(), token: c.session.token.clone(), path: path.clone(), cancel: c.marker.clone() }
+}
+
+priv fn drop_session(dir: str, cfg: Config, expired: bool) -> Config needs { std.sys.Fs, Desktop } fails { Error } {
+    let local = Config { server_url: cfg.server_url.clone(), auto_sync: cfg.auto_sync, expired }
+    if !cfg.slot.is_empty() { Desktop.erase(cfg.slot)? }
+    save_config(dir, local)?
+    local
+}
+
+/// Confirm a 401 before clearing a session. A gateway failure or a transient
+/// authorization error cannot silently log the user out.
+priv fn authenticated(c: Client, req: Request) -> Reply needs { Http, Desktop, std.sys.Fs } fails { Error } {
+    if req.token != c.session.token || req.base != c.session.server_url || req.token.is_empty() {
+        fail problem("Account request is not bound to this session.")
+    }
+    checkpoint(c.marker)?
+    let reply = Http.send(req)?
+    if reply.status == 401 {
+        checkpoint(c.marker)?
+        let confirmation = Http.send(signed_request(c, "/api/me")) catch {
+            Error { .. } => fail problem("Could not confirm the account session. Try again.")
+        }
+        if confirmation.status == 401 {
+            let _ = drop_session(c.dir, c.config, true)?
+            fail http_error(401)
+        }
+        fail problem("The account server did not authorize this request. Your session has been kept.")
+    }
+    reply
+}
+
+priv fn revoke(session: Session) -> bool needs { Http } {
+    let req = Request { base: session.server_url.clone(), path: "/api/sign-out", method: "POST", token: session.token.clone() }
+    let res = Http.send(req) catch { Error { .. } => return false }
+    if res.status == 401 || res.status == 204 { return true }
+    bw.flag(checked_json(res) ?? "", "ok")
+}
+
+priv fn sign_in(dir: str, cfg: Config, base: str, marker: str) -> str
+    needs { Desktop, Http, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Error }
+{
+    if !cfg.slot.is_empty() { fail problem("Sign out before connecting another account.") }
+    let slot = bw.id()
+    if !valid_slot(slot) { fail problem("Secure random data is unavailable.") }
+    let session = browser_login(base, marker)?
+    errdefer { let _ = revoke(session) }
+    checkpoint(marker)?
+    let signed = Config { server_url: base.clone(), slot: slot.clone(), auto_sync: cfg.auto_sync }
+    // This slot is a fresh random UUID. Delete an incomplete write on failure.
+    errdefer { Desktop.erase(slot) ?? () }
+    Desktop.put(slot, std.json.encode(session))?
+    checkpoint(marker)?
+    save_config(dir, signed)?
+    account_status(signed, .None)
+}
+
+priv fn sign_out(dir: str, cfg: Config) -> str needs { Desktop, Http, std.sys.Fs } fails { Error } {
+    let revoked = if cfg.slot.is_empty() { true } else {
+        match try read_session(cfg) {
+            .Ok(session) => revoke(session),
+            .Err(_) => false,
+        }
+    }
+    let local = drop_session(dir, cfg, false)?
+    let status = account_status(local, .None)
+    if revoked { return status }
+    bw.put(status, "error", bw.q("Signed out locally. Server revocation could not be confirmed."))
+}
+
+priv fn account_action(name: str, args: Vec<str>, dir: str, cfg: Config) -> str
+    needs { Desktop, Http, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Error }
+{
+    let next = cfg.clone()
+    match name {
+        "accountSetServerUrl" => {
+            let base = normalize_server(bw.unquote(args[0]))?
+            if !cfg.slot.is_empty() && base != cfg.server_url {
+                fail problem("Sign out before changing the account server.")
+            }
+            next.server_url = base
+        },
+        "accountSetAutoSync" => {
+            if args[0] != "true" && args[0] != "false" { fail problem("Expected a boolean.") }
+            next.auto_sync = args[0] == "true"
+        },
+        "accountDismissUnexpectedSignOut" => {
+            next.expired = false
+            next.dismissed_locked = !cfg.slot.is_empty()
+        },
+        "accountSignIn" => {
+            let base = if args.is_empty() { cfg.server_url.clone() } else { normalize_server(bw.unquote(args[0]))? }
+            let op = begin(dir, "signing-in")?
+            defer finish(dir, op)
+            return sign_in(dir, cfg, base, marker_path(dir, op.id))?
+        },
+        "accountSignOut" => {
+            let op = begin(dir, "signing-out")?
+            defer finish(dir, op)
+            return sign_out(dir, cfg)?
+        },
+        _ => fail problem("Unknown method"),
+    }
+    save_config(dir, next)?
+    account_status(next, .None)
+}
+
+/// Implements the version 2 host JSON envelope. Never use a server error body
+/// as a local diagnostic, since it may echo credentials or uploaded material.
+priv fn host_call(c: Client, name: str, args: str) -> str needs { Http, Desktop, std.sys.Fs } fails { Error } {
+    if !array(args) { fail problem("Expected a JSON array of arguments.") }
+    let req = signed_request(c, "/api/call")
+    req.method = "POST"
+    req.json = "{\"name\":${bw.q(name)},\"args\":$args}"
+    let body = checked_json(authenticated(c, req)?)?
+    if field_count(body, "ok") != 1 || !bw.flag(body, "ok") || field_count(body, "value") > 1 ||
+        field_count(body, "error") != 0 { fail problem("The remote host did not complete $name.") }
+    bw.raw(body, "value")
+}
+
+/// This is deliberately reached only through the explicit syncGhToken RPC.
+priv fn sync_github(dir: str, cfg: Config) -> str needs { Desktop, Http, std.sys.Fs } fails { Error } {
+    let missing = "{\"status\":\"missing\"}"
+    if cfg.slot.is_empty() || !cfg.synced { return missing }
+    let c = client(dir, cfg, "")?
+    let token = Desktop.github()
+    if !bearer(token) { return missing }
+    let _ = host_call(c, "updateSettings", "[{\"gitToken\":${bw.q(token)}}]")?
+    "{\"status\":\"synced\"}"
+}

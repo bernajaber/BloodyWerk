@@ -1,0 +1,215 @@
+namespace workspace
+
+/// A transaction owns new, immutable event files until the index rename.
+priv struct Pending {
+    key: str,
+    contents: str,
+}
+
+priv struct Journal {
+    dir: str,
+    pending: Vec<Pending> = [],
+    attachments: Vec<AttachmentFile> = [],
+}
+
+priv fn store_dir(root: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let base = absolute(root)?
+    std.sys.Fs.make_dir_all(base)?
+    let dir = std.path.join(base, "workspace")
+    private_directory(dir)?
+    dir
+}
+
+/// The lock's inode is independent of the index replaced on every commit.
+/// Readers hold the lock until all referenced segments have been copied.
+priv fn lock_store(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let lock = std.sys.Fs.open(std.path.join(dir, "lock"), .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    if !(std.sys.Fs.stat_fd(lock)?.kind is .File) { fail problem("Invalid workspace lock.") }
+    std.sys.Fs.lock(lock, .Exclusive)?
+    lock
+}
+
+priv fn load_store(dir: str) -> Store needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
+    let path = std.path.join(dir, "index.json")
+    if !std.sys.Fs.exists(path)? {
+        let empty = new_store()?
+        recover_files(dir, file_keys(empty), cleanup_keys(dir)?)
+        return empty
+    }
+    if !(std.sys.Fs.stat(path)?.kind is .File) { fail problem("Invalid workspace index file.") }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail problem("The workspace index is not UTF-8."),
+        std.sys.IoError { .. } => fail problem("Cannot read the workspace index."),
+    }
+    if !bw.unique_json(raw) { fail problem("Invalid workspace index.") }
+    let db = decode<Store>(raw, "workspace index")?
+    check_index(db)?
+    let pending = cleanup_keys(dir)?
+    if !pending.is_empty() { recover_files(dir, file_keys(db), pending) }
+    db
+}
+
+priv fn valid_uuid(s: str) -> bool {
+    let id = std.Uuid.parse(s) catch { std.Malformed { .. } => return false }
+    id.text() == s
+}
+
+/// Reject stale schemas, dangling selections and invalid segment references.
+/// In particular, never turn a failed read into a new empty workspace.
+priv fn check_index(db: Store) fails { Error } {
+    if db.schema != 1 || !valid_uuid(db.epoch) || db.seq == 0 || db.seq > 9007199254740991 {
+        fail problem("Invalid or unsupported workspace index.")
+    }
+    if db.changes.len() > DELTA_CAP || db.changes.len() >= db.seq {
+        fail problem("Invalid workspace change history.")
+    }
+    let revision = db.seq - db.changes.len()
+    for change in db.changes {
+        if !bw.valid(change) || bw.text(change, "kind") != "delta" ||
+            bw.raw(change, "base") != cursor_json(db.epoch, revision) ||
+            bw.raw(change, "cursor") != cursor_json(db.epoch, revision + 1) {
+            fail problem("Invalid workspace change chain.")
+        }
+        revision += 1
+    }
+    let projects: Map<str, u64> = Map.new()
+    for i in 0..db.projects.len() {
+        let p = db.projects[i]
+        if !valid_thread_id(p.id) || projects.contains(p.id) || p.sources.is_empty() {
+            fail problem("Invalid project record.")
+        }
+        projects.insert(p.id.clone(), i)
+        let ids: Set<str> = Set.new()
+        for source in p.sources {
+            if !valid_thread_id(source.id) || !ids.insert(source.id.clone()) { fail problem("Invalid project source.") }
+            if source.kind == "folder" {
+                if source.path is .Some(path) && absolute(path)? != path { fail problem("Invalid project source path.") }
+            } else if source.kind != "repo" || source.url.is_none() {
+                fail problem("Invalid project source.")
+            }
+        }
+        let groups: Set<str> = Set.new()
+        for g in p.groups {
+            if group_arg(bw.q(g.id))? != g.id || !groups.insert(g.id.clone()) { fail problem("Invalid group record.") }
+        }
+    }
+    for item in db.cleanup {
+        if !valid_thread_id(item.project) || item.group == "default" || group_arg(bw.q(item.group))? != item.group {
+            fail problem("Invalid group cleanup record.")
+        }
+        if projects.lookup(item.project) is .Some(i) && find_group(db.projects[i], item.group).is_some() {
+            fail problem("Refusing to delete a live project's memory.")
+        }
+    }
+    let threads: Set<str> = Set.new()
+    let files: Set<str> = Set.new()
+    for t in db.threads {
+        let .Some(index) = projects.lookup(t.meta.project_id) else { fail problem("Project missing for saved thread.") }
+        if !valid_thread_id(t.meta.id) || !threads.insert(t.meta.id.clone()) || t.meta.placement != "local" ||
+            t.meta.created_at > MAX_SEQ + 1 || t.meta.updated_at > MAX_SEQ + 1 {
+            fail problem("Invalid thread record.")
+        }
+        check_settings(t.meta.settings)?
+        check_delivery(t)?
+        if t.meta.workspace_group_id is .Some(g) { let _ = check_group(db.projects[index], g)? }
+        // Deleted checkouts remain named on old threads so resolving them
+        // cannot silently switch future work to the main checkout.
+        for name in t.blobs {
+            if !attachment_name(name) { fail problem("Invalid saved attachment reference.") }
+        }
+        if t.next_seq > 9007199254740991 { fail problem("Invalid thread sequence.") }
+        let next: u64 = 0
+        let unfinished: u64 = 0
+        for block in t.log {
+            if !valid_uuid(block.key) || !files.insert(block.key.clone()) || block.first < next ||
+               block.last < block.first || block.last >= t.next_seq || block.count == 0 ||
+               block.count > block.last - block.first + 1 || block.finished > block.count ||
+               block.starts > block.count || block.digest.len() != 64 {
+                fail problem("Invalid thread log index.")
+            }
+            next = block.last + 1
+            unfinished += block.starts
+            if block.finished > unfinished || unfinished - block.finished > 1 { fail problem("Invalid thread turn counts.") }
+            unfinished -= block.finished
+        }
+        if (t.meta.status == "idle") != (unfinished == 0) { fail problem("Saved thread status disagrees with its log.") }
+    }
+    if db.active_project is .Some(p) && !projects.contains(p) { fail problem("Invalid active project.") }
+    if db.active_thread is .Some(t) {
+        let idx = thread_index(db, t)?
+        if db.active_project != .Some(db.threads[idx].meta.project_id.clone()) || db.overview || db.board {
+            fail problem("Invalid active thread.")
+        }
+    }
+    if db.board && db.overview { fail problem("Invalid selection.") }
+}
+
+priv fn file_keys(db: Store) -> Set<str> {
+    let keys: Set<str> = Set.new()
+    for t in db.threads {
+        for block in t.log { let _ = keys.insert(block.key.clone()) }
+        for name in t.blobs { let _ = keys.insert("${t.meta.id}/$name") }
+    }
+    keys
+}
+
+priv fn segment_path(dir: str, key: str) -> str {
+    std.path.join(dir, "events-$key.json")
+}
+
+priv fn read_segment(dir: str, thread: str, block: Segment) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    if !valid_uuid(block.key) { fail problem("Invalid thread log file name.") }
+    let path = segment_path(dir, block.key)
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail problem("A thread log file is missing.") }
+    if !(st.kind is .File) || st.len != block.bytes { fail problem("Invalid thread log file.") }
+    let raw = bw.load(path, "")
+    if digest(raw) != block.digest || !bw.valid(raw) { fail problem("Corrupt thread log data.") }
+    let rows = bw.items(raw)
+    let starts: u64 = 0
+    let finished: u64 = 0
+    let next = block.first
+    for row in rows {
+        let seq = int_arg(bw.raw(row, "seq"), next, block.last, "saved event sequence")?
+        if bw.text(row, "sessionId") != thread { fail problem("Thread log contains an event from another thread.") }
+        next = seq + 1
+        let kind = bw.text(row, "type")
+        if kind == "turn.started" { starts += 1 }
+        if kind == "turn.finished" { finished += 1 }
+    }
+    if rows.is_empty() || rows.len() != block.count || bw.num(rows[0], "seq") != block.first ||
+       next != block.last + 1 || starts != block.starts || finished != block.finished {
+        fail problem("Thread log does not match the index.")
+    }
+    rows
+}
+
+/// Flush the replacement before publishing its name. The caller then syncs
+/// the parent directory before deleting anything the old index referenced.
+priv fn save_synced(path: str, contents: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let staging = "$path.pending"
+    if !bw.save(staging, contents) { fail problem("Could not save workspace data.") }
+    {
+        let file = std.sys.Fs.open(staging, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    std.sys.Fs.rename(staging, path)?
+}
+
+priv fn commit(db: Store, journal: Journal, previous: Set<str>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    check_index(db)?
+    let index = std.json.encode(db)
+    if !bw.unique_json(index) { fail problem("Workspace data exceeds the supported JSON depth.") }
+    let kept = file_keys(db)
+    let dir = std.path.OsPath.from_str(journal.dir)
+    let candidates = prepare_cleanup(journal, previous, kept)?
+    for item in journal.pending {
+        save_synced(segment_path(journal.dir, item.key), item.contents)?
+    }
+    if !journal.pending.is_empty() { std.sys.Fs.sync_dir_os(dir)? }
+    for attachment in journal.attachments { save_attachment(journal.dir, attachment)? }
+    save_synced(std.path.join(journal.dir, "index.json"), index)?
+    std.sys.Fs.sync_dir_os(dir)?
+    recover_files(journal.dir, kept, candidates)
+}

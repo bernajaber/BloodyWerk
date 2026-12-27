@@ -1,0 +1,123 @@
+/// Local desktop browser callback. Bind only to loopback, use a fresh OS port,
+/// and require a matching Host, path and OAuth state before consuming anything.
+namespace settings
+
+priv fn callback_request(raw: str, port: u16) -> str fails { Error } {
+    let boundary = raw.find("\r\n\r\n") ?? raw.len()
+    if boundary >= raw.len() || boundary > 16_384 { fail bad_callback() }
+    let lines = raw[..boundary].clone().split("\r\n")
+    if lines.len() < 2 { fail bad_callback() }
+    let first = lines[0].split(" ")
+    if first.len() != 3 || first[0] != "GET" || first[2] != "HTTP/1.1" ||
+        first[1].len() > 8192 || !first[1].starts_with("/auth/callback?") { fail bad_callback() }
+    let host = "127.0.0.1:$port"
+    let seen = false
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if std.text.ascii_lower_str(line).starts_with("host:") {
+            if seen || line[5..].trim() != host { fail bad_callback() }
+            seen = true
+        }
+    }
+    if !seen { fail bad_callback() }
+    "http://$host${first[1]}"
+}
+
+priv fn read_browser(fd: std.os.Fd, port: u16) -> str needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    while bytes.len() < 16_384 && std.sys.Clock.now() < deadline {
+        let size = std.sys.Net.recv_upto(fd, mut bytes, 4096) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(10))
+                continue
+            }
+            std.sys.IoError { .. } => fail bad_callback(),
+        }
+        if size == 0 { break }
+        let raw = bytes.to_str() ?? ""
+        if raw.contains("\r\n\r\n") { return callback_request(raw, port)? }
+    }
+    fail bad_callback()
+}
+
+priv fn browser_response(fd: std.os.Fd, status: str, text: str, location: str) needs { std.sys.Net } {
+    let out = "HTTP/1.1 $status\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n"
+    out.push("Content-Security-Policy: default-src 'none'\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n")
+    if location.starts_with("$ISSUER/api/accounts/authorize?") && !has_control(location) { out.push("Location: $location\r\n") }
+    out.push("Content-Length: ${text.len()}\r\n\r\n$text")
+    std.sys.Net.send(fd, out) ?? ()
+}
+
+priv fn active_session(root: str, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let doc = bw.load(store_path(root), "")
+    let entry = by_id(bw.items(bw.raw(doc, "sessions")), id)
+    entry != "null" && bw.num(entry, "expires") > bw.now()
+}
+
+priv fn end_browser_session(root: str, id: str) needs { AuthIO } fails { Error } {
+    let lock = lock_store(root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let store = load_store(root)?
+    if by_id(store.sessions, id) == "null" { return }
+    drop_session(mut store, id)
+    commit(root, mut store)?
+}
+
+priv fn browser_exchange(root: str, id: str, listener: std.os.Fd, port: u16) -> str
+    needs { AuthIO, std.sys.Process, std.sys.Net } fails { Error } {
+    let deadline = std.sys.Clock.now() + 600_000_000_000
+    let next_check = std.sys.Clock.now()
+    while std.sys.Clock.now() < deadline {
+        if std.sys.Clock.now() >= next_check {
+            if !active_session(root, id) { fail problem("ChatGPT sign-in was canceled or expired.") }
+            next_check = std.sys.Clock.now() + 500_000_000
+        }
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(25))
+                continue
+            }
+            std.sys.IoError { .. } => fail problem("Could not receive the local sign-in callback."),
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let callback = read_browser(fd, port) catch {
+            Error { .. } => {
+                browser_response(fd, "400 Bad Request", "Invalid sign-in request.", "")
+                continue
+            }
+        }
+        let result = complete_chatgpt(root, id, callback, true) catch {
+            Error { message } => {
+                browser_response(fd, "400 Bad Request", "ChatGPT sign-in failed. Return to the app and try again.", "")
+                if active_session(root, id) { continue }
+                fail problem(message)
+            }
+        }
+        if bw.text(result, "status") == "retry" {
+            browser_response(fd, "302 Found", "Please finish signing in.", bw.text(result, "authorizeUrl"))
+            continue
+        }
+        browser_response(fd, "200 OK", "Connected to ChatGPT. You can close this tab.", "")
+        return bw.raw(result, "settings")
+    }
+    fail expired_session()
+}
+
+priv fn sign_in_chatgpt(root: str, target: str) -> str
+    needs { AuthIO, std.sys.Process, std.sys.Net } fails { Error } {
+    if !desktop() { fail problem("ChatGPT sign-in requires the desktop app to open your browser. Use startChatGptSignIn for manual sign-in.") }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 }) catch {
+        std.sys.IoError { .. } => fail problem("Could not listen for the local sign-in callback.")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail storage_error() }
+    std.sys.Net.set_nonblocking(listener, true) catch { std.sys.IoError { .. } => fail storage_error() }
+    let start = start_chatgpt(root, target, "http://127.0.0.1:$port/auth/callback", true)?
+    let id = bw.text(start, "sessionId")
+    errdefer { end_browser_session(root, id) ?? () }
+    let program = if std.os.macos() { "/usr/bin/open" } else { "/usr/bin/xdg-open" }
+    let opener = command(program, [bw.text(start, "authorizeUrl")], 15)
+    if Runner.run(opener, "").code != 0 { fail problem("Could not open the sign-in page. Use manual sign-in.") }
+    browser_exchange(root, id, listener, port)?
+}

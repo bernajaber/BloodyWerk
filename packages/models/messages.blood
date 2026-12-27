@@ -1,0 +1,291 @@
+/// Convert an OpenAI chat history into each provider's native representation.
+/// Only the fields belonging to a message are forwarded. In particular, the
+/// outer request (credentials, base URL, etc.) never becomes a provider body.
+namespace models
+
+priv struct History {
+    system: Vec<str> = [],
+    items: Vec<str> = [],
+    results: Vec<str> = [],
+    mentioned_json: bool = false,
+}
+
+priv struct Parts {
+    text: Vec<str> = [],
+    content: Vec<str> = [],
+    images: Vec<str> = [],
+}
+
+priv fn valid_function(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !alnum(c) && c != '-' && c != '_' && c != '.' { return false }
+    }
+    true
+}
+
+priv fn object_args(value: str) -> bool {
+    value.len() <= MAX_ARGS && value.trim().starts_with("{") && bw.unique_json(value)
+}
+
+priv fn word_byte(c: u8) -> bool { alnum(c) || c == '_' }
+
+/// OpenAI-compatible JSON object mode looks for a standalone word in the
+/// prompt. A filename extension qualifies, while "jsonschema" does not.
+priv fn mentions_json(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    let offset: u64 = 0
+    while offset < lower.len() {
+        let at = lower.find_from("json", offset) catch { NotFound { .. } => return false }
+        let end = at + 4
+        if (at == 0 || !word_byte(lower.byte(at - 1))) && (end == lower.len() || !word_byte(lower.byte(end))) {
+            return true
+        }
+        offset = end
+    }
+    false
+}
+
+priv fn tool_defs(raw: str, protocol: Protocol) -> str fails { Error } {
+    if raw == "null" { return "[]" }
+    if !raw.starts_with("[") { fail problem("Tools must be an array of OpenAI function tools.") }
+    let definitions: Vec<str> = []
+    let names: Vec<str> = []
+    for tool in bounded_items(raw, MAX_TOOLS)? {
+        let f = bw.raw(tool, "function")
+        let name = bw.text(f, "name")
+        if bw.text(tool, "type") != "function" || !valid_function(name) || names.contains(name) {
+            fail problem("Expected a function tool with a unique name.")
+        }
+        names.push(name.clone())
+        let schema = bw.raw(f, "parameters")
+        if schema == "null" { schema = r#"{"type":"object","properties":{}}"# }
+        if !schema.starts_with("{") || (bw.raw(schema, "type") != "null" && bw.text(schema, "type") != "object") {
+            fail problem("Tool parameters must be an object schema.")
+        }
+        let description = bw.q(bw.text(f, "description"))
+        let common = "\"name\":${bw.q(name)},\"description\":$description"
+        let strict = if bw.flag(f, "strict") { "true" } else { "false" }
+        let def = match protocol {
+            .Messages => "{$common,\"input_schema\":$schema}",
+            .Gemini => "{$common,\"parametersJsonSchema\":$schema}",
+            .Responses => "{\"type\":\"function\",$common,\"parameters\":$schema,\"strict\":$strict}",
+            .Chat | .Ollama => {
+                let extra = if strict == "true" && protocol == .Chat { ",\"strict\":true" } else { "" }
+                "{\"type\":\"function\",\"function\":{$common,\"parameters\":$schema$extra}}"
+            },
+        }
+        definitions.push(def)
+    }
+    if protocol == .Gemini && !definitions.is_empty() {
+        return "[{\"functionDeclarations\":${array(definitions)}}]"
+    }
+    array(definitions)
+}
+
+priv fn media_as_text(text: str) -> bool {
+    if !text.contains("\"mediaType\":\"") || !text.contains("\"data\":") { return false }
+    if text.contains(r#""data":{"type":"data","data":{"0":"#) { return true }
+    let marker = "\"data\":\""
+    let offset: u64 = 0
+    while offset < text.len() {
+        let at = text.find_from(marker, offset) catch { NotFound { .. } => return false }
+        let start = at + marker.len()
+        if text.len() - start < 1000 { return false }
+        let count: u64 = 0
+        while count < 1000 {
+            let c = text.byte(start + count)
+            if !alnum(c) && c != '+' && c != '/' { break }
+            count += 1
+        }
+        if count == 1000 { return true }
+        offset = start
+    }
+    false
+}
+
+priv fn text_part(mut parts: Parts, text: str, role: str, protocol: Protocol) fails { Error } {
+    if media_as_text(text) { fail problem("The request contains media serialized as text. Send an image part instead.") }
+    let quoted = bw.q(text)
+    let part = match protocol {
+        .Gemini => "{\"text\":$quoted}",
+        .Responses if role == "assistant" => "{\"type\":\"output_text\",\"text\":$quoted}",
+        .Responses => "{\"type\":\"input_text\",\"text\":$quoted}",
+        _ => "{\"type\":\"text\",\"text\":$quoted}",
+    }
+    parts.content.push(part)
+    parts.text.push(text.clone())
+}
+
+priv fn image_part(mut parts: Parts, image: str, protocol: Protocol) fails { Error } {
+    let url = bw.text(image, "url")
+    let detail = first(bw.text(image, "detail"), "auto")
+    if detail != "auto" && detail != "high" && detail != "low" { fail problem("Invalid image detail.") }
+    let inline = url.starts_with("data:image/")
+    let data = ""
+    let mime = ""
+    if inline {
+        let sep = url.find(";base64,") catch { NotFound { .. } => fail problem("Expected a base64 image.") }
+        mime = url[5..sep].clone()
+        if mime != "image/jpeg" && mime != "image/png" && mime != "image/webp" && mime != "image/gif" {
+            fail problem("Unsupported image format.")
+        }
+        data = url[sep + 8..url.len()].clone()
+        if data.is_empty() || (try std.enc.base64_decode_vec(data, .Standard)).is_err() { fail problem("Invalid base64 image.") }
+    } else {
+        let parsed = std.url.parse_view(url) catch { std.Malformed { .. } => fail problem("Invalid image URL.") }
+        if parsed.scheme != "https" || parsed.host.is_empty() || !parsed.userinfo.is_empty() {
+            fail problem("Expected an HTTPS image URL or inline data.")
+        }
+    }
+    let part = match protocol {
+        .Chat => "{\"type\":\"image_url\",\"image_url\":{\"url\":${bw.q(url)},\"detail\":${bw.q(detail)}}}",
+        .Responses => "{\"type\":\"input_image\",\"image_url\":${bw.q(url)},\"detail\":${bw.q(detail)}}",
+        .Messages if inline => "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${bw.q(mime)},\"data\":${bw.q(data)}}}",
+        .Messages => "{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":${bw.q(url)}}}",
+        .Gemini if inline => "{\"inlineData\":{\"mimeType\":${bw.q(mime)},\"data\":${bw.q(data)}}}",
+        .Ollama if inline => {
+            parts.images.push(bw.q(data))
+            return
+        },
+        _ => fail problem("This adapter requires inline base64 images."),
+    }
+    parts.content.push(part)
+}
+
+priv fn message_parts(raw: str, role: str, protocol: Protocol) -> Parts fails { Error } {
+    let parts = Parts {}
+    if raw.starts_with("\"") {
+        text_part(mut parts, bw.unquote(raw), role, protocol)?
+    } else if raw.starts_with("[") {
+        for part in bounded_items(raw, MAX_PARTS)? {
+            match bw.text(part, "type") {
+                "text" if bw.raw(part, "text").starts_with("\"") => text_part(mut parts, bw.text(part, "text"), role, protocol)?,
+                "image_url" if role == "user" => image_part(mut parts, bw.raw(part, "image_url"), protocol)?,
+                _ => fail problem("Unsupported message content. Use text or user image_url parts."),
+            }
+        }
+    } else if role != "assistant" || raw != "null" {
+        fail problem("A message is missing its text or content parts.")
+    }
+    parts
+}
+
+priv fn flush_results(mut history: History, protocol: Protocol) {
+    if history.results.is_empty() { return }
+    let key = if protocol == .Gemini { "parts" } else { "content" }
+    history.items.push("{\"role\":\"user\",\"$key\":${array(history.results)}}")
+    history.results.clear()
+}
+
+priv fn tool_result(mut history: History, protocol: Protocol, id: str, name: str, text: str) {
+    let output = bw.q(text)
+    let call_id = bw.q(id)
+    let tool = bw.q(name)
+    match protocol {
+        .Chat => history.items.push("{\"role\":\"tool\",\"tool_call_id\":$call_id,\"content\":$output}"),
+        .Responses => history.items.push("{\"type\":\"function_call_output\",\"call_id\":$call_id,\"output\":$output}"),
+        .Messages => history.results.push("{\"type\":\"tool_result\",\"tool_use_id\":$call_id,\"content\":$output}"),
+        .Gemini => history.results.push("{\"functionResponse\":{\"id\":$call_id,\"name\":$tool,\"response\":{\"output\":$output}}}"),
+        .Ollama => history.items.push("{\"role\":\"tool\",\"tool_name\":$tool,\"content\":$output}"),
+    }
+}
+
+priv fn tool_use(item: str, protocol: Protocol, mut pending: Map<str, str>) -> str fails { Error } {
+    let id = bw.text(item, "id")
+    let f = bw.raw(item, "function")
+    let name = bw.text(f, "name")
+    let args = bw.text(f, "arguments")
+    if !valid_function(name) || !object_args(args) || id.is_empty() || id.len() > 1024 || pending.contains(id) ||
+        (bw.raw(item, "type") != "null" && bw.text(item, "type") != "function") {
+        fail problem("Invalid assistant function call. Supply a unique id, name and JSON object argument string.")
+    }
+    pending.insert(id.clone(), name.clone())
+    let tool = bw.q(name)
+    let call_id = bw.q(id)
+    match protocol {
+        .Chat => "{\"type\":\"function\",\"id\":$call_id,\"function\":{\"name\":$tool,\"arguments\":${bw.q(args)}}}",
+        .Responses => "{\"type\":\"function_call\",\"call_id\":$call_id,\"name\":$tool,\"arguments\":${bw.q(args)}}",
+        .Messages => "{\"type\":\"tool_use\",\"id\":$call_id,\"name\":$tool,\"input\":$args}",
+        .Ollama => "{\"function\":{\"name\":$tool,\"arguments\":$args}}",
+        .Gemini => {
+            let google = bw.raw(bw.raw(item, "extra_content"), "google")
+            let sig = first(bw.text(item, "thoughtSignature"), bw.text(google, "thought_signature"))
+            let extra = if sig.is_empty() { "" } else { ",\"thoughtSignature\":${bw.q(sig)}" }
+            "{\"functionCall\":{\"id\":$call_id,\"name\":$tool,\"args\":$args}$extra}"
+        },
+    }
+}
+
+priv fn add_message(mut history: History, protocol: Protocol, message: str, mut pending: Map<str, str>) fails { Error } {
+    let role = bw.text(message, "role")
+    let system = role == "system" || role == "developer"
+    if !system && role != "user" && role != "assistant" && role != "tool" { fail problem("Invalid message role.") }
+    let raw = bw.raw(message, "content")
+    let parts = message_parts(raw, role, protocol)?
+    let text = std.text.join(parts.text, "\n")
+    if protocol == .Chat && !history.mentioned_json && mentions_json(text) { history.mentioned_json = true }
+    let calls = bw.raw(message, "tool_calls")
+    if calls != "null" && (role != "assistant" || !calls.starts_with("[")) { fail problem("Unexpected tool_calls.") }
+    if role == "tool" {
+        let id = bw.text(message, "tool_call_id")
+        let .Some(name) = pending.remove(id) else { fail problem("Tool output has no matching call.") }
+        tool_result(mut history, protocol, id, name, text)
+        return
+    }
+    if pending.len() != 0 { fail problem("Missing output for an assistant tool call.") }
+    flush_results(mut history, protocol)
+    if system && (protocol == .Messages || protocol == .Gemini) {
+        history.system.push(text)
+        return
+    }
+    let uses: Vec<str> = []
+    for item in bounded_items(calls, MAX_TOOLS)? {
+        uses.push(tool_use(item, protocol, mut pending)?)
+    }
+    if uses.is_empty() && parts.content.is_empty() && parts.images.is_empty() { fail problem("Empty message.") }
+    let wire_role = if protocol == .Gemini && role == "assistant" { "model" } else if protocol == .Ollama && system { "system" } else { role.clone() }
+    let intro = "\"role\":${bw.q(wire_role)}"
+    match protocol {
+        .Chat | .Ollama => {
+            let content = if protocol == .Ollama { bw.q(text) } else if raw.starts_with("[") { array(parts.content) } else { raw.clone() }
+            let out = "{$intro,\"content\":$content}"
+            if !uses.is_empty() { out = bw.put(out, "tool_calls", array(uses)) }
+            if !parts.images.is_empty() { out = bw.put(out, "images", array(parts.images)) }
+            if protocol == .Chat && role == "assistant" {
+                for key in ["reasoning_content", "reasoning_details"] {
+                    let field = bw.raw(message, key)
+                    if field != "null" { out = bw.put(out, key, field) }
+                }
+            }
+            history.items.push(out)
+        },
+        .Responses => {
+            if !parts.content.is_empty() && (!text.is_empty() || uses.is_empty()) {
+                history.items.push("{$intro,\"content\":${array(parts.content)}}")
+            }
+            for item in uses { history.items.push(item.clone()) }
+        },
+        .Messages | .Gemini => {
+            let field = if protocol == .Messages { "content" } else { "parts" }
+            if text.is_empty() && !uses.is_empty() { parts.content.clear() }
+            for item in uses { parts.content.push(item.clone()) }
+            history.items.push("{$intro,\"$field\":${array(parts.content)}}")
+        },
+    }
+}
+
+priv fn history_for(request: str, protocol: Protocol) -> History fails { Error } {
+    let raw = bw.raw(request, "messages")
+    if !raw.starts_with("[") { fail problem("Expected messages in OpenAI chat format.") }
+    let messages = bounded_items(raw, 8192)?
+    if messages.is_empty() { fail problem("Expected between 1 and 8192 messages.") }
+    let history = History {}
+    let pending: Map<str, str> = Map.new()
+    for msg in messages { add_message(mut history, protocol, msg, mut pending)? }
+    if pending.len() != 0 { fail problem("Missing output for an assistant tool call.") }
+    flush_results(mut history, protocol)
+    if history.items.is_empty() { fail problem("A conversation requires a non-system message.") }
+    history
+}

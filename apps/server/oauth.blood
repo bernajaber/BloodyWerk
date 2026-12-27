@@ -1,0 +1,238 @@
+namespace server
+
+/// The caller can select a known provider, never a destination URL.
+priv fn token_endpoint(provider: str) -> str {
+    match provider {
+        "google" => "https://oauth2.googleapis.com/token"
+        "slack" => "https://slack.com/api/oauth.v2.user.access"
+        "github" => "https://github.com/login/oauth/access_token"
+        "hubspot" => "https://mcp.hubspot.com/oauth/v3/token"
+        "asana" => "https://app.asana.com/-/oauth_token"
+        _ => ""
+    }
+}
+
+priv fn validate_clients(raw: str) fails { Problem } {
+    if raw.len() > 32768 || !raw.trim().starts_with("{") || !bw.unique_json(raw) {
+        fail problem(500, "MCP_OAUTH_CLIENTS must be a JSON object.")
+    }
+    for provider in bw.keys(raw) {
+        if token_endpoint(provider) == "" { continue }
+        let credentials = bw.raw(raw, provider)
+        let id = bw.text(credentials, "client_id")
+        let secret = bw.text(credentials, "client_secret")
+        if id.is_empty() || id.len() > 500 || secret.is_empty() || secret.len() > 500 || !safe_text(id) || !safe_text(secret) {
+            fail problem(500, "Invalid OAuth client credentials for $provider.")
+        }
+        if provider == "github" && !url_token(id) {
+            fail problem(500, "Invalid GitHub client ID.")
+        }
+    }
+}
+
+priv const DESKTOP_CALLBACK: str = "http://127.0.0.1:33418/oauth/callback"
+priv const MCP_CALLBACK: str = "/oauth/mcp/callback"
+priv const LEGACY_ORIGIN: str = "https://n8n-loop-804240560056.europe-west1.run.app"
+priv const WERK_ORIGIN: str = "https://n8n-werk-804240560056.europe-west1.run.app"
+priv const CUSTOM_ORIGIN: str = "https://n8n-werk.app"
+
+priv struct Exchange {
+    provider: str
+    body: str
+    delete_grant: bool = false
+    client_id: str = ""
+    basic: str = ""
+}
+
+priv struct Upstream {
+    status: u64
+    body: str
+}
+
+priv service OAuthTransport {
+    fn exchange(request: Exchange) -> Upstream from {} fails { Problem }
+}
+
+priv fn upstream_error() -> Problem { problem(502, "Failed to reach the OAuth token endpoint.") }
+
+/// curl processes no user configuration, proxy variables or redirects. Credentials and
+/// form data travel in its standard input, including the Basic header for GitHub revocation.
+priv fn curl_request(request: Exchange) -> (std.sys.Command, str) fails { Problem } {
+    let url = token_endpoint(request.provider)
+    if url == "" { fail upstream_error() }
+    let input = "data-raw = ${bw.q(request.body)}\n"
+    let method = "POST"
+    let mime = "application/x-www-form-urlencoded"
+    if request.delete_grant {
+        if request.provider != "github" || !url_token(request.client_id) || !safe_text(request.basic) { fail upstream_error() }
+        url = "https://api.github.com/applications/${request.client_id}/grant"
+        input.push("header = ${bw.q("Authorization: Basic ${request.basic}")}\n")
+        method = "DELETE"
+        mime = "application/json"
+    }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = 17_000_000_000
+    cmd.args = [
+        "--disable", "--silent", "--proto", "=https", "--tlsv1.2", "--noproxy", "*",
+        "--max-time", "15", "--connect-timeout", "5", "--max-filesize", "1048576",
+        "--request", method, "--header", "Content-Type: $mime", "--header", "Accept: application/json",
+        "--user-agent", "Bloodywerk", "--write-out", "\n%{http_code}", "--config", "-", "--url", url
+    ]
+    (cmd, input)
+}
+
+priv fn parse_upstream(raw: str) -> Upstream fails { Problem } {
+    if raw.len() < 4 || raw.len() > MIB + 4 { fail upstream_error() }
+    let n = raw.len() - 4
+    if raw.byte(n) != '\n' { fail upstream_error() }
+    let status = std.num.parse_u64(raw[n + 1..]) ?? 0
+    let body = raw[0..n].clone()
+    if status < 200 || status > 599 || (status >= 300 && status < 400) { fail upstream_error() }
+    if status != 204 && (!body.trim().starts_with("{") || !bw.valid(body)) { fail upstream_error() }
+    Upstream { status, body }
+}
+
+priv layer SystemOAuth: OAuthTransport needs { std.sys.Process } {
+    fn exchange(request: Exchange) -> Upstream fails { Problem } {
+        let (cmd, input) = curl_request(request)?
+        let child = std.sys.spawn_stdin(cmd) catch { std.sys.IoError { .. } => fail upstream_error() }
+        child.write_all(input) catch {
+            std.sys.IoError { .. } => {
+                std.sys.PipeChild.abort(move child)
+                fail upstream_error()
+            }
+        }
+        let result = std.sys.PipeChild.close(move child) catch { std.sys.IoError { .. } => fail upstream_error() }
+        let .Code { code } = result.status else { fail upstream_error() }
+        if code != 0 || result.timed_out { fail upstream_error() }
+        parse_upstream(result.stdout)?
+    }
+}
+
+priv fn client_metadata(config: Config, host_name: str) -> Response {
+    let origin = LEGACY_ORIGIN.clone()
+    for candidate in [LEGACY_ORIGIN, WERK_ORIGIN, CUSTOM_ORIGIN, config.public_url.clone()] {
+        if candidate == "https://$host_name" { origin = candidate.clone() }
+    }
+    let body = "{\"client_id\":${bw.q("$origin/oauth/mcp/client-metadata.json")},\"client_name\":\"n8n Werk\",\"client_uri\":${bw.q(origin)},"
+    body.push("\"redirect_uris\":[${bw.q(DESKTOP_CALLBACK)},${bw.q("$origin$MCP_CALLBACK")}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}")
+    json(200, body)
+}
+
+priv fn allowed_callback(config: Config, redirect_uri: str) -> bool {
+    if redirect_uri == DESKTOP_CALLBACK { return true }
+    for origin in [config.public_url.clone(), LEGACY_ORIGIN, WERK_ORIGIN, CUSTOM_ORIGIN] {
+        if redirect_uri == "$origin$MCP_CALLBACK" { return true }
+    }
+    false
+}
+
+priv fn oauth_error(status: u64, code: str, message: str) -> Response {
+    let reply = json(status, "{\"error\":${bw.q(code)},\"error_description\":${bw.q(message)}}")
+    reply.headers = "Pragma: no-cache\r\n"
+    reply
+}
+
+priv fn outgoing_form(config: Config, provider: str, form: str) -> str fails { Problem } {
+    let creds = bw.raw(config.mcp_clients, provider)
+    let grant = param(form, "grant_type")
+    let out = "grant_type=${encode_param(grant)}"
+    if grant == "authorization_code" {
+        let code = param(form, "code")
+        let verifier = param(form, "code_verifier")
+        let back = param(form, "redirect_uri")
+        if code == "" || verifier == "" || back == "" { fail problem(400, "Expected code, code_verifier and redirect_uri.") }
+        if !allowed_callback(config, back) { fail problem(400, "redirect_uri is not allowed.") }
+        out.push("&code=${encode_param(code)}&code_verifier=${encode_param(verifier)}&redirect_uri=${encode_param(back)}")
+    } else if grant == "refresh_token" {
+        let refresh = param(form, "refresh_token")
+        if refresh == "" { fail problem(400, "refresh_token is required.") }
+        out.push("&refresh_token=${encode_param(refresh)}")
+        let scope = param(form, "scope")
+        if scope != "" { out.push("&scope=${encode_param(scope)}") }
+    } else { fail problem(400, "Only authorization_code and refresh_token grants are supported.") }
+    let resource = param(form, "resource")
+    if resource != "" { out.push("&resource=${encode_param(resource)}") }
+    out.push("&client_id=${encode_param(bw.text(creds, "client_id"))}&client_secret=${encode_param(bw.text(creds, "client_secret"))}")
+    out
+}
+
+priv fn delete_grant(creds: str, token: str) -> u64 needs { OAuthTransport } fails { Problem } {
+    let client = bw.text(creds, "client_id")
+    let basic = std.enc.base64_str("$client:${bw.text(creds, "client_secret")}", .Standard)
+    let body = "{\"access_token\":${bw.q(token)}}"
+    OAuthTransport.exchange(Exchange { provider: "github", body, delete_grant: true, client_id: client, basic })?.status
+}
+
+priv fn github_revoke(config: Config, form: str) -> bool needs { OAuthTransport } fails { Problem } {
+    let creds = bw.raw(config.mcp_clients, "github")
+    let status = delete_grant(creds, param(form, "access_token"))?
+    if status == 204 { return true }
+    if status != 404 && status != 422 { return false }
+    let refresh = param(form, "refresh_token")
+    if refresh == "" { return status == 404 }
+    let body = outgoing_form(config, "github", "grant_type=refresh_token&refresh_token=${encode_param(refresh)}")?
+    let response = OAuthTransport.exchange(Exchange { provider: "github", body })?
+    let token = bw.text(response.body, "access_token")
+    if token != "" { return delete_grant(creds, token)? == 204 }
+    bw.text(response.body, "error") == "bad_refresh_token"
+}
+
+priv fn oauth_route(config: Config, mut hits: Vec<u64>, req: Request, body: [u8], now: u64) -> Response needs { OAuthTransport } fails { Problem }
+{
+    if req.path == "/oauth/mcp/client-metadata.json" {
+        if req.method != "GET" && req.method != "HEAD" { fail problem(405, "Method not allowed.") }
+        return client_metadata(config, req.host)
+    }
+    if req.path == MCP_CALLBACK {
+        if req.method != "GET" { fail problem(405, "Method not allowed.") }
+        // No pending host authorization can be completed without a matching host-issued state.
+        fail problem(404, "No pending authorization.")
+    }
+    let parts = req.path.split("/")
+    if parts.len() != 5 || (parts[4] != "token" && parts[4] != "revoke") { fail problem(404, "Not found.") }
+    if req.method != "POST" {
+        let answer = oauth_error(405, "invalid_request", "Method not allowed.")
+        answer.headers.push("Allow: POST\r\n")
+        return answer
+    }
+    hits.retain { stamp => stamp > now || now - stamp < 60000 }
+    if hits.len() >= 30 {
+        let answer = oauth_error(429, "temporarily_unavailable", "Rate limited.")
+        answer.headers.push("Retry-After: 60\r\n")
+        return answer
+    }
+    hits.push(now)
+    let provider = parts[3]
+    if token_endpoint(provider) == "" { return oauth_error(404, "invalid_request", "Unknown OAuth provider.") }
+    if bw.raw(config.mcp_clients, provider) == "null" {
+        return oauth_error(503, "temporarily_unavailable", "OAuth client is not configured on this server.")
+    }
+    if req.content_type != "application/x-www-form-urlencoded" {
+        return oauth_error(415, "invalid_request", "Content-Type must be application/x-www-form-urlencoded.")
+    }
+    if body.len() > 4096 { return oauth_error(413, "invalid_request", "Request body too large.") }
+    let form = body_text(body)?
+    if parts[4] == "revoke" {
+        if provider != "github" || param(form, "access_token") == "" {
+            return oauth_error(400, "invalid_request", "Revocation requires a GitHub access_token.")
+        }
+        if github_revoke(config, form) ?? false { return Response { status: 204 } }
+        return oauth_error(502, "temporarily_unavailable", "GitHub did not confirm the revocation.")
+    }
+    let grant = param(form, "grant_type")
+    let outgoing = outgoing_form(config, provider, form) catch {
+        e => {
+            let error_type = if grant == "authorization_code" || grant == "refresh_token" { "invalid_request" } else { "unsupported_grant_type" }
+            return oauth_error(400, error_type, e.message)
+        }
+    }
+    let response = OAuthTransport.exchange(Exchange { provider: provider.clone(), body: outgoing }) catch {
+        Problem { .. } => return oauth_error(502, "temporarily_unavailable", "OAuth exchange failed.")
+    }
+    let reply = json(response.status, response.body)
+    reply.headers = "Pragma: no-cache\r\n"
+    reply
+}

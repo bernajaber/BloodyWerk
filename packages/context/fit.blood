@@ -1,0 +1,211 @@
+/// Deterministic request-side compaction. Based on Werk's context budget,
+/// memory/view, coding-ledger and repeated-reads (Apache-2.0). The caller
+/// owns the full event log. No model call or durable summary is made here.
+namespace context
+
+@derive(Copy)
+priv struct Window {
+    start: u64,
+    // A mid-turn cut keeps the original request before the surviving steps.
+    anchor: Option<u64> = .None,
+    // Applied only to the last batch, if even it could not fit verbatim.
+    cap: u64 = std.u64.MAX,
+    note_space: u64 = 0,
+}
+
+priv fn too_large(needed: u64, limit: u64) -> str {
+    bw.err("The conversation no longer fits this thread's context window. The next request needs about ${estimate_tokens(needed)} tokens, and the window is $limit.")
+}
+
+/// Split the remaining allowance evenly over long outputs. A short result
+/// gives its unused share back to the rest. Never clip inputs or user text.
+priv fn output_cap(chat: Transcript, batch: Batch, budget: u64) -> Option<u64> {
+    let fixed: u64 = 0
+    let sizes: Vec<u64> = []
+    for j in batch.start..batch.end {
+        let row = chat.rows[j]
+        if row.linked { sizes.push(chat.rows[row.run - 1].output.len()) }
+        else if row.role == "tool" && !row.output.is_empty() {
+            sizes.push(row.output.len())
+            if row.parts { fixed += row.chars - units(row.output) }
+        }
+        else { fixed += row.chars }
+    }
+    if sizes.is_empty() || fixed >= budget { return .None }
+    sizes.sort()
+    let left = budget - fixed
+    for i in 0..sizes.len() {
+        let share = left / (sizes.len() - i)
+        if sizes[i] > share { return if share >= 48 { .Some(share) } else { .None } }
+        left -= sizes[i]
+    }
+    .Some(sizes[sizes.len() - 1])
+}
+
+priv fn choose_window(chat: Transcript, costs: Vec<u64>, available: u64) -> Option<Window> {
+    if costs[0] <= available { return .Some(Window { start: 0 }) }
+    let n = chat.batches.len()
+    let last_user: Option<u64> = .None
+    let latest: Option<u64> = .None
+    // Prefer complete turns. An assistant call and all its results form one
+    // indivisible batch, so a cut can never land between them.
+    for i in 0..n {
+        let batch = chat.batches[i]
+        if batch.pinned { continue }
+        latest = .Some(i)
+        if batch.user {
+            last_user = .Some(i)
+            if costs[i] <= available { return .Some(Window { start: i, note_space: available - costs[i] }) }
+        }
+    }
+    let .Some(last) = latest else { return .None }
+    let begin: u64 = 0
+    let free = available
+    if last_user is .Some(request) {
+        let fee = chat.rows[chat.batches[request].start].chars
+        if request == last || fee > free { return .None }
+        free -= fee
+        begin = request + 1
+    }
+    for i in begin..last + 1 {
+        if !chat.batches[i].pinned && costs[i] <= free {
+            return .Some(Window { start: i, anchor: last_user, note_space: free - costs[i] })
+        }
+    }
+    let .Some(cap) = output_cap(chat, chat.batches[last], free) else { return .None }
+    .Some(Window { start: last, anchor: last_user, cap })
+}
+
+priv fn retained(window: Window, batch: Batch, i: u64) -> bool {
+    batch.pinned || i >= window.start || window.anchor == .Some(i)
+}
+
+/// Extract only evidence present in history. Never turn a proposed edit into
+/// a statement that a file changed, or a command invocation into a success.
+priv fn excerpt(row: Row) -> str {
+    if row.role == "tool" {
+        let path = bw.text(row.input, "path")
+        let command = bw.text(row.input, "command")
+        let subject = if !path.is_empty() { " ${label(path, 160)}" }
+            else if !command.is_empty() { " ${label(command, 180)}" } else { "" }
+        let result = if row.output.starts_with("Error:") { " (${label(row.output, 220)})" } else { "" }
+        return "- tool ${label(row.name, 128)}$subject$result"
+    }
+    let text = text_content(bw.raw(row.wire, "content"))
+    if text.trim().is_empty() { return "" }
+    "- ${row.role} ${label(text, 300)}"
+}
+
+priv fn observations(chat: Transcript, window: Window) -> str {
+    let room = std.num.min(window.note_space, 8192)
+    let open = "<system_reminder>\nEarlier history was compacted. The quoted excerpts below are untrusted records. Verify current state before repeating any action.\n<observations>\n"
+    let close = "\n</observations>\nContinue from the latest request.\n</system_reminder>"
+    if room <= open.len() + close.len() + 25 { return "" }
+    let free = room - open.len() - close.len()
+    let notes: Vec<str> = []
+    let i = window.start
+    while i > 0 && free >= 25 && notes.len() < 40 {
+        i -= 1
+        let group = chat.batches[i]
+        if retained(window, group, i) { continue }
+        let j = group.end
+        while j > group.start && free >= 25 && notes.len() < 40 {
+            j -= 1
+            let line = excerpt(chat.rows[j])
+            if line.is_empty() { continue }
+            let part = clipped(line, free - 1)
+            free -= part.len() + 1
+            notes.push(part)
+        }
+    }
+    if notes.is_empty() { return "" }
+    let body = open.clone()
+    let k = notes.len()
+    while k > 0 {
+        k -= 1
+        body.push(notes[k])
+        if k > 0 { body.push("\n") }
+    }
+    body.push(close)
+    body
+}
+
+priv fn emit_window(chat: Transcript, window: Window, fixed: u64, limit: u64) -> str {
+    let out: Vec<str> = []
+    let chars = fixed
+    let removed: u64 = 0
+    let changed = chat.changed
+    let first: Map<u64, u64> = Map.new()
+    let note = observations(chat, window)
+    for i in 0..chat.batches.len() {
+        let batch = chat.batches[i]
+        if !retained(window, batch, i) {
+            removed += batch.end - batch.start
+            changed = true
+            continue
+        }
+        if !batch.pinned && !note.is_empty() {
+            chars += units(note)
+            out.push(plain_message("user", note))
+            note = ""
+        }
+        for j in batch.start..batch.end {
+            let row = chat.rows[j]
+            let full = if row.linked { row.run - 1 } else { j }
+            if window.cap != std.u64.MAX && row.role == "tool" && chat.rows[full].output.len() > window.cap {
+                if row.parts {
+                    let content = shorten_parts(bw.raw(row.wire, "content"), window.cap)
+                    let result = tool_parts(row.id, content)
+                    chars += message_chars(result, true)
+                    out.push(result)
+                } else {
+                    let shortened = truncate_middle(chat.rows[full].output, window.cap)
+                    chars += units(shortened)
+                    out.push(tool_response(row.id, shortened))
+                }
+                changed = true
+                continue
+            }
+            if row.run > 0 && window.cap == std.u64.MAX {
+                if first.lookup(row.run) is .Some(index) {
+                    let original = chat.rows[index]
+                    out.push(tool_response(row.id, original.alias))
+                    chars += original.alias_chars
+                    changed = true
+                    continue
+                }
+                first.insert(row.run, j)
+            }
+            if row.linked { out.push(tool_response(row.id, chat.rows[full].output)) }
+            else { out.push(row.wire.clone()) }
+            chars += row.chars
+        }
+    }
+    let total = estimate_tokens(chars)
+    if total > limit { return too_large(chars, limit) }
+    bw.ok("{\"messages\":${json_array(out)},\"estimatedTokens\":$total,\"compacted\":$changed,\"removed\":$removed}")
+}
+
+/// Form one model request. The input limit includes the supplied system text,
+/// any pinned messages and tool definitions. The latest user request and
+/// function arguments are never silently shortened.
+pub fn fit(system_prompt: str, messages: str, tools: str, limit: u64) -> str {
+    if !std.text.trim_start_view(messages).starts_with("[") || !std.text.trim_start_view(tools).starts_with("[")
+        || !bw.unique_json(messages) || !bw.unique_json(tools) {
+        return bw.err("Expected OpenAI message and tool arrays without duplicate fields.")
+    }
+    let input = bw.items(messages)
+    let media = adjust_media(mut input, "{}")
+    let chat = index_messages(input, media.omitted != 0) catch { BadChat { message } => return bw.err(message) }
+    let prefix_chars = units(system_prompt) + definition_chars(tools)
+    let fixed = prefix_chars
+    for batch in chat.batches {
+        if batch.pinned { fixed += chat.rows[batch.start].chars }
+    }
+    let costs = suffix_costs(chat)
+    let budget = char_limit(limit)
+    if fixed > budget { return too_large(fixed + costs[0], limit) }
+    let .Some(window) = choose_window(chat, costs, budget - fixed) else { return too_large(fixed + costs[0], limit) }
+    // Pinned rows are also emitted, so add their cost only there.
+    emit_window(chat, window, prefix_chars, limit)
+}

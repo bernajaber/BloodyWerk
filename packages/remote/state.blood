@@ -1,0 +1,177 @@
+namespace remote
+
+priv const DEFAULT_SERVER: str = "https://n8n-loop-804240560056.europe-west1.run.app"
+priv const INVALID_STATE: str = "The account state is unreadable. Restore the account configuration before making changes."
+priv const STORAGE_ERROR: str = "Could not access the local account data safely."
+
+/// The OS keyring owns all session data. The file only points at a random
+/// entry and records non-secret preferences and lifecycle flags.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct Config {
+    version: u64 = 1,
+    server_url: str,
+    auto_sync: bool = false,
+    slot: str = "",
+    synced: bool = false,
+    expired: bool = false,
+    dismissed_locked: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct Operation {
+    id: str,
+    kind: str,
+    stage: str = "preparing",
+    done: u64 = 0,
+    total: u64 = 0,
+    bytes_done: u64 = 0,
+    bytes_total: u64 = 0,
+    already_synced: u64 = 0,
+}
+
+priv fn default_config() -> Config needs { std.sys.Env } fails { Error } {
+    for key in ["BLOODYWERK_ACCOUNT_SERVER", "N8N_WERK_ACCOUNT_SERVER", "N8N_LOOP_ACCOUNT_SERVER"] {
+        if std.sys.Env.var(key) is .Some(value) && !value.trim().is_empty() {
+            return Config { server_url: normalize_server(value)? }
+        }
+    }
+    Config { server_url: DEFAULT_SERVER }
+}
+
+priv fn maybe_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
+    let info = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { .. } => fail problem(STORAGE_ERROR),
+    }
+    .Some(info)
+}
+
+priv fn directory(root: str, create: bool) -> str needs { std.sys.Fs } fails { Error } {
+    if !root.starts_with("/") || root == "/" || !safe_text(root, 3800) {
+        fail problem("A local application state directory is required.")
+    }
+    let dir = std.path.join(root, "remote")
+    if create && maybe_stat(dir)?.is_none() {
+        std.sys.Fs.make_dir_all(root) catch { _ => fail problem(STORAGE_ERROR) }
+        std.sys.Fs.create_dir_mode(dir, 448) catch {
+            std.sys.IoError { kind: .Exists, .. } => {
+                if maybe_stat(dir)?.is_none() { fail problem(STORAGE_ERROR) }
+            },
+            std.sys.IoError { .. } => fail problem(STORAGE_ERROR),
+        }
+    }
+    if maybe_stat(dir)? is .Some(info) {
+        if !(info.kind is .Dir) || (info.mode & 63) != 0 { fail problem("The remote state directory must be private (0700).") }
+    } else if create { fail problem(STORAGE_ERROR) }
+    dir
+}
+
+priv fn private_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536) catch { _ => fail problem(INVALID_STATE) }
+    bytes.to_str() catch { _ => fail problem(INVALID_STATE) }
+}
+
+priv fn read_config(dir: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let path = std.path.join(dir, "account.json")
+    if maybe_stat(path)?.is_none() { return default_config()? }
+    let raw = private_text(path)?
+    let cfg = std.json.decode<Config>(raw) catch { _ => fail problem(INVALID_STATE) }
+    if cfg.version != 1 || cfg.server_url.is_empty() || (cfg.slot.is_empty() && cfg.synced) ||
+        (!cfg.slot.is_empty() && (!valid_slot(cfg.slot) || cfg.expired)) ||
+        (normalize_server(cfg.server_url) ?? "") != cfg.server_url {
+        fail problem(INVALID_STATE)
+    }
+    cfg
+}
+
+priv fn save_config(dir: str, config: Config) needs { std.sys.Fs } fails { Error } {
+    if !bw.save(std.path.join(dir, "account.json"), std.json.encode(config)) { fail problem(STORAGE_ERROR) }
+}
+
+priv fn read_session(config: Config) -> Session needs { Desktop } fails { Error } {
+    if config.slot.is_empty() { fail problem("Sign in to use this service.") }
+    let payload = Desktop.get(config.slot)?
+    let session = std.json.decode<Session>(payload) catch { _ => fail problem(LOCKED) }
+    // Rewriting account.json must never redirect an existing bearer credential.
+    if !session_valid(session, config.server_url) { fail problem(LOCKED) }
+    session
+}
+
+priv fn marker_path(dir: str, id: str) -> str { std.path.join(dir, "cancel-$id") }
+priv fn op_path(dir: str) -> str { std.path.join(dir, "operation.json") }
+
+priv fn begin(dir: str, kind: str) -> Operation needs { std.sys.Random, std.sys.Fs } fails { Error } {
+    let id = bw.id()
+    if !valid_slot(id) { fail problem("Secure random data is unavailable.") }
+    let op = Operation { id, kind: kind.clone() }
+    write_operation(dir, op)?
+    op
+}
+
+priv fn write_operation(dir: str, op: Operation) needs { std.sys.Fs } fails { Error } {
+    if !bw.save(op_path(dir), std.json.encode(op)) { fail problem(STORAGE_ERROR) }
+}
+
+priv fn finish(dir: str, op: Operation) needs { std.sys.Fs } {
+    std.sys.Fs.remove(op_path(dir)) ?? ()
+    std.sys.Fs.remove(marker_path(dir, op.id)) ?? ()
+}
+
+/// A crashed process releases its lock even if it leaves operation.json behind.
+priv fn active_operation(dir: str) -> Option<Operation> needs { std.sys.Fs } fails { Error } {
+    let path = op_path(dir)
+    if maybe_stat(path)?.is_none() { return .None }
+    let locked = std.sys.Fs.try_lock_path(path) catch { _ => fail problem(STORAGE_ERROR) }
+    if move locked is .Some(guard) {
+        std.sys.Fs.Lock.release(move guard)
+        return .None
+    }
+    let raw = private_text(path) catch { Error { .. } => return .None }
+    let op = std.json.decode<Operation>(raw) catch { std.json.Bad { .. } => return .None }
+    if !valid_slot(op.id) || cancelled(marker_path(dir, op.id)) { return .None }
+    .Some(op)
+}
+
+priv fn cancel_operation(dir: str, login: bool) needs { std.sys.Fs } fails { Error } {
+    let .Some(op) = active_operation(dir)? else { return }
+    let matches = if login { op.kind == "signing-in" } else { op.kind == "upload" || op.kind == "download" }
+    if matches && !bw.save(marker_path(dir, op.id), "1") { fail problem(STORAGE_ERROR) }
+}
+
+priv fn progress(op: Operation) -> str {
+    let label = if op.kind == "upload" { "Uploading" } else { "Downloading" }
+    let p = "{\"direction\":${bw.q(op.kind)},\"stage\":${bw.q(op.stage)},\"done\":${op.done},\"total\":${op.total},\"bytesDone\":${op.bytes_done},\"bytesTotal\":${op.bytes_total},\"alreadySynced\":${op.already_synced}}"
+    bw.put(p, "label", bw.q("$label ${op.stage} (${op.done} / ${op.total})"))
+}
+
+priv fn account_status(cfg: Config, active: Option<Operation>) -> str needs { Desktop } {
+    let result = "{\"signedIn\":false,\"cloudActive\":false,\"serverUrl\":${bw.q(cfg.server_url)},\"autoSync\":${cfg.auto_sync},\"manualSyncOnly\":true}"
+    let notice = ""
+    if cfg.expired { notice = "Your cloud session is no longer active. Sign in again to reconnect." }
+    if !cfg.slot.is_empty() {
+        match try read_session(cfg) {
+            .Ok(s) => {
+                let user = "{\"id\":${bw.q(s.account_id)},\"email\":${bw.q(s.email)},\"name\":${bw.q(s.name)}}"
+                result = bw.put(result, "signedIn", "true")
+                result = bw.put(result, "account", user)
+                if cfg.synced { result = bw.put(result, "cloudActive", "true") }
+                else { result = bw.put(result, "pendingInitialSync", "true") }
+            },
+            .Err(_) => {
+                result = bw.put(result, "error", bw.q(LOCKED))
+                if !cfg.dismissed_locked { notice = LOCKED }
+            },
+        }
+    }
+    if !notice.is_empty() { result = bw.put(result, "unexpectedSignOut", bw.put("{}", "reason", bw.q(notice))) }
+    if active is .Some(op) {
+        if op.kind == "signing-in" || op.kind == "signing-out" { result = bw.put(result, "busy", bw.q(op.kind)) }
+        if op.kind == "upload" || op.kind == "download" {
+            if op.kind == "upload" { result = bw.put(result, "busy", "\"uploading\"") }
+            result = bw.put(result, "syncProgress", progress(op))
+        }
+    }
+    result
+}

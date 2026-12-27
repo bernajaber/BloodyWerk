@@ -1,0 +1,249 @@
+/// Sync is a merge. A remote machine cannot change a local folder binding,
+/// select a thread, change permissions, enqueue a message or delete history.
+namespace workspace
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct MergeReport {
+    projects_added: u64 = 0,
+    threads_added: u64 = 0,
+    threads_updated: u64 = 0,
+    conflicts: Vec<str> = [],
+}
+
+priv fn sync_rows(raw: str) -> Vec<str> fails { Error } {
+    require_array(raw)?
+    let rows = bw.items(raw)
+    if rows.len() > MAX_SYNC_ROWS { fail problem("Too many sync records.") }
+    let seen: Set<str> = Set.new()
+    for row in rows {
+        require_object(row, [])?
+        let id = portable_id(bw.text(row, "id"))?
+        if !seen.insert(id) { fail problem("Duplicate sync record ID.") }
+    }
+    rows
+}
+
+priv fn synced_time(row: str, key: str, fallback: u64) -> u64 fails { Error } {
+    if !has(row, key) { return fallback }
+    int_arg(bw.raw(row, key), 0, MAX_SEQ, "sync timestamp")?
+}
+
+priv fn synced_source(raw: str) -> Source fails { Error } {
+    require_object(raw, [])?
+    let id = portable_id(bw.text(raw, "id"))?
+    let name = string_arg(bw.raw(raw, "name"), 1, 500, "source name")?
+    if name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\u{0}") {
+        fail problem("Invalid sync source name.")
+    }
+    let kind = bw.text(raw, "kind")
+    if kind == "folder" {
+        return Source { id, kind, name, problem: .Some("Select this folder on this computer.") }
+    }
+    if kind != "repo" { fail problem("Unknown sync source kind.") }
+    let url = repo_url(bw.raw(raw, "url"))?
+    let branch: Option<str> = if bw.raw(raw, "branch") == "null" { .None }
+        else { .Some(string_arg(bw.raw(raw, "branch"), 1, 255, "branch")?) }
+    Source { id, kind, name, url: .Some(url), branch }
+}
+
+priv fn synced_project(raw: str) -> Project fails { Error } {
+    let id = portable_id(bw.text(raw, "id"))?
+    let name = string_arg(bw.raw(raw, "name"), 1, 500, "sync project name")?.trim()
+    if name.is_empty() { fail problem("Invalid sync project name.") }
+    let p = Project { id, name, created_at: synced_time(raw, "createdAt", 0)?, sources: [] }
+    if has(raw, "sources") {
+        let sources = sync_rows(bw.raw(raw, "sources"))?
+        if sources.len() > 100 { fail problem("Too many sync sources.") }
+        for item in sources { p.sources.push(synced_source(item)?) }
+    }
+    if p.sources.is_empty() {
+        p.sources.push(Source { id: "local", kind: "folder", name: "folder", problem: .Some("Select this folder on this computer.") })
+    }
+    if has(raw, "groups") {
+        let data = bw.raw(raw, "groups")
+        require_array(data)?
+        let groups = bw.items(data)
+        if groups.len() > MAX_SYNC_ROWS { fail problem("Too many sync groups.") }
+        let seen: Set<str> = Set.new()
+        for item in groups {
+            let group = validated_group(item)?
+            if knowledge.clean_text(group.id) != group.id || !seen.insert(group.id.clone()) { fail problem("Invalid sync group ID.") }
+            group.worktree_ids.clear()
+            p.groups.push(group)
+        }
+    }
+    if has(raw, "icon") {
+        let icon = bw.raw(raw, "icon")
+        if icon != "null" { p.icon = checked_icon(without(icon, ["image"]))? }
+    }
+    p
+}
+
+priv fn synced_thread(row: str, p: Project) -> Summary fails { Error } {
+    let id = portable_id(bw.text(row, "id"))?
+    let title = if has(row, "title") { string_arg(bw.raw(row, "title"), 0, 200, "thread title")?.trim() } else { "" }
+    let created = synced_time(row, "createdAt", 0)?
+    if bw.flag(row, "busy") || (has(row, "status") && bw.text(row, "status") != "idle") {
+        fail problem("Cannot merge a running thread.")
+    }
+    let m = Summary {
+        id, project_id: p.id.clone(), created_at: created, updated_at: synced_time(row, "updatedAt", created)?,
+        title: if title.is_empty() { "New thread" } else { title }, settings: Settings {},
+    }
+    if bw.raw(row, "archivedAt") != "null" { m.archived_at = .Some(synced_time(row, "archivedAt", 0)?) }
+    if bw.flag(row, "pinned") { m.pinned = .Some(true) }
+    if optional_id(bw.raw(row, "workspaceGroupId"))? is .Some(group) && find_group(p, group).is_some() && group != "default" {
+        m.workspace_group_id = .Some(group.clone())
+    }
+    // A checkout on another machine must never fall back to a local folder.
+    if optional_id(bw.raw(row, "worktreeId"))? is .Some(tree) { m.worktree_id = .Some(portable_id(tree)?) }
+    if optional_id(bw.raw(row, "startedBy"))? is .Some(parent) { m.started_by = .Some(portable_id(parent)?) }
+    if optional_id(bw.raw(row, "forkedFrom"))? is .Some(source) {
+        m.forked_from = .Some(portable_id(source)?)
+        if has(row, "inheritedTurns") { m.inherited_turns = .Some(int_arg(bw.raw(row, "inheritedTurns"), 1, 100000, "fork length")?) }
+    }
+    m
+}
+
+priv fn synced_events(raw: str, id: str) -> (Vec<str>, u64) fails { Error } {
+    if raw.len() > MAX_LOG_BYTES { fail problem("The thread exceeds the sync size limit.") }
+    require_object(raw, ["version","messages","events"])?
+    if bw.num(raw, "version") != 1 { fail problem("Unsupported sync log version.") }
+    if has(raw, "messages") { require_array(bw.raw(raw, "messages"))? }
+    let data = bw.raw(raw, "events")
+    require_array(data)?
+    let next: u64 = 0
+    let rows: Vec<str> = []
+    let running = false
+    for event in bw.items(data) {
+        let row = stamp(event, id, mut next)?
+        let kind = bw.text(row, "type")
+        if kind == "turn.started" {
+            if running { fail problem("Overlapping sync turns.") }
+            running = true
+        }
+        if kind == "turn.finished" {
+            if !running || bw.flag(row, "withdrawn") { fail problem("Invalid synced turn boundary.") }
+            running = false
+        }
+        let safe = portable_event(row, [])?
+        check_event(safe)?
+        rows.push(safe)
+    }
+    if running { fail problem("Cannot merge an unfinished turn.") }
+    (rows, next)
+}
+
+priv fn prefix_length(dir: str, t: Thread, rows: Vec<str>, roots: Vec<str>) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let n: u64 = 0
+    for block in t.log {
+        if n >= rows.len() { break }
+        for row in read_segment(dir, t.meta.id, block)? {
+            if n >= rows.len() { break }
+            if portable_event(row, roots)? != rows[n] { return .None }
+            n += 1
+        }
+    }
+    .Some(n)
+}
+
+priv fn merge_thread(mut db: Store, mut journal: Journal, root: str, meta: str, log: str, mut result: MergeReport)
+    needs { StateIO } fails { Error } {
+    let pid = portable_id(bw.text(meta, "projectId"))?
+    let pi = project_index(db, pid)?
+    let incoming = synced_thread(meta, db.projects[pi])?
+    let id = incoming.id.clone()
+    let (rows, next) = synced_events(log, id)?
+    let watermark = if has(meta, "nextSeq") {
+        int_arg(bw.raw(meta, "nextSeq"), next, MAX_SEQ + 1, "sync event sequence")?
+    } else { next }
+    let i = db.threads.len()
+    let start: u64 = 0
+    if (try thread_index(db, id)) is .Ok(existing) {
+        let t = db.threads[existing]
+        if t.meta.project_id != pid || t.meta.status != "idle" {
+            result.conflicts.push(id)
+            return
+        }
+        let .Some(prefix) = prefix_length(journal.dir, t, rows, private_roots(root, db.projects[pi]))? else {
+            result.conflicts.push(id)
+            return
+        }
+        if prefix == rows.len() { return }
+        if bw.num(rows[prefix], "seq") < t.next_seq {
+            result.conflicts.push(id)
+            return
+        }
+        i = existing
+        start = prefix
+        if t.meta.updated_at > MAX_SEQ { fail problem("Thread timestamp limit reached.") }
+        db.threads[i].meta.updated_at = std.num.max(t.meta.updated_at + 1, incoming.updated_at)
+        result.threads_updated += 1
+    } else {
+        db.threads.push(Thread { meta: incoming })
+        result.threads_added += 1
+    }
+    // Keep all the original local bytes, even if the wire version redacted
+    // parts of them. An accepted extension only installs new suffix segments.
+    let suffix = rows.slice(start, rows.len())
+    stage_log(mut journal, mut db.threads[i].log, suffix)?
+    db.threads[i].next_seq = watermark
+    for event in suffix {
+        if bw.text(event, "type") == "turn.finished" { db.threads[i].meta.last_turn_status = .Some(bw.text(event, "status")) }
+    }
+}
+
+priv fn merge_state(root: str, data: str) -> str needs { StateIO } fails { Error, std.sys.IoError } {
+    if data.len() > MAX_SYNC_BYTES || !bw.unique_json(data) { fail problem("Invalid workspace snapshot.") }
+    require_object(data, ["version","collections","threads"])?
+    if bw.num(data, "version") != 1 { fail problem("Unsupported workspace snapshot version.") }
+    let collections = bw.raw(data, "collections")
+    require_object(collections, ["projects","threads"])?
+    let projects = sync_rows(bw.raw(collections, "projects"))?
+    let threads = sync_rows(bw.raw(collections, "threads"))?
+    let payloads = bw.raw(data, "threads")
+    require_object(payloads, [])?
+    let dir = store_dir(root)?
+    let lock = lock_store(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = load_store(dir)?
+    let before = workspace_view(db)
+    let previous = file_keys(db)
+    let journal = Journal { dir: dir.clone() }
+    let result = MergeReport {}
+    for row in projects {
+        if (try project_index(db, bw.text(row, "id"))).is_ok() { continue }
+        db.projects.push(synced_project(row)?)
+        result.projects_added += 1
+    }
+    let records: Map<str, u64> = Map.new()
+    for i in 0..threads.len() { records.insert(bw.text(threads[i], "id"), i) }
+    // A pull includes the complete metadata collection but only the missing
+    // or longer event logs. A record with no payload is intentionally skipped.
+    let cursor = std.json.Cursor.new(payloads)
+    loop {
+        let field = cursor.next_field() catch { std.json.Bad { .. } => fail problem("Invalid sync log map.") }
+        let .Some(pair) = field else { break }
+        let id = pair.key_str() ?? ""
+        let .Some(index) = records.lookup(id) else { fail problem("Missing metadata for synced thread.") }
+        let bytes = pair.value.raw() catch { std.json.Bad { .. } => fail problem("Invalid sync log.") }
+        let log = std.bytes.to_str(bytes) ?? ""
+        merge_thread(mut db, mut journal, root, threads[index], log, mut result)?
+    }
+    if result.projects_added + result.threads_added + result.threads_updated > 0 {
+        advance(mut db, before)?
+        commit(db, journal, previous)?
+    }
+    std.json.encode(result)
+}
+
+/// No network, account state or server authority is available to this entry
+/// point. Every downloaded log passes validation before the index is published.
+pub fn restore(root: str, snapshot_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let raw = merge_state(root, snapshot_json.trim()) catch {
+        Error { message } => return bw.err(message),
+        std.sys.IoError { .. } => return bw.err("Workspace storage operation failed."),
+    }
+    bw.ok(raw)
+}

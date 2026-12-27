@@ -1,0 +1,357 @@
+/// Git is authoritative for linked checkouts. The sidecar holds only app IDs, labels, order and base metadata.
+namespace gitops
+
+@derive(std.Json)
+priv struct Tree {
+    id: str
+    name: str
+    created: u64
+    root: str
+    path: str
+    branch: str
+    base: str
+    start: str
+    adopted: bool
+    identity: str = ""
+}
+
+priv struct Checkout {
+    path: str
+    branch: str
+    locked: bool
+    missing: bool
+}
+
+priv fn lock_repo(r: Repo, state: str) -> std.sys.Fs.Lock needs { Disk } fails { Problem } {
+    let top = line(git(r, ["rev-parse", "--show-toplevel"])?)
+    if state == top || state.starts_with("$top/") {
+        fail problem("Keep the app data folder outside the Git checkout before changing it.")
+    }
+    let common = line(git(r, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?)
+    let dir = "$state/locks"
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail problem("Could not create the Git lock folder.") }
+    std.sys.Fs.lock_path("$dir/${digest(common)}") catch { std.sys.IoError { .. } => fail problem("Could not lock the repository.") }
+}
+
+priv fn registry(state: str, project: str) -> str { "$state/projects/${digest(project)}.json" }
+
+priv fn repo_identity(r: Repo) -> str needs { Disk } fails { Problem } {
+    let common = line(git(r, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?)
+    let info = std.sys.Fs.stat(common) catch { e => fail io_problem(e) }
+    if info.inode == 0 { return "" }
+    digest("${info.dev}:${info.inode}")
+}
+
+// The main folder can be renamed and its links repaired with git worktree repair.
+// Match the Git common directory's filesystem identity before rebinding any IDs.
+// This read stays side-effect free. The next locked mutation persists the new root.
+priv fn load_trees(here: Repo, state: str, project: str) -> Vec<Tree> needs { Disk } fails { Problem } {
+    let trees = read_registry(registry(state, project))?
+    if trees.is_empty() || exists(trees[0].root) { return trees }
+    let identity = repo_identity(here)?
+    if identity == "" || trees[0].identity != identity { return trees }
+    let root = checkouts(here)?[0].path
+    for t in mut trees {
+        if t.identity == identity { t.root = root.clone() }
+    }
+    trees
+}
+
+priv fn read_registry(path: str) -> Vec<Tree> needs { std.sys.Fs } fails { Problem } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        std.sys.IoError { .. } | std.Malformed { .. } => fail problem("Cannot read worktree metadata."),
+    }
+    std.json.decode<Vec<Tree>>(raw) catch { std.json.Bad { .. } => fail problem("Invalid worktree metadata.") }
+}
+
+// Two projects may point to the same repository (e.g. two subfolders). A tree
+// registered to either project is never eligible for outside-worktree deletion.
+priv fn registrations(state: str, project: str, main: Repo) -> Vec<Tree> needs { Disk } fails { Problem } {
+    let known = load_trees(main, state, project)?
+    for t in known { if t.root != main.dir { fail problem("The project belongs to another repository.") } }
+    let folder = "$state/projects"
+    let files = std.sys.Fs.list(folder) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return known,
+        std.sys.IoError { .. } => fail problem("Cannot check worktree ownership."),
+    }
+    let own = registry(state, project)
+    for entry in files {
+        let path = "$folder/${entry.name}"
+        if path == own || !entry.name.ends_with(".json") { continue }
+        if !(entry.kind is .File) { fail problem("Invalid worktree registry.") }
+        for t in read_registry(path)? {
+            known.push(t.clone())
+        }
+    }
+    known
+}
+
+priv fn store_trees(state: str, project: str, trees: Vec<Tree>) needs { std.sys.Fs } fails { Problem } {
+    if !bw.save(registry(state, project), std.json.encode(trees)) {
+        fail problem("Failed to save worktree metadata.")
+    }
+}
+
+priv fn checkouts(r: Repo) -> Vec<Checkout> needs { Disk } fails { Problem } {
+    let raw = git(r, ["worktree", "list", "--porcelain", "-z"])?
+    let all: Vec<Checkout> = []
+    for block in raw.split("\0\0") {
+        let path = ""
+        let name = ""
+        let locked = false
+        for row in block.split("\0") {
+            if row.starts_with("worktree ") { path = row[9..].clone() }
+            if row.starts_with("branch refs/heads/") { name = row[18..].clone() }
+            if row == "locked" || row.starts_with("locked ") { locked = true }
+            if row == "bare" { fail problem("A non-bare main checkout is required.") }
+        }
+        if path.is_empty() { continue }
+        let missing = !exists(path)
+        all.push(Checkout { path: move path, branch: move name, locked, missing })
+    }
+    if all.is_empty() { fail problem("No Git checkout was found.") }
+    all
+}
+
+priv fn worktree_json(t: Tree, checkout: Option<Checkout>) -> str {
+    let branch_name = t.branch.clone()
+    let issue = "The worktree folder is missing or no longer registered."
+    if checkout is .Some(c) && !c.missing {
+        if c.branch != "" { branch_name = c.branch.clone() }
+        issue = ""
+    }
+    let name = if t.name == "" { branch_name.clone() } else { t.name.clone() }
+    let base = if branch_name == t.base { "" } else { t.base.clone() }
+    let start = if t.start == "" { "" } else { ",\"baseCommit\":${bw.q(t.start)}" }
+    let details = "{\"repoRoot\":${bw.q(t.root)},\"path\":${bw.q(t.path)},\"branch\":${bw.q(branch_name)},\"baseBranch\":${nullable(base)}$start}"
+    let adopted = if t.adopted { ",\"adopted\":true" } else { "" }
+    "{\"id\":${bw.q(t.id)},\"name\":${bw.q(name)},\"createdAt\":${t.created},\"repos\":[$details],\"problem\":${nullable(issue)},\"placement\":\"local\"$adopted}"
+}
+
+priv fn by_path(all: Vec<Checkout>, path: str) -> Option<Checkout> {
+    for c in all { if c.path == path { return .Some(c.clone()) } }
+    .None
+}
+
+priv fn registered(trees: Vec<Tree>, path: str) -> bool {
+    for t in trees { if t.path == path { return true } }
+    false
+}
+
+priv fn tree_index(trees: Vec<Tree>, tree_id: str) -> u64 fails { Problem } {
+    for i in 0..trees.len() { if trees[i].id == tree_id { return i } }
+    fail problem("Worktree not found.")
+}
+
+priv fn list_trees(here: Repo, state: str, project: str) -> str needs { Disk } fails { Problem } {
+    let trees = load_trees(here, state, project)?
+    if trees.is_empty() { return "[]" }
+    let all = checkouts(here)?
+    let result: Vec<str> = []
+    for t in trees {
+        if t.root != all[0].path { fail problem("The project belongs to another repository.") }
+        result.push(worktree_json(t, by_path(all, t.path)))
+    }
+    array(result)
+}
+
+// Never open or remove a path on the strength of a caller-supplied ID or a sidecar entry alone.
+priv fn verify_tree(all: Vec<Checkout>, tree: Tree) -> Checkout needs { Disk } fails { Problem } {
+    if all.is_empty() || all[0].path != tree.root || tree.path == tree.root {
+        fail problem("That worktree is not a linked checkout of this project.")
+    }
+    let .Some(checkout) = by_path(all, tree.path) else { fail problem("Worktree not found.") }
+    if checkout.missing || canonical(tree.path)? != tree.path || repo_top(repo(tree.path)) != tree.path {
+        fail problem("Worktree not found.")
+    }
+    let common: Vec<str> = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+    if git(repo(tree.root), common)? != git(repo(tree.path), common)? {
+        fail problem("That folder belongs to a different repository.")
+    }
+    checkout
+}
+
+priv fn resolve_checkout(here: Repo, state: str, at: str) -> Repo needs { Disk } fails { Problem } {
+    if at.starts_with("\"") {
+        let _ = id(at)?
+        return here.clone()
+    }
+    place(at)?
+    let tree_id = bw.text(at, "worktreeId")
+    if tree_id == "" { return here.clone() }
+    let trees = load_trees(here, state, bw.text(at, "projectId"))?
+    let ix = tree_index(trees, tree_id)?
+    let all = checkouts(here)?
+    let c = verify_tree(all, trees[ix])?
+    let current = repo_top(here)
+    if current != all[0].path && current != c.path { fail problem("The active folder is in a different checkout.") }
+    let pre = prefix(here)?
+    let target = std.path.normalize(std.path.join(c.path, pre))
+    if !exists(target) || canonical(target)? != target || repo_top(repo(target)) != c.path {
+        fail problem("The project folder is missing from this worktree.")
+    }
+    repo(target)
+}
+
+priv fn outside(r: Repo, state: str, project: str) -> str needs { Disk } fails { Problem } {
+    if repo_top(r) == "" { return "[]" }
+    let all = checkouts(r)?
+    let trees = registrations(state, project, repo(all[0].path))?
+    let out: Vec<str> = []
+    for i in 1..all.len() {
+        let c = all[i]
+        if c.branch != "" && !c.missing && !registered(trees, c.path) {
+            out.push("{\"path\":${bw.q(c.path)},\"branch\":${bw.q(c.branch)}}")
+        }
+    }
+    array(out)
+}
+
+priv fn reported(message: str, blocked: str, warnings: Vec<str>, conflicts: Vec<str>, tree_id: str) -> str {
+    "{\"message\":${bw.q(message)},\"blocked\":$blocked,\"warnings\":${qlist(warnings)},\"conflicts\":${qlist(conflicts)},\"worktreeId\":${nullable(tree_id)}}"
+}
+
+priv fn done(message: str) -> str { reported(message, "null", [], [], "") }
+
+priv fn remote_leaf(remotes: Vec<str>, name: str) -> str {
+    let n: u64 = 0
+    for remote in remotes {
+        if !remote.is_empty() && name.starts_with("$remote/") && remote.len() + 1 > n { n = remote.len() + 1 }
+    }
+    if n > 0 { name[n..].clone() } else { "" }
+}
+
+priv fn adoption(all: Vec<Checkout>, trees: Vec<Tree>, path: str, tree_id: str, label: str) -> Tree
+    needs { Disk, std.sys.Clock } fails { Problem } {
+    let real = canonical(path)?
+    let .Some(c) = by_path(all, real) else { fail problem("The folder is not a worktree of this repository.") }
+    if real == all[0].path { fail problem("The main checkout cannot be imported.") }
+    if c.branch == "" { fail problem("The worktree needs a branch.") }
+    if registered(trees, real) { fail problem("The worktree is already registered.") }
+    let default_name = default_branch(repo(all[0].path))
+    let tree = Tree {
+        id: tree_id.clone(), name: label.clone(), root: all[0].path.clone(), created: bw.now(),
+        path: move real, branch: c.branch.clone(), start: "", adopted: true, identity: repo_identity(repo(all[0].path))?,
+        base: if c.branch == default_name { "" } else { default_name.clone() },
+    }
+    let _ = verify_tree(all, tree)?
+    tree
+}
+
+priv fn create_tree(here: Repo, state: str, project: str, input: str) -> str needs { Access } fails { Problem } {
+    object(input, ["branch", "existing", "from", "name", "placement", "adopt"])?
+    local(bw.raw(input, "placement"))?
+    let requested = maybe_text(input, "branch", 200)?.trim()
+    let existing = maybe_text(input, "existing", 250)?
+    let from = maybe_text(input, "from", 250)?
+    let adopt = maybe_text(input, "adopt", 4096)?
+    let label = maybe_text(input, "name", 100)?.trim()
+    let keys = bw.keys(input)
+    if (keys.contains("name") && label == "") || (keys.contains("branch") && requested == "") {
+        fail problem("The name cannot be blank.")
+    }
+    if (existing != "" && (requested != "" || from != "")) ||
+        (adopt != "" && (requested != "" || existing != "" || from != "")) {
+        fail problem("Choose a new branch, an existing branch, or a worktree to adopt.")
+    }
+    let all = checkouts(here)?
+    let main = repo(all[0].path)
+    if repo_top(here) != main.dir { fail problem("Create worktrees from the project's main checkout.") }
+    let trees = load_trees(here, state, project)?
+    for t in trees { if t.root != main.dir { fail problem("The project belongs to another repository.") } }
+    let uid = fresh_id()?
+    let tree = if adopt != "" {
+        adoption(all, registrations(state, project, main)?, adopt, uid, label)?
+    } else {
+        add_worktree(main, state, uid, Start { requested, existing, from, label })?
+    }
+    let on = tree.branch.clone()
+    trees.push(move tree)
+    store_trees(state, project, trees) catch {
+        Problem { .. } => {
+            if adopt != "" { fail problem("Could not register the existing worktree.") }
+            fail problem("Git created the worktree on $on, but saving its ID failed. Import it from the worktrees on disk.")
+        }
+    }
+    reported("Opened the worktree on $on.", "null", [], [], uid)
+}
+
+priv struct Start {
+    requested: str
+    existing: str
+    from: str
+    label: str
+}
+
+priv fn add_worktree(main: Repo, state: str, uid: str, options: Start) -> Tree
+    needs { Disk, std.sys.Clock } fails { Problem } {
+    let requested = options.requested
+    let existing = options.existing
+    let from = options.from
+    let label = options.label
+    let name = if requested == "" { "werk/${uid[..8]}" } else { requested.clone() }
+    let main_name = default_branch(main)
+    let remotes = git(main, ["remote"])?.lines()
+    let start = from.clone()
+    let base = ""
+    let create = true
+    let track = false
+    if existing != "" {
+        check_branch(main, existing, false)?
+        if is_branch(main, existing) {
+            create = false
+            name = existing.clone()
+            start = name.clone()
+        } else {
+            name = remote_leaf(remotes, existing)
+            if name == "" || !is_remote(main, existing) { fail problem("The requested branch does not exist.") }
+            check_branch(main, name, false)?
+            track = true
+            start = "refs/remotes/$existing"
+        }
+        if main_name != name { base = main_name.clone() }
+    } else {
+        check_branch(main, name, true)?
+        if start == "" {
+            if main_name != "" && remotes.contains("origin") {
+                let _ = succeeds(main, ["fetch", "-q", "origin", "refs/heads/$main_name"])
+            }
+            if main_name != "" && is_remote(main, "origin/$main_name") { start = "origin/$main_name" }
+            else if main_name != "" { start = main_name.clone() }
+            else { start = branch(main) }
+        }
+        if start == "" { fail problem("There are no commits to branch from.") }
+        check_branch(main, start, false)?
+        base = start.clone()
+        if is_branch(main, start) { start = "refs/heads/$start" }
+        else if is_remote(main, start) {
+            if remote_leaf(remotes, start) == name {
+                track = true
+                base = if main_name != name { main_name.clone() } else { "" }
+            }
+            start = "refs/remotes/$start"
+        } else { fail problem("The requested base branch does not exist.") }
+    }
+    if create && is_branch(main, name) { fail problem("A local branch with that name already exists.") }
+    let identity = repo_identity(main)?
+    let parent = "$state/worktrees"
+    std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => fail problem("Could not create the worktree folder.") }
+    if canonical(parent)? != parent { fail problem("The worktree folder must not be redirected.") }
+    let path = "$parent/$uid"
+    if exists(path) { fail problem("The selected worktree path is already occupied.") }
+    let args: Vec<str> = ["worktree", "add", "-q"]
+    if create {
+        args.push(if track { "--track" } else { "--no-track" })
+        args.push("-b")
+        args.push(name.clone())
+    }
+    args.push(path.clone())
+    args.push(start.clone())
+    let _ = git(main, args)?
+    let saved = tip(repo(path), "HEAD")
+    Tree {
+        id: uid.clone(), name: if label == name { "" } else { label.clone() }, root: main.dir.clone(),
+        path: move path, branch: move name, base: move base, start: move saved, adopted: false, created: bw.now(), identity,
+    }
+}

@@ -1,0 +1,134 @@
+namespace settings
+
+test "loopback callback requires a local host, exact path, HTTP method, and complete headers" {
+    let request = "GET /auth/callback?state=abc&code=example HTTP/1.1\r\nHost: 127.0.0.1:1234\r\n\r\n"
+    assert callback_request(request, 1234)? == "http://127.0.0.1:1234/auth/callback?state=abc&code=example"
+    for bad in [
+        request.replace("127.0.0.1", "external.invalid"),
+        request.replace("1234", "1235"),
+        request.replace("GET", "POST"),
+        request.replace("callback?", "callback2?"),
+        request.replace("Host:", "Host: 127.0.0.1:1234\r\nHost:"),
+        request.replace("Host:", "Ignored:"),
+        request.trim(),
+    ] {
+        assert (try callback_request(bad, 1234)).is_err()
+    }
+}
+
+priv fn read_probe_request(fd: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 65536 && std.sys.Clock.now() < deadline {
+        let n = std.sys.Net.recv_upto(fd, mut bytes, 4096) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+            std.sys.IoError { .. } => return "",
+        }
+        if n == 0 { break }
+        let raw = bytes.to_str() ?? ""
+        let end = raw.find("\r\n\r\n") catch { NotFound { .. } => continue }
+        let length: u64 = 0
+        for line in raw[..end].lines() {
+            if std.text.ascii_lower_str(line).starts_with("content-length:") {
+                length = std.num.parse_u64(line[15..].trim()) ?? 0
+            }
+        }
+        if raw.len() >= end + 4 + length { return raw }
+    }
+    ""
+}
+
+priv fn receive_probes(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    let requests: Vec<str> = []
+    while std.sys.Clock.now() < deadline && requests.len() < 2 {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+            std.sys.IoError { .. } => break,
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let request = read_probe_request(fd, deadline)
+        if request == "" { break }
+        let status = if requests.is_empty() { "200 OK" } else { "401 Unauthorized" }
+        let payload = if requests.is_empty() {
+            r#"{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}"#
+        } else { r#"{"error":{"message":"Fixture rejected fixture-loopback-key"}}"# }
+        let reply = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${payload.len()}\r\n\r\n$payload"
+        std.sys.Net.set_nonblocking(fd, false) catch { std.sys.IoError { .. } => break }
+        std.sys.Net.send(fd, reply) catch { std.sys.IoError { .. } => break }
+        requests.push(request)
+    }
+    requests
+}
+
+test "real loopback testCredential sends the saved key only in a bounded authenticated model probe" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Net.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("bw-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let input = "[{\"name\":\"Local mock provider\",\"providerId\":\"custom\",\"baseURL\":\"http://127.0.0.1:$port/v1\",\"apiKey\":\"fixture-loopback-key\"}]"
+        let c = first_credential(invoke(root, "addCredential", input))
+        let id = bw.text(c, "id")
+        let _ = invoke(root, "addModels", "[${test_custom(id)}]")
+        let args = "[${bw.q(id)}]"
+        let (ok, denied, requests) = scope {
+            let server = fork { receive_probes(listener) }
+            let a = invoke(root, "testCredential", args)
+            let b = invoke(root, "testCredential", args)
+            (a, b, server.join_ok())
+        }
+        assert bw.text(first_credential(ok), "status") == "connected"
+        assert bw.text(first_credential(denied), "status") == "error"
+        assert !ok.contains("fixture-loopback-key") && !denied.contains("fixture-loopback-key")
+        assert !bw.load(store_path(root), "").contains("fixture-loopback-key")
+        assert requests.len() == 2
+        for request in requests {
+            assert request.starts_with("POST /v1/chat/completions ")
+            assert request.contains("Authorization: Bearer fixture-loopback-key")
+            let start = request.find("\r\n\r\n") ?? 0
+            let body = request[start + 4..].clone()
+            assert bw.text(body, "model") == "neon-1" && bw.num(body, "max_tokens") == 32
+            assert bw.raw(body, "tools") == "null" && !body.contains("fixture-loopback-key")
+        }
+    }
+}
+
+test "real loopback desktop callback consumes the matching session without reflecting its parameters" {
+    provide { TestHost, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("bw-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let uri = "http://127.0.0.1:$port/auth/callback"
+        let start = start_chatgpt(root, "", uri, true)?
+        let state = query_value(bw.text(start, "authorizeUrl"), "state")
+        let id = bw.text(start, "sessionId")
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let query = "state=$state&error=access_denied&error_description=private-message"
+        std.sys.Net.send(client, "GET /auth/callback?$query HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")?
+        let .Err(err) = try browser_exchange(root, id, listener, port) else { fail invalid() }
+        assert err.message.contains("canceled") && !err.message.contains("private-message")
+        let bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(client, mut bytes, 4096)?
+        let reply = bytes.to_str() ?? ""
+        assert reply.starts_with("HTTP/1.1 400") && reply.contains("Cache-Control: no-store")
+        assert !reply.contains(state) && !reply.contains("private-message")
+        assert load_store(root)?.sessions.is_empty()
+        assert FixtureControl.snapshot().vault.len() == 0 && !FixtureControl.snapshot().unexpected
+    }
+}

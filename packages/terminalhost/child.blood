@@ -1,0 +1,209 @@
+namespace terminalhost
+
+@derive(std.Json)
+priv struct Program {
+    argv: Vec<str> = []
+    env: Vec<str> = []
+    command: str = ""
+    startup: str = ""
+    timeout: u64
+}
+
+priv struct Child {
+    pid: i32 = 0
+    stream: i32 = -1
+    stdin: i32 = -1
+    tty: bool = false
+    eof: bool = false
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    offset: u64 = 0
+}
+
+/// All signals go through this worker. The caller never supplies a signal
+/// target. We pin our session leader with waitid(WNOWAIT) until the last
+/// group operation, so a reaped PID cannot select somebody else's job.
+priv fn spawn_session(mut actions: std.sys.SpawnActions, cwd: str, argv: Vec<str>, env: Vec<str>) -> i32
+    needs { std.sys.ProcSys } fails { std.os.Errno } {
+    if argv.is_empty() || !argv[0].starts_with("/") { fail std.os.Errno { code: std.os.EINVAL } }
+    if !cwd.is_empty() { check_posix(std.sys.actions_dir(mut actions, cwd))? }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    check_posix(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    let reset = std.sys.SigSet { words: [0; 16] }
+    // SIGHUP, SIGINT, SIGQUIT, SIGPIPE, SIGTERM.
+    reset.words[0] = 0x5007
+    let mask = std.sys.SigSet { words: [0; 16] }
+    check_posix(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut reset))?
+    check_posix(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
+    let flags = std.sys.SPAWN_SETSID | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSIGDEF
+    check_posix(std.sys.ProcSys.attrs_flags(mut attrs, flags))?
+    let pid = std.sys.SpawnPid { value: 0 }
+    check_posix(std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attrs), argv, env)?)?
+    if pid.value <= 1 { fail std.os.Errno { code: std.os.EINVAL } }
+    pid.value
+}
+
+priv fn pipe_pair() -> std.sys.PipePair needs { std.sys.ProcSys, std.os.Libc } fails { std.os.Errno } {
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut pair)?
+    errdefer {
+        std.sys.close_raw(pair.read)
+        std.sys.close_raw(pair.write)
+    }
+    let _ = std.os.Libc.fcntl(pair.read, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+    let _ = std.os.Libc.fcntl(pair.write, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+    pair
+}
+
+priv fn start_command(program: Program, cwd: str) -> Child
+    needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let input = pipe_pair()?
+    defer std.sys.close_raw(input.read)
+    errdefer std.sys.close_raw(input.write)
+    let output = pipe_pair()?
+    defer std.sys.close_raw(output.write)
+    errdefer std.sys.close_raw(output.read)
+    std.os.fcntl_nonblocking(input.write, true)?
+    std.os.fcntl_nonblocking(output.read, true)?
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    check_posix(std.sys.ProcSys.actions_init(mut actions))?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    check_posix(std.sys.ProcSys.actions_dup(mut actions, input.read, 0))?
+    check_posix(std.sys.ProcSys.actions_dup(mut actions, output.write, 1))?
+    check_posix(std.sys.ProcSys.actions_dup(mut actions, output.write, 2))?
+    // Feed precisely the saved script on stdin. Never construct a -c argument
+    // from a path, name, script, terminal keystrokes or hook metadata.
+    let pid = spawn_session(mut actions, cwd, ["/bin/sh", "-s"], program.env)?
+    let child = Child { pid, stdin: input.write, stream: output.read }
+    child.pending.push_str(program.command)
+    child.pending.push_byte('\n')
+    child
+}
+
+priv fn pending_bytes(child: Child) -> u64 { child.pending.len() - child.offset }
+
+priv fn queue_input(mut child: Child, data: str) fails { Problem } {
+    if pending_bytes(child) + data.len() > 4_008_192 { fail problem("Terminal input queue is full.") }
+    if child.offset > 0 {
+        let remainder = std.bytes.Bytes.new()
+        remainder.push_bytes(child.pending.view_of()[child.offset..child.pending.len()])
+        child.pending = move remainder
+        child.offset = 0
+    }
+    child.pending.push_str(data)
+}
+
+priv fn write_pending(mut child: Child) needs { std.os.Libc } fails { Problem } {
+    if child.stdin < 0 || child.offset == child.pending.len() { return }
+    let end = std.num.min(child.pending.len(), child.offset + 16_384)
+    let n = std.os.Libc.write(child.stdin, child.pending.view_of()[child.offset..end]) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR { return }
+            fail problem("The child stopped accepting input.")
+        }
+    }
+    if n == 0 { return }
+    child.offset += n.to_u64()
+    if child.offset == child.pending.len() {
+        child.pending.clear()
+        child.offset = 0
+        if !child.tty {
+            std.sys.close_raw(child.stdin)
+            child.stdin = -1
+        }
+    }
+}
+
+/// Limit each drain so a continuous writer cannot starve the control pipe.
+priv fn drain(mut child: Child, mut out: Capture) -> bool needs { std.os.Libc } fails { Problem } {
+    if child.stream < 0 || child.eof { return false }
+    let buffer: [u8; 16_384] = [0; 16_384]
+    let changed = false
+    for i in 0..16 {
+        let n = std.os.Libc.read(child.stream, mut buffer) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN || code == std.os.EINTR { return changed }
+                // Linux returns EIO after the last PTY slave closes.
+                if child.tty && code == 5 { child.eof = true; return changed }
+                fail problem("Could not read job output.")
+            }
+        }
+        if n == 0 { child.eof = true; break }
+        capture(mut out, buffer[0..n.to_u64()], false)
+        changed = true
+    }
+    changed
+}
+
+priv fn wait_activity(child: Child, fifo: i32, ms: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch(fifo, std.os.POLLIN)
+    let count: u64 = 1
+    if child.stream >= 0 && !child.eof {
+        batch.items[count] = std.os.PollFd { fd: child.stream, events: std.os.POLLIN, revents: 0 }
+        count += 1
+    }
+    if child.stdin >= 0 && pending_bytes(child) > 0 {
+        batch.items[count] = std.os.PollFd { fd: child.stdin, events: std.os.POLLOUT, revents: 0 }
+        count += 1
+    }
+    let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(count), ms) catch {
+        std.os.Errno { code } => return code == std.os.EINTR,
+    }
+    true
+}
+
+priv fn exited(child: Child) -> bool needs { std.sys.ProcSys } fails { Problem } {
+    if child.pid <= 1 { return false }
+    let code = std.sys.peek_child_exit(child.pid) catch {
+        std.sys.IoError { .. } => fail problem("The job is no longer a child of this worker.")
+    }
+    code.is_some()
+}
+
+priv fn signal_owned(child: Child, sig: i32) -> bool needs { std.sys.ProcSys } {
+    if child.pid <= 1 { return false }
+    // The successful waitid probe includes the unreaped-exit case. A group
+    // may still contain background children after the leader has finished.
+    let _ = std.sys.peek_child_exit(child.pid) catch { std.sys.IoError { .. } => return false }
+    std.sys.ProcSys.kill(-child.pid, sig) == 0
+}
+
+priv fn close_streams(mut child: Child) needs { std.os.Libc } {
+    if child.stdin != child.stream { std.sys.close_raw(child.stdin) }
+    std.sys.close_raw(child.stream)
+    child.stream = -1
+    child.stdin = -1
+    child.pending.clear()
+    child.offset = 0
+}
+
+/// Wait briefly for a cooperative exit, then close the PTY and kill only
+/// the worker's own unreaped process group. Always bound the final wait.
+priv fn finish_child(mut child: Child, mut out: Capture, stop: bool) -> std.sys.Exit
+    needs { std.sys.ProcSys, std.os.Libc, std.sys.Clock } {
+    if child.pid <= 1 { return .Unknown }
+    if stop {
+        let _ = signal_owned(child, if child.tty { 1 } else { 15 })
+        let grace = now_ms() + 250
+        while now_ms() < grace && !(exited(child) ?? true) {
+            let _ = drain(mut child, mut out) ?? false
+            if !wait_activity(child, -1, 10) { break }
+        }
+    }
+    let _ = signal_owned(child, std.sys.SIGKILL)
+    let _ = drain(mut child, mut out) ?? false
+    close_streams(mut child)
+    capture(mut out, [], true)
+    let pid = child.pid
+    child.pid = 0
+    let until = now_ms() + 500
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let got = std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0 } else { return .Unknown },
+        }
+        if got == pid { return std.sys.wait_exit(status.value) }
+        if now_ms() >= until { return .Unknown }
+        pause_ms(5)
+    }
+}

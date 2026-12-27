@@ -1,0 +1,169 @@
+/// Platform launchers are fixed absolute paths. The sandbox is applied by the
+/// child before exec. There is deliberately no direct-run fallback.
+namespace sandbox
+
+priv const HARD_OUTPUT: u64 = 1048576
+priv const COMMAND_INPUT: u64 = 33554432
+
+priv fn system_binary(name: str) -> str {
+    match name {
+        "ls" | "cat" | "echo" | "pwd" | "sleep" | "cp" | "mv" | "mkdir" | "rm" => "/bin/$name",
+        _ => "/usr/bin/$name",
+    }
+}
+
+priv fn process_config(exe: str, ms: u64) -> std.sys.Command {
+    let cmd = std.sys.command(exe)
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "LANG=C", "HOME=/nonexistent", "TZ=UTC"])
+    cmd.stderr = .MergeStdout
+    std.sys.timeout(mut cmd, ms * 1000000)
+    cmd
+}
+
+// Host paths never become SBPL source. Even quotes and parentheses in a
+// workspace name go through sandbox-exec's parameter facility as data.
+priv fn seatbelt(base: str, cwd: str, call: Invocation, ms: u64) -> std.sys.Command {
+    let cmd = process_config("/usr/bin/sandbox-exec", ms)
+    cmd.cwd = cwd.clone()
+    let binary = system_binary(call.program)
+    let profile = "(version 1)\n(deny default (with no-log))\n"
+    profile.push("(allow process-exec (literal (param \"BIN\")))\n")
+    profile.push("(allow file-read* (literal \"/\") (subpath \"/usr/lib\") (subpath \"/System/Library\") (literal (param \"BIN\")) (subpath (param \"ROOT\")))\n")
+    profile.push("(allow file-map-executable (subpath \"/usr/lib\") (subpath \"/System/Library\") (literal (param \"BIN\")))\n")
+    profile.push("(allow sysctl-read)\n")
+    cmd.args = ["-D", "ROOT=$base", "-D", "BIN=$binary"]
+    if !call.paths.is_empty() && !(call.access is .Inspect) {
+        let target = call.paths[call.paths.len() - 1]
+        cmd.args.push("-D")
+        cmd.args.push("TARGET=$cwd/$target")
+        profile.push("(allow file-write* (literal (param \"TARGET\")))\n")
+        if call.program == "mv" {
+            cmd.args.push("-D")
+            cmd.args.push("SOURCE=$cwd/${call.paths[0]}")
+            profile.push("(allow file-write* (literal (param \"SOURCE\")))\n")
+        }
+    }
+    cmd.args.push("-p")
+    cmd.args.push(move profile)
+    cmd.args.push(move binary)
+    for arg in call.args { cmd.args.push(arg.clone()) }
+    cmd
+}
+
+priv fn bubblewrap(base: str, cwd: str, call: Invocation, ms: u64) -> std.sys.Command {
+    let cmd = process_config("/usr/bin/bwrap", ms)
+    cmd.cwd = "/"
+    cmd.args = ["--die-with-parent", "--new-session", "--unshare-all", "--unshare-user",
+        "--disable-userns", "--cap-drop", "ALL", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+        "--setenv", "LC_ALL", "C", "--setenv", "HOME", "/nonexistent", "--setenv", "TZ", "UTC"]
+    for dir in ["/bin", "/usr/bin", "/lib", "/lib64", "/usr/lib", "/usr/lib64", "/etc/ld.so.cache"] {
+        cmd.args.push("--ro-bind-try")
+        cmd.args.push(dir.clone())
+        cmd.args.push(dir.clone())
+    }
+    cmd.args.push(if call.access is .Inspect || call.paths.is_empty() { "--ro-bind" } else { "--bind" })
+    cmd.args.push(base.clone())
+    cmd.args.push("/workspace")
+    cmd.args.push("--chdir")
+    cmd.args.push(if cwd == "." { "/workspace" } else { "/workspace/$cwd" })
+    cmd.args.push("--")
+    cmd.args.push(system_binary(call.program))
+    for arg in call.args { cmd.args.push(arg.clone()) }
+    cmd
+}
+
+priv fn validate_operand(dir: std.os.DirFd, call: Invocation, index: u64) -> u64
+    needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let path = components(call.paths[index], true)?
+    let name = call.program.clone()
+    let can_list = name == "ls" || name == "du" || name == "find" || name == "stat"
+    if path == "" {
+        if can_list { return 0 }
+        fail refused("Expected an ordinary file operand")
+    }
+    let parent = directory(dir, parent_path(path), false)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let leaf = file_leaf(path)?
+    let .Some(st) = entry(parent, leaf)? else {
+        if name == "mkdir" || name == "touch" || ((name == "cp" || name == "mv") && index == 1) { return 0 }
+        fail refused("Command operand not found")
+    }
+    if can_list && st.kind is .Dir {
+        let child = directory(parent, leaf, false)?
+        std.os.DirFd.close_quiet(move child)
+        return 0
+    }
+    regular(parent, st)?
+    if name == "cp" && st.len > MAX_FILE { fail refused("Copy exceeds the file size limit") }
+    if can_list || !(call.access is .Inspect) { 0 } else { st.len }
+}
+
+// Command launchers work with names. Reopen the root and command cwd through
+// the same no-follow walk immediately before launch to catch a replacement
+// during operand validation. The host still has to keep its root stable.
+priv fn confirm_cwd(root: std.os.DirFd, dir: std.os.DirFd, base: str, path: str)
+    needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let current = open_workspace(base)?
+    defer std.os.DirFd.close_quiet(move current)
+    let child = directory(current, path, false)?
+    defer std.os.DirFd.close_quiet(move child)
+    let first = std.sys.stat_meta(root.borrow().fstat()?).file_id()
+    let second = std.sys.stat_meta(dir.borrow().fstat()?).file_id()
+    if first.is_none() || second.is_none() ||
+        first != std.sys.stat_meta(current.borrow().fstat()?).file_id() ||
+        second != std.sys.stat_meta(child.borrow().fstat()?).file_id() {
+        fail refused("Workspace or command directory changed")
+    }
+}
+
+priv fn command_output(raw: str, overflow: bool) -> str {
+    if raw.len() <= MAX_PAGE && !overflow { return raw.clone() }
+    let note = if overflow { "\n[Output limit reached. The command was stopped.]" } else { "" }
+    if raw.len() <= MAX_PAGE { return "$raw$note" }
+    let head = raw.floor_char_boundary(10000)
+    let tail = raw.floor_char_boundary(raw.len() - 29000)
+    "${raw[0..head]}\n\n[... ${tail - head} bytes omitted ...]\n\n${raw[tail..raw.len()]}$note"
+}
+
+priv fn run_command(root: std.os.DirFd, base: str, path: str, req: Request) -> str
+    needs { std.os.Libc, std.sys.Process } fails { std.os.Errno, Refusal } {
+    let call = command_plan(req.command)?
+    let dir = directory(root, path, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let remaining = COMMAND_INPUT
+    for i in 0..call.paths.len() {
+        let size = validate_operand(dir, call, i)?
+        if size > remaining { fail refused("Command file inputs exceed 32 MiB") }
+        remaining -= size
+    }
+    let cwd = if path == "." { base.clone() } else { "$base/$path" }
+    let cmd = match std.os.target() {
+        .MacOs => seatbelt(base, cwd, call, req.timeout_ms),
+        .Linux => bubblewrap(base, path, call, req.timeout_ms),
+        _ => fail refused("No supported OS sandbox"),
+    }
+    confirm_cwd(root, dir, base, path)?
+    let result = std.sys.run_bytes(cmd, HARD_OUTPUT) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail refused("Command timed out after ${req.timeout_ms} ms"),
+        std.sys.IoError { .. } => fail refused("Could not start the OS sandbox. No unsandboxed retry."),
+    }
+    if result.timed_out { fail refused("Command timed out after ${req.timeout_ms} ms") }
+    let raw = std.sys.decode_utf8_lossy(result.stdout)
+    let (code, status) = match result.status {
+        .Code(value) => {
+            if value != 0 && (raw.starts_with("sandbox-exec:") || raw.starts_with("bwrap:") || raw.starts_with("sandbox_apply:")) {
+                fail refused("OS sandbox failed. No unsandboxed retry.")
+            }
+            ("$value", "exit code $value")
+        },
+        .Signal(number) => {
+            if !result.truncated { fail refused("Sandboxed command stopped by signal $number") }
+            ("null", "stopped at output limit")
+        },
+        .Unknown => fail refused("No exit status from sandboxed command"),
+    }
+    let truncated = result.truncated || raw.len() > MAX_PAGE
+    let output = if raw == "" { "(no output)" } else { command_output(raw, result.truncated) }
+    let meta = "{\"exitCode\":$code,\"truncated\":$truncated,\"outputLimitReached\":${result.truncated},\"elapsedMs\":${result.elapsed_ms}}"
+    response("$output\n\n[$status]", "${call.program} → $status", meta)
+}

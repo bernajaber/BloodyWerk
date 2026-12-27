@@ -1,0 +1,64 @@
+# Native transcripts and presentation cards
+
+The desktop uses `prose` to lay out assistant replies, code, Markdown files and presentation tools in a Blood `ui.View`. The renderer reads its inputs in memory. It has no filesystem, process or network capability. The caller supplies a message type implementing `std.Clone + std.Storable`. The `copy` and `open` functions construct messages from an owned string. Only the desktop handles those messages after a click.
+
+## Drawing
+
+Pass a stable key per item and the width available inside the item's padding, in logical points. Place each call in a height-hugging container. The parent transcript or file pane handles scrolling. Retained items cache their layout across draws, so the handlers should construct the same action for the same value and key.
+
+```blood
+prose.draw(mut v, "answer", body, dark, width, copy, open)
+prose.draw(mut v, "live", delta, dark, width, copy, open, .Streaming)
+prose.draw_markdown_file(mut v, "readme", "docs/README.md", body, dark, width, copy, open)
+prose.draw_code(mut v, "source", source, "src/tools.blood", dark, width, 21, copy)
+prose.draw_artifact(mut v, "presentation", tool, input_json, dark, width, copy, open)
+```
+
+- `draw` accepts a complete message or the entire current text of a streaming reply. Streaming keeps finished paragraphs independently cached and delays the final open fence's highlighting. References shared across paragraphs keep the message together.
+- `draw_code` accepts a language or file name. A positive first line enables the gutter. Zero hides it. The optional final argument can be `.Highlight { first, last }` for an inclusive range. Copy returns the supplied source even when the preview is shortened.
+- `draw_markdown_file` accepts a project-relative Markdown file name. Links resolve against the file's directory. A leading slash means the project root in this context. `resolve_markdown_paths(raw, dir, folder)` returns ordered candidates including line suffixes. The current callback receives the first candidate, without a suffix. The host must still check file existence, authorization and symlink containment.
+- `draw_artifact` accepts the raw JSON object from a successful `show_page`, `show_canvas`, `show_preview`, `show_code_guide` or `show_view` call. A code-guide snapshot with indexed files shows saved source, two lines of context and the original highlighted range. A guide input without saved text links to the project file. Static views show every tab and let the reader copy a filled reply.
+
+Both `draw_artifact` and `draw_view` accept an optional final `binding: u64`. Set it when a callback captures a particular revision or tool call. Change it whenever those values change, even if the visible input and layout key stay the same. This refreshes cached actions while preserving form values. The desktop still checks each action against its current thread, transcript and selection.
+
+## Interactive views
+
+Keep a `prose.ViewState.new()` in desktop state. Pass a stable, unique thread and tool call ID for each card. Edits are scoped to the ID and input revision. A changed input cannot inherit another version's form values.
+
+```blood
+prose.draw_view(mut v, "view", call_id, input_json, dark, width, s.views,
+    |move action| .View(move action), copy, open)
+```
+
+Handle `.View(action)` in the message reducer. `prose.update_view(mut s.views, move action)` returns `.None` for tab selection, row expansion, choices and form edits. A reply returns `.Some(text)` for the composer. Sending remains a separate user action. Template substitution uses a single pass and preserves unknown placeholders. Open actions accept HTTP and HTTPS. The renderer has no mod RPC authority.
+
+The catalog includes Stack, Rows, Row, Group, Section, Tabs, Text, Headline, Stats, Fields, Route, Days, Events, Schedule, Steps, Compare, Chart, Progress, Choice, Form and Button. Native charts include negative values and accessibility descriptions. A form can use paired grid fields. Multiline values use one editable field per line and retain the line breaks in the draft.
+
+## Page and guide versions
+
+Build a `prose.ArtifactHistory.new()` when reducing the transcript. Count each non-steered user message as a new turn. Call `prose.record_artifact(mut history, tool, call_id, input_json, turn, index)` for each completed, successful presentation in order. The result is false for duplicate IDs, unsupported tools, inline views and unreadable inputs. The index references the host's message array. Rebuild it when the array changes, including after loading older messages.
+
+`prose.navigation(history, anchor_call_id, selected_call_id)` returns the displayed message index, title, version number, count, neighboring call IDs and a same-turn `superseded` flag. Store a selection per anchor. An empty selection displays the original card. Skip superseded cards in the transcript while retaining them for navigation. `prose.version_at(history, group, n)` finds a pinned version and follows the latest for zero or an unknown number. `prose.choice_text(page, nav)` produces a draft for choosing a page.
+
+## Implementation and limits
+
+| Werk source | Blood implementation |
+| --- | --- |
+| Desktop `components/markdown.tsx`, `markdown-blocks.ts`, `file-paths.ts` | `blocks.blood`, `stream.blood`, `typography.blood`, `targets.blood`, `file.blood` |
+| Desktop `components/code-block.tsx`, `lib/syntax.ts` | `code.blood`, `layout.blood`, `render.blood`, `text.blood`, `ink.blood` |
+| Desktop `features/artifacts/model.ts`, `code-guide-model.ts` and protocol `host-api/preview.ts`, `code-guide.ts` | `history.blood`, `artifacts.blood`, `cards.blood`, `page.blood`, `guide.blood`, `diagram.blood` |
+| Desktop `features/views` and protocol `host-api/views.ts` | `view*.blood`, `forms.blood`, `charts.blood` |
+
+The manifest uses workspace package `bw` and Blood packages `md`, `html`, `syntax`, `mermaid`, `color` and `ui`. The platform bindings and live relayout callback come from Blood's `ui`. The package contains Blood source only.
+
+- Markdown previews read up to 102,400 UTF-8 bytes, 1,024 blocks, 8,192 input runs, 384 links and 1,024 table cells across up to 24 columns per table. Excess links become inert. Long content shows a truncation notice. Wide tables become labeled rows on narrow panes.
+- Source views wrap at grapheme boundaries. Highlighting falls back to plain text beyond 50,000 bytes, 2,000 bytes per line or 8,192 colored tokens. Each text layout has a 3,072-row budget. Code panes scroll past 360 points.
+- Mermaid fences support flow, sequence, state, class and pie charts. The parser permits 24 KiB, 96 nodes, 192 edges, 16 groups and six nesting levels. Unsupported, oversized or unreadable diagrams retain copyable source. Guide diagrams build a typed scene directly from the supplied nodes or messages.
+- Pages support up to six options. Inline HTML produces a native text reading and copyable source. Scripts, CSS, embedded browser content and form actions are inactive. Images display their labels and safe destinations. No remote images, preview thumbnails or project assets are fetched by this package.
+- Guides allow 30 references of up to 200 selected lines each. Saved files are limited to 1 MiB per file and 5 MiB total. The raw artifact envelope has an 8 MiB limit.
+- Interactive view inputs have a 192 KiB limit, 128 elements, 18 nested levels and 256 visits. Inputs that fail structure checks produce a notice. Graph traversal rejects missing and cyclic child references. View state holds up to 512 edits of 8 KiB each. Multiline editing supports 32 lines. Reply drafts use Werk's 2,000 UTF-16 unit bound.
+- Native views use the desktop palette and text labels. Browser-specific styling, remote icon sets, automatic browser hovers, thread links and mod callbacks remain outside this renderer.
+
+## Verification
+
+Run `blood check`, `blood lint` and `blood test` from the workspace using the pinned compiler. Tests exercise the upstream Markdown and guide examples, diagram layout, path handling, responsive cards, native pointer dispatch, edited fields, version selection and redraws through Blood's headless scene.

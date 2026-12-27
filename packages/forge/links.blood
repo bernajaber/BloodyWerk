@@ -1,0 +1,194 @@
+/// Per-project task links. The workspace owns thread lifetimes. Link changes
+/// are replayed against the latest file under a short lock after any I/O.
+namespace forge
+
+@derive(std.Json)
+priv struct LinkBook {
+    version: u64,
+    threads: Map<str, str>,
+}
+
+priv struct LinkEdit {
+    thread: str,
+    source: str,
+    id: str,
+    key: str = "",
+    origin: str = "user",
+    unlinked: bool = false,
+    clear_if: str = "",
+}
+
+priv fn links_file(root: str, pid: str) -> str {
+    std.path.join(root, "forge/links/${digest(pid)}.json")
+}
+
+priv fn lock_file(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Problem } {
+    let dir = std.path.parent(path) ?? ""
+    if !absolute(dir) { fail problem("Storage needs an absolute root.") }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail problem("Could not open forge storage.") }
+    std.sys.Fs.lock_path(path) catch { std.sys.IoError { .. } => fail problem("Another operation is in progress or forge storage is unavailable.") }
+}
+
+priv fn read_links(path: str) -> LinkBook needs { std.sys.Fs } fails { Problem } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return LinkBook { version: 1, threads: Map.new() },
+        std.sys.IoError { .. } => fail problem("Could not read thread links."),
+        std.Malformed { .. } => fail problem("Thread links contain invalid text."),
+    }
+    if !bw.unique_json(raw) { fail problem("Could not decode thread links.") }
+    let book = std.json.decode<LinkBook>(raw) catch { std.json.Bad { .. } => fail problem("Could not decode thread links.") }
+    if book.version != 1 { fail problem("Unsupported link data version.") }
+    let valid = true
+    book.threads.for_each { id, row =>
+        if id.is_empty() || !bw.unique_json(row) || !row.starts_with("{") || !bw.raw(row, "links").starts_with("[") {
+            valid = false
+        }
+    }
+    if !valid { fail problem("Thread link data is corrupt.") }
+    book
+}
+
+priv fn link_row(book: LinkBook, thread: str) -> str {
+    if book.threads.lookup(bw.text(thread, "id")) is .Some(row) { return row }
+    let links = bw.raw(thread, "links")
+    let current = if links.starts_with("[") { links.clone() } else { "[]" }
+    "{\"issue\":${bw.raw(thread, "issue")},\"links\":$current}"
+}
+
+priv fn task_matches(existing: str, edit: LinkEdit) -> bool {
+    if bw.text(existing, "source") != edit.source { return false }
+    let id = bw.text(existing, "id")
+    if id == edit.id { return true }
+    if edit.source != "plain" { return false }
+    let key = upper(bw.text(existing, "key"))
+    let incoming = upper(edit.key)
+    (key.starts_with("T-") && (key == incoming || key == upper(edit.id))) ||
+        (incoming.starts_with("T-") && incoming == upper(id))
+}
+
+priv fn change_link(row: str, edit: LinkEdit) -> str {
+    let issue = bw.raw(row, "issue")
+    let key = edit.key.clone()
+    let clearing = !edit.clear_if.is_empty()
+    if edit.source == "linear" {
+        if clearing {
+            if issue != edit.clear_if || link_rank(bw.text(issue, "source")) < 2 { return row.clone() }
+            issue = "null"
+        } else {
+            if edit.origin != "user" && !can_replace(issue, edit.origin) { return row.clone() }
+            issue = "{\"id\":${json_text(edit.id)},\"source\":${bw.q(edit.origin)}}"
+            if !edit.unlinked { issue = bw.put(issue, "provider", "\"linear\"") }
+        }
+    }
+    let links: Vec<str> = []
+    for item in bw.items(bw.raw(row, "links")) {
+        if edit.source == "linear" && bw.text(item, "source") == "linear" { continue }
+        if task_matches(item, edit) {
+            if edit.origin != "user" { return row.clone() }
+            if key.is_empty() { key = bw.text(item, "key") }
+            continue
+        }
+        links.push(item.clone())
+    }
+    if !clearing && !(edit.unlinked && edit.source == "linear") {
+        let link = "{\"source\":${bw.q(edit.source)},\"id\":${bw.q(edit.id)},\"origin\":${bw.q(edit.origin)}}"
+        if edit.unlinked { link = bw.put(link, "unlinked", "true") }
+        links.push(with_text(link, "key", key))
+    }
+    "{\"issue\":$issue,\"links\":${array(links)}}"
+}
+
+priv fn apply_links(path: str, changes: Vec<LinkEdit>) -> LinkBook needs { std.sys.Fs } fails { Problem } {
+    if changes.is_empty() { return read_links(path)? }
+    let lock = lock_file(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let book = read_links(path)?
+    let changed = false
+    for change in changes {
+        let id = bw.text(change.thread, "id")
+        if id.is_empty() { fail problem("Missing thread ID.") }
+        let row = link_row(book, change.thread)
+        let next = change_link(row, change)
+        if next == row { continue }
+        if bw.items(bw.raw(next, "links")).len() > 1000 { fail problem("Too many links on this thread.") }
+        book.threads.insert(id, next)
+        changed = true
+    }
+    if changed && !bw.save(path, std.json.encode(book)) { fail problem("Could not save thread links.") }
+    book
+}
+
+priv fn find_thread(ctx: Context, id: str) -> str needs { Local } fails { Problem } {
+    let ws = workspace_view(ctx)?
+    let pid = thread_project(ctx, ws, id)?
+    let thread = by_id(all_threads(ctx, ws, pid)?, id)
+    if pid.is_empty() || thread == "null" { fail problem("Thread not found.") }
+    thread
+}
+
+priv fn record_link(ctx: Context, edit: LinkEdit) needs { std.sys.Fs } fails { Problem } {
+    let pid = bw.text(edit.thread, "projectId")
+    if pid.is_empty() { fail problem("No project for thread.") }
+    let _ = apply_links(links_file(ctx.root, pid), [edit.clone()])?
+}
+
+priv fn set_issue(ctx: Context, thread_id: str, raw: str) needs { Local, std.sys.Fs } fails { Problem } {
+    let id = if raw == "null" { "" } else { issue_ref(string_arg(raw, 1, 2000, true)?) }
+    if raw != "null" && id.is_empty() { fail problem("Give a Linear issue ID, like ENG-123, or a link to the issue.") }
+    let thread = find_thread(ctx, thread_id)?
+    record_link(ctx, LinkEdit { thread, source: "linear", id: id.clone(), key: id.clone(), unlinked: id.is_empty() })?
+}
+
+priv fn unlink_task(ctx: Context, thread_id: str, source: str, id: str) needs { Local, std.sys.Fs } fails { Problem } {
+    if source == "linear" { return set_issue(ctx, thread_id, "null")? }
+    let thread = find_thread(ctx, thread_id)?
+    record_link(ctx, LinkEdit { thread, source: task_source(source)?, id: id.clone(), unlinked: true })?
+}
+
+priv fn find_todo(todos: Vec<str>, source: str, id: str) -> str {
+    for task in todos {
+        if !source.is_empty() && bw.text(task, "source") != source { continue }
+        if bw.text(task, "id") == id { return task.clone() }
+    }
+    for task in todos {
+        if !source.is_empty() && bw.text(task, "source") != source { continue }
+        if bw.text(task, "externalId") == id || lower(bw.text(task, "key")) == lower(id) { return task.clone() }
+    }
+    "null"
+}
+
+priv fn todo_list(ctx: Context) -> Vec<str> needs { Local } {
+    bw.items(bw.raw(local(ctx, "todosSnapshot", "[]") ?? "null", "tasks"))
+}
+
+priv fn link_task(ctx: Context, thread_id: str, input: str) needs { Local, std.sys.Fs, std.sys.Env } fails { Problem } {
+    shape(input, ["source", "ref", "key"])?
+    let reference = string_arg(bw.raw(input, "ref"), 1, 2000, true)?
+    let source = if has(input, "source") { task_source(bw.text(input, "source"))? } else { "" }
+    let key = if has(input, "key") { string_arg(bw.raw(input, "key"), 0, 120, true)? } else { "" }
+    let thread = find_thread(ctx, thread_id)?
+    let todo = find_todo(todo_list(ctx), source, reference)
+    let id = reference.clone()
+    if todo != "null" {
+        source = task_source(bw.text(todo, "source"))?
+        id = first(bw.text(todo, "externalId"), bw.text(todo, "id"))
+        key = first(bw.text(todo, "key"), key)
+    }
+    let plain = plain_ref(id)
+    let linear_id = issue_ref(id)
+    if (source.is_empty() || source == "plain") && !plain.is_empty() {
+        source = "plain"
+        let resolved = if todo == "null" && !plain_server().is_empty() {
+            read_plain(project_context(ctx, bw.text(thread, "projectId"))?, plain)
+        } else { "null" }
+        id = first(bw.text(resolved, "id"), plain)
+        key = first(bw.text(resolved, "key"), first(key, plain_key(id)))
+    } else if source == "linear" || (source.is_empty() && !linear_id.is_empty()) {
+        source = "linear"
+        id = if todo == "null" { linear_id.clone() } else { first(issue_ref(key), linear_id) }
+        if id.is_empty() { fail problem("Give a Linear issue ID or link.") }
+        key = id.clone()
+    }
+    if source.is_empty() { fail problem("Give a Linear issue, a Plain thread, or pick an existing task.") }
+    record_link(ctx, LinkEdit { thread, source, id, key })?
+}

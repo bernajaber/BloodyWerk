@@ -1,0 +1,189 @@
+namespace server
+
+priv fn uint_arg(raw: str) -> u64 fails { Problem } {
+    let value = std.json.decode<u64>(raw) catch { _ => fail invalid_storage() }
+    if value > MAX_SAFE_INTEGER { fail invalid_storage() }
+    value
+}
+
+priv fn strings(raw: str) -> Vec<str> fails { Problem } {
+    let values = std.json.decode<Vec<str>>(raw) catch { _ => fail invalid_storage() }
+    if values.len() > MAX_OBJECTS { fail too_large() }
+    values
+}
+
+priv fn conflict(kind: str, id: str, expected: u64, actual: str) -> Problem {
+    let message = if actual == "null" { "$kind $id is gone (expected revision $expected)." }
+        else { "$kind $id changed meanwhile (expected revision $expected, it is at $actual)." }
+    let detail = "{\"ok\":false,\"error\":${bw.q(message)},\"code\":\"REV_CONFLICT\",\"kind\":${bw.q(kind)},\"id\":${bw.q(id)},\"expected\":$expected,\"actual\":$actual}"
+    Problem { status: 409, message, rpc_detail: detail }
+}
+
+priv fn check_versions(db: SyncIndex, kind: str, write: str) fails { Problem } {
+    let expected = bw.raw(write, "expectedRev")
+    if expected == "null" { return }
+    let checks = fields(expected)?
+    for id in checks.keys_view() {
+        if !record_id(id) { fail invalid_key() }
+        let revision = uint_arg(checks.lookup(id) ?? "null")?
+        let actual = "null"
+        if db.collections.get_view(kind) is .Some(items) {
+            if items.get_view(id) is .Some(record) { actual = "${bw.num(record, "rev")}" }
+        }
+        if actual != "$revision" { fail conflict(kind, id, revision, actual) }
+    }
+}
+
+priv fn write_collection(mut store: Store, kind: str, write: str) fails { Problem } {
+    let removed = strings(bw.raw(write, "delete"))?
+    let changed_rows = rows(bw.raw(write, "put"))?
+    let records = store.db.collections.remove(kind) ?? Map.new()
+    let deleted = store.db.deleted.remove(kind) ?? Map.new()
+    for id in removed {
+        if !record_id(id) { fail invalid_key() }
+        let _ = records.shift_remove(id)
+        if kind != "selection" { deleted.insert(id.clone(), store.now) }
+    }
+    for record in changed_rows {
+        let id = bw.text(record, "id")
+        if !record_id(id) { fail invalid_key() }
+        if bw.raw(record, "rev") != "null" { let _ = uint_arg(bw.raw(record, "rev"))? }
+        let _ = deleted.remove(id)
+        records.insert(id.clone(), record.clone())
+    }
+    let order = bw.raw(write, "order")
+    if order != "null" {
+        let ordered: Map<str, str> = Map.new()
+        for id in strings(order)? {
+            if !record_id(id) { fail invalid_key() }
+            if records.lookup(id) is .Some(row) { ordered.insert(id.clone(), row.clone()) }
+        }
+        for id in records.keys_view() {
+            if !ordered.contains(id) { ordered.insert(id.clone(), records.lookup(id) ?? "null") }
+        }
+        records = move ordered
+    }
+    store.db.collections.insert(kind.clone(), move records)
+    store.db.deleted.insert(kind.clone(), move deleted)
+    let version = next_revision(mut store)?
+    store.db.revisions.insert(kind.clone(), version)
+    changed(mut store, "workspace", "")
+}
+
+priv fn workspace_rpc(mut store: Store, op: str, args: str) -> str fails { Problem } {
+    if op == "workspace.flush" { return "null" }
+    if op == "workspace.nextEpoch" { return bw.q("${next_revision(mut store)?}") }
+    if op == "workspace.write" {
+        let batch = fields(bw.at(args, 0))?
+        for kind in batch.keys_view() {
+            check_kind(kind)?
+            let .Some(write) = batch.get_view(kind) else { fail invalid_storage() }
+            check_versions(store.db, kind, write)?
+        }
+        for kind in batch.keys_view() {
+            let .Some(write) = batch.get_view(kind) else { fail invalid_storage() }
+            write_collection(mut store, kind, write)?
+        }
+        return "null"
+    }
+    let kind = bw.unquote(bw.at(args, 0))
+    check_kind(kind)?
+    match op {
+        "workspace.load" => collection(store.db, kind)
+        "workspace.collectionVersion" => "${store.db.revisions.lookup(kind) ?? 0}"
+        _ => fail problem(400, "Unknown storage RPC operation.")
+    }
+}
+
+priv fn document_rpc(mut store: Store, op: str, args: str) -> str fails { Problem } {
+    let name = bw.unquote(bw.at(args, 0))
+    check_document(name)?
+    match op {
+        "documents.read" => {
+            if store.db.documents.get_view(name) is .Some(text) { return bw.q(text) }
+            "null"
+        }
+        "documents.version" => "${store.db.document_versions.lookup(name) ?? 0}"
+        "documents.write" => {
+            let text = std.json.decode<str>(bw.at(args, 1)) catch { _ => fail invalid_storage() }
+            write_document(mut store, name, text)?
+            "null"
+        }
+        "documents.setAside" => {
+            if store.db.documents.remove(name) is .Some(text) {
+                let _ = store.db.document_versions.remove(name)
+                let saved = "$name.corrupt-${store.now}-${store.db.epoch}"
+                write_document(mut store, saved, text)?
+            }
+            "null"
+        }
+        _ => fail problem(400, "Unknown storage RPC operation.")
+    }
+}
+
+priv fn log_rpc(mut store: Store, op: str, args: str) -> str fails { Problem } {
+    let stream = std.json.decode<str>(bw.at(args, 0)) catch { _ => fail invalid_key() }
+    if op == "logs.streams" {
+        let names: Vec<str> = []
+        for name in store.db.logs.keys_view() {
+            if name.starts_with(stream) { names.push(name.clone()) }
+        }
+        names.sort()
+        return std.json.encode(names)
+    }
+    if !storage_name(stream) { fail invalid_key() }
+    if op == "logs.read" {
+        if store.db.logs.get_view(stream) is .Some(items) { return raw_rows(items) }
+        return "[]"
+    }
+    if op != "logs.append" && op != "logs.replace" { fail problem(400, "Unknown storage RPC operation.") }
+    let incoming = rows(bw.at(args, 1))?
+    let entries: Vec<str> = []
+    if op == "logs.append" { entries = store.db.logs.remove(stream) ?? [] }
+    if entries.len() + incoming.len() > MAX_OBJECTS { fail quota_error() }
+    for item in move incoming { entries.push(move item) }
+    store.db.logs.insert(stream.clone(), move entries)
+    changed(mut store, "all", "")
+    "null"
+}
+
+priv fn tombstones(db: SyncIndex, kind: str) -> str {
+    let results: Vec<str> = []
+    for key in db.deleted.keys_view() {
+        if kind != "" && kind != key { continue }
+        let .Some(items) = db.deleted.get_view(key) else { continue }
+        for id in items.keys_view() {
+            let at = items.lookup(id) ?? 0
+            results.push("{\"kind\":${bw.q(key)},\"id\":${bw.q(id)},\"deletedAt\":$at}")
+        }
+    }
+    raw_rows(results)
+}
+
+priv fn prune(mut store: Store, before: u64) -> u64 {
+    let count: u64 = 0
+    for kind in ["projects", "threads"] {
+        let .Some(items) = store.db.deleted.remove(kind) else { continue }
+        let left: Map<str, u64> = Map.new()
+        for id in items.keys_view() {
+            let at = items.lookup(id) ?? 0
+            if at < before { count += 1 }
+            else { left.insert(id.clone(), at) }
+        }
+        store.db.deleted.insert(kind.clone(), move left)
+    }
+    if count > 0 { changed(mut store, "workspace", "") }
+    count
+}
+
+priv fn compact(store: Store) needs { std.sys.Fs } fails { Problem } {
+    let keep = check_index(store.db)?
+    for leaf in ["objects", "search"] {
+        let dir = "${store.dir}/$leaf"
+        let files = std.sys.Fs.list(dir) catch { _ => fail server_error() }
+        for item in files {
+            if !object_key(item.name) || keep.contains(item.name) { continue }
+            std.sys.Fs.remove("$dir/${item.name}") catch { _ => fail server_error() }
+        }
+    }
+}

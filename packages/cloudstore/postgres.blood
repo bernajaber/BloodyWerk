@@ -1,0 +1,195 @@
+/// Account scoping follows host/src/data/pg/server-sql.ts. A fresh psql
+/// process executes one bounded transaction. COPY transmits a single typed
+/// bind row. No content or connection string is substituted into an SQL query.
+namespace cloudstore
+
+priv const BEGIN_SQL: str = """
+BEGIN;
+SET LOCAL search_path = pg_catalog, pg_temp;
+SET LOCAL synchronous_commit = on;
+SET LOCAL row_security = on;
+CREATE TEMP TABLE werk_bind (tenant text, expected bigint, key_hex text, payload text) ON COMMIT DROP;
+COPY pg_temp.werk_bind FROM STDIN;
+"""
+
+priv const SET_SCOPE_SQL: str = """
+DO 'BEGIN
+  PERFORM set_config(''app.account_id'', (SELECT tenant FROM pg_temp.werk_bind), true);
+END';
+"""
+
+/// The schema name is fixed. Serialize first-use migration and bind the database
+/// to its object destination. A configuration change must not strand old bytes.
+priv const INIT_SQL: str = """
+DO 'BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND (rolsuper OR rolbypassrls)) THEN
+    RAISE EXCEPTION ''A restricted database role is required'';
+  END IF;
+  PERFORM pg_advisory_xact_lock(1635152482, 1);
+  IF to_regnamespace(''bloodywerk_store_v1'') IS NULL THEN
+    CREATE SCHEMA bloodywerk_store_v1;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = ''bloodywerk_store_v1'' AND nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)) THEN
+    RAISE EXCEPTION ''Unexpected storage schema owner'';
+  END IF;
+END';
+REVOKE ALL ON SCHEMA bloodywerk_store_v1 FROM PUBLIC;
+CREATE TABLE IF NOT EXISTS bloodywerk_store_v1.destination (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  object_namespace text NOT NULL
+);
+INSERT INTO bloodywerk_store_v1.destination (object_namespace)
+  SELECT key_hex FROM pg_temp.werk_bind ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS bloodywerk_store_v1.heads (
+  tenant text PRIMARY KEY CHECK (tenant = 'registry' OR tenant ~ '^[0-9a-f]{16}$'),
+  revision bigint NOT NULL CHECK (revision > 0),
+  body bytea NOT NULL CHECK (octet_length(body) BETWEEN 2 AND CASE WHEN tenant = 'registry' THEN 8388608 ELSE 67108864 END),
+  checksum bytea GENERATED ALWAYS AS (sha256(body)) STORED
+);
+CREATE TABLE IF NOT EXISTS bloodywerk_store_v1.objects (
+  tenant text NOT NULL CHECK (tenant ~ '^[0-9a-f]{16}$'),
+  key_hex text NOT NULL CHECK (key_hex ~ '^[0-9a-f]{64}$'),
+  body bytea NOT NULL CHECK (octet_length(body) <= 67108864 AND encode(sha256(body), 'hex') = key_hex),
+  PRIMARY KEY (tenant, key_hex)
+);
+REVOKE ALL ON bloodywerk_store_v1.destination, bloodywerk_store_v1.heads, bloodywerk_store_v1.objects FROM PUBLIC;
+ALTER TABLE bloodywerk_store_v1.heads ENABLE ROW LEVEL SECURITY;
+ALTER TABLE bloodywerk_store_v1.heads FORCE ROW LEVEL SECURITY;
+ALTER TABLE bloodywerk_store_v1.objects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE bloodywerk_store_v1.objects FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS account_only ON bloodywerk_store_v1.heads;
+CREATE POLICY account_only ON bloodywerk_store_v1.heads
+  USING (tenant = current_setting('app.account_id', true))
+  WITH CHECK (tenant = current_setting('app.account_id', true));
+DROP POLICY IF EXISTS account_only ON bloodywerk_store_v1.objects;
+CREATE POLICY account_only ON bloodywerk_store_v1.objects
+  USING (tenant = current_setting('app.account_id', true))
+  WITH CHECK (tenant = current_setting('app.account_id', true));
+SELECT 'ready' FROM bloodywerk_store_v1.destination d JOIN pg_temp.werk_bind b ON d.object_namespace = b.key_hex;
+"""
+
+priv const CREATE_HEAD_SQL: str = """
+INSERT INTO bloodywerk_store_v1.heads (tenant, revision, body)
+  SELECT tenant, 1, decode(payload, 'base64') FROM pg_temp.werk_bind
+  ON CONFLICT DO NOTHING RETURNING revision;
+"""
+
+priv const UPDATE_HEAD_SQL: str = """
+UPDATE bloodywerk_store_v1.heads h SET revision = h.revision + 1, body = decode(b.payload, 'base64')
+  FROM pg_temp.werk_bind b WHERE h.tenant = b.tenant AND h.revision = b.expected
+  RETURNING h.revision;
+"""
+
+priv const READ_HEAD_SQL: str = """
+SELECT h.revision || ':' || encode(h.checksum, 'hex') || ':' || translate(encode(h.body, 'base64'), chr(10) || chr(13), '')
+  FROM bloodywerk_store_v1.heads h JOIN pg_temp.werk_bind b USING (tenant);
+"""
+
+priv const PUT_OBJECT_SQL: str = """
+INSERT INTO bloodywerk_store_v1.objects (tenant, key_hex, body)
+  SELECT tenant, key_hex, decode(payload, 'base64') FROM pg_temp.werk_bind
+  ON CONFLICT DO NOTHING;
+SELECT 'stored' FROM bloodywerk_store_v1.objects o JOIN pg_temp.werk_bind b USING (tenant, key_hex)
+  WHERE o.body = decode(b.payload, 'base64');
+"""
+
+priv const GET_OBJECT_SQL: str = """
+SELECT '1:' || o.key_hex || ':' || translate(encode(o.body, 'base64'), chr(10) || chr(13), '')
+  FROM bloodywerk_store_v1.objects o JOIN pg_temp.werk_bind b USING (tenant, key_hex)
+  WHERE octet_length(o.body) = b.expected;
+"""
+
+priv fn pg_command(db: Database) -> std.sys.Command needs { std.sys.Fs } {
+    let cmd = client(db.client)
+    cmd.args = ["-X", "-qAt", "-w", "--set=ON_ERROR_STOP=1", "--pset=pager=off", "--file=-"]
+    let host = if db.host == "[::1]" { "::1" } else { db.host.clone() }
+    let env: Vec<str> = [
+        "PGHOST=$host", "PGPORT=${db.port}", "PGUSER=${db.user}", "PGDATABASE=${db.name}",
+        "PGCLIENTENCODING=UTF8", "PGCONNECT_TIMEOUT=10", "PGAPPNAME=bloodywerk-cloudstore",
+        "PGOPTIONS=-c search_path=pg_catalog,pg_temp -c statement_timeout=60000 -c lock_timeout=10000 -c idle_in_transaction_session_timeout=65000",
+        "PGGSSENCMODE=disable", "PGPASSFILE=/dev/null"
+    ]
+    if host == "localhost" { env.push("PGHOSTADDR=127.0.0.1") }
+    if db.password != "" { env.push("PGPASSWORD=${db.password}") }
+    if db.tls {
+        let ca = db.ca.clone()
+        if ca == "" {
+            ca = if std.sys.Fs.exists("/etc/ssl/certs/ca-certificates.crt") ?? false {
+                "/etc/ssl/certs/ca-certificates.crt"
+            } else { "/etc/ssl/cert.pem" }
+        }
+        env.push("PGSSLMODE=verify-full")
+        env.push("PGSSLROOTCERT=$ca")
+        env.push("PGSSLMINPROTOCOLVERSION=TLSv1.2")
+    } else { env.push("PGSSLMODE=disable") }
+    cmd.env = .Some(move env)
+    cmd
+}
+
+/// A COPY data line cannot contain SQL or psql meta commands. The three
+/// metadata fields are restricted here and the fourth is unwrapped base64.
+priv fn bind_start(account: str, revision: str, hash: str) -> str fails { Error } {
+    if account != "" && !account_id(account) { fail invalid_input() }
+    if hash != "" && !object_id(hash) { fail invalid_input() }
+    if revision != "" && !revision_number(revision) { fail invalid_input() }
+    let tenant = if account == "" { "registry" } else { account.clone() }
+    let expected = if revision == "" { "0" } else { revision.clone() }
+    "${BEGIN_SQL.trim()}\n$tenant\t$expected\t$hash\t"
+}
+
+priv fn pg_run(db: Database, sql: str, start: str, payload: [u8], limit: u64) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let cmd = pg_command(db)
+    let data = std.enc.base64_str(payload, .Standard)
+    let end = "\n\\.\n$SET_SCOPE_SQL\n$sql\nCOMMIT;\n"
+    let bytes = execute(cmd, start, data, end, limit)?
+    std.Vec.into_str(move bytes) catch { _ => fail corrupt() }
+}
+
+priv fn pg_init(db: Database, namespace_hash: str) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let reply = pg_run(db, INIT_SQL, bind_start("", "", namespace_hash)?, "", 128)?
+    if reply != "ready\n" { fail invalid_config() }
+}
+
+priv fn pg_publish(db: Database, account: str, expected: str, json: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let start = bind_start(account, expected, "")?
+    let sql = if expected == "" { CREATE_HEAD_SQL } else { UPDATE_HEAD_SQL }
+    let result = pg_run(db, sql, start, json, 64)?
+    if result.is_empty() { fail conflict() }
+    let next = result.trim()
+    if !revision_number(next) || result != "$next\n" { fail corrupt() }
+    next
+}
+
+priv fn pg_object(db: Database, account: str, hash: str, bytes: [u8])
+    needs { std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let result = pg_run(db, PUT_OBJECT_SQL, bind_start(account, "", hash)?, bytes, 128)?
+    if result != "stored\n" { fail corrupt() }
+}
+
+priv fn pg_extract(row: str, limit: u64) -> (str, Vec<u8>) fails { Error } {
+    let first = row.find(":") catch { _ => fail corrupt() }
+    let second = row.find_from(":", first + 1) catch { _ => fail corrupt() }
+    if !row.ends_with("\n") || second + 2 > row.len() { fail corrupt() }
+    let revision = row[0..first].clone()
+    let hash = row[first+1..second]
+    if !revision_number(revision) || !object_id(hash) { fail corrupt() }
+    let bytes = std.enc.base64_decode_vec(row[second+1..row.len()-1], .Standard) catch { _ => fail corrupt() }
+    if bytes.len() > limit || digest(bytes) != hash { fail corrupt() }
+    (revision, move bytes)
+}
+
+priv fn pg_read(db: Database, account: str, hash: str, limit: u64) -> (str, Vec<u8>)
+    needs { std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let sql = if hash == "" { READ_HEAD_SQL } else { GET_OBJECT_SQL }
+    let expected_size = if hash == "" || limit == 0 { "" } else { "$limit" }
+    let start = bind_start(account, expected_size, hash)?
+    let row = pg_run(db, sql, start, "", (limit + 2) / 3 * 4 + 128)?
+    if row == "" && hash == "" { return ("", []) }
+    pg_extract(row, limit)?
+}

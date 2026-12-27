@@ -1,0 +1,149 @@
+/// The host can stream real model findings, finish a run in one call, or
+/// execute the local checks. Both paths use the same validated state updates.
+namespace review
+
+@derive(std.Json)
+priv struct Size {
+    path: str
+    lines: u64
+}
+
+@derive(std.Json)
+priv struct RunInfo {
+    id: str
+    files: Vec<Size>
+    scope: Option<Scope>
+}
+
+priv fn note_activity(mut run: Run, line: str) {
+    if line.trim().is_empty() { return }
+    run.activity.push(cut(single_line(line), 120))
+    if run.activity.len() > 40 { run.activity = run.activity.slice(run.activity.len() - 40, run.activity.len()) }
+}
+
+priv fn begin_run(dir: str, key: str, changes: Vec<Change>, scope: Option<Scope>) -> Run needs { Services } fails { Problem } {
+    let paths = path_list(changes)
+    validate_paths(paths, false)?
+    require(sized(key, 200), "Expected a review fingerprint.")?
+    let run = Run {
+        review_thread_id: uid()?, fingerprint: key.clone(), paths: move paths,
+        started_at: bw.now(), status: "running"
+    }
+    let sizes: Vec<Size> = []
+    for c in changes {
+        sizes.push(Size { path: c.path.clone(), lines: line_count(c.diff.modified) })
+    }
+    let info = RunInfo { id: run.review_thread_id.clone(), files: move sizes, scope: scope.clone() }
+    let lock = exclusive(dir)?
+    defer std.os.close_quiet(move lock)
+    let state = read_state(dir)
+    state.agent_review = .Some(run.clone())
+    state.findings = .Some(Findings { fingerprint: key.clone(), summary: "", findings: [] })
+    save("$dir/reviewer.json", std.json.encode(info))?
+    write_state(dir, state)?
+    run
+}
+
+priv fn active_run(state: State, id: str) -> Run fails { Problem } {
+    let .Some(run) = state.agent_review else { fail problem("No active review.") }
+    require(run.review_thread_id == id, "This review was replaced by a newer one.")?
+    require(run.status == "running", "This review has already ended.")?
+    run.clone()
+}
+
+priv fn run_info(dir: str, id: str) -> RunInfo needs { std.sys.Fs } fails { Problem } {
+    let info = decode<RunInfo>(bw.load("$dir/reviewer.json", ""), "review source metadata")?
+    require(info.id == id, "This review was replaced by a newer one.")?
+    info
+}
+
+priv fn checked_finding(input: Finding, info: RunInfo, index: u64) -> Finding fails { Problem } {
+    require(index < 200, "The review has as many findings as it can keep.")?
+    let found = false
+    let lines: u64 = 0
+    for entry in info.files {
+        if entry.path == input.path { lines = entry.lines; found = true; break }
+    }
+    require(found, "That path is not one of the reviewed files.")?
+    require(lines > 0, "The file has no current source lines for a finding.")?
+    require(input.start_line > 0 && input.end_line > 0 && !input.title.trim().is_empty() &&
+        !input.comment.trim().is_empty(), "Expected a finding on positive lines with a title and comment.")?
+    let f = input.clone()
+    f.id = "${head(info.id, 8)}-${index + 1}"
+    f.start_line = std.num.min(lines, std.num.min(input.start_line, input.end_line))
+    f.end_line = std.num.min(lines, std.num.max(input.start_line, input.end_line))
+    f.decision = .None
+    f.comment_id = .None
+    if input.suggestion is .Some(text) && text.trim().is_empty() { f.suggestion = .None }
+    require(valid_finding(f), "Invalid review finding.")?
+    f
+}
+
+priv fn append_finding(mut run: Run, mut report: Findings, info: RunInfo, input: Finding) -> Finding fails { Problem } {
+    let accepted = checked_finding(input, info, report.findings.len())?
+    note_activity(mut run, "Noted: ${accepted.title}")
+    report.findings.push(accepted.clone())
+    accepted
+}
+
+priv fn end_run(mut run: Run, status: str, message: str) fails { Problem } {
+    run.error = .None
+    run.status = match status {
+        "completed" | "done" => "done",
+        "cancelled" | "stopped" => "stopped",
+        "interrupted" => {
+            run.error = .Some("The app closed while it ran.")
+            "stopped"
+        },
+        "step-limit" => {
+            run.error = .Some("It used all its steps before it finished.")
+            "stopped"
+        },
+        "context-full" => {
+            run.error = .Some("Its conversation got too long to go on.")
+            "stopped"
+        },
+        "failed" => {
+            run.error = .Some(if message.is_empty() { "The review failed." } else { head(message, 4000) })
+            "failed"
+        },
+        _ => fail problem("Unknown review status.")
+    }
+}
+
+// One event is one transaction. A malformed batch or a late completion never
+// partially changes an existing review or drops decisions from another window.
+priv fn run_event(dir: str, id: str, event: str) -> str needs { Storage } fails { Problem } {
+    let lock = exclusive(dir)?
+    defer std.os.close_quiet(move lock)
+    let state = read_state(dir)
+    let run = active_run(state, id)?
+    let info = run_info(dir, id)?
+    let .Some(previous) = state.findings else { fail problem("The review has no findings record.") }
+    let report = previous.clone()
+    let value = ""
+    match bw.text(event, "type") {
+        "activity" => note_activity(mut run, named(bw.raw(event, "text"), "activity line", 4000)?),
+        "finding" => {
+            let input = decode<Finding>(bw.raw(event, "finding"), "review finding")?
+            value = std.json.encode(append_finding(mut run, mut report, info, input)?)
+        },
+        "finish" => {
+            if present(event, "findings") {
+                let batch = decode<Vec<Finding>>(bw.raw(event, "findings"), "review findings")?
+                for finding in batch { let _ = append_finding(mut run, mut report, info, finding)? }
+            }
+            if present(event, "summary") {
+                let text = decode<str>(bw.raw(event, "summary"), "review summary")?
+                report.summary = head(text.trim(), 10_000)
+            }
+            end_run(mut run, bw.text(event, "status"), bw.text(event, "error"))?
+        },
+        _ => fail problem("Unknown review event.")
+    }
+    if value == "" { value = std.json.encode(run) }
+    state.agent_review = .Some(move run)
+    state.findings = .Some(move report)
+    write_state(dir, state)?
+    value
+}

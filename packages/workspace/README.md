@@ -1,0 +1,126 @@
+# Local workspace
+
+The `workspace` package stores projects, groups, thread metadata, event logs, queued messages and local view state. It uses Blood 0.0.25, `bw` for RPC and storage utilities, `gitops` for checkout and job metadata, and `knowledge` for group memory and sync redaction.
+
+## Calling the package
+
+`workspace.methods()` lists 46 case-sensitive names. Call `workspace.call(name, args, root, cwd)` with four strings. Supply `args` as a JSON array, `root` as the absolute app data directory, and `cwd` as the host's current directory. Directory resolution uses the project and checkout registry. The caller provides `std.sys.Fs`, `std.sys.Env`, `std.sys.Process`, `std.sys.Clock` and `std.sys.Random`.
+
+All calls return JSON text. Success has `{"ok":true,"value":…}`. Failure has `{"ok":false,"error":"…"}`. An unknown name returns `"Unknown method"` in the error field. Objects with duplicate keys and requests with invalid arity are rejected before dispatch. All optional arguments below are positional.
+
+### First turn
+
+| Call | Arguments | Successful value |
+| --- | --- | --- |
+| `createProject` | `[{"name":"Demo","folders":["/absolute/path"]}]` | Selected project. `id` and `projectId` are equal. Includes `name`, `sources`, `groups`, `worktrees`, `createdAt` and `cloud`. |
+| `newThread` | `[projectId, worktreeId?, placement?, parentId?, groupId?]` | Selected thread. `id` and `threadId` are equal. Includes `projectId`, `title`, `worktreeId`, `placement`, `status`, `createdAt` and `updatedAt`. |
+| `resolveCwd` | `[threadId]` or `[{"projectId":"…","worktreeId":null,"placement":"local"}]` | Absolute path of the first local folder or the registered worktree. A missing worktree ID returns `Worktree not found.` |
+| `getSession` | `[]` for the selection or `[threadId]` without changing it | Session settings, projected transcript, delivery state and sequence counters. A blank selection has `threadId:null` and an empty transcript. |
+| `appendEvents` | `[threadId, eventsArray]` | `{threadId, appended, nextSeq, totalEventCount}`. The count of appended inputs can exceed the number of new compacted rows. |
+
+`newThread` allocates immediately so a runner can subscribe to the ID and persist a turn. The first user message supplies a short title to an untitled thread. An attachment-only first message uses the filenames. Subthreads inherit the parent's checkout and group and may be nested one level. Use `null` for unused intermediate arguments.
+
+An example `eventsArray` for a complete turn follows.
+
+```json
+[
+  {"type":"turn.started","text":"Hello"},
+  {"type":"assistant.delta","text":"Hi"},
+  {"type":"turn.finished","status":"completed","usage":{"inputTokens":1,"outputTokens":1}}
+]
+```
+
+The store supplies missing `seq` and `sessionId`. Producers may pass sparse, increasing sequence numbers. The whole batch fails on a stale sequence, foreign session, invalid event or invalid turn transition. A withdrawn cancelled turn is removed while its sequence numbers stay reserved. Read `nextSeq` before producing numbered events.
+
+### Projects, groups and workspace updates
+
+| Call | Arguments | Result or effect |
+| --- | --- | --- |
+| `getWorkspace` | `[]` | Projects, recent and priority thread summaries, active selection, placements, overview, board and pending Git jobs. Refreshes local folder and worktree availability. |
+| `getWorkspaceChanges` | `[null]` or `[{"epoch":"…","seq":1}]` | A full workspace with a cursor, a chain of deltas, or `[]` when current. Each delta includes `base` and `cursor`. List changes use `put`, `delete` and optional `order`. Other changes use `set`. |
+| `createWorkspaceFolder` | `[{name,parentDir?}]` | Creates one new child folder and returns its absolute path. The default parent is `root/workspaces`. |
+| `createPersonalProject` | `[]` | Opens or creates `root/workspaces/Personal` and its project. |
+| `updateProject` | `[projectId,projectInput]` | Returns the updated project. Omitted settings are retained. |
+| `moveProject` | `[projectId,position]` | Moves the project to the zero-based sidebar position. |
+| `deleteProject` | `[projectId]` | Drops the project and its threads, drafts and managed data. Local project folders remain in place. |
+| `saveWorkspaceGroup` | `[projectId,group,mode?]` | `create` also seeds a pinned empty thread without selecting it. `edit` changes the name and description. Omitting the mode saves notes and links and preserves current worktree membership. |
+| `reorderWorkspaceGroups` | `[projectId,groupIds]` | Reorders named groups, ignoring unknown or repeated IDs. |
+| `moveThreadToGroup` | `[projectId,groupId,threadId]` | Assigns a main-checkout thread. Use `default` to clear the group. |
+| `moveWorktreesToGroup` | `[projectId,groupId,worktreeIds]` | Moves the worktrees and their threads together. |
+| `workspaceGroupImpact` | `[projectId,groupId]` | `{name,worktrees,threads,memories,links,revision}`. The revision includes membership and the memory revision. |
+| `deleteWorkspaceGroup` | `[projectId,groupId,revision]` | Requires the current impact revision. Removes unused pinned empty threads and group memory, and unassigns surviving threads and worktrees. |
+
+Project input accepts `name` and either `folders` or Werk's `sources`. A source is `{"kind":"folder","path":"/absolute/path"}` or `{"kind":"repo","url":"https://example.org/team/repo.git","branch":"main"}`. An optional existing `id` retains the source name and identity. Local execution requires an available folder. Repository URLs alone are metadata. Project settings include `icon`, `warnSharedCommits`, `memoryOff`, `worktreeCopy`, `worktreeLocation`, `defaultPlacement` and `machineSize`.
+
+A group has `id`, `name`, `description`, `worktreeIds`, `issueIds`, `linearProjectIds` and `notes`. `taskIds` and `autoLinearStatus` are optional. Explicit `taskIds:[]` clears task links.
+
+Only changes to the public workspace advance its revision. The last 200 deltas are retained across calls and restarts. An unknown epoch, expired cursor or future sequence returns a full update. The feed keeps all threads in the active project plus pinned unarchived, unread, failed, interrupted, busy and queued threads. Recent threads fill remaining space up to 2,000. Priority threads may exceed that cap. Search and project pages use the complete index.
+
+### Threads, history and views
+
+| Call | Arguments | Result or effect |
+| --- | --- | --- |
+| `newThreadWithId` | `[projectId,requestedThreadId]` | Creates a main-checkout thread in the background. Returns the thread summary and `threadId`. IDs must match `[A-Za-z0-9._-]{1,128}`, be unique and differ from `.` and `..`. |
+| `createReviewThread` | `[projectId,worktreeId?,title?]` | Opens an empty review thread and returns the ID string. |
+| `openThread` | `[threadId]` | Selects a thread and returns its summary and `threadId`. |
+| `openOverview`, `openBoard` | `[projectId]` | Opens the project page and clears the active thread. |
+| `coverThread` | `[covered]` | Tracks whether the active thread is visible for unread status. |
+| `prefetchThread` | `[threadId]` | Reads the latest page for a known thread without selecting it. |
+| `renameThread`, `pinThread` | `[threadId,title]`, `[threadId,pinned]` | Changes display metadata while preserving recency. |
+| `markThreadsRead` | `[threadIds,read]` | Marks the selected set read or unread. |
+| `archiveThreads` | `[threadIds,archive,nextThreadId?]` | Archive includes same-checkout descendants, discards queued work, closes unfinished runs as interrupted and selects a fallback. Restore affects only the supplied IDs. |
+| `deleteThread` | `[threadId]` | Drops its metadata, managed log and attachments, layout and drafts. Children are detached. |
+| `searchThreads` | `[query,{projectId?,limit?,excludeIds?}?]` | Newest unarchived matches by exact ID or title, project, worktree or branch substring. Default limit 50, maximum 500. |
+| `listProjectThreads` | `[projectId,{offset?,limit?}?]` | `{threads,total,hasMore}` including archived rows. Default limit 200, maximum 5,000. |
+| `threadEventsSince` | `[threadId,seq]` | `{resumed,events}`. Pass `-1` for all compacted events. A missing cursor returns the entire log with `resumed:false`. |
+| `getEarlierThreadEvents` | `[threadId,beforeSeq,limit?]` | `{events,hasMore,earliestSeq,totalCount,omittedFinishedTurns}` before the exclusive cursor. Default 500 rows, maximum requested 20,000, extended to the turn boundary. |
+| `getToolCallDetail` | `[threadId,detailSeqs]` | Full `input`, `output` and `scriptSteps` when present, or `null`. Supply one to ten sequences. |
+| `forkThread` | `[threadId,turns]` | Opens a new thread with the first N finished turns, settings and available UUID-named attachments. Returns a summary including `forkedFrom` and `inheritedTurns`. |
+| `rewindThread` | `[threadId,turns,text]` | Keeps N finished turns in place and queues the edited next message with its original attachments. Returns the queued message. The host sends it. |
+| `getViewState`, `setViewState` | `[]`, `[key,value]` | Read the complete local view-state map or set one value. Passing `null` forgets the key. |
+| `getThreadLayout`, `setThreadLayout` | `[threadId]`, `[threadId,layout]` | Read or save the validated pane and tab layout. An unset layout returns `null`. |
+
+Session fields include `projectId`, `threadId`, `worktreeId`, `workspaceGroupId`, `status`, `modelId`, `modelLabel`, `contextWindow`, `threadPolicy`, `threadNetwork`, `threadEffort`, `threadFast`, `threadContextLimit`, `threadSubagentModelId` and `threadSubagentEffort`. The short aliases `policy`, `network`, `effort`, `fast` and `contextLimit` carry the same overrides. The host can supply pricing, spend, sandbox and prompt suggestions. This package leaves them null.
+
+The session returns `events`, `queued`, `nextSeq`, `totalEventCount`, `earliestSeq`, `hasEarlierEvents`, `omittedFinishedTurns`, `detailsOmitted` and any project error. The initial transcript targets 400 compacted rows and a projected budget of 512 Ki UTF-16 code units. The latest turn stays intact. Large tool payloads can be requested by `detailSeqs`. Durable compaction joins adjacent assistant deltas, removes redundant tool output, bounds remaining chunks, and shortens oversized provider call IDs except where an artifact depends on the original ID.
+
+### Queue hand-off
+
+| Call | Arguments | Result or effect |
+| --- | --- | --- |
+| `queueMessage` | `[{threadId?,text,attachments?,intent?,typed?,mode?}]` | Returns the durable message with `id`, `text`, `attachments`, `queuedAt`, `steering` and applicable flags. Defaults to the active thread. Modes are `queue`, `steer` and `interrupt`. |
+| `queuedMessage` | `[threadId,messageId,action]` | `send` prioritizes the entry, `steer` and `unsteer` change pending steering, and `remove` drops an eligible entry. |
+| `nextQueuedMessage` | `[threadId]` | Peeks at the next eligible message or returns `null`. Honors Git jobs affecting the checkout, manual pauses, composing, recent activity and failed-turn holds. |
+| `setThreadActivity` | `[threadId,{"composing":true}]` | Records composer activity. |
+| `setBotQueuePaused` | `[threadId,paused]` | Explicitly pauses or resumes the bot queue. `getSession` reports `botQueuePaused` and `botQueuePauseReason` when applicable. |
+
+The host owns live execution, cancellation, steering and the drain loop. Read the next entry while holding the run lock. Supply its `id` as `queueId` and its exact `text` on `turn.started` or `turn.steered`. A successful append acknowledges the entry in the same commit and copies the stored attachments, intent and applicable flags into the event. With no `queueId`, matching text on the next eligible entry also acknowledges it. A peek or failed append preserves the message. Regular work precedes bot tasks. Bot tasks normally wait 45 seconds after user activity or a turn ends.
+
+A queue attachment accepts `{"path":"/absolute/project/file"}` or `{"name":"notes.txt","mediaType":"text/plain","data":{"$bytes":"YWJj"}}`. A byte array also works. The limit is ten files of at most 20 MiB each. Paths must resolve into a bound folder or the chosen worktree. Files are copied without transcoding. Event metadata may instead contain a path string, a path object, or an existing attachment reference. Appending metadata never opens that path.
+
+## Host-only helpers
+
+These functions return the same JSON envelopes and require `std.sys.Fs`, `std.sys.Clock` and `std.sys.Random`. They are separate from RPC discovery. The host should also keep `newThreadWithId`, `appendEvents`, `resolveCwd`, `nextQueuedMessage` and `getThreadLayout` internal.
+
+- `workspace.change_settings(root,thread_id,patch)` takes a JSON object string. Keys are `modelId`, `policy`, `network`, `effort`, `fast`, `contextLimit`, `subagentModelId` and `subagentEffort`. Omit fields to preserve them and send `null` to clear them. The result contains the session's setting fields and IDs.
+- `workspace.interrupt_orphan(root,thread_id,expected_next_seq)` takes the observed `nextSeq` as a `u64`. **Hold the host run lock and verify that there is no pending or resumable run first.** A matching unfinished turn gets a single interrupted finish with usage from its context and subagent steps. Approvals and pending steering clear. Returns `true` on recovery, `false` for an idle thread or stale observation. Reading the session alone cannot interrupt a live producer.
+- `workspace.snapshot(root)` exports idle conversations as `{version:1,collections:{projects,threads},threads:{[id]:{version:1,events,messages:[]}}}`. Limits are 20 MiB per log and 256 MiB for the workspace. It excludes local bindings, queue entries, settings overrides, attachment bytes, layouts and account files. It removes known root paths and masks recognized credential fields and patterns. Conversation text, tool data, names and links may still contain sensitive material.
+- `workspace.restore(root,snapshot_json)` accepts the snapshot value as JSON text. It adds missing projects, skips metadata-only threads, and extends existing idle logs only when their complete local history matches a prefix. Local settings, queues, bindings, selections and original bytes survive. Rebind an imported folder with `updateProject` before execution. The result is `{projectsAdded,threadsAdded,threadsUpdated,conflicts}` with conflicting thread IDs.
+
+## Storage and scope
+
+The private `root/workspace` directory contains a stable lock, a versioned `index.json`, immutable `events-<uuid>.json` segments and a temporary `cleanup.json` journal. Writers reload under the lock, stage new files, sync them, then atomically replace and sync the index. Recovery compares the journal with the surviving index and removes only unused managed files. Log reads check checksums, sequence order, session ownership and turn counts. Group-memory cleanup uses a persisted retry record. Workspace-owned attachments use the shared `root/threads/<threadId>/<uuid.ext>` layout.
+
+The store implements local placement with its own on-disk format. It does not load the TypeScript database directly. Polling refreshes checkout and job metadata. A host process supplies live pushes, model execution, provider history, group-dependent features and scheduling. Forking copies available UUID-named attachments referenced by retained turns. Other packages own artifact sidecars, bundles, Git execution, bot configuration and long-term memory.
+
+The upstream mapping is `packages/protocol/src/host-api/{ipc,inputs,types,panes,workspace-delta}.ts` and `packages/protocol/src/index.ts` for wire shapes. Host behavior follows `packages/host/src/handlers/thread-handlers.ts`, `views/workspace.ts`, `stores/workspace` and `threads/{sidebar-order,thread-recovery,fork}.ts` in the pinned Werk checkout.
+
+## Verification
+
+From the repository root with the local verification helper available, run the scoped checks and tests in an isolated shard.
+
+```sh
+EXTRA_PKGS=gitops .local/verify workspace check packages/workspace
+EXTRA_PKGS=gitops .local/verify workspace lint packages/workspace
+BLOOD_NO_VERDICT_CACHE=1 EXTRA_PKGS=gitops .local/verify workspace test packages/workspace --engine native --release
+```

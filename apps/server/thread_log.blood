@@ -1,0 +1,180 @@
+namespace server
+
+priv fn thread_meta(db: SyncIndex, id: str) -> (u64, u64) {
+    if db.threads.get_view(id) is .Some(row) { return (row.version, row.size) }
+    (0, 0)
+}
+
+priv fn thread_ids(db: SyncIndex, journals_only: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if !journals_only {
+        for id in db.threads.keys_view() { out.push(id.clone()) }
+    }
+    for id in db.journals.keys_view() {
+        if journals_only || !db.threads.contains(id) { out.push(id.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn journal(db: SyncIndex, id: str) -> str {
+    if db.journals.get_view(id) is .Some(entries) { return raw_rows(entries) }
+    "[]"
+}
+
+priv fn clear_journal(mut store: Store, id: str) fails { Problem } {
+    if store.db.journals.remove(id).is_none() { return }
+    let revision = next_revision(mut store)?
+    store.db.journal_versions.insert(id.clone(), revision)
+}
+
+priv fn append_journal(mut store: Store, id: str, entry: str) fails { Problem } {
+    let _ = event_count(bw.raw(entry, "events"))?
+    let checkpoint = bw.raw(entry, "checkpoint")
+    if checkpoint != "null" {
+        let _ = uint_arg(bw.raw(checkpoint, "at"))?
+        let _ = event_count(bw.raw(checkpoint, "messages"))?
+        let _ = event_count(bw.raw(checkpoint, "pending"))?
+    }
+    let entries = store.db.journals.remove(id) ?? []
+    if entries.len() >= MAX_OBJECTS { fail too_large() }
+    entries.push(entry.clone())
+    let revision = next_revision(mut store)?
+    store.db.journals.insert(id.clone(), move entries)
+    store.db.journal_versions.insert(id.clone(), revision)
+}
+
+priv fn lease_holder(store: Store, id: str) -> str {
+    if store.db.leases.get_view(id) is .Some(lease) {
+        if lease.until > store.now { return lease.owner.clone() }
+    }
+    ""
+}
+
+/// Use server time for expiry. A client cannot acquire another writer's
+/// lease by sending a future timestamp in the optional clock argument.
+priv fn lease_rpc(mut store: Store, op: str, id: str, args: str) -> str fails { Problem } {
+    let holder = lease_holder(store, id)
+    if op == "threadLog.writtenElsewhere" {
+        return std.json.encode(holder != "" && holder != bw.unquote(bw.at(args, 2)))
+    }
+    if op == "threadLog.leaseOwner" || op == "threadLog.leaseInfo" {
+        if holder == "" { return "null" }
+        if op == "threadLog.leaseOwner" { return bw.q(holder) }
+        let .Some(lease) = store.db.leases.get_view(id) else { fail corrupt_store() }
+        return "{\"owner\":${bw.q(holder)},\"remainingMs\":${lease.until - store.now}}"
+    }
+    if op == "threadLog.releaseOwnerLeases" {
+        let matches: Vec<str> = []
+        for key in store.db.leases.keys_view() {
+            if store.db.leases.get_view(key) is .Some(old) {
+                if old.owner == id { matches.push(key.clone()) }
+            }
+        }
+        for key in matches {
+            let _ = store.db.leases.remove(key)
+            store.dirty = true
+        }
+        return "null"
+    }
+    let owner = bw.unquote(bw.at(args, 1))
+    if !record_id(owner) { fail invalid_key() }
+    if op == "threadLog.acquireLease" {
+        let ttl = uint_arg(bw.at(args, 2))?
+        if ttl == 0 || ttl > 3600000 || store.now > MAX_SAFE_INTEGER { fail invalid_storage() }
+        if holder != "" && holder != owner { return "false" }
+        store.db.leases.insert(id.clone(), Lease { owner, until: store.now + ttl })
+        store.dirty = true
+        return "true"
+    }
+    if op == "threadLog.releaseLease" {
+        if holder == owner {
+            let _ = store.db.leases.remove(id)
+            store.dirty = true
+        }
+        return "null"
+    }
+    fail problem(400, "Unknown storage RPC operation.")
+}
+
+priv fn event_page(op: str, args: str, raw: str, version: u64, size: u64, has_journal: bool) -> str fails { Problem } {
+    let events = rows(raw)?
+    if op == "threadLog.readEventsBySeqs" {
+        let seqs: Set<u64> = Set.new()
+        for value in rows(bw.at(args, 1))? { let _ = seqs.insert(uint_arg(value)?) }
+        events.retain { event => seqs.contains(bw.num(event, "seq")) }
+        return raw_rows(events)
+    }
+    let before = op == "threadLog.readEventsBefore"
+    let end = events.len()
+    if before {
+        let seq = uint_arg(bw.at(args, 1))?
+        while end > 0 && bw.num(events[end - 1], "seq") >= seq { end -= 1 }
+    }
+    let limit = uint_arg(bw.at(args, if before { 2 } else { 1 }))?
+    if limit == 0 { fail invalid_storage() }
+    let start = end - std.num.min(end, limit)
+    // Include the beginning of the oldest turn so streamed tool calls keep their context.
+    while start > 0 && bw.text(events[start], "type") != "turn.started" { start -= 1 }
+    let omitted: u64 = 0
+    for i in 0..start {
+        if bw.text(events[i], "type") == "turn.finished" { omitted += 1 }
+    }
+    let page = raw_rows(events.slice(start, end))
+    let out = "{\"events\":$page,\"total\":${events.len()},\"omittedFinishedTurns\":$omitted"
+    if before { out.push(",\"hasMore\":${std.json.encode(start > 0)}") }
+    else { out.push(",\"version\":$version,\"size\":$size,\"hasJournal\":${std.json.encode(has_journal)}") }
+    out.push("}")
+    out
+}
+
+priv fn write_log(mut store: Store, id: str, raw: str) fails { Problem } {
+    let _ = put_thread(mut store, id, raw, true)?
+    clear_journal(mut store, id)?
+}
+
+priv fn thread_rpc(mut store: Store, op: str, args: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if op == "threadLog.search" || op == "threadLog.backfillSearchText" { return search_history(store, op, args)? }
+    if op == "threadLog.ids" || op == "threadLog.journalIds" {
+        return std.json.encode(thread_ids(store.db, op == "threadLog.journalIds"))
+    }
+    if op == "threadLog.writeBatch" {
+        for row in rows(bw.at(args, 0))? { write_log(mut store, bw.text(row, "id"), bw.raw(row, "data"))? }
+        return "null"
+    }
+    let id = bw.unquote(bw.at(args, 0))
+    if !record_id(id) { fail invalid_key() }
+    let (version, size) = thread_meta(store.db, id)
+    match op {
+        "threadLog.read" => thread_data(store, id)?
+        "threadLog.readHistory" => bw.raw(thread_data(store, id)?, "history")
+        "threadLog.readEvents" => bw.raw(thread_data(store, id)?, "events")
+        "threadLog.readEventTail" | "threadLog.readEventsBefore" | "threadLog.readEventsBySeqs" => {
+            event_page(op, args, bw.raw(thread_data(store, id)?, "events"), version, size, store.db.journals.contains(id))?
+        }
+        "threadLog.readEventsWithMeta" => {
+            let events = bw.raw(thread_data(store, id)?, "events")
+            "{\"events\":$events,\"journal\":${journal(store.db, id)},\"version\":$version,\"size\":$size}"
+        }
+        "threadLog.recover" => recover(mut store, id, bw.at(args, 1))?
+        "threadLog.writePatch" => write_patch(mut store, id, bw.at(args, 1))?
+        "threadLog.write" => { write_log(mut store, id, bw.at(args, 1))?; "null" }
+        "threadLog.journal" => journal(store.db, id)
+        "threadLog.appendJournal" => { append_journal(mut store, id, bw.at(args, 1))?; "null" }
+        "threadLog.clearJournal" => { clear_journal(mut store, id)?; "null" }
+        "threadLog.version" => "$version"
+        "threadLog.eventsVersion" => bw.q("$version:${store.db.journal_versions.lookup(id) ?? 0}")
+        "threadLog.size" => "$size"
+        "threadLog.remove" => {
+            if store.db.threads.remove(id) is .Some(entry) { let _ = store.obsolete.insert(entry.sha256.clone()) }
+            let _ = store.db.journals.remove(id)
+            let _ = store.db.journal_versions.remove(id)
+            let _ = store.db.leases.remove(id)
+            changed(mut store, "thread", id)
+            "null"
+        }
+        "threadLog.acquireLease" | "threadLog.releaseLease" | "threadLog.releaseOwnerLeases"
+        | "threadLog.leaseOwner" | "threadLog.leaseInfo" | "threadLog.writtenElsewhere" => lease_rpc(mut store, op, id, args)?
+        _ => fail problem(400, "Unknown storage RPC operation: $op")
+    }
+}

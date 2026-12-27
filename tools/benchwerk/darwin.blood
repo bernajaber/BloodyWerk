@@ -1,0 +1,207 @@
+/// The only platform-specific imports in the benchmark. All Darwin LP64
+/// structure sizes below are from <sys/proc_info.h> and <mach/mach_time.h>.
+namespace benchwerk
+
+@derive(Copy)
+@repr(C)
+priv struct Timebase { numer: u32, denom: u32 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct Ref { priv raw: u64 }
+
+@repr(transparent)
+priv linear struct ObserverQoS { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Rect { x: f64, y: f64, width: f64, height: f64 }
+
+@target(os: "macos")
+priv extern service Darwin {
+    fn ids(filter: u32, value: u32, @ptr mut dst: [i32], bytes: i32) -> i32 = "proc_listpids";
+    fn info(pid: i32, flavor: i32, arg: u64, @ptr mut dst: [u8], bytes: i32) -> i32 = "proc_pidinfo";
+    fn timebase(mut value: Timebase) -> i32 = "mach_timebase_info";
+    fn thread() -> u64 = "pthread_self";
+    fn qos_start(thread: u64, class_id: u32, priority: i32) -> Option<ObserverQoS> = "pthread_override_qos_class_start_np";
+    fn qos_end(value: ObserverQoS) -> i32 = "pthread_override_qos_class_end_np";
+    fn load(@ptr mut data: [f64], count: i32) -> i32 = "getloadavg";
+    fn windows(options: u32, relative_to: u32) -> Option<Ref> = "CGWindowListCopyWindowInfo";
+    fn count(items: Ref) -> i64 = "CFArrayGetCount";
+    fn at(items: Ref, index: i64) -> Option<Ref> = "CFArrayGetValueAtIndex";
+    fn field(dict: Ref, key: Ref) -> Option<Ref> = "CFDictionaryGetValue";
+    fn string(allocator: Option<Ref>, text: std.ffi.CStr, encoding: u32) -> Option<Ref> = "CFStringCreateWithCString";
+    fn number(value: Ref, kind: i64, mut out: f64) -> u8 = "CFNumberGetValue";
+    fn bounds(dict: Ref, mut out: Rect) -> u8 = "CGRectMakeWithDictionaryRepresentation";
+    fn release(value: Ref) = "CFRelease";
+}
+
+/// Bound latency of the small, periodic observation work. Apply the override
+/// only to this thread, after spawn, and remove it before the next launch.
+priv fn begin_observation() -> Option<ObserverQoS> needs { Darwin } {
+    if !(std.os.target() is .MacOs) { return .None }
+    Darwin.qos_start(Darwin.thread(), 0x21, 0)
+}
+
+priv fn end_observation(move handle: Option<ObserverQoS>) needs { Darwin } {
+    let .Some(value) = move handle else { return }
+    if std.os.target() is .MacOs { let _ = Darwin.qos_end(value) }
+    let ObserverQoS { raw } = move value
+    let _ = raw
+}
+
+priv fn one_minute_load() -> Option<f64> needs { Darwin } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let load: [f64; 1] = [0.0]
+    if Darwin.load(mut load, 1) == 1 { .Some(load[0]) } else { .None }
+}
+
+priv fn timebase() -> Timebase needs { Darwin } fails { Problem } {
+    if !(std.os.target() is .MacOs) { fail problem("Darwin timebase unavailable.") }
+    let base = Timebase { numer: 0, denom: 0 }
+    if Darwin.timebase(mut base) != 0 || base.numer == 0 || base.denom == 0 { fail problem("Invalid Mach timebase.") }
+    base
+}
+
+priv fn cpu_ns(ticks: u64, base: Timebase) -> u64 {
+    let n = base.numer.to_u64()
+    let d = base.denom.to_u64()
+    (ticks / d) * n + (ticks % d) * n / d
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Identity {
+    pid: i32
+    started_us: u64
+}
+
+@derive(Copy)
+priv struct Task {
+    id: Identity
+    ppid: i32
+    group: i32
+    rss: u64
+    threads: u64
+    cpu: u64
+}
+
+priv const TASK_ALL_SIZE: u64 = 232
+
+/// proc_bsdinfo is 136 bytes, proc_taskinfo is 96. Read numeric fields only.
+/// A PID plus its start time identifies the same process across snapshots.
+priv fn decode_task(data: [u8], base: Timebase) -> Option<Task> {
+    if data.len() != TASK_ALL_SIZE || word(data, 4, true) == 5 { return .None }
+    let pid = word(data, 12, true)
+    let ppid = word(data, 16, true)
+    let group = word(data, 100, true)
+    if pid == 0 || pid > std.sys.PID_MAX || ppid > std.sys.PID_MAX || group > std.sys.PID_MAX { return .None }
+    let id = Identity { pid: pid.to_i32(), started_us: wide(data, 120, true) * 1_000_000 + wide(data, 128, true) }
+    .Some(Task {
+        id
+        ppid: ppid.to_i32()
+        group: group.to_i32()
+        rss: wide(data, 144, true)
+        threads: word(data, 220, true)
+        cpu: cpu_ns(wide(data, 152, true) + wide(data, 160, true), base)
+    })
+}
+
+priv fn task_info(pid: i32, base: Timebase) -> Option<Task> needs { Darwin } {
+    if !(std.os.target() is .MacOs) || pid <= 0 { return .None }
+    let data: [u8; 232] = [0; 232]
+    if Darwin.info(pid, 2, 0, mut data, TASK_ALL_SIZE.to_i32()) != TASK_ALL_SIZE.to_i32() { return .None }
+    let .Some(info) = decode_task(data, base) else { return .None }
+    if info.id.pid == pid { .Some(info) } else { .None }
+}
+
+/// PROC_PIDLISTFDS returns bytes actually written, one 8-byte record per
+/// descriptor. Never mistake the kernel's capacity estimate for the count.
+priv fn fd_count(pid: i32) -> Option<u64> needs { Darwin } {
+    if !(std.os.target() is .MacOs) || pid <= 0 { return .None }
+    let capacity: u64 = 2048
+    while capacity <= 524_288 {
+        let data = Vec.filled<u8>(capacity, 0)
+        let bytes = Darwin.info(pid, 1, 0, mut data.items.slice_mut(0, capacity), capacity.to_i32())
+        if bytes <= 0 || bytes % 8 != 0 { return .None }
+        if bytes.to_u64() < capacity { return .Some(bytes.to_u64() / 8) }
+        capacity *= 2
+    }
+    .None
+}
+
+/// PROC_PGRP_ONLY (2) finds the private group, including reparented members.
+/// PROC_PPID_ONLY (6) finds children even if they started another group.
+/// No global process listing, command lines, file paths or usernames.
+priv fn list_ids(filter: u32, pid: i32) -> Vec<i32> needs { Darwin } fails { Problem } {
+    if !(std.os.target() is .MacOs) || pid <= 0 || !(filter == 2 || filter == 6) { fail problem("Invalid process scope.") }
+    let ids: [i32; 512] = [0; 512]
+    let bytes = Darwin.ids(filter, pid.to_u32(), mut ids, 2048)
+    if bytes < 0 || bytes >= 2048 || bytes % 4 != 0 { fail problem("Could not enumerate a complete process tree.") }
+    let result: Vec<i32> = []
+    for i in 0..bytes.to_u64() / 4 {
+        if ids[i] > 0 { result.push(ids[i]) }
+    }
+    result
+}
+
+@derive(Copy)
+priv struct WindowKeys { owner: Ref, layer: Ref, alpha: Ref, bounds: Ref }
+
+priv fn key(name: std.ffi.CStr) -> Ref needs { Darwin } fails { Problem } {
+    if !(std.os.target() is .MacOs) { fail problem("CoreGraphics unavailable.") }
+    let .Some(result) = Darwin.string(.None, name, 0x08000100) else { fail problem("Cannot allocate CoreGraphics key.") }
+    result
+}
+
+priv fn window_keys() -> WindowKeys needs { Darwin } fails { Problem } {
+    if !(std.os.target() is .MacOs) { fail problem("CoreGraphics unavailable.") }
+    let owner = key(c"kCGWindowOwnerPID")?
+    errdefer Darwin.release(owner)
+    let layer = key(c"kCGWindowLayer")?
+    errdefer Darwin.release(layer)
+    let alpha = key(c"kCGWindowAlpha")?
+    errdefer Darwin.release(alpha)
+    let bounds = key(c"kCGWindowBounds")?
+    WindowKeys { owner, layer, alpha, bounds }
+}
+
+priv fn release_keys(keys: WindowKeys) needs { Darwin } {
+    if !(std.os.target() is .MacOs) { return }
+    Darwin.release(keys.owner)
+    Darwin.release(keys.layer)
+    Darwin.release(keys.alpha)
+    Darwin.release(keys.bounds)
+}
+
+priv fn field_number(dict: Ref, field: Ref) -> f64 needs { Darwin } {
+    if !(std.os.target() is .MacOs) { return -1.0 }
+    let .Some(value) = Darwin.field(dict, field) else { return -1.0 }
+    let out: f64 = 0.0
+    if Darwin.number(value, 6, mut out) == 0 { return -1.0 }
+    out
+}
+
+priv fn normal_window(layer: f64, alpha: f64, bounds: Rect) -> bool {
+    layer == 0.0 && alpha > 0.0 && bounds.width >= 100.0 && bounds.height >= 80.0
+}
+
+/// Only use owner PID for filtering, then numeric fields for the launched
+/// app. Do not read any title, application name, image or accessibility data.
+priv fn visible(keys: WindowKeys, pid: i32) -> bool needs { Darwin } fails { Problem } {
+    if !(std.os.target() is .MacOs) || pid <= 0 { fail problem("No valid window owner.") }
+    // kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements
+    let .Some(items) = Darwin.windows(17, 0) else { fail problem("No Quartz GUI session.") }
+    defer Darwin.release(items)
+    let count = Darwin.count(items)
+    if count < 0 { fail problem("Invalid window list.") }
+    for i in 0..count.to_u64() {
+        let .Some(dict) = Darwin.at(items, i.to_i64()) else { continue }
+        if field_number(dict, keys.owner) != pid.to_f64() { continue }
+        let .Some(bounds) = Darwin.field(dict, keys.bounds) else { continue }
+        let rect = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+        if Darwin.bounds(bounds, mut rect) != 0 && normal_window(field_number(dict, keys.layer), field_number(dict, keys.alpha), rect) {
+            return true
+        }
+    }
+    false
+}

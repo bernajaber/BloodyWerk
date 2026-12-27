@@ -1,0 +1,82 @@
+/// This opt-in test only uses a passwordless loopback fixture role in the
+/// explicitly marked disposable database described in README.md. Production
+/// storage variables and unmarked PostgreSQL databases are never used here.
+namespace cloudstore
+
+priv fn test_postgres() -> Database needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.r#test.Asserts }
+    fails { Error }
+{
+    let path = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_PSQL") ?? ""
+    if path.is_empty() {
+        std.r#test.skip("Requires a marked disposable PostgreSQL fixture. See cloudstore/README.md.")
+    }
+    if !path.starts_with("/") { fail invalid_config() }
+    let port = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_PORT") ?? "5432"
+    let db = database("postgres://werk_fixture@127.0.0.1:$port/werk_cloudstore_fixture?sslmode=disable", "", path)?
+    if db.host != "127.0.0.1" || db.name != "werk_cloudstore_fixture" || db.user != "werk_fixture" { fail invalid_config() }
+    let probe = "SELECT current_user || '/' || current_database() FROM public.bloodywerk_fixture WHERE id = 17;\n"
+    let reply = execute(pg_command(db), probe, "", "", 128)?
+    if (reply.to_str() ?? "") != "werk_fixture/werk_cloudstore_fixture\n" { fail invalid_config() }
+    db
+}
+
+priv fn contend(db: Database, account: str, revision: str, json: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let next = pg_publish(db, account, revision, json) catch { e => return e.status }
+    if next == "2" { 200 } else { 500 }
+}
+
+test "disposable Postgres enforces RLS, atomic CAS, binary integrity and idempotent migration" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = test_postgres()?
+        let config = Config {
+            kind: "postgres", identity: "", database_file: "", token_file: "", db: .Some(db.clone()),
+            bucket: "", origin: GCS_ORIGIN, token: ""
+        }
+        let destination = digest("postgres")
+        init(config)?
+        pg_init(db, destination)?
+        assert (try pg_init(db, digest("incompatible"))).is_err()
+        let one = std.enc.hex_str(std.sys.Random.bytes(8)?)
+        let two = std.enc.hex_str(std.sys.Random.bytes(8)?)
+        let registry = r#"{"version":1,"accounts":[],"credentials":[]}"#
+        let (current, _) = pg_read(db, "", "", REGISTRY_LIMIT)?
+        let saved = save(config, "", current, registry)?
+        let (observed, contents) = pg_read(db, "", "", REGISTRY_LIMIT)?
+        assert saved == observed && contents.to_str()? == registry
+        let (missing, absent) = pg_read(db, one, "", OBJECT_LIMIT)?
+        assert missing == "" && absent.is_empty()
+        let note = "This literal is data.\n\\.\n\\quit\n'); SELECT 1; -- 🩸"
+        let body = "{\"version\":1,\"documents\":{\"notes\":${bw.q(note)}}}"
+        let revision = pg_publish(db, one, "", body)?
+        assert revision == "1"
+        let .Err(stale) = (try pg_publish(db, one, "", "{}")) else { assert false; return }
+        assert stale.status == 409
+        let latest_head = load(config, one)?
+        assert latest_head.revision == revision && latest_head.json == body
+        let data: Vec<u8> = [0, 0x80, 0xff, 0, 10, 13, 10, 28]
+        let hash = digest(data)
+        put(config, one, hash, data)?
+        put(config, one, hash, data)?
+        pg_object(db, one, digest(""), "")?
+        assert (try pg_object(db, one, digest("wrong"), data)).is_err()
+        assert get(config, one, hash, data.len())? == data
+        assert (try get(config, one, hash, data.len()+1)).is_err()
+        let (_, empty) = pg_read(db, one, digest(""), 0)?
+        assert empty.is_empty()
+        assert (try pg_read(db, two, hash, data.len())).is_err()
+        let unscoped = "SELECT count(*) FROM bloodywerk_store_v1.heads;\nSELECT count(*) FROM bloodywerk_store_v1.objects;\n"
+        assert execute(pg_command(db), unscoped, "", "", 32)?.to_str()? == "0\n0\n"
+        let isolation = "SELECT count(*) FROM bloodywerk_store_v1.objects;"
+        assert pg_run(db, isolation, bind_start(two, "", "")?, "", 32)? == "0\n"
+        let (left, right) = scope {
+            let a = fork { contend(db, one, revision, r#"{"writer":"left"}"#) }
+            let b = fork { contend(db, one, revision, r#"{"writer":"right"}"#) }
+            (a.join_ok(), b.join_ok())
+        }
+        assert (left == 200 && right == 409) || (left == 409 && right == 200)
+        let (latest, final_json) = pg_read(db, one, "", OBJECT_LIMIT)?
+        large_round_trip(config, one, fixture_size())?
+        assert latest == "2"
+        assert bw.text(final_json.to_str()?, "writer") == (if left == 200 { "left" } else { "right" })
+    }
+}

@@ -1,0 +1,253 @@
+/// Session JSON and journal recovery. Imported events describe past actions.
+/// No tool, command, URL or attachment path in the conversation is executed.
+namespace bundles
+
+priv struct Conversation {
+    events: Vec<str> = [],
+    history: Vec<str> = [],
+    interrupted: bool = false,
+}
+
+priv fn rows(raw: str, cap: u64) -> Vec<str> fails { Problem } {
+    if !raw.starts_with("[") { fail problem(BAD_THREAD) }
+    let cursor = std.json.Cursor.new(raw)
+    let out: Vec<str> = []
+    loop {
+        let item = cursor.next_elem() catch { std.json.Bad { .. } => fail problem(BAD_THREAD) }
+        let .Some(value) = item else { break }
+        if out.len() >= cap { fail problem(TOO_LARGE) }
+        let bytes = value.raw() catch { std.json.Bad { .. } => fail problem(BAD_THREAD) }
+        out.push(std.bytes.to_str(bytes) ?? "null")
+    }
+    if !cursor.at_end() { fail problem(BAD_THREAD) }
+    out
+}
+
+priv fn events_of(raw: str) -> Vec<str> fails { Problem } {
+    let events = rows(raw, MAX_EVENTS)?
+    for e in events {
+        let kind = bw.text(e, "type")
+        if !unique_fields(e) || kind.is_empty() || kind.len() > 200 ||
+           (present(e, "seq") && !number(bw.raw(e, "seq"))) ||
+           (present(e, "sessionId") && !is_string(bw.raw(e, "sessionId"))) { fail problem(BAD_THREAD) }
+        if kind == "turn.started" || kind == "turn.steered" || kind == "assistant.delta" {
+            if !is_string(bw.raw(e, "text")) { fail problem(BAD_THREAD) }
+        }
+    }
+    events
+}
+
+priv fn history_of(raw: str) -> Vec<str> fails { Problem } {
+    let history = rows(raw, MAX_EVENTS)?
+    for m in history {
+        let role = bw.text(m, "role")
+        let body = bw.raw(m, "content")
+        if !unique_fields(m) || (role != "system" && role != "user" && role != "assistant" && role != "tool") ||
+           (!body.starts_with("[") && !is_string(body)) { fail problem(BAD_THREAD) }
+    }
+    history
+}
+
+priv fn turn_count(events: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for e in events { if bw.text(e, "type") == "turn.started" { n += 1 } }
+    n
+}
+
+priv fn retag(events: Vec<str>, id: str) -> Vec<str> fails { Problem } {
+    let bytes: u64 = 0
+    let tagged: Vec<str> = []
+    let quoted = bw.q(id)
+    for i in 0..events.len() {
+        let event = bw.put(bw.put(events[i], "sessionId", quoted), "seq", std.json.encode(i))
+        bytes += event.len() + 1
+        if bytes > MAX_FILE { fail problem(TOO_LARGE) }
+        tagged.push(move event)
+    }
+    tagged
+}
+
+priv fn message(role: str, text: str) -> str {
+    "{\"role\":${bw.q(role)},\"content\":${bw.q(text)}}"
+}
+
+/// Workspace sessions need only retain CoreEvents. Reconstruct a portable
+/// plain conversation if the native history was not supplied.
+priv fn history_from(events: Vec<str>) -> Vec<str> {
+    let history: Vec<str> = []
+    let reply = ""
+    for event in events {
+        let kind = bw.text(event, "type")
+        if kind == "assistant.delta" {
+            reply.push(bw.text(event, "text"))
+        } else if kind == "turn.started" || kind == "turn.steered" || kind == "turn.finished" {
+            if !reply.is_empty() {
+                history.push(message("assistant", reply))
+                reply = ""
+            }
+            if kind != "turn.finished" { history.push(message("user", bw.text(event, "text"))) }
+        }
+    }
+    if !reply.is_empty() { history.push(message("assistant", reply)) }
+    history
+}
+
+priv fn pending_approval(events: Vec<str>) -> Set<str> {
+    let requests: Map<str, str> = Map.new()
+    let resolved: Set<str> = Set.new()
+    let started: Set<str> = Set.new()
+    for e in events {
+        let kind = bw.text(e, "type")
+        if kind == "approval.request" { requests.insert(bw.text(e, "requestId"), bw.text(e, "callId")) }
+        if kind == "approval.resolved" {
+            let id = bw.text(e, "requestId")
+            if bw.flag(e, "approved") { let _ = started.insert(requests.get(id) ?? "") }
+            let _ = resolved.insert(id.clone())
+        }
+        if kind == "tool.output" { let _ = started.insert(bw.text(e, "callId")) }
+    }
+    let pending: Set<str> = Set.new()
+    for req in requests.keys_view() {
+        let id = requests.get(req) ?? ""
+        if !id.is_empty() && !resolved.contains(req) && !started.contains(id) { let _ = pending.insert(id.clone()) }
+    }
+    pending
+}
+
+priv fn close_calls(mut history: Vec<str>, pending: Vec<str>, events: Vec<str>) fails { Problem } {
+    let at = history.len()
+    while at > 0 && bw.text(history[at - 1], "role") != "assistant" { at -= 1 }
+    if at == 0 { return }
+    let calls = bw.raw(history[at - 1], "content")
+    if !calls.starts_with("[") { return }
+    let answered: Set<str> = Set.new()
+    let end = at
+    while end < history.len() && bw.text(history[end], "role") == "tool" {
+        for block in rows(bw.raw(history[end], "content"), MAX_EVENTS)? {
+            let _ = answered.insert(bw.text(block, "toolCallId"))
+        }
+        end += 1
+    }
+    let items: Vec<str> = []
+    for result in pending {
+        let id = bw.text(result, "toolCallId")
+        if !id.is_empty() && answered.insert(id.clone()) { items.push(result.clone()) }
+    }
+    let waiting = pending_approval(events)
+    let size: u64 = 0
+    for call in rows(calls, MAX_EVENTS)? {
+        if bw.text(call, "type") != "tool-call" { continue }
+        let id = bw.text(call, "toolCallId")
+        if id.is_empty() || !answered.insert(id.clone()) { continue }
+        let short = if id.len() > 64 { "c_${std.enc.hex_32(std.crypto.sha256(id))[0..16]}" } else { id.clone() }
+        let note = if waiting.contains(id) || waiting.contains(short) {
+            "Not run. The app stopped before this call ran."
+        } else {
+            "Interrupted. The app stopped while this call was running. Check the current state before retrying."
+        }
+        let name = bw.text(call, "toolName")
+        let item = "{\"type\":\"tool-result\",\"toolCallId\":${bw.q(id)},\"toolName\":${bw.q(name)},\"output\":{\"type\":\"text\",\"value\":${bw.q(note)}}}"
+        size += item.len()
+        if size > MAX_FILE { fail problem(TOO_LARGE) }
+        items.push(move item)
+    }
+    if !items.is_empty() {
+        history.insert(end, "{\"role\":\"tool\",\"content\":${array(items)}}") catch { NotFound { .. } => fail problem(BAD_THREAD) }
+    }
+}
+
+priv fn add_usage(sum: u64, amount: u64) -> u64 {
+    std.num.min(MAX_INTEGER, sum + std.num.min(MAX_INTEGER, amount))
+}
+
+priv fn close_turn(mut data: Conversation) {
+    let active = false
+    let input: u64 = 0
+    let output: u64 = 0
+    for e in data.events {
+        let kind = bw.text(e, "type")
+        if kind == "turn.started" {
+            active = true
+            input = 0
+            output = 0
+        } else if kind == "turn.finished" {
+            active = false
+        } else if active && (kind == "context.updated" || kind == "agent.step") {
+            let step = bw.raw(e, "step")
+            input = add_usage(input, bw.num(step, "inputTokens"))
+            output = add_usage(output, bw.num(step, "outputTokens"))
+        }
+    }
+    if active {
+        data.interrupted = true
+        data.events.push("{\"type\":\"turn.finished\",\"status\":\"interrupted\",\"usage\":{\"inputTokens\":$input,\"outputTokens\":$output}}")
+    }
+}
+
+/// The newest checkpoint replaces its history suffix. A partial last JSONL
+/// record is ignored, and already committed sequence numbers are skipped.
+priv fn recover(raw: str, journal: str) -> Conversation fails { Problem } {
+    if !unique_fields(raw) { fail problem(BAD_THREAD) }
+    let data = Conversation {
+        history: history_of(bw.raw(raw, "history"))?,
+        events: events_of(bw.raw(raw, "events"))?,
+    }
+    let last_seq: u64 = 0
+    let finished = false
+    for i in 0..data.events.len() {
+        let e = data.events[i]
+        let kind = bw.text(e, "type")
+        if kind == "turn.started" { finished = false }
+        if kind == "turn.finished" { finished = true }
+        let seq = if present(e, "seq") { bw.num(e, "seq") } else { i }
+        if i != 0 && seq <= last_seq { fail problem(BAD_THREAD) }
+        last_seq = seq
+    }
+    let starts = data.events.len()
+    let pending: Vec<str> = []
+    let checkpoints: Vec<(u64, Vec<str>)> = []
+    let next = data.history.len()
+    let recovered = false
+    let pos: u64 = 0
+    let lines: u64 = 0
+    while pos < journal.len() {
+        lines += 1
+        if lines > MAX_EVENTS { fail problem(TOO_LARGE) }
+        let end = journal.find_from("\n", pos) ?? journal.len()
+        let line = journal[pos..end].trim()
+        pos = end + 1
+        if line.is_empty() || !unique_fields(line) { continue }
+        let checkpoint = bw.raw(line, "checkpoint")
+        if checkpoint != "null" {
+            if !number(bw.raw(checkpoint, "at")) { fail problem(BAD_THREAD) }
+            let at = bw.num(checkpoint, "at")
+            // A gap means we lost a checkpoint. Its events and subsequent
+            // lines belong to history we cannot reconstruct.
+            if at > next { break }
+            let messages = history_of(bw.raw(checkpoint, "messages"))?
+            next = at + messages.len()
+            if next > MAX_EVENTS { fail problem(TOO_LARGE) }
+            checkpoints.push((at, move messages))
+            let raw_pending = bw.raw(checkpoint, "pending")
+            pending = if raw_pending == "null" { [] } else { rows(raw_pending, MAX_EVENTS)? }
+        }
+        recovered = true
+        for e in events_of(bw.raw(line, "events"))? {
+            if !number(bw.raw(e, "seq")) { fail problem(BAD_THREAD) }
+            let seq = bw.num(e, "seq")
+            if !data.events.is_empty() && seq <= last_seq { continue }
+            if data.events.len() >= MAX_EVENTS { fail problem(TOO_LARGE) }
+            last_seq = seq
+            data.events.push(e.clone())
+        }
+    }
+    if recovered && !(finished && data.events.len() == starts) {
+        for (at, messages) in checkpoints {
+            data.history.truncate(at)
+            for msg in messages { data.history.push(msg.clone()) }
+        }
+        close_calls(mut data.history, pending, data.events)?
+    }
+    close_turn(mut data)
+    data
+}

@@ -1,0 +1,108 @@
+namespace settings
+
+priv fn query_value(url: str, field: str) -> str {
+    let q = url.find("?") ?? url.len()
+    if q == url.len() { return "" }
+    let data = params(url[q + 1..].clone()) ?? Map.new()
+    let values = data.get(field) ?? []
+    if values.is_empty() { "" } else { values[0].clone() }
+}
+
+priv fn test_callback(start: str) -> str {
+    let state = query_value(bw.text(start, "authorizeUrl"), "state")
+    "$MANUAL_URI?client_id=fixture-client&state=$state&code=demo-only"
+}
+
+test "ChatGPT start protects PKCE proof, rejects mismatched states, expires and cancels" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, std.sys.Process.Test, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("bw-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let start = start_chatgpt(root, "", MANUAL_URI, false)?
+        let id = bw.text(start, "sessionId")
+        let authorize = bw.text(start, "authorizeUrl")
+        assert authorize.starts_with("https://auth.openai.com/api/accounts/authorize?")
+        assert authorize.contains("code_challenge_method=S256")
+        assert authorize.contains("chatgpt.tokens.use.direct")
+        let session = load_store(root)?.sessions[0].clone()
+        let material = read_secret(root, bw.text(session, "slot"), proof_binding(session))
+        assert bw.text(material, "verifier").len() == 43
+        assert !authorize.contains(bw.text(material, "verifier"))
+        assert !bw.load(store_path(root), "").contains(bw.text(material, "verifier"))
+        assert (try complete_chatgpt(root, id, "$MANUAL_URI?state=wrong", false)).is_err()
+        assert load_store(root)?.sessions.len() == 1
+        cancel_session(root, id, "")?
+        assert (try complete_chatgpt(root, id, test_callback(start), false)).is_err()
+        let second = start_chatgpt(root, "", MANUAL_URI, false)?
+        std.sys.Clock.Test.advance(std.time.millis(600001))
+        assert (try complete_chatgpt(root, bw.text(second, "sessionId"), test_callback(second), false)).is_err()
+        assert load_store(root)?.sessions.is_empty()
+        assert FixtureControl.snapshot().vault.len() == 0
+        assert !FixtureControl.snapshot().unexpected
+    }
+}
+
+test "token retry rotates the proof once and cancellation invalidates an in-flight exchange" {
+    provide { TestHost, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("bw-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        FixtureControl.replies(Fixtures { token_response: "{\"error\":\"invalid_grant\"}\n400" })
+        let start = start_chatgpt(root, "", MANUAL_URI, false)?
+        let id = bw.text(start, "sessionId")
+        let retry = complete_chatgpt(root, id, test_callback(start), false)?
+        assert bw.text(retry, "status") == "retry" && bw.text(retry, "sessionId") == id
+        assert test_callback(start) != test_callback(retry)
+        assert bw.text(retry, "authorizeUrl").contains("client_id=fixture-client")
+        assert (try complete_chatgpt(root, id, test_callback(start), false)).is_err()
+        assert (try complete_chatgpt(root, id, test_callback(retry), false)).is_err()
+        assert load_store(root)?.sessions.is_empty()
+        let next = start_chatgpt(root, "", MANUAL_URI, false)?
+        let session_id = bw.text(next, "sessionId")
+        let in_flight = claim_callback(root, session_id, test_callback(next), false)?
+        assert (try claim_callback(root, session_id, test_callback(next), false)).is_err()
+        cancel_session(root, session_id, "")?
+        assert (try finish_exchange(root, in_flight, .Ok("retry"))).is_err()
+        assert FixtureControl.snapshot().vault.len() == 0
+    }
+}
+
+test "ChatGPT exchange verifies a signed fixture and publishes only plan summaries" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, std.sys.SystemProcess, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("bw-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Clock.Test.advance(std.time.millis(1_800_000_000_000))
+        let token = "{\"access_token\":\"test-only-access\",\"refresh_token\":\"test-only-refresh\",\"expires_in\":3600,\"id_token\":${bw.q(TEST_ID_TOKEN)},\"scope\":\"openid chatgpt.tokens.use.direct\"}"
+        FixtureControl.replies(Fixtures { token_response: "$token\n200", jwks: "$TEST_JWKS\n200" })
+        // Bind the pre-signed, non-live test nonce to an otherwise fresh proof.
+        let start = start_signed_fixture(root)?
+        let id = bw.text(start, "sessionId")
+        let result = complete_chatgpt(root, id, test_callback(start), false)?
+        assert bw.text(result, "status") == "connected"
+        let public = bw.raw(result, "settings")
+        let c = bw.at(bw.raw(public, "credentials"), 0)
+        assert bw.text(c, "authKind") == "chatgpt-subscription"
+        assert !has(c, "accountEmail") && bw.flag(c, "hasKey")
+        let saved = bw.load(store_path(root), "")
+        for value in ["test-only-access", "test-only-refresh", TEST_ID_TOKEN, "fixture-nonce"] {
+            assert !result.contains(value) && !saved.contains(value)
+        }
+        let models = bw.items(bw.raw(public, "models"))
+        assert !models.is_empty()
+        for m in models { assert bw.text(m, "id").starts_with("chatgpt-subscription/") && plan_model(bw.text(m, "modelId")) }
+        assert (try complete_chatgpt(root, id, test_callback(start), false)).is_err()
+        assert !FixtureControl.snapshot().unexpected
+    }
+}
+
+priv fn start_signed_fixture(root: str) -> str needs { AuthIO } fails { Error } {
+    let lock = lock_store(root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let store = load_store(root)?
+    let session = new_session(mut store, "openai", "", false)?
+    let material = bw.put(proof("", MANUAL_URI, false)?, "nonce", bw.q("fixture-nonce"))
+    let start = install_proof(mut store, session, material)?
+    commit(root, mut store)?
+    start
+}

@@ -1,0 +1,206 @@
+namespace server
+
+/// Keep the wide host service requirement at this one integration point.
+priv service Dispatch {
+    fn call(name: str, args: str, root: str, cwd: str) -> str from {}
+}
+
+priv layer HostDispatch: Dispatch needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random,
+    std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks
+} {
+    fn call(name: str, args: str, root: str, cwd: str) -> str {
+        host.call(name, args, root, cwd)
+    }
+}
+
+priv fn workspace_mutation(name: str) -> bool {
+    match name {
+        "createProject" | "updateProject" | "deleteProject" | "moveProject" | "moveThreadToGroup"
+        | "moveWorktreesToGroup" | "reorderWorkspaceGroups" | "deleteWorkspaceGroup" | "saveWorkspaceGroup"
+        | "newThread" | "createReviewThread" | "openThread" | "openOverview" | "openBoard" | "coverThread" | "setThreadLayout"
+        | "renameThread" | "pinThread" | "deleteThread" | "forkThread" | "rewindThread"
+        | "archiveThreads" | "setThreadActivity" | "markThreadsRead" | "setThreadIssue"
+        | "linkThreadTask" | "unlinkThreadTask" | "moveBoardCard" | "removeFromBoard"
+        | "updateBoardConfig" | "enableBoard" | "deleteBoard" => true
+        _ => false
+    }
+}
+
+/// Unknown extensions, commands, outbound actions, and machine credentials are opt-in.
+priv fn portable(name: str) -> bool {
+    if workspace_mutation(name) { return true }
+    match name {
+        "getSettings" | "updateSettings" | "getCatalog" | "getProviders" | "getWorkspace"
+        | "getWorkspaceChanges" | "workspaceGroupImpact" | "getSession" | "threadEventsSince"
+        | "getEarlierThreadEvents" | "getToolCallDetail" | "searchThreads" | "listProjectThreads"
+        | "prefetchThread" | "getThreadContext" | "getAgentTranscript" | "getCodeGuide"
+        | "listScratchpadPads" | "getScratchpadPad" | "upsertScratchpadPad" | "deleteScratchpadPad"
+        | "readScratchpadEntries" | "upsertScratchpadEntry" | "appendScratchpadEntry" | "deleteScratchpadEntry"
+        | "attachmentPreview" | "attachmentImage" | "attachmentText" | "stagePendingPage" | "stagePendingFile"
+        | "getReview" | "saveReview" | "listProjectArtifacts" | "getUsage" | "getUsageHourly"
+        | "getViewState" | "setViewState" | "findFile" | "listComments" | "editComments"
+        | "readFile" | "saveFile" | "saveFileAsset" | "listDir" | "searchCode" | "searchFiles"
+        | "warmFileSearch" | "createEntry" | "renamePath" | "duplicatePath" | "deletePath"
+        | "listBots" | "botActivity" | "botPace" | "listThreadRoutines" | "memoryFind" | "memoryScopes" | "memoryProposals"
+        | "memoryProposal" | "memoryApprove" | "memoryReject" | "memoryApply" | "memoryHistory"
+        | "memoryRevert" | "memoryLearned" | "memoryUndo" | "memoryNotRelevant" | "memoryThreadNotes"
+        | "memoryCleanup" | "todosSnapshot" => true
+        _ => false
+    }
+}
+
+priv fn allowed_folder(folders: str, path: str) -> bool needs { std.sys.Fs } {
+    if folders == "" || !path.starts_with("/") || !safe_text(path) || path.contains("\\") || path.split("/").contains("..") { return false }
+    let real = std.sys.Fs.resolve(path) ?? ""
+    if real != std.path.normalize(path) || !in_dir(folders, real) { return false }
+    if real == folders { return true }
+    let relative = real[folders.len() + 1..].clone()
+    safe_path(relative) && relative.split("/").len() <= 32
+}
+
+priv fn project_error(config: Config, raw: str) -> str needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let location = bw.raw(raw, "worktreeLocation")
+    if bw.text(location, "kind") == "folder" { paths.push(bw.text(location, "path")) }
+    for field in ["folders", "dirs"] {
+        for item in bw.items(bw.raw(raw, field)) { paths.push(bw.unquote(item)) }
+    }
+    for source in bw.items(bw.raw(raw, "sources")) {
+        if bw.text(source, "kind") == "repo" {
+            let url = bw.text(source, "url")
+            if !url.starts_with("https://") || url.contains("@") || !safe_text(url) { return "Use an HTTPS repository URL without credentials." }
+            continue
+        }
+        paths.push(bw.text(source, "path"))
+    }
+    for path in paths {
+        if config.folders == "" { return "Only git repositories are allowed without a server folder root." }
+        if !allowed_folder(config.folders, path) { return "Workspace folders must be inside the server folder root." }
+    }
+    ""
+}
+
+priv fn source_child(parent: std.os.DirFd, part: str) -> std.os.DirFd needs { std.os.Libc } fails { Problem } {
+    let error = problem(400, "Cannot open or create the requested project folder.")
+    let child = parent.open_dir_at_nofollow(part) catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOENT { fail error }
+            parent.mkdir_at_bytes(part, 0o700) catch { std.os.Errno { code: why } => if why != std.os.EEXIST { fail error } }
+            parent.open_dir_at_nofollow(part) catch { _ => fail error }
+        }
+    }
+    child
+}
+
+/// Create requested folder sources like the desktop picker, pinning each parent
+/// so no path component can redirect mkdir through a symlink.
+priv fn ensure_project_dirs(folders: str, raw: str) needs { std.os.Libc, std.sys.Fs } fails { Problem } {
+    let entries = bw.items(bw.raw(raw, "sources"))
+    if entries.len() > 100 { fail problem(400, "Too many project sources.") }
+    for source in entries {
+        if bw.text(source, "kind") != "folder" { continue }
+        let target = std.path.normalize(bw.text(source, "path"))
+        if !allowed_folder(folders, target) { fail problem(400, "Workspace folders must be inside the server folder root.") }
+        if target == folders { continue }
+        let current = std.os.DirFd.open_dir_nofollow(folders) catch { _ => fail server_error() }
+        for part in target[folders.len() + 1..].clone().split("/") {
+            let sub = source_child(current, part) catch {
+                e => { current.close_quiet(); fail e }
+            }
+            current.close_quiet()
+            current = sub
+        }
+        current.close_quiet()
+        if !allowed_folder(folders, target) { fail problem(400, "The project folder changed during creation.") }
+    }
+}
+
+priv fn add_push(mut out: Response, account: str, name: str, payload: str) {
+    if !bw.valid(payload) || payload == "null" { return }
+    let data = payload.clone()
+    if name == "sessionChanged" {
+        let events = bw.raw(data, "events")
+        if events.starts_with("[") && events != "[]" {
+            data = bw.put(bw.put(data, "events", "[]"), "eventsOmitted", "true")
+        }
+    }
+    // SSE data lines cannot contain bare line breaks, even those separating JSON tokens.
+    let compact = data.replace("\n", " ").replace("\r", " ")
+    let frame = "{\"name\":${bw.q(name)},\"payload\":$compact}"
+    out.pushes.push(Push { account: account.clone(), payload: frame })
+}
+
+/// Even an operator opt-in cannot turn the remote MCP editor into a local
+/// command launcher, a browser opener, or a reader of arbitrary project files.
+priv fn safe_mcp_edit(input: str) -> bool {
+    for field in ["projectDirs", "projectId", "worktreeId"] {
+        if bw.raw(input, field) != "null" { return false }
+    }
+    let operation = bw.text(input, "type")
+    if operation == "mcp.list" || operation == "mcp.remove" || operation == "mcp.setDisabled" { return true }
+    if operation != "mcp.save" { return false }
+    let server = bw.raw(input, "config")
+    for field in bw.keys(server) {
+        if field != "url" && field != "disabled" { return false }
+    }
+    let url = bw.text(server, "url")
+    if !safe_text(url) || url.contains("@") || url.contains("$") || url.contains("\\") { return false }
+    let parsed = std.url.parse_view(url) catch { _ => return false }
+    parsed.scheme == "https" && !parsed.host.is_empty() && parsed.userinfo.is_empty() && parsed.query.is_none() && parsed.fragment.is_none()
+}
+
+priv fn host_rpc(config: Config, who: Principal, raw: str) -> Response needs { std.sys.Fs, std.os.Libc, Dispatch } fails { Problem } {
+    let name = bw.text(raw, "name")
+    let args = bw.raw(raw, "args")
+    if name.is_empty() || name.len() > 128 || !args.starts_with("[") || !safe_field(name) {
+        fail problem(400, "Expected {name, args}.")
+    }
+    if !protocol.names().contains(name) { return json(200, bw.err("Unknown method.")) }
+    if protocol.local_only(name) {
+        return json(200, bw.err("$name only works in the desktop app on the computer running the host."))
+    }
+    if name == "mcp" && !safe_mcp_edit(bw.at(args, 0)) {
+        return json(200, bw.err("The host requires a plain HTTPS remote URL server. Local MCP commands and project configuration are disabled."))
+    }
+    if name == "createPersonalProject" { return json(200, bw.err("Use a project inside the server folder root.")) }
+    if !portable(name) && !(who.operator && config.sign_in == "pairing" && config.extra_methods.contains(name)) {
+        return json(200, bw.err("Unknown method or disabled on this server."))
+    }
+    // Parse after the allowlist, so private methods cannot bypass a missing schema.
+    args = match protocol.parse_args(name, args) {
+        .Ok(parsed) => parsed
+        .Err(message) => return json(200, bw.err(message))
+    }
+    if name == "mcp" && !safe_mcp_edit(bw.at(args, 0)) { return json(200, bw.err("Remote MCP operation refused.")) }
+    if name == "createProject" || name == "updateProject" {
+        let input = bw.at(args, if name == "updateProject" { 1 } else { 0 })
+        let error = project_error(config, input)
+        if error != "" { return json(200, bw.err(error)) }
+        ensure_project_dirs(config.folders, input) catch { e => return json(200, bw.err(e.message)) }
+    }
+    let (root, cwd) = host_paths(config, who.account)?
+    // $bytes tags remain intact in the JSON array passed to the Blood host.
+    let result = Dispatch.call(name, args, root, cwd)
+    if !bw.valid(result) || (bw.raw(result, "ok") != "true" && bw.raw(result, "ok") != "false") { fail server_error() }
+    let reply = json(200, result)
+    if !bw.flag(result, "ok") { return reply }
+    if name == "updateSettings" {
+        add_push(mut reply, who.account, "settingsChanged", bw.raw(result, "value"))
+    }
+    if workspace_mutation(name) || name == "sendMessage" || name == "send" {
+        workspace_push(mut reply, who.account, root, cwd)
+    }
+    reply
+}
+
+priv fn workspace_push(mut reply: Response, account: str, root: str, cwd: str) needs { Dispatch } {
+    let updates = Dispatch.call("getWorkspaceChanges", "[null]", root, cwd)
+    if bw.flag(updates, "ok") {
+        for update in bw.items(bw.raw(updates, "value")) {
+            add_push(mut reply, account, "workspaceChanged", update)
+        }
+    }
+    let session = Dispatch.call("getSession", "[]", root, cwd)
+    if bw.flag(session, "ok") { add_push(mut reply, account, "sessionChanged", bw.raw(session, "value")) }
+}

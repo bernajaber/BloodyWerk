@@ -1,0 +1,225 @@
+/// Dependency-aware ordering ported from host/src/issues/ticket-plan.ts.
+/// Only display fields and a digest of revision-sensitive metadata survive a read.
+namespace forge
+
+@derive(std.Json)
+priv struct Detail {
+    issue: str,
+    blockers: Option<Vec<str>>,
+    completed: bool,
+    canceled: bool,
+    started: bool,
+    archived: bool,
+    fingerprint: str,
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    projects: Vec<str> = [],
+    // A listing can succeed independently of the project header. Preserve
+    // its membership without fabricating a display name or project goal.
+    unread: Vec<str> = [],
+    unlisted: Vec<str> = [],
+    details: Vec<Detail> = [],
+    extras: Vec<str> = [],
+    aliases: Vec<str> = [],
+    statuses: Map<str, str>,
+    warnings: Vec<str> = [],
+    incomplete: bool = false,
+}
+
+priv fn empty_snapshot() -> Snapshot { Snapshot { statuses: Map.new() } }
+
+priv fn warn(mut s: Snapshot, message: str) {
+    s.incomplete = true
+    if !s.warnings.contains(message) { s.warnings.push(message.clone()) }
+}
+
+// JSON object order can change across storage and different provider reads.
+// Preserve array order and canonicalize object keys before hashing.
+priv fn canonical(raw: str, depth: u64 = 0) -> str fails { Problem } {
+    if depth > 48 { fail problem("Linear metadata is too deeply nested.") }
+    if raw.starts_with("[") {
+        let items: Vec<str> = []
+        for item in bw.items(raw) { items.push(canonical(item, depth + 1)?) }
+        return array(items)
+    }
+    if raw.starts_with("{") {
+        let keys = bw.keys(raw)
+        if keys.len() > 1024 { fail problem("Linear metadata has too many fields.") }
+        keys.sort()
+        let pairs: Vec<str> = []
+        let previous: Option<str> = .None
+        for key in keys {
+            if previous == .Some(key.clone()) { fail problem("Linear metadata has duplicate keys.") }
+            previous = .Some(key.clone())
+            pairs.push("${bw.q(key)}:${canonical(bw.raw(raw, key), depth + 1)?}")
+        }
+        return "{${std.text.join(pairs, ",")}}"
+    }
+    if raw.starts_with("\"") { return bw.q(bw.unquote(raw)) }
+    raw.clone()
+}
+
+priv fn blockers_of(raw: str) -> Option<Vec<str>> {
+    let rows = bw.raw(bw.raw(raw, "relations"), "blockedBy")
+    if !rows.starts_with("[") { return .None }
+    let ids: Vec<str> = []
+    for row in bw.items(rows) {
+        let id = issue_ref(first(bw.text(row, "identifier"), first(bw.text(row, "id"), bw.unquote(row))))
+        if id.is_empty() || ids.len() >= 1000 { return .None }
+        if !ids.contains(id) { ids.push(id) }
+    }
+    ids.sort()
+    .Some(ids)
+}
+
+priv fn recorded_date(raw: str, key: str) -> bool {
+    !one_of(["null", "\"\"", "false", "0"], bw.raw(raw, key))
+}
+
+priv fn detail(issue: str, raw: str) -> Detail fails { Problem } {
+    let metadata = pick(raw, ["updatedAt", "relations"])
+    Detail {
+        issue: issue.clone(), blockers: blockers_of(raw),
+        completed: recorded_date(raw, "completedAt"),
+        canceled: recorded_date(raw, "canceledAt"),
+        started: recorded_date(raw, "startedAt"),
+        archived: recorded_date(raw, "archivedAt"),
+        fingerprint: digest(canonical(metadata)?),
+    }
+}
+
+priv fn status_of(issue: str) -> str { bw.text(bw.raw(issue, "status"), "type") }
+priv fn closed(kind: str) -> bool { kind == "completed" || kind == "canceled" }
+
+priv fn classify_ticket(d: Detail, statuses: Map<str, str>) -> (str, str) {
+    let kind = status_of(d.issue)
+    if kind == "completed" || d.completed { return ("done", "Completed in Linear.") }
+    if kind == "canceled" || d.canceled { return ("canceled", "Canceled in Linear.") }
+    if lower(bw.text(bw.raw(d.issue, "status"), "name")) == "blocked" {
+        return ("blocked", "Marked blocked in Linear.")
+    }
+    if kind == "started" || d.started { return ("active", "In progress in Linear.") }
+    let .Some(blockers) = d.blockers else { return ("unknown", "Could not verify Linear dependencies.") }
+    let pending: Vec<str> = []
+    let unknown: Vec<str> = []
+    for id in blockers {
+        let status = statuses.get(id) ?? ""
+        if closed(status) { continue }
+        if one_of(["started", "unstarted", "backlog", "triage"], status) { pending.push(id.clone()) }
+        else { unknown.push(id.clone()) }
+    }
+    if !unknown.is_empty() { return ("unknown", "Unverified blockers: ${std.text.join(unknown, ", ")}") }
+    if !pending.is_empty() { return ("blocked", "Waiting on ${std.text.join(pending, ", ")}") }
+    if d.archived || (kind != "unstarted" && kind != "backlog") {
+        return ("unknown", "Not verified as available in Linear.")
+    }
+    ("ready", if blockers.is_empty() { "No blockers." } else { "All blockers are closed." })
+}
+
+priv fn state_order(state: str) -> u64 {
+    match state {
+        "ready" => 0, "active" => 1, "blocked" => 2, "unknown" => 3,
+        "done" => 4, _ => 5,
+    }
+}
+
+priv fn priority_order(value: str) -> u64 {
+    match value {
+        "Urgent" => 0, "High" => 1, "Medium" => 2, "Low" => 3, _ => 4,
+    }
+}
+
+priv struct Ticket {
+    id: str,
+    priority: u64,
+    state: str,
+    blockers: Vec<str>,
+    json: str,
+}
+
+priv fn ticket(d: Detail, statuses: Map<str, str>, scope: str) -> Ticket fails { Problem } {
+    let issue = d.issue.clone()
+    let id = bw.text(issue, "id")
+    if id.is_empty() || bare_issue(id) != id { fail problem("Invalid Linear issue in plan.") }
+    let branch = "loop/${lower(id)}"
+    let (state, reason) = classify_ticket(d, statuses)
+    let blockers = d.blockers.clone() ?? []
+    let deps: Vec<str> = []
+    for blocker in blockers {
+        deps.push("[${bw.q(blocker)},${std.json.encode(statuses.lookup(blocker))}]")
+    }
+    let fields = "{\"issue\":$issue,\"branch\":${bw.q(branch)},\"state\":${bw.q(state)}}"
+    let revision_data = bw.put(bw.put(fields, "fingerprint", bw.q(d.fingerprint)), "dependencies", array(deps))
+    let revision = digest("$scope${canonical(revision_data)?}")
+    let output = bw.put(bw.put(fields, "blockers", std.json.encode(blockers)), "reason", bw.q(reason))
+    Ticket {
+        id, state, blockers, priority: priority_order(bw.text(issue, "priority")),
+        json: bw.put(output, "revision", bw.q(revision)),
+    }
+}
+
+priv fn order_tickets(snapshot: Snapshot, scope: str) -> Vec<Ticket> fails { Problem } {
+    let pending: Set<str> = Set.new()
+    let remaining: Vec<Ticket> = []
+    for d in snapshot.details {
+        let row = ticket(d, snapshot.statuses, scope)?
+        if !closed(status_of(d.issue)) { let _ = pending.insert(row.id.clone()) }
+        remaining.push(row)
+    }
+    remaining.sort_by { a, b =>
+        if a.state != b.state { state_order(a.state).cmp(state_order(b.state)) }
+        else if a.priority != b.priority { a.priority.cmp(b.priority) }
+        else { a.id.cmp(b.id) }
+    }
+    let ordered: Vec<Ticket> = []
+    while !remaining.is_empty() {
+        // If every remaining ticket has an unmet dependency, emit the
+        // first one without changing its blocked status. This breaks cycles.
+        let next: u64 = 0
+        for i in 0..remaining.len() {
+            let wait = for dep in remaining[i].blockers {
+                if pending.contains(dep) { break true }
+            } else { false }
+            if !wait {
+                next = i
+                break
+            }
+        }
+        let row = remaining.remove(next) catch { NotFound { .. } => fail problem("Could not order project tickets.") }
+        let _ = pending.remove(row.id)
+        ordered.push(row)
+    }
+    ordered
+}
+
+priv fn make_plan(project_id: str, group: str, snapshot: Snapshot) -> str fails { Problem } {
+    let projects: Vec<str> = []
+    for row in snapshot.projects {
+        if projects.len() == 8 { break }
+        projects.push(pick(row, ["id", "name", "summary", "description"]))
+    }
+    let scope = "{\"projectId\":${bw.q(project_id)},\"groupId\":${bw.raw(group, "id")},\"name\":${bw.raw(group, "name")},\"goal\":${bw.raw(group, "description")},\"projects\":${array(projects)}}"
+    let tickets: Vec<str> = []
+    let unknown = false
+    for row in order_tickets(snapshot, canonical(scope)?)? {
+        if row.state == "unknown" { unknown = true }
+        tickets.push(row.json.clone())
+    }
+    let warnings = snapshot.warnings.clone()
+    if unknown { warnings.push("Some tickets have unverified status or dependencies.") }
+    warnings.sort()
+    "{\"projects\":${array(projects)},\"tickets\":${array(tickets)},\"warnings\":${std.json.encode(warnings)}}"
+}
+
+priv fn snapshot_links(snapshot: Snapshot) -> str {
+    let projects: Vec<str> = []
+    let issues: Vec<str> = []
+    for row in snapshot.projects { projects.push(pick(row, ["id", "name", "summary", "issueIds"])) }
+    for d in snapshot.details { issues.push(d.issue.clone()) }
+    for issue in snapshot.extras { issues.push(issue.clone()) }
+    let result = "{\"projects\":${array(projects)},\"issues\":${array(issues)}}"
+    if !snapshot.aliases.is_empty() { result = bw.put(result, "aliases", array(snapshot.aliases)) }
+    result
+}

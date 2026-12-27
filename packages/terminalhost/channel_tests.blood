@@ -1,0 +1,138 @@
+namespace terminalhost
+
+priv fn fixture_job(dir: str, kind: str) -> Job needs { std.sys.Random } fails { Problem } {
+    Job {
+        scope: project_scope("demo", dir), id: fresh()?, key: fresh()?, kind: kind.clone(),
+        owner: "new:demo", title: "fixture",
+    }
+}
+
+priv fn wait_done(dir: str, job: Job) -> Report
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let until = now_ms() + 3500
+    loop {
+        let state = read_report(dir, job)?
+        if !running(state.status) { return state }
+        if now_ms() >= until { fail problem("Timed out waiting for worker completion.") }
+        pause_ms(10)
+    }
+}
+
+priv fn test_stop(dir: str, job: Job)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let _: Option<str> = try control(dir, job, Request { op: "stop" })
+}
+
+test "Owner-only FIFO accepts complete frames after a malformed sender without persisting input" {
+    provide { std.sys.Host, std.os.Libc, Native } {
+        let temp = std.r#test.TempDir.with_prefix("term-fifo")?
+        defer temp.close_quiet()
+        let dir = temp.path()
+        provide { std.mem.Arena } {
+            let _ = Native.mkfifo(std.ffi.CStr.from_str("$dir/control")?, 0o600)?
+        }
+        let fd = open_fifo(dir)?
+        defer std.os.close_quiet(move fd)
+        let inbox = Inbox {}
+        let request = Request { op: "write", ticket: fresh()?, data: "abc\n🤖\r" }
+        send_frame(fd, "partial\n${std.json.encode(request)}\n", now_ms() + 1000)?
+        let received = receive(fd.borrow().raw_fd(), mut inbox)?
+        assert received.is_some()
+        assert (received ?? Request { op: "empty" }).data == request.data
+        assert inbox.pending.is_empty()
+        let a = std.json.encode(Request { op: "write", ticket: fresh()?, data: "unfinished" })
+        let b = std.json.encode(Request { op: "resize", ticket: fresh()?, cols: 90, rows: 42 })
+        let c = std.json.encode(Request { op: "clear", ticket: fresh()? })
+        send_frame(fd, "$a\u{1e}\n$b\n\u{1e}\n$c\n", now_ms() + 1000)?
+        assert (receive(fd.borrow().raw_fd(), mut inbox)? ?? Request { op: "" }).op == "resize"
+        assert (receive(fd.borrow().raw_fd(), mut inbox)? ?? Request { op: "" }).op == "clear"
+        assert receive(fd.borrow().raw_fd(), mut inbox)?.is_none()
+        assert std.sys.Fs.stat("$dir/control")?.kind is .Other
+    }
+}
+
+@tag("integration")
+test "Detached native worker owns the PTY across control calls and keeps the final snapshot" {
+    provide { std.sys.Host, std.os.Libc } {
+        let binary = integration_binary()
+        let temp = std.r#test.TempDir.with_prefix("term-worker-tty")?
+        defer temp.close_quiet()
+        let cwd = absolute_dir(temp.path())?
+        let dir = state_dir(cwd)?
+        let job = fixture_job(cwd, "terminal")?
+        std.sys.Fs.create_dir_mode(job_dir(dir, job.key)?, 0o700)?
+        defer test_stop(dir, job)
+        let program = fixture_program(cwd, "")
+        let started = launch_job(dir, job, program, binary)?
+        assert started > 0
+        assert read_report(dir, job)?.status == "waiting"
+        let _ = control(dir, job, Request { op: "write", data: "echo ran-$$((40+2))\r" })?
+        assert read_report(dir, job)?.data.is_empty()
+        let _ = control(dir, job, Request { op: "resize", rows: 24, cols: 81 })?
+        let _ = control(dir, job, Request { op: "resize", rows: 45, cols: 140 })?
+        let _ = control(dir, job, Request { op: "write", data: "echo size=$$(stty size)\rexit 7\r" })?
+        let state = wait_done(dir, job)?
+        assert state.status == "failed"
+        assert state.code == .Some(7)
+        assert state.data.contains("ran-42")
+        assert state.data.contains("size=45 140")
+        assert state.end == utf16_size(state.data)
+    }
+}
+
+@tag("integration")
+test "Detached commands report failures and enforce monotonic time limits even without polling" {
+    provide { std.sys.Host, std.os.Libc } {
+        let binary = integration_binary()
+        let temp = std.r#test.TempDir.with_prefix("term-worker-script")?
+        defer temp.close_quiet()
+        let cwd = absolute_dir(temp.path())?
+        let dir = state_dir(cwd)?
+        let job = fixture_job(cwd, "script")?
+        std.sys.Fs.create_dir_mode(job_dir(dir, job.key)?, 0o700)?
+        defer test_stop(dir, job)
+        let program = fixture_program(cwd, "printf 'hello\\n'; trap '' TERM; exec /bin/sleep 8")
+        program.timeout = 200
+        let _ = launch_job(dir, job, program, binary)?
+        pause_ms(600)
+        let state = wait_done(dir, job)?
+        assert state.status == "failed"
+        assert state.output.contains("hello")
+        assert state.reason == "Job timed out."
+        assert state.code.is_none()
+        assert state.finished >= state.started
+    }
+}
+
+@tag("integration")
+test "Removing an owned worker lease ends supervision without recreating state or trusting old identifiers" {
+    provide { std.sys.Host, std.os.Libc } {
+        let binary = integration_binary()
+        let temp = std.r#test.TempDir.with_prefix("term-lease")?
+        defer temp.close_quiet()
+        let cwd = absolute_dir(temp.path())?
+        let dir = state_dir(cwd)?
+        let job = fixture_job(cwd, "script")?
+        let path = job_dir(dir, job.key)?
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        let program = fixture_program(cwd, "echo ready; exec /bin/sleep 5")
+        let _ = launch_job(dir, job, program, binary)?
+        let held = lock_file("$path/lease")?
+        defer std.sys.Fs.close_quiet(move held)
+        assert !try_lock(held)?
+        std.sys.Fs.remove("$path/lease")?
+        let limit = now_ms() + 2500
+        while !try_lock(held)? {
+            assert now_ms() < limit
+            pause_ms(10)
+        }
+        let report = read_report(dir, job)?
+        assert report.status == "failed"
+        assert report.reason.contains("unexpectedly")
+        assert !std.sys.Fs.exists("$path/lease")?
+        let denied: Option<str> = try control(dir, job, Request { op: "stop" })
+        assert denied.is_none()
+        release_files(dir, job)?
+        assert !std.sys.Fs.exists(path)?
+    }
+}

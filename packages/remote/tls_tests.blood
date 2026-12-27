@@ -1,0 +1,124 @@
+namespace remote
+
+/// OpenSSL 3 can explicitly bind s_server to IPv4 loopback. The LibreSSL CLI
+/// only accepts a port and may listen on every interface, so never use it for
+/// this fixture. No CA is added to the system's trust store.
+priv fn fixture_openssl() -> str needs { std.sys.Fs, std.sys.Process } {
+    for name in ["/usr/bin/openssl", "/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl"] {
+        if !(std.sys.Fs.exists(name) ?? false) { continue }
+        let cmd = system_tool(name, ["version"], 3)
+        let version = std.sys.run_bytes(cmd, 16_384) catch { std.sys.IoError { .. } => continue }
+        if version.status == .Code(0) && (std.bytes.to_str(version.stdout) ?? "").starts_with("OpenSSL 3.") {
+            return name.clone()
+        }
+    }
+    ""
+}
+
+priv fn fixture_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.local_port(socket)?
+}
+
+test "System curl authenticates a disposable HTTPS fixture only with its explicit local CA when OpenSSL 3 is installed" {
+    provide { std.sys.Host, HttpLive } {
+        let program = fixture_openssl()
+        if program.is_empty() { return }
+        let temp = std.r#test.TempDir.with_prefix("remote-tls")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = directory(temp.path(), true)?
+        let ca = "$dir/fixture.pem"
+        let key = "$dir/fixture.key"
+        let create = system_tool(program, [
+            "req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-noenc", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+            "-keyout", key.clone(), "-out", ca.clone()
+        ], 10)
+        let _ = filter_bytes(create, "", 16_384, "", "Could not create a temporary test certificate.")?
+        tls_post(program, dir)?
+        let port = fixture_port()?
+        let serve = system_tool(program, [
+            "s_server", "-accept", "127.0.0.1:$port", "-cert", ca.clone(), "-key", key,
+            "-HTTP", "-naccept", "8"
+        ], 15)
+        let body = r#"{"ok":true,"value":"hello"}"#
+        serve.cwd = "$dir/public"
+        assert bw.save("${serve.cwd}/fixture", "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+        let server = std.sys.spawn_stdin(serve)?
+        defer std.sys.PipeChild.abort(move server)
+        let req = Request { base: "https://127.0.0.1:$port", path: "/fixture", token: "test-only" }
+        let config = curl_config(req)?
+        let cmd = curl_command(req.limit)
+        cmd.args.push("--cacert")
+        cmd.args.push(ca)
+        cmd.args.push("--max-time")
+        cmd.args.push("3")
+        let ready = std.bytes.Bytes.new()
+        while !(ready.to_str() ?? "").contains("ACCEPT") {
+            let n = server.read_within(mut ready, 5_000_000_000)?
+            assert n > 0 && ready.len() <= 16_384
+        }
+        let raw = filter_bytes(cmd, config, req.limit + 4, "", NETWORK_ERROR)?
+        let response = parse_response(move raw, req.limit)?
+        assert checked_json(response)? == body
+        // The production transport has no fixture CA or insecure override.
+        let .Err(e) = (try Http.send(req)) else {
+            assert false
+            return
+        }
+        assert e.message == NETWORK_ERROR && !e.message.contains(req.token)
+    }
+}
+
+
+priv fn read_fixture(mut child: std.sys.PipeChild, until: str) -> str needs { std.sys.Process } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 65_536 {
+        let n = child.read_within(mut bytes, 5_000_000_000) catch { _ => fail problem("Fixture read failed.") }
+        let received = bytes.to_str() ?? ""
+        if received.contains(until) { return received }
+        if n == 0 { break }
+    }
+    fail problem("Incomplete fixture exchange.")
+}
+
+/// Use s_server's stdin and stdout as an HTTP peer, checking the actual
+/// decrypted request rather than just an expected curl configuration line.
+priv fn tls_post(program: str, dir: str) needs { std.sys.Process, std.sys.Net, std.r#test.Asserts }
+    fails { Error, std.sys.IoError }
+{
+    let port = fixture_port()?
+    let serve = system_tool(program, [
+        "s_server", "-accept", "127.0.0.1:$port", "-cert", "$dir/fixture.pem", "-key", "$dir/fixture.key",
+        "-naccept", "1"
+    ], 15)
+    let server = std.sys.spawn_stdin(serve)?
+    defer std.sys.PipeChild.abort(move server)
+    let _ = read_fixture(mut server, "ACCEPT")?
+    let req = Request {
+        base: "https://127.0.0.1:$port", path: "/api/call", method: "POST", token: "synthetic.credential",
+        json: r#"{"name":"setupCloud","args":["p",["nested/a\"b.env"]]}"#,
+    }
+    let config = curl_config(req)?
+    let cmd = curl_command(req.limit)
+    cmd.args.push("--cacert")
+    cmd.args.push("$dir/fixture.pem")
+    cmd.args.push("--max-time")
+    cmd.args.push("6")
+    let client = std.sys.spawn_stdin(cmd)?
+    defer std.sys.PipeChild.abort(move client)
+    client.write_all(config)?
+    client.close_stdin()
+    let wire = read_fixture(mut server, req.json)?
+    assert wire.contains("POST /api/call HTTP/1.1\r\n")
+    assert wire.contains("\r\nAuthorization: Bearer synthetic.credential\r\n")
+    assert wire.contains("\r\nx-n8n-loop-api: 2\r\n")
+    assert wire.contains("\r\nContent-Type: application/json\r\n")
+    assert wire.contains("\r\nContent-Length: ${req.json.len()}\r\n")
+    assert wire.contains("\r\n\r\n${req.json}")
+    let answer = r#"{"ok":true,"value":null}"#
+    server.write_all("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${answer.len()}\r\n\r\n$answer")?
+    let received = read_fixture(mut client, "\n200")?
+    assert received == "$answer\n200"
+}

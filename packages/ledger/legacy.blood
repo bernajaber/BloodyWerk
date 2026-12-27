@@ -1,0 +1,171 @@
+/// Migration from older event logs. The host supplies snapshots explicitly,
+/// so this package never infers another store's layout or reads thread prose
+/// from a project directory.
+namespace ledger
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LoggedUsage {
+    day: str,
+    at: u64,
+    thread_id: str,
+    project_id: str,
+    usage: Step,
+    calls: u64,
+    @std.Json(omit_empty) memory: Option<bool> = .None,
+    @std.Json(omit_empty) model: Option<str> = .None,
+    approximate: bool,
+}
+
+@derive(std.Hash, std.Eq)
+priv struct LogKey {
+    day: str,
+    memory: bool,
+    model: str,
+}
+
+priv fn logged_usage(meta: str, events: str) -> Vec<LoggedUsage> needs { std.sys.Clock } {
+    let log = bw.items(events)
+    let last = log.len()
+    while last > 0 {
+        last -= 1
+        if bw.text(log[last], "type") == "turn.started" { break }
+    }
+    let groups: Map<LogKey, LoggedUsage> = Map.new()
+    let inherited = bw.num(meta, "inheritedTurns")
+    let when = bw.num(meta, "createdAt")
+    let approximate = false
+    let turns: u64 = 0
+    for i in 0..log.len() {
+        let item = log[i]
+        let kind = bw.text(item, "type")
+        if kind == "turn.started" {
+            turns += 1
+            let start = std.json.decode<Option<u64>>(bw.raw(item, "at")) ?? .None
+            approximate = start.is_none()
+            if start is .Some(ms) { when = ms }
+            else if i == last { when = bw.num(meta, "updatedAt") }
+            continue
+        }
+        if turns <= inherited || when > MAX_MS { continue }
+        let memory = kind == "memory.updated"
+        if !memory && kind != "agent.step" && kind != "context.updated" { continue }
+        let step = std.json.decode<Step>(bw.raw(item, "step")) catch { std.json.Bad { .. } => continue }
+        let model = if memory { bw.text(item, "model") } else { "" }
+        let day = day_key(when)
+        let key = LogKey { day: day.clone(), memory, model: model.clone() }
+        let _ = groups.update_or_insert(move key, { =>
+            LoggedUsage {
+                day: day.clone(), at: when, thread_id: bw.text(meta, "id"), project_id: bw.text(meta, "projectId"),
+                usage: step, calls: 1, memory: if memory { .Some(true) } else { .None },
+                model: optional(model), approximate,
+            }
+        }, { entry =>
+            add_step(mut entry.usage, step)
+            entry.calls += 1
+            entry.approximate = entry.approximate || approximate
+        })
+    }
+    groups.values()
+}
+
+pub fn thread_usage(meta: str, events: str) -> str needs { std.sys.Clock } {
+    std.json.encode(logged_usage(meta, events))
+}
+
+priv fn text_or(obj: str, key: str, fallback: str) -> str {
+    let value = bw.text(obj, key)
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+priv struct Historic {
+    at: u64,
+    feature: str,
+    thread_id: Option<str> = .None,
+    project_id: Option<str> = .None,
+    step: Step,
+    calls: u64,
+}
+
+/// Price a day's sum at base rates. Applying a per-call long-context tier to
+/// several separate calls would inflate historical spend.
+priv fn historic_record(src: Historic, id: str, models: str) -> Record {
+    let descriptor = bw.raw(models, id)
+    let step = src.step
+    let (provider, api) = split_model(id)
+    let rates = read_price(bw.raw(descriptor, "price"))
+    let cache = std.u64.saturating_add(step.cache_read_tokens, step.cache_write_tokens)
+    let usage: Option<Usage> = .Some(Usage {
+        input: step.input_tokens, output: step.output_tokens,
+        no_cache: std.u64.saturating_sub(step.input_tokens, cache),
+        cache_read: step.cache_read_tokens, cache_write: step.cache_write_tokens,
+        reasoning: step.reasoning_tokens,
+    })
+    let cost = charge(usage, rates, true)
+    Record {
+        v: 1, at: src.at, feature: src.feature.clone(),
+        thread_id: src.thread_id.clone(), project_id: src.project_id.clone(),
+        model_id: text_or(descriptor, "modelId", id), model_name: text_or(descriptor, "modelName", id),
+        provider_id: text_or(descriptor, "providerId", provider), api_model: text_or(descriptor, "apiModel", api),
+        usage, price: rates, cost, status: "ok", approximate: .Some(true), calls: .Some(src.calls),
+    }
+}
+
+/// Models is a map from settings id to PricedModel. Unknown historical ids
+/// retain their tokens even when the host can no longer price them.
+pub fn legacy_rows(meta: str, events: str, models: str) -> str needs { std.sys.Clock } {
+    let own = text_or(meta, "modelId", "unknown")
+    let records: Vec<Record> = []
+    for entry in logged_usage(meta, events) {
+        let src = Historic {
+            at: entry.at, feature: if entry.memory ?? false { "memory.observer" } else { "agent" },
+            thread_id: optional(entry.thread_id), project_id: optional(entry.project_id),
+            step: entry.usage, calls: entry.calls,
+        }
+        records.push(if entry.model is .Some(id) { historic_record(src, id, models) }
+                     else { historic_record(src, own, models) })
+    }
+    std.json.encode(records)
+}
+
+/// Dreaming was logged by local day without a clock time. Date it at local
+/// noon, including the zone offset on that day.
+pub fn dream_rows(dreams: str, models: str) -> str needs { std.sys.Clock } {
+    let records: Vec<Record> = []
+    for entry in bw.items(dreams) {
+        let day = bw.text(entry, "day")
+        let noon = std.time.parse_rfc3339("${day}T12:00:00Z") catch { std.Malformed { .. } => continue }
+        let offset = std.sys.Clock.zone_offset(noon) ?? 0
+        if offset < -86400 || offset > 86400 { continue }
+        let ms = noon.ns / 1_000_000 - offset * 1000
+        if ms < 0 || ms.to_u64() > MAX_MS { continue }
+        let calls = bw.num(entry, "calls")
+        if calls == 0 { continue }
+        let step = std.json.decode<Step>(bw.raw(entry, "usage")) catch { std.json.Bad { .. } => continue }
+        let id = text_or(entry, "model", "unknown")
+        records.push(historic_record(Historic { at: ms.to_u64(), feature: "memory.dream", step, calls }, id, models))
+    }
+    std.json.encode(records)
+}
+
+/// Stamp known owners once. Explicit bot tags survive later deletion or
+/// takeover. Project ownership wins over conversation and private-thread tags.
+pub fn stamp_bot(raw: str, bots: str, thread: str) -> str {
+    let .Some(r) = read_record(raw) else { return "null" }
+    if r.bot_id.is_some() { return std.json.encode(r) }
+    let owner = ""
+    for bot in bw.items(bots) {
+        if r.project_id.is_some() && r.project_id == optional(bw.text(bot, "projectId")) {
+            owner = bw.text(bot, "id")
+            break
+        }
+        if r.thread_id.is_some() && r.thread_id == optional(bw.text(bot, "threadId")) {
+            owner = bw.text(bot, "id")
+        }
+    }
+    if owner.is_empty() && r.thread_id.is_some() && r.thread_id == optional(bw.text(thread, "id")) {
+        owner = bw.text(thread, "privateTo")
+    }
+    r.bot_id = optional(owner)
+    std.json.encode(r)
+}
