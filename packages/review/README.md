@@ -13,12 +13,33 @@ Only the following upstream invokes are advertised. The host resolves these chan
 | `getReview` | `review:get` | `[threadId]` | Saved `ReviewState` with old defaults, or an empty review |
 | `saveReview` | `review:save` | `[threadId, state]` | `null` after merging client decisions with host findings and run state |
 | `generateReviewGuide` | `review:guide` | `[threadId, paths, fingerprint, scope?]` | Saved `ReviewGuide` in reading order |
-| `startAgentReview` | `review:agent-start` | `[threadId, paths, fingerprint, scope?]` | The completed local run. Findings and summary are in `getReview` |
+| `startAgentReview` | `review:agent-start` | `[threadId, paths, fingerprint, scope?]` | Completed local run or pending model review. Poll `getReview` for status, findings and summary |
 | `stopAgentReview` | `review:agent-stop` | `[threadId]` | `null`. Closes the current run and preserves partial findings |
-| `askReview` | `review:ask` | `[threadId, question]` | Local evidence as a string. The client saves questions and follow-ups |
+| `askReview` | `review:ask` | `[threadId, question]` | Answer as a string. The client saves questions and follow-ups |
 | `getCodeGuide` | `thread:code-guide` | `[threadId, callId]` | Saved `CodeGuideSnapshot`, including captured source text |
 
-The direct review methods use deterministic local checks. They flag possible conflict markers, explicit breakpoints and trailing whitespace on added lines. A local answer quotes the selected code or reports changed regions with declarations and line counts. It makes no claims about the author's intent. Reading guides group implementation, build files, tests, documentation and files without a text diff. A supplied model can provide richer answers through the separate handoff below.
+The direct review methods use deterministic local checks. They flag possible conflict markers, explicit breakpoints and trailing whitespace on added lines. A local answer quotes the selected code or reports changed regions with declarations and line counts. It makes no claims about the author's intent. Reading guides group implementation, build files, tests, documentation and files without a text diff. The host can send these operations to an explicitly selected review model.
+
+## Enable model reviews
+
+Set `BLOODYWERK_REVIEW_MODEL` on the host process to the exact ID of a model saved in Settings or a `provider/model` spec. The model uses the [provider settings](../models/README.md) for that connection. An unset or empty value keeps all three operations local, even when the thread has a chat model, Settings has a default, or `WERK_MODEL` is set. An invalid explicit choice fails the request. Neither a review RPC nor a thread setting can supply a provider key or redirect the request.
+
+For example, with an existing local thread, a checkout containing `src/total.blood` and an Ollama server running the chosen model, replace `thread-id` with the actual thread ID.
+
+```sh
+export BLOODYWERK_REVIEW_MODEL=ollama/llama3.2
+build/bin/werk rpc generateReviewGuide '["thread-id",["src/total.blood"],"change-1"]'
+build/bin/werk rpc askReview '["thread-id",{"path":"src/total.blood","question":"Why did the total change?"}]'
+build/bin/werk rpc startAgentReview '["thread-id",["src/total.blood"],"change-1"]'
+build/bin/werk rpc getReview '["thread-id"]'
+build/bin/werk rpc stopAgentReview '["thread-id"]'
+```
+
+The provider receives selected diffs, recent user and assistant text, and the review question or guide context. Branch comparisons can include up to 20 local commit subjects. Reviewers do not run commands or tests, fetch pull request metadata, send raw tool output or open attachments. Check the selected files and transcript for sensitive data before opting in. The same explicit model handles guides, questions and findings.
+
+Guides and questions wait for a response. A model-backed agent review requires an idle local thread and immediately returns a `running` record after preparing the comparison and starting the worker. Poll `getReview` for `agentReview.status`, `agentReview.activity` and `findings`. The worker commits validated findings and summary together. `stopAgentReview` closes the run as `stopped` and interrupts the provider request. A replacement also cancels the previous run. If a worker dies, `getReview` settles its run as interrupted after a 15-second startup grace period.
+
+The worker receives the snapshot over a private pipe with a 12 MiB limit for the prepared review and a 16 MiB limit for the complete envelope. A one-use digest in the existing review metadata binds the snapshot, thread, checkout and selected connection. The worker resolves credentials locally. Changed provider destinations, replaced reviews and replayed requests are rejected. No extra copy of the prompt is saved on disk. The provider timeout is 120 seconds for questions, 180 for guides and 300 for background reviews. Each model call is recorded against the parent thread and project in the [usage ledger](../ledger/README.md). Guides and questions use `review-guide` and agent reviews use `agent`.
 
 ## Local change review
 
@@ -47,7 +68,8 @@ Keep these callbacks out of unrestricted client dispatch. The host owns provider
 2. Retain the successful value as `request` in the host. It contains read-only `messages`, empty `tools`, `timeoutMs`, and `responseFormat` for JSON tasks. Pass only the model inputs to an authorized provider. A prepared agent review also saves a pending `request.run` which the host can return to its client.
 3. Call `completeReviewModel [request, assistantText]` using the original trusted request. Guide and finding output may also be parsed JSON. The guide expects `{steps:[{title,why,supporting,files:[{path,note}]}]}`. Unreviewed paths and duplicates are dropped and real omitted paths are appended. The review expects `{summary,findings:[{path,startLine,endLine,severity,title,comment,suggestion?}]}`. Severity is `must`, `should`, `nit` or `good`. Every finding must name a reviewed text file with current lines. Ranges are clamped and client decisions and IDs are assigned locally. An answer is plain text. The result is a saved guide, finished run or trimmed answer.
 4. For streaming, use `reviewRunEvent [threadId, reviewThreadId, event]`. Events are `{"type":"activity","text":"..."}`, `{"type":"finding","finding":{...}}`, or `{"type":"finish","status":"completed","summary":"..."}`. Submit each finding once, then finish without resending it. Use `failed` with a sanitized `error` on provider failure, `cancelled` on cancellation, `interrupted` when recovering an abandoned run, and `step-limit` or `context-full` for those stopping conditions. Stop external work in the host when `stopAgentReview` is requested. Late and superseded run completions are rejected.
-5. Use `reviewWithContext [method, originalArgs, context?]` to run the local implementation on the same evidence. It never invokes a provider.
+5. For a detached worker, reserve and claim one request with `reviewWorker [threadId, reviewThreadId, action, digest]`. The action is `reserve` or `claim`. Both require the same active run and the same 64-character lowercase hexadecimal digest. This callback is private to the host.
+6. Use `reviewWithContext [method, originalArgs, context?]` to run the local implementation on the same evidence. It never invokes a provider.
 
 ```json
 ["askReview",["t",{"question":"Which statement changed?","path":"a.ts","side":"new","startLine":1,"endLine":1}],{"diffs":[{"original":"let x = 0;","modified":"let x = 1;"}]}]
@@ -105,7 +127,7 @@ Review state, run bounds, card controls, navigation, the artifact catalog and im
 | Werk source | Blood implementation |
 | --- | --- |
 | `host/src/threads/review.ts` and `agent-review.ts` | `state`, `diff`, `changes`, `project`, `order`, `local` and `runs` |
-| `core` guide, question and review prompts | `prompts` and trusted model callbacks |
+| `core` guide, question and review prompts | `prompts`, trusted model callbacks and [host review execution](../host/review_model.blood) |
 | `protocol/src/host-api/review.ts` and renderer selections | `state`, `comments`, `highlights`, `messages` and `identity` |
 | `host/src/canvas/code-guide.ts` and protocol `code-guide.ts` | `walkthrough`, `diagram`, `layout` and `draw` |
 | `host/src/canvas/page.ts`, preview files and design kit | `pages`, `prototypes`, `artifacts`, `preview_store`, `documents`, `theme`, `project_theme` and `source_check` |
@@ -113,10 +135,12 @@ Review state, run bounds, card controls, navigation, the artifact catalog and im
 
 ## Verification
 
-Run from the workspace root. Each command targets only the review package in the isolated shard. Tests use temporary local fixtures and supplied checkout responses. They run no Git commands and contact no providers.
+Run from the workspace root using Blood 0.0.25. Review package tests use supplied checkout responses. The host suite exercises real local files and loopback HTTP with synthetic credentials. Point `BLOODYWERK_TEST_BIN` at a freshly built CLI to also verify the detached worker, a Unicode diff larger than 256 KiB and cancellation across processes.
 
 ```sh
-EXTRA_PKGS="gitops protocol" .local/verify review check packages/review
-EXTRA_PKGS="gitops protocol" .local/verify review lint packages/review
-BLOOD_NO_VERDICT_CACHE=1 EXTRA_PKGS="gitops protocol" .local/verify review test packages/review
+blood --frozen check
+blood --frozen lint packages/review
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test packages/review --timeout 60
+BLOOD_NO_VERDICT_CACHE=1 BLOODYWERK_TEST_BIN="$PWD/build/bin/werk" \
+  blood --frozen test packages/host -k 'Review model' --timeout 60
 ```

@@ -1,0 +1,127 @@
+/// A review worker receives a checked snapshot over stdin. Only its one-use
+/// digest is persisted. An old pipe cannot replay a charge or replace a run.
+namespace host
+
+priv fn review_event(home: Home, thread: str, id: str, event: str) -> bool needs { Services } {
+    let tuple = "[${bw.q(thread)},${bw.q(id)},$event]"
+    bw.flag(review.call("reviewRunEvent",tuple,home.root,home.cwd),"ok")
+}
+
+priv fn end_review(home: Home, owner: ReviewOwner, status: str, note: str) needs { Services } {
+    if owner.id.is_empty() { return }
+    let event = "{\"type\":\"finish\",\"status\":${bw.q(status)},\"error\":${bw.q(note)}}"
+    let _ = review_event(home,owner.thread,owner.id,event)
+}
+
+priv fn review_lock_path(home: Home, thread: str) -> str {
+    std.path.join(home.root,"review-${std.enc.hex_32(std.crypto.sha256(thread))}.active")
+}
+
+priv fn settled_review(home: Home, args: str) -> str needs { Services } {
+    let result = review.call("getReview",args,home.root,home.cwd)
+    let run = bw.raw(bw.raw(result,"value"),"agentReview")
+    // Allow time for the process to start and take its lease. The kernel
+    // releases this lease even when a detached worker dies unexpectedly.
+    if bw.text(run,"status") != "running" || elapsed(bw.num(run,"startedAt")) < 15_000 { return result }
+    let thread = bw.unquote(bw.at(args,0))
+    let .Some(lock) = std.sys.Fs.try_lock_path(review_lock_path(home,thread)) catch {
+        std.sys.IoError { .. } => return result
+    } else { return result }
+    defer std.sys.Fs.Lock.release(move lock)
+    end_review(home,ReviewOwner { thread, id: bw.text(run,"reviewThreadId") },"interrupted","")
+    review.call("getReview",args,home.root,home.cwd)
+}
+
+// Bind the selected destination, never the secret. A key refresh on the same
+// connection is fine. An endpoint edit must not move a prepared checkout.
+priv fn review_route(target: ReviewTarget) -> str needs { std.sys.Env } {
+    let location = copy_into(target.session,["projectId","worktreeId"],"{}")
+    let provider = copy_into(target.config,["id","model","adapter","credentialId","authKind","project","location","baseUrl"],"{}")
+    if bw.text(target.config,"baseUrl").is_empty() {
+        // Bare provider/model specs use the provider environment directly.
+        for name in ["OPENAI_BASE_URL","OPENAI_COMPATIBLE_BASE_URL","ANTHROPIC_BASE_URL","GOOGLE_GENERATIVE_AI_BASE_URL",
+            "GOOGLE_VERTEX_BASE_URL","OPENROUTER_BASE_URL","DEEPSEEK_BASE_URL","BIFROST_BASE_URL","XAI_BASE_URL",
+            "OLLAMA_HOST","LMSTUDIO_BASE_URL"] {
+            if std.sys.Env.var_non_empty(name) is .Some(value) { provider = bw.put(provider,name,bw.q(value)) }
+        }
+    }
+    std.enc.hex_32(std.crypto.sha256("[$location,${bw.q(target.spec)},$provider]"))
+}
+
+priv fn review_ticket(home: Home, prepared: str, route: str, action: str) needs { Services } fails { Problem } {
+    let thread = bw.raw(prepared,"threadId")
+    let id = bw.raw(bw.raw(prepared,"run"),"reviewThreadId")
+    let binding = "[${bw.q(home.root)},${bw.q(home.cwd)},${bw.q(route)},$prepared]"
+    let digest = std.enc.hex_32(std.crypto.sha256(binding))
+    let args = "[$thread,$id,${bw.q(action)},${bw.q(digest)}]"
+    let _ = unwrap(review.call("reviewWorker",args,home.root,home.cwd))?
+}
+
+priv fn review_payload(home: Home, target: ReviewTarget, prepared: str) -> str needs { Services } fails { Problem } {
+    let thread = bw.text(target.session,"threadId")
+    let id = bw.text(bw.raw(prepared,"run"),"reviewThreadId")
+    validate_review_request(prepared,"startAgentReview",ReviewOwner { thread: thread.clone(), id: id.clone() })?
+    let route = review_route(target)
+    let message = "{\"route\":${bw.q(route)},\"kind\":\"review\",\"threadId\":${bw.q(thread)},\"id\":${bw.q(id)},\"review\":$prepared}"
+    if message.len() + bw.q(home.root).len() + bw.q(home.cwd).len() + 16 > WORKER_LIMIT {
+        fail problem("The review exceeds the background request limit. Select fewer files.")
+    }
+    review_ticket(home,prepared,route,"reserve")?
+    message
+}
+
+priv fn launch_review(home: Home, target: ReviewTarget, prepared: str) -> str needs { Services } fails { Problem } {
+    let run = bw.raw(prepared,"run")
+    try {
+        let payload = review_payload(home,target,prepared)?
+        launch_worker(home,payload)?
+    } catch {
+        Problem { message } => {
+            let owner = ReviewOwner { thread: bw.text(target.session,"threadId"), id: bw.text(run,"reviewThreadId") }
+            end_review(home,owner,"failed",
+                "Could not start the review worker.")
+            fail problem(message)
+        }
+    }
+    bw.ok(run)
+}
+
+priv fn review_worker(home: Home, request: str, thread: str, id: str) -> u8 needs { Services } {
+    for key in bw.keys(request) {
+        if !one_of(["kind","threadId","id","root","cwd","review","route"],key) { return 2 }
+    }
+    let prepared = bw.raw(request,"review")
+    let route = bw.text(request,"route")
+    let owner = ReviewOwner { thread: thread.clone(), id: id.clone() }
+    if route.len() != 64 || !std.enc.is_lower_hex(route) ||
+        (try validate_review_request(prepared,"startAgentReview",owner)).is_err() { return 2 }
+    // A replacement first marks the previous review obsolete. Let that
+    // worker observe cancellation and release the same per-thread lease.
+    let lock = std.sys.Fs.lock_path_within(review_lock_path(home,thread),std.time.millis(5000)) catch {
+        std.sys.IoError { .. } => return 1
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    review_ticket(home,prepared,route,"claim") catch { Problem { .. } => return 1 }
+    if elapsed(bw.num(bw.raw(prepared,"run"),"startedAt")) >= 15_000 {
+        end_review(home,owner,"interrupted","")
+        return 1
+    }
+    let target = review_target(home,thread,true) catch {
+        Problem { message } => { end_review(home,owner,"failed",message); return 1 }
+    }
+    if review_route(target) != route {
+        end_review(home,owner,"failed","The review model or checkout changed. Start a new review.")
+        return 1
+    }
+    let count = bw.items(bw.raw(prepared,"paths")).len()
+    let label = if count == 1 { "file" } else { "files" }
+    let note = "{\"type\":\"activity\",\"text\":\"Reviewing changes in $count $label\"}"
+    if !review_event(home,thread,id,note) { return 1 }
+    let _ = review_answer(home,target,prepared) catch {
+        Problem { message } => {
+            end_review(home,owner,"failed",message)
+            return 1
+        }
+    }
+    0
+}

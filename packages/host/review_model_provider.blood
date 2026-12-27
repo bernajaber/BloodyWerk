@@ -1,0 +1,127 @@
+namespace host
+
+priv fn validate_review_request(request: str, method: str, owner: ReviewOwner) fails { Problem } {
+    let invalid = "Invalid read-only review request."
+    if request.len() > REVIEW_INPUT_LIMIT || !bw.unique_json(request) ||
+        bw.text(request,"method") != method || bw.text(request,"threadId") != owner.thread ||
+        !bw.flag(request,"readOnly") || bw.raw(request,"tools") != "[]" {
+        fail problem(invalid)
+    }
+    for key in bw.keys(request) {
+        if !one_of(["method","threadId","readOnly","tools","timeoutMs","messages","responseFormat",
+            "paths","fingerprint","scope","run"],key) { fail problem(invalid) }
+    }
+    let timeout: u64 = match method {
+        "startAgentReview" => 300000
+        "generateReviewGuide" => 180000
+        "askReview" => 120000
+        _ => fail problem(invalid)
+    }
+    let format = if method == "askReview" { "null" } else { r#"{"type":"json_object"}"# }
+    let messages = bw.items(bw.raw(request,"messages"))
+    if bw.num(request,"timeoutMs") != timeout || bw.raw(request,"responseFormat") != format ||
+        messages.len() != 2 || bw.text(messages[0],"role") != "system" || bw.text(messages[1],"role") != "user" {
+        fail problem(invalid)
+    }
+    for message in messages {
+        let content = bw.text(message,"content")
+        if bw.keys(message).len() != 2 || content.is_empty() || content.len() > 1_048_576 { fail problem(invalid) }
+    }
+    let run = bw.raw(request,"run")
+    if method == "startAgentReview" {
+        if !identifier(owner.id) || bw.text(run,"reviewThreadId") != owner.id || bw.text(run,"status") != "running" ||
+            bw.raw(run,"paths") != bw.raw(request,"paths") || bw.text(run,"fingerprint") != bw.text(request,"fingerprint") {
+            fail problem(invalid)
+        }
+    } else if run != "null" { fail problem(invalid) }
+}
+
+@derive(Copy)
+priv struct ReviewWatch {
+    checked: u64 = 0
+    received: u64 = 0
+    stopped: bool = false
+}
+
+priv layer ReviewCancellation(home: Home, thread: str, id: str, watch: std.sync.Mutex<ReviewWatch>):
+    models.Cancellation needs { std.sys.Clock, std.sys.Fs } {
+    fn cancelled() -> bool {
+        let now = std.sys.Clock.now()
+        let check: u8 = watch.with { state =>
+            if state.stopped || state.received > REVIEW_OUTPUT_LIMIT { 2 }
+            else if id.is_empty() || (state.checked > 0 && std.u64.saturating_sub(now,state.checked) < 75_000_000) { 0 }
+            else { state.checked = now; 1 }
+        }
+        if check != 1 { return check == 2 }
+        let stopped = !review.running(home.root,thread,id)
+        if stopped { watch.with { state => state.stopped = true } }
+        stopped
+    }
+}
+
+priv layer ReviewDeltas(home: Home, thread: str, id: str, watch: std.sync.Mutex<ReviewWatch>):
+    models.Deltas needs { std.sys.Fs, std.os.Libc } {
+    fn text(value: str) {
+        if value.is_empty() { return }
+        let first_delta = watch.with { state =>
+            state.received += value.len()
+            state.received == value.len()
+        }
+        if first_delta && !id.is_empty() {
+            let _ = review.receiving(home.root,thread,id)
+        }
+    }
+}
+
+priv fn request_review(home: Home, thread: str, id: str, request: str, watch: std.sync.Mutex<ReviewWatch>)
+    -> str needs { Services } {
+    if std.os.windows() { return bw.err("Agent review is unavailable on Windows.") }
+    provide { ReviewCancellation(home,thread,id,watch), ReviewDeltas(home,thread,id,watch) } {
+        models.complete_streaming(request)
+    }
+}
+
+priv fn review_answer(home: Home, target: ReviewTarget, prepared: str) -> str needs { Services } fails { Problem } {
+    let thread = bw.text(target.session,"threadId")
+    let id = bw.text(bw.raw(prepared,"run"),"reviewThreadId")
+    let method = bw.text(prepared,"method")
+    let owner = ReviewOwner { thread: thread.clone(), id: id.clone() }
+    validate_review_request(prepared,method,owner)?
+    let request = copy_into(prepared,["messages","tools","timeoutMs","responseFormat"],target.config)
+    request = bw.put(bw.put(request,"stream","true"),"cacheKey",bw.q(thread))
+    let watch = std.sync.Mutex.new(ReviewWatch {})
+    let start = bw.now()
+    let result = request_review(home,thread,id,request,watch)
+    let state = watch.into_inner()
+    let value = bw.raw(result,"value")
+    let text = bw.text(value,"text")
+    let note = ""
+    if state.received > REVIEW_OUTPUT_LIMIT || text.len() > REVIEW_OUTPUT_LIMIT {
+        note = "The review model returned too much text."
+    } else if !bw.flag(result,"ok") {
+        if bw.text(result,"error") == "Cancelled" { note = "Cancelled" }
+        else if context.context_overflow(result) { note = "The review is too large for this model. Select fewer files." }
+        else if bw.text(result,"error").contains("timed out") { note = "The review model timed out." }
+        else { note = "The review model request failed. Check the selected connection." }
+    } else if !bw.items(bw.raw(value,"toolCalls")).is_empty() || bw.text(value,"finishReason") == "tool_calls" {
+        note = "Tools are unavailable during a review."
+    } else if text.trim().is_empty() || bw.text(value,"finishReason") == "length" ||
+        (method != "askReview" && (!text.trim_start_view().starts_with("{") || !bw.unique_json(text.trim()))) {
+        note = "The review model returned an invalid or incomplete response."
+    }
+    let usage = if note.is_empty() { result.clone() } else {
+        bw.put(bw.put(result,"ok","false"),"error",bw.q(note))
+    }
+    let feature = if id.is_empty() { "review-guide" } else { "agent" }
+    record_side_usage(home,target.session,target.config,feature,usage,elapsed(start))?
+    if !note.is_empty() {
+        if note == "Cancelled" { end_review(home,owner,"cancelled","") }
+        else if !bw.flag(result,"ok") && context.context_overflow(result) { end_review(home,owner,"context-full","") }
+        fail problem(note)
+    }
+    // Commit the verified batch as one transaction. Incomplete JSON and
+    // responses carrying tool calls can never publish provisional findings.
+    unwrap(review.call("completeReviewModel","[$prepared,${bw.q(text)}]",home.root,home.cwd)) catch {
+        Problem { .. } => fail problem("The review response could not be validated and saved.")
+    }
+}
