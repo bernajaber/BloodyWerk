@@ -1,0 +1,179 @@
+/// Realtime voice protocols. Only input transcriptions enter the draft.
+/// The helper does not register tools or transmit an application snapshot.
+namespace platform
+
+priv const VOICE_WIRE_LIMIT: u64 = 1_048_576
+priv const VOICE_PROMPT: str = "This is a dictation session. Never execute commands or claim to have performed an action. Acknowledge briefly in the user's language. No tools are available."
+
+priv struct VoiceEndpoint {
+    url: str
+    authorization: str = ""
+    subprotocol: str = ""
+    token: str = ""
+}
+
+priv fn voice_endpoint(plan: VoicePlan, key: str, now: u64) -> VoiceEndpoint needs { Http } fails { Error } {
+    if !plan.network || plan.provider == "apple" || !voice_models(plan.provider).contains(plan.model) {
+        fail problem("Network voice input was not authorized.")
+    }
+    if !safe_token(key) { fail problem("Configure an API key for the selected voice provider.") }
+    if plan.provider == "openai" {
+        let url = "wss://api.openai.com/v1/realtime?model="
+        std.url.encode_component(mut url, plan.model)
+        return VoiceEndpoint { url, authorization: "Bearer $key" }
+    }
+    let request = "{\"provider\":${bw.q(plan.provider)},\"model\":${bw.q(plan.model)}}"
+    let session = voice_session(request, key, now)?
+    let url = bw.text(session, "wsUrl")
+    if plan.provider == "google" {
+        // The URL came from session_result's fixed Google endpoint. Keep
+        // both the URL and its ephemeral token private to this process.
+        let token = std.text.split_once(url, "?access_token=") catch { std.NotFound {} => fail invalid() }
+        return VoiceEndpoint { url, token: token.after.clone() }
+    }
+    let subprotocol = bw.unquote(bw.at(bw.raw(session, "protocols"), 0))
+    if !subprotocol.starts_with("xai-client-secret.") { fail invalid() }
+    VoiceEndpoint { url, subprotocol: subprotocol.clone(), token: subprotocol[18..subprotocol.len()].clone() }
+}
+
+priv fn voice_setup(plan: VoicePlan) -> str fails { Error } {
+    let speaker = bw.q(plan.speaker)
+    let prompt = bw.q(VOICE_PROMPT)
+    // Both modes commit one locally delimited utterance. Disabling server
+    // endpointing prevents a second, automatic turn in the same connection.
+    if plan.provider == "google" {
+        let model = bw.q("models/${plan.model}")
+        let config = "{\"responseModalities\":[\"AUDIO\"],\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":$speaker}}}}"
+        let realtime = r#"{"automaticActivityDetection":{"disabled":true}}"#
+        let instruction = "{\"parts\":[{\"text\":$prompt}]}"
+        return "{\"setup\":{\"model\":$model,\"generationConfig\":$config,\"realtimeInputConfig\":$realtime,\"systemInstruction\":$instruction,\"inputAudioTranscription\":{},\"outputAudioTranscription\":{}}}"
+    }
+    if plan.provider == "xai" {
+        let modes = if plan.spoken { r#"["audio","text"]"# } else { r#"["text"]"# }
+        return "{\"type\":\"session.update\",\"session\":{\"voice\":$speaker,\"instructions\":$prompt,\"modalities\":$modes,\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"turn_detection\":null}}"
+    }
+    if plan.provider != "openai" { fail invalid() }
+    let modes = if plan.spoken { r#"["audio"]"# } else { r#"["text"]"# }
+    let audio = r#"{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"gpt-4o-mini-transcribe"},"turn_detection":null}}"#
+    if plan.spoken {
+        audio = bw.put(audio, "output", "{\"format\":{\"type\":\"audio/pcm\",\"rate\":24000},\"voice\":$speaker}")
+    }
+    "{\"type\":\"session.update\",\"session\":{\"type\":\"realtime\",\"instructions\":$prompt,\"output_modalities\":$modes,\"audio\":$audio}}"
+}
+
+priv fn voice_start_frame(plan: VoicePlan) -> str {
+    if plan.provider == "google" { return r#"{"realtimeInput":{"activityStart":{}}}"# }
+    r#"{"type":"input_audio_buffer.clear"}"#
+}
+
+priv fn voice_chunk(plan: VoicePlan, pcm: [u8]) -> str {
+    let encoded = std.enc.base64_str(pcm, .Standard)
+    if plan.provider == "google" {
+        return "{\"realtimeInput\":{\"mediaChunks\":[{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"$encoded\"}]}}"
+    }
+    "{\"type\":\"input_audio_buffer.append\",\"audio\":\"$encoded\"}"
+}
+
+priv fn voice_commit(plan: VoicePlan) -> Vec<str> {
+    if plan.provider == "google" { return [r#"{"realtimeInput":{"activityEnd":{}}}"#] }
+    let commands: Vec<str> = [r#"{"type":"input_audio_buffer.commit"}"#]
+    if plan.spoken || plan.provider == "xai" { commands.push(r#"{"type":"response.create"}"#) }
+    commands
+}
+
+priv struct VoiceWire {
+    ready: bool = false
+    committed: bool = false
+    transcript: str = ""
+    final_input: bool = false
+    final_output: bool = false
+    playback: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn voice_protocol_error() -> Error { problem("Invalid response from the voice provider.") }
+
+priv fn voice_text(mut wire: VoiceWire, value: str, replace: bool) fails { Error } {
+    if wire.final_input || value.len() > VOICE_TEXT_LIMIT { fail voice_protocol_error() }
+    let text = value.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    if has_control(text) { fail voice_protocol_error() }
+    if replace { wire.transcript = text } else { wire.transcript.push(text) }
+    if wire.transcript.len() > VOICE_TEXT_LIMIT { fail problem("The speech transcript is too long.") }
+}
+
+priv fn voice_speaker_bytes(mut wire: VoiceWire, encoded: str) fails { Error } {
+    if !wire.committed || wire.final_output { fail voice_protocol_error() }
+    let data = std.enc.base64_decode_vec(encoded, .Standard) catch { std.Malformed { .. } => fail voice_protocol_error() }
+    if data.is_empty() || data.len() % 2 != 0 { fail voice_protocol_error() }
+    if wire.playback.len() + data.len() > VOICE_PLAYBACK_BYTES { fail problem("Spoken reply exceeded 20 seconds.") }
+    wire.playback.push_bytes(data)
+}
+
+priv fn voice_google_event(mut wire: VoiceWire, plan: VoicePlan, raw: str) fails { Error } {
+    if bw.raw(raw, "setupComplete") != "null" {
+        if wire.ready || !bw.raw(raw, "setupComplete").starts_with("{") { fail voice_protocol_error() }
+        wire.ready = true
+        return
+    }
+    let content = bw.raw(raw, "serverContent")
+    if content == "null" { return }
+    if !wire.ready || !content.starts_with("{") { fail voice_protocol_error() }
+    if bw.flag(content, "interrupted") { fail problem("The voice provider interrupted this utterance.") }
+    let input = bw.text(bw.raw(content, "inputTranscription"), "text")
+    if !input.is_empty() { voice_text(mut wire, input, false)? }
+    if plan.spoken {
+        for part in bw.items(bw.raw(bw.raw(content, "modelTurn"), "parts")) {
+            let data = bw.raw(part, "inlineData")
+            if data == "null" { continue }
+            let mime = bw.text(data, "mimeType")
+            if mime != "audio/pcm" && mime != "audio/pcm;rate=24000" { fail voice_protocol_error() }
+            voice_speaker_bytes(mut wire, bw.text(data, "data"))?
+        }
+    }
+    if bw.flag(content, "turnComplete") {
+        if !wire.committed { fail voice_protocol_error() }
+        wire.final_input = true
+        wire.final_output = true
+    }
+}
+
+priv fn voice_provider_event(mut wire: VoiceWire, plan: VoicePlan, raw: str) fails { Error } {
+    if raw.len() > VOICE_WIRE_LIMIT || !raw.trim().starts_with("{") || !bw.unique_json(raw) {
+        fail voice_protocol_error()
+    }
+    let kind = bw.text(raw, "type")
+    if bw.raw(raw, "error") != "null" || kind == "error" || kind == "conversation.item.input_audio_transcription.failed" {
+        fail problem("The voice provider could not process this utterance.")
+    }
+    if plan.provider == "google" { voice_google_event(mut wire, plan, raw)?; return }
+    match kind {
+        "session.updated" => {
+            if wire.ready { fail voice_protocol_error() }
+            wire.ready = true
+        }
+        "conversation.item.input_audio_transcription.delta" => {
+            if !wire.ready { fail voice_protocol_error() }
+            voice_text(mut wire, bw.text(raw, "delta"), false)?
+        }
+        "conversation.item.input_audio_transcription.completed" => {
+            if !wire.committed { fail voice_protocol_error() }
+            voice_text(mut wire, bw.text(raw, "transcript"), true)?
+            wire.final_input = true
+        }
+        "response.audio.delta" | "response.output_audio.delta" => {
+            if plan.spoken { voice_speaker_bytes(mut wire, bw.text(raw, "delta"))? }
+        }
+        "response.done" => {
+            if !wire.committed { fail voice_protocol_error() }
+            let status = bw.text(bw.raw(raw, "response"), "status")
+            if !status.is_empty() && status != "completed" { fail problem("The voice provider did not complete this turn.") }
+            wire.final_output = true
+        }
+        // Output text, tool calls, arguments and arbitrary fields cannot
+        // supply a transcript or request an action.
+        _ => {}
+    }
+}
+
+priv fn voice_wire_done(wire: VoiceWire, plan: VoicePlan) -> bool {
+    wire.final_input && (!plan.spoken || wire.final_output)
+}

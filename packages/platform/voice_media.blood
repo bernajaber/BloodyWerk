@@ -1,0 +1,194 @@
+/// Private one-utterance process protocol. The host RPC surface has no entry
+/// into this code. Only the explicitly started microphone helper reads it.
+namespace platform
+
+priv const VOICE_CONTROL_LIMIT: u64 = 8192
+priv const VOICE_TEXT_LIMIT: u64 = 32768
+priv const VOICE_CANCELLED: str = r#"{"type":"cancelled"}"#
+
+priv struct VoicePlan {
+    provider: str = "apple"
+    mode: str = "ptt"
+    root: str = ""
+    model: str = ""
+    speaker: str = ""
+    locale: str = ""
+    spoken: bool = false
+    network: bool = false
+}
+
+priv fn voice_models(provider: str) -> Vec<str> {
+    match provider {
+        "apple" => ["on-device"]
+        "openai" => ["gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gpt-realtime", "gpt-realtime-mini"]
+        "google" => ["gemini-live-1", "gemini-4-live"]
+        "xai" => ["grok-voice-2.0"]
+        _ => []
+    }
+}
+
+priv fn voice_speakers(provider: str) -> Vec<str> {
+    match provider {
+        "apple" => ["default"]
+        "openai" => ["marin", "cedar", "coral", "sage", "alloy", "shimmer"]
+        "google" => ["Puck", "Kore", "Charon", "Fenrir", "Aoede"]
+        "xai" => ["Ara", "Rex", "Sal", "Eve"]
+        _ => []
+    }
+}
+
+priv fn voice_field(obj: str, name: str, max: u64) -> str fails { Error } {
+    let raw = bw.raw(obj, name)
+    if raw == "null" || raw == "\"\"" { return "" }
+    string_arg(raw, max)?
+}
+
+priv fn voice_plan(line: str) -> VoicePlan fails { Error } {
+    let msg = line.trim()
+    if msg.len() > VOICE_CONTROL_LIMIT || !bw.unique_json(msg) { fail problem("Invalid voice request.") }
+    let keys = fields(msg, ["op", "consent", "networkConsent", "root", "locale", "provider",
+        "mode", "model", "voice", "spokenReplies"])?
+    if bw.text(msg, "op") != "start" || bw.raw(msg, "consent") != "true" {
+        fail problem("Start voice input explicitly before using the microphone.")
+    }
+    let plan = VoicePlan {}
+    if keys.contains("provider") { plan.provider = string_arg(bw.raw(msg, "provider"), 16)? }
+    if keys.contains("mode") { plan.mode = string_arg(bw.raw(msg, "mode"), 8)? }
+    if plan.mode != "ptt" && plan.mode != "vad" { fail problem("Choose push to talk or voice detection.") }
+    if keys.contains("spokenReplies") { plan.spoken = bool_arg(bw.raw(msg, "spokenReplies"))? }
+    if keys.contains("networkConsent") { plan.network = bool_arg(bw.raw(msg, "networkConsent"))? }
+    let models = voice_models(plan.provider)
+    if models.is_empty() { fail problem("Unsupported voice provider.") }
+    if plan.provider != "apple" && !plan.network {
+        fail problem("Confirm sending this utterance to the selected provider first.")
+    }
+    plan.root = voice_field(msg, "root", 4096)?
+    if !plan.root.is_empty() && (!plan.root.starts_with("/") || std.path.normalize(plan.root) == "/") {
+        fail problem("An absolute application data directory is required.")
+    }
+    plan.locale = voice_field(msg, "locale", 64)?
+    if !plan.locale.is_empty() && !only_ascii(plan.locale, "-_") { fail problem("Invalid speech locale.") }
+    let id = voice_field(msg, "model", 120)?
+    let prefix = "${plan.provider}/"
+    if id.starts_with(prefix) { id = id[prefix.len()..id.len()].clone() }
+    if id.is_empty() { id = models[0].clone() }
+    if !models.contains(id) { fail problem("Choose a voice model from the selected provider.") }
+    plan.model = id
+    let names = voice_speakers(plan.provider)
+    let name = std.text.ascii_lower_str(voice_field(msg, "voice", 60)?)
+    for candidate in names {
+        if name.is_empty() || std.text.ascii_lower_str(candidate) == name {
+            plan.speaker = candidate.clone()
+            break
+        }
+    }
+    if plan.speaker.is_empty() { fail problem("Choose a voice from the selected provider.") }
+    plan
+}
+
+/// A candidate is displayed for confirmation. Neither a provider's request
+/// for a tool nor an instruction embedded in a longer sentence is a command.
+priv fn voice_action(text: str) -> str {
+    let command = std.text.ascii_lower_str(text.trim())
+    if command.ends_with(".") || command.ends_with("!") {
+        command = command[0..command.len() - 1].trim().clone()
+    }
+    match command {
+        "send" | "send it" | "send message" | "send the message" | "enviar" | "enviar mensagem" => "send"
+        "cancel" | "cancel that" | "cancelar" => "cancel"
+        "new thread" | "start a new thread" | "new conversation" | "nova conversa" => "newThread"
+        "stop" | "stop turn" | "stop the turn" | "stop generating" | "parar" => "stopTurn"
+        _ => "none"
+    }
+}
+
+priv fn voice_status(status: str) -> str {
+    "{\"type\":\"status\",\"status\":${bw.q(status)}}"
+}
+
+priv fn voice_partial(text: str) -> str {
+    "{\"type\":\"partial\",\"text\":${bw.q(text.trim())}}"
+}
+
+priv fn voice_result(text: str) -> str fails { Error } {
+    let value = text.trim()
+    if value.is_empty() { fail problem("No speech was recognized. Try again.") }
+    if value.len() > VOICE_TEXT_LIMIT || has_control(value) { fail problem("Invalid speech transcript.") }
+    "{\"type\":\"final\",\"text\":${bw.q(value)},\"action\":${bw.q(voice_action(value))}}"
+}
+
+priv fn voice_error(err: Error) -> str {
+    "{\"type\":\"error\",\"message\":${bw.q(err.message)}}"
+}
+
+priv enum MicOperation {
+    Wait
+    Start(VoicePlan)
+    Finish
+    Cancel
+}
+
+priv struct MicInput {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    started: bool = false
+    finish: bool = false
+    cancelled: bool = false
+}
+
+priv fn mic_parse(mut input: MicInput, chunk: [u8], eof: bool) -> MicOperation fails { Error } {
+    if eof || input.cancelled {
+        input.cancelled = true
+        return .Cancel
+    }
+    let result = MicOperation.Wait
+    for b in chunk {
+        if b != '\n' {
+            if input.bytes.len() >= VOICE_CONTROL_LIMIT { fail problem("Voice control message too long.") }
+            input.bytes.push_byte(b)
+            continue
+        }
+        let line = input.bytes.to_str() catch { std.Malformed { .. } => fail problem("Invalid voice control encoding.") }
+        input.bytes.clear()
+        let msg = line.trim()
+        if !bw.unique_json(msg) || !msg.starts_with("{") { fail problem("Invalid voice control message.") }
+        let op = bw.text(msg, "op")
+        if op == "cancel" && bw.keys(msg).len() == 1 {
+            input.cancelled = true
+            return .Cancel
+        }
+        if op == "finish" && bw.keys(msg).len() == 1 {
+            if !input.started || result is .Start(_) {
+                input.cancelled = true
+                return .Cancel
+            }
+            if !input.finish { result = .Finish }
+            input.finish = true
+            continue
+        }
+        if input.started { fail problem("This microphone helper accepts a single utterance.") }
+        result = .Start(voice_plan(msg)?)
+        input.started = true
+    }
+    result
+}
+
+priv fn mic_read(mut input: MicInput, timeout_ms: i32) -> MicOperation
+    needs { std.sys.Stdio, std.os.Libc } fails { Error } {
+    let batch = std.os.poll_batch(0, std.os.POLLIN)
+    let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms) catch {
+        std.os.Errno { .. } => return .Cancel
+    }
+    if ready == 0 { return .Wait }
+    if (batch.items[0].revents & std.os.POLLHUP) != 0 { return .Cancel }
+    let bytes = std.bytes.Bytes.new()
+    let count = std.sys.Stdio.read_in_max(mut bytes, VOICE_CONTROL_LIMIT + 1) catch {
+        std.sys.IoError { .. } => return .Cancel
+    }
+    mic_parse(mut input, bytes.view_of(), count == 0)?
+}
+
+priv fn mic_emit(event: str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out_no_sigpipe("$event\n") catch {
+        std.sys.IoError { .. } => fail problem("The voice control pipe closed.")
+    }
+}
