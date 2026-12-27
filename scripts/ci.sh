@@ -8,3 +8,7 @@ blood --frozen check
 blood --frozen lint
 blood --frozen test --all-reaching
 git diff --exit-code -- package.lock workspace.blood
+if [ "$(uname -s)" = Linux ]; then
+  ./scripts/upstream.sh verify
+  ./scripts/upstream.sh status
+fi
