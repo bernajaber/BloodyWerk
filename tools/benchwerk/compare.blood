@@ -1,0 +1,142 @@
+/// Portable replay of a report. Recompute statistics from the sample streams
+/// before drawing a comparison or allowing a distribution to pass its budget.
+namespace benchwerk
+
+priv fn read_artifact(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    if raw.is_empty() || raw.len() > 32 * 1024 * 1024 { fail problem("Unreadable, empty or oversized file: $path") }
+    raw
+}
+
+priv fn replay(data: str) -> Report fails { Problem } {
+    let report = std.json.decode<Report>(data) catch {
+        std.json.Bad { .. } => fail problem("Expected a benchwerk report with raw samples.")
+    }
+    if report.schema != 1 || !report.complete || report.error.is_some() || report.rounds == 0 || report.rounds > 30 ||
+        report.interval_ms != STEP_US / 1000 || report.idle_from_ms != IDLE_US / 1000 ||
+        report.duration_ms != END_US / 1000 || report.artifacts.is_empty() || report.artifacts.len() > 2 ||
+        report.artifacts[report.artifacts.len()-1].kind != "native" ||
+        (report.artifacts.len() == 2 && report.artifacts[0].kind != "upstream") {
+        fail problem("Expected a complete, current native or paired report.")
+    }
+    let original = std.json.encode(report.summaries)
+    let delta = std.json.encode(report.median_paired_delta_native_minus_upstream)
+    report.summaries.clear()
+    report.median_paired_delta_native_minus_upstream = .None
+    for row in mut report.trials {
+        if row.error.is_some() || row.metrics.is_none() || row.samples.len() > END_US / STEP_US + 2 {
+            fail problem("A failed or oversized trial cannot be replayed.")
+        }
+        let t = trial(row.kind,row.round)
+        t.elapsed_us = row.elapsed_us
+        t.samples = row.samples.clone()
+        let m = measure(mut t)?
+        if t.valid_samples != row.valid_samples || t.idle_samples != row.idle_samples ||
+            t.max_gap_us != row.max_gap_us || t.first_window_us != row.first_window_us ||
+            t.last_absent_us != row.last_absent_us || std.json.encode(m) != std.json.encode(row.metrics) {
+            fail problem("The reported measurements do not match the raw samples.")
+        }
+        row.metrics = .Some(m)
+    }
+    finish(mut report)?
+    if std.json.encode(report.summaries) != original || std.json.encode(report.median_paired_delta_native_minus_upstream) != delta {
+        fail problem("The reported medians do not match the trials.")
+    }
+    report
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Limits {
+    first_window_ms: u64
+    startup_peak_rss_bytes: u64
+    idle_rss_bytes: u64
+    idle_threads: u64
+    idle_processes: u64
+    idle_fds: u64
+    observed_cpu_ms: u64
+    idle_cpu_pct: u64
+}
+
+priv fn within(label: str, value: f64, upper: u64, zero: bool = false) fails { Problem } {
+    if !std.f64.is_finite(value) || value < 0.0 || (!zero && value == 0.0) || upper == 0 || value > upper.to_f64() {
+        fail problem("Native $label was $value. Check the trace and the $upper limit.")
+    }
+}
+
+priv fn budget(report: Report, data: str) -> str fails { Problem } {
+    if report.rounds < 3 { fail problem("At least three native trials are required for runtime limits.") }
+    let l = std.json.decode<Limits>(data) catch { std.json.Bad { .. } => fail problem("Invalid runtime limits.") }
+    let m = report.summaries[report.summaries.len()-1].median
+    within("first_window_ms",m.first_window_ms,l.first_window_ms)?
+    within("startup_peak_rss_bytes",m.startup_peak_rss_bytes,l.startup_peak_rss_bytes)?
+    within("idle_rss_bytes",m.idle_rss_bytes,l.idle_rss_bytes)?
+    within("idle_threads",m.idle_threads,l.idle_threads)?
+    within("idle_processes",m.idle_processes,l.idle_processes)?
+    within("idle_fds",m.idle_fds ?? 0.0,l.idle_fds)?
+    within("observed_cpu_ms",m.observed_cpu_ms,l.observed_cpu_ms)?
+    within("idle_cpu_pct",m.idle_cpu_pct,l.idle_cpu_pct,true)?
+    "All eight macOS runtime metrics are within budget across ${report.rounds} trials."
+}
+
+priv fn ratio(before: f64, after: f64, less: str, more: str) -> str {
+    if before == after { return "Unchanged" }
+    if before == 0.0 || after == 0.0 { return "No finite ratio" }
+    let lower = after < before
+    let factor = if lower { before / after } else { after / before }
+    let what = if lower { less.clone() } else { more.clone() }
+    if factor < 1.005 {
+        let percent = std.f64.abs(after / before - 1.0) * 100.0
+        if percent < 0.005 { return "<0.01% $what" }
+        return "${std.text.fmt_f64_fixed(percent,2)}% $what"
+    }
+    "${std.text.fmt_f64_fixed(factor,2)}× $what"
+}
+
+priv fn value_text(val: f64, unit: str) -> str {
+    if unit == "MiB" { return "${std.text.fmt_f64_fixed(val / 1048576.0,3)} MiB" }
+    if unit == "ms" { return "${std.text.fmt_f64_fixed(val,2)} ms" }
+    if unit == "%" { return "${std.text.fmt_f64_fixed(val,4)}%" }
+    let out = ""
+    std.text.push_f64_trimmed(mut out,val,2)
+    out
+}
+
+priv fn row(mut table: str, label: str, unit: str, before: f64, after: f64) {
+    let direction = if unit == "MiB" { ratio(before,after,"smaller","larger") }
+        else if unit == "ms" || unit == "%" { ratio(before,after,"lower","higher") }
+        else { ratio(before,after,"fewer","more") }
+    table.push("| $label | ${value_text(before,unit)} | ${value_text(after,unit)} | $direction |\n")
+}
+
+priv fn comparison(report: Report) -> str fails { Problem } {
+    if report.artifacts.len() != 2 { fail problem("Supply the report from a paired comparison.") }
+    let a = report.artifacts[0]
+    let b = report.artifacts[1]
+    let table = "| Metric | n8n Werk | BloodyWerk | Change |\n|:---|---:|---:|---:|\n"
+    row(mut table,"App bundle","MiB",a.app_bytes.to_f64(),b.app_bytes.to_f64())
+    row(mut table,"Main executable","MiB",a.launcher_bytes.to_f64(),b.launcher_bytes.to_f64())
+    row(mut table,"All Mach-O files","MiB",a.macho_bytes.to_f64(),b.macho_bytes.to_f64())
+    row(mut table,"DMG","MiB",a.dmg_bytes.to_f64(),b.dmg_bytes.to_f64())
+    row(mut table,"Update ZIP","MiB",a.zip_bytes.to_f64(),b.zip_bytes.to_f64())
+    row(mut table,"System libraries, launcher","",a.launcher_system_library_count.to_f64(),b.launcher_system_library_count.to_f64())
+    row(mut table,"System libraries, entire bundle","",a.bundle_system_library_count.to_f64(),b.bundle_system_library_count.to_f64())
+    row(mut table,"Regular files","",a.regular_files.to_f64(),b.regular_files.to_f64())
+    row(mut table,"Mach-O file count","",a.macho_files.to_f64(),b.macho_files.to_f64())
+    let x = report.summaries[0].median
+    let y = report.summaries[1].median
+    row(mut table,"Time to first visible window","ms",x.first_window_ms,y.first_window_ms)
+    row(mut table,"Startup peak RSS","MiB",x.startup_peak_rss_bytes,y.startup_peak_rss_bytes)
+    row(mut table,"Peak RSS over 10 seconds","MiB",x.peak_rss_bytes,y.peak_rss_bytes)
+    row(mut table,"Idle RSS","MiB",x.idle_rss_bytes,y.idle_rss_bytes)
+    row(mut table,"Idle threads","",x.idle_threads,y.idle_threads)
+    row(mut table,"Idle processes","",x.idle_processes,y.idle_processes)
+    if x.idle_fds is .Some(old) && y.idle_fds is .Some(new_count) {
+        row(mut table,"Idle file descriptors","",old,new_count)
+    } else {
+        table.push("| Idle file descriptors | ${std.json.encode(x.idle_fds)} | ${std.json.encode(y.idle_fds)} | Incomplete |\n")
+    }
+    row(mut table,"CPU time over 10 seconds","ms",x.observed_cpu_ms,y.observed_cpu_ms)
+    row(mut table,"Idle CPU, share of one core","%",x.idle_cpu_pct,y.idle_cpu_pct)
+    table
+}

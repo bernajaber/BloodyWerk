@@ -1,6 +1,6 @@
 # benchwerk
 
-`benchwerk` measures a packaged macOS Werk build in a fresh, untouched session. The observer and tests are Blood 0.0.25 with no package dependencies. The shell script only builds or verifies the observer in a disposable workspace, so it works independently of the parent workspace manifest.
+`benchwerk` measures a packaged macOS Werk build in a fresh, untouched session. The observer and tests are Blood 0.0.25 with no package dependencies. The build script uses a disposable workspace so the tool can run independently of the parent workspace manifest.
 
 ## Reproduce a comparison
 
@@ -12,12 +12,22 @@ Use a logged-in, unlocked macOS 15+ GUI session on the same Mac for both builds.
 | native | `dist/BloodyWerk.app` | `dist/BloodyWerk.zip` | `dist/BloodyWerk.dmg` |
 
 ```sh
+tools/benchwerk/reference.sh
+./scripts/package-macos.sh
 mkdir -p build
 tools/benchwerk/build.sh build/benchwerk
 build/benchwerk static upstream > build/before-static.json
 build/benchwerk static native > build/after-static.json
 build/benchwerk pair 6 > build/paired.json
+build/benchwerk compare build/paired.json
+build/benchwerk budget build/paired.json benchmarks/macos-runtime-budget.json
 ```
+
+`reference.sh` fetches the [n8n Werk v0.1.106 release](https://github.com/n8n-io/werk/releases/tag/v0.1.106) published on 26 December 2026. It checks both SHA-256 digests, extracts the ZIP and verifies the bundle version, signature and n8n GmbH team identifier. An existing reference directory is verified in place. It never runs the reference app. The release tag used for measurement and the source revision under `upstream/` can differ.
+
+`compare` replays the raw observations, checks the recorded medians and prints a Markdown table. Factors use the larger value divided by the smaller value, using unrounded data. Direction is stated in each row. The upstream launcher is a small executable that loads the separate Electron Framework. Compare all Mach-O bytes to include that code and the native helpers on both sides.
+
+`budget` requires at least three trials of the native app. It accepts single-build and paired reports. The macOS CI job runs three native launches after packaging and gates first-window latency, startup and idle RSS, idle threads, processes, file descriptors, observed CPU time and idle CPU. See [runtime limits](../../benchmarks/macos-runtime-budget.json) and the separate [package limits](../../benchmarks/macos-budget.json). The limits allow for variability between runners. They do not guarantee any particular comparison to Electron. Both report-reading commands run offline, including on Linux.
 
 `static` only inspects artifacts. `pair 6` runs six rounds of two 10-second trials, alternating upstream then native, native then upstream, and so on. An even number of rounds balances first position. Each side runs once per round. The first pair counts. A single-build run and explicit path overrides work as follows.
 
