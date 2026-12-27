@@ -1,0 +1,154 @@
+namespace core
+
+/// Accept fenced model arguments and trailing commas between tokens, never
+/// interpolate an argument or reinterpret free-form assistant text as a tool.
+pub fn arguments(input: str) -> str {
+    let s = input.trim()
+    if s.len() > 8_388_608 { return "" }
+    if s.starts_with("\u{60}\u{60}\u{60}") && s.ends_with("\u{60}\u{60}\u{60}") && s.len() >= 6 {
+        s = s[3..s.len() - 3].trim()
+        if s.starts_with("json") || s.starts_with("JSON") { s = s[4..s.len()].trim() }
+    }
+    if !s.starts_with("{") || !s.ends_with("}") { return "" }
+    if bw.valid(s) { return s }
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    let escaped = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if quoted {
+            if escaped { escaped = false }
+            else if c == '\\' { escaped = true }
+            else if c == '"' { quoted = false }
+            else if c == '\n' { out.push_str("\\n"); continue }
+            else if c == '\r' { out.push_str("\\r"); continue }
+            else if c == '\t' { out.push_str("\\t"); continue }
+        } else if c == '"' { quoted = true }
+        else if c == ',' {
+            let next = i + 1
+            while next < s.len() {
+                let b = s.byte(next)
+                if b != ' ' && b != '\n' && b != '\r' && b != '\t' { break }
+                next += 1
+            }
+            if next < s.len() && (s.byte(next) == '}' || s.byte(next) == ']') { continue }
+        }
+        out.push_byte(c)
+    }
+    let fixed = out.to_str() ?? ""
+    if bw.valid(fixed) { fixed } else { "" }
+}
+
+priv fn safety(reason: str) -> bool {
+    match reason {
+        "content-filter" | "content_filter" | "refusal" | "safety" |
+        "prohibited_content" | "blocklist" | "spii" | "recitation" => true
+        _ => false
+    }
+}
+
+priv fn retry_empty(mut t: Turn, reason: str, reasoning: u64, now: u64) {
+    let malformed = reason == "tool_in_text" || reason == "malformed_function_call"
+    let transient = reason == "error"
+    let cap: u64 = if malformed || transient || reasoning > 0 { 2 } else { 1 }
+    if t.retries >= cap {
+        let message = if malformed { "The provider rejected a malformed tool call." }
+                      else if transient { "The provider interrupted the reply." }
+                      else { "The model returned no text or tool calls." }
+        terminate(mut t, "failed", message)
+        return
+    }
+    t.retries += 1
+    if transient { t.delay_ms = if t.retries == 1 { 1000 } else { 3000 } }
+    else {
+        let hint = if malformed {
+            if t.retries == 1 { "Use a structured tool call with valid JSON arguments." }
+            else { "Reply in plain text. Explain which operation could not run." }
+        } else { "Give the user a visible answer or make a tool call." }
+        t.messages.push(role_message("user", hint))
+    }
+    let phase = if transient { "waiting" } else { "retrying" }
+    let fields = "\"phase\":\"$phase\",\"attempt\":${t.retries + 1},\"maxAttempts\":${cap + 1},\"at\":$now,\"reason\":${bw.q(reason)},\"delayMs\":${t.delay_ms}"
+    emit(mut t, "model.status", fields)
+}
+
+priv fn message_calls(mut t: Turn, calls: Vec<str>, text: str) {
+    if calls.len() > 128 {
+        terminate(mut t, "failed", "The model requested too many tools in one step.")
+        return
+    }
+    let serialized: Vec<str> = []
+    let ids = Set.new<str>()
+    for row in calls {
+        let name = bw.text(row, "name")
+        let id = bw.text(row, "id")
+        if id.is_empty() { id = "call_${t.steps}_${t.calls.len()}" }
+        if name.is_empty() || name.len() > 200 || id.len() > 1024 || !ids.insert(id.clone()) {
+            terminate(mut t, "failed", "The model returned an invalid tool name or duplicate call ID.")
+            return
+        }
+        let raw = bw.raw(row, "arguments")
+        let input = arguments(if raw.starts_with("{") { raw.clone() } else { bw.unquote(raw) })
+        let sent = if input.is_empty() { "{}" } else { input.clone() }
+        serialized.push("{\"id\":${bw.q(id)},\"type\":\"function\",\"function\":{\"name\":${bw.q(name)},\"arguments\":${bw.q(sent)}}}")
+        t.calls.push(Call { id, name, input })
+    }
+    let body = if text.is_empty() { "null" } else { bw.q(text) }
+    t.messages.push("{\"role\":\"assistant\",\"content\":$body,\"tool_calls\":${array(serialized)}}")
+}
+
+priv fn record_context(mut t: Turn, usage: str) {
+    let input = bw.num(usage, "input")
+    let output = bw.num(usage, "output")
+    let read = bw.num(usage, "cacheRead")
+    let write = bw.num(usage, "cacheWrite")
+    let reasoning = bw.num(usage, "reasoning")
+    if input > 0 { t.tokens = input }
+    let step = "{\"inputTokens\":$input,\"outputTokens\":$output,\"cacheReadTokens\":$read,\"cacheWriteTokens\":$write,\"reasoningTokens\":$reasoning}"
+    let fields = "\"contextTokens\":${t.tokens},\"step\":$step"
+    emit(mut t, "context.updated", fields)
+}
+
+/// One provider result. Empty retries do not consume the next parent step.
+/// The caller records every provider attempt separately in the usage ledger.
+pub fn receive(mut t: Turn, value: str, now: u64) {
+    if t.status != "running" || t.cursor < t.calls.len() { return }
+    if t.retries == 0 { t.steps += 1 }
+    t.delay_ms = 0
+    t.calls.clear()
+    t.cursor = 0
+    let text = bw.text(value, "text")
+    let reason = std.text.ascii_lower_str(bw.text(value, "finishReason").trim())
+    let usage = bw.raw(value, "usage")
+    record_context(mut t, usage)
+    if safety(reason) {
+        let error = "The provider blocked this reply under its safety policy."
+        emit(mut t, "safety.notice", "\"kind\":\"blocked\",\"message\":${bw.q(error)},\"reason\":${bw.q(reason)}")
+        terminate(mut t, "failed", error)
+        return
+    }
+    let calls = bw.items(bw.raw(value, "toolCalls"))
+    if text.trim().is_empty() && calls.is_empty() {
+        retry_empty(mut t, reason, bw.num(usage, "reasoning"), now)
+        return
+    }
+    t.retries = 0
+    if !text.is_empty() {
+        if std.text.ascii_lower_str(text.trim()).starts_with("safety limit:") {
+            emit(mut t, "safety.notice", "\"kind\":\"held-back\",\"message\":\"The model declined part of this task.\"")
+        }
+        emit(mut t, "assistant.delta", "\"text\":${bw.q(text)}")
+    }
+    t.text = text.clone()
+    if reason == "length" || reason == "max_tokens" || reason == "max_output_tokens" {
+        terminate(mut t, "failed", "The reply was cut off because it reached the model output token limit.")
+    } else if reason == "error" || reason == "malformed_function_call" {
+        terminate(mut t, "failed", "The provider interrupted the reply.")
+    } else if !calls.is_empty() {
+        message_calls(mut t, calls, text)
+        t.text = ""
+    } else {
+        t.messages.push(role_message("assistant", text))
+        terminate(mut t, "completed", "")
+    }
+}
