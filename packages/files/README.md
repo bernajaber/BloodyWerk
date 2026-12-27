@@ -5,7 +5,9 @@ This Blood package implements 35 Werk desktop host invokes across `file:`, `atta
 - `files.methods() -> Vec<str>` returns the case-sensitive invoke names.
 - `files.call(name, args, root, cwd) -> str` accepts a JSON **array string**, absolute application data directory and absolute active checkout. It returns `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. Void results use JSON `null`.
 
-The caller supplies `std.sys.Fs`, `std.os.Libc`, `std.sys.Env`, `std.sys.Process`, `std.sys.Clock` and `std.sys.Random`. In a Blood main function or test, `provide { std.sys.Host, std.os.Libc }` supplies these services. The manifest depends on `bw` and `workspace`. The latter reads and updates its own data and brings in `gitops` and `knowledge`. The file code does not invoke Git.
+The caller supplies `std.sys.Fs`, `std.os.Libc`, `std.sys.Env`, `std.sys.Process`, `std.sys.Clock`, `std.sys.Random` and `winfiles.System`. The application provides the platform service through `host.FileSystem`. Package tests use `provide { std.sys.Host, std.os.Libc, winfiles.System }`. The file code does not invoke Git.
+
+On Windows, `files.methods()` includes browsing, text search and indexing, change polling, find commands, entry creation, text saves and asset saves. Windows publication requires ordinary NTFS files and a pinned parent. See the [Windows file helper](../winfiles/README.md) for metadata restrictions. Deleting, moving, duplicating, opening externally and attachment or page operations remain unavailable on Windows.
 
 Use a private application directory outside the checkout, and supply the actual absolute checkout for every request. The host chooses the authorized local worktree. Each call sees one mount named for the basename of `cwd`. For `cwd = /work/app` the project paths `app/src/a.ts`, `src/a.ts` and `/work/app/src/a.ts` identify the same file. An empty scope selects the whole checkout. Paths cannot traverse parent entries, backslashes, symlinked folders, or repository metadata. A final symlink can be unlinked by `deletePath`. Do not use this package to resolve cloud placements or select projects.
 

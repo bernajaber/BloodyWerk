@@ -5,7 +5,8 @@ This package ports the useful local workflows in Werk's
 `packages/core/src/control/capabilities/history-tool.ts`. It uses the Blood
 standard library and the workspace packages `bw` and `sandbox`. The empty
 `Ffi` declaration and sandbox dependency permission enable the standard
-library's `std.os.Libc` service. There are no custom foreign symbols.
+library's `std.os.Libc` service. Windows edits share the sandbox's
+[NTFS publication helper](../winfiles/README.md).
 
 ## Host interface
 
@@ -13,8 +14,8 @@ library's `std.os.Libc` service. There are no custom foreign symbols.
   tools array containing `run_script`. Core supplies the separate
   `read_history` descriptor. An unknown policy yields `[]`.
 - `execute(input, root, cwd, thread, events, policy, review) -> str` needs
-  `std.sys.Fs`, `std.os.Libc`, `std.sys.Clock`, `std.sys.Process` and
-  `std.sys.Random`. Pass a JSON object with `title` and `script`. Werk's
+  `std.sys.Fs`, `std.os.Libc`, `std.sys.Clock`, `std.sys.Process`,
+  `std.sys.Random` and `sandbox.FileSystem`. Pass a JSON object with `title` and `script`. Werk's
   original `code` field is also accepted in place of `script`. The optional
   `timeout_ms` ranges from 1,000 to 300,000 and defaults to 120,000.
 - `history(input, events) -> str` is pure. Both entry points take the

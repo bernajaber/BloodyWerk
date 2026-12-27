@@ -1,0 +1,152 @@
+/// Windows handle-relative publication for editors and the model sandbox.
+/// Blood 0.0.25 exposes no replacing DirFd.rename_at_bytes on Windows.
+namespace winfiles
+
+@target(os: "windows")
+priv shareable extern service Native {
+    fn reopen(handle: u64, access: u32, share: u32, flags: u32) -> u64 = "ReOpenFile"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn security(handle: u64, fields: u32, @ptr mut buffer: [u64], bytes: u32, mut used: u32) -> i32 = "GetKernelObjectSecurity"
+    fn query(handle: u64, kind: u32, @ptr mut buffer: [u64], bytes: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn set_info(handle: u64, @ptr mut io: [u64], @ptr info: [u64], bytes: u32, kind: u32) -> u32 = "NtSetInformationFile"
+}
+
+pub bundle System = { Native }
+
+priv const DELETE: u32 = 0x00010000
+priv const SHARE_ALL: u32 = 7
+priv const RENAME_INFO: u32 = 10
+priv const RENAME_INFO_EX: u32 = 65
+priv const REPLACE_EXISTING: u64 = 1
+priv const POSIX_SEMANTICS: u64 = 2
+
+/// Win64 FILE_RENAME_INFORMATION is 8-byte aligned. The name begins at
+/// offset 20, following flags, 4 bytes of padding, HANDLE and byte count.
+/// Use aligned words for the FFI buffer. The count excludes the final NUL.
+priv fn rename_info(root: u64, leaf: str, replace: bool) -> Vec<u64> fails { std.os.Errno } {
+    if !bw.windows_leaf(leaf) || leaf.len() > 255 || leaf.contains("~") {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let name = std.utf16.utf8_to_utf16(leaf)
+    let words = Vec.filled<u64>((20 + 2 * name.len() + 2 + 7) / 8, 0)
+    if replace { words[0] = REPLACE_EXISTING | POSIX_SEMANTICS }
+    words[1] = root
+    words[2] = name.len() * 2
+    for i in 0..name.len() {
+        let offset = 20 + i * 2
+        words[offset / 8] = words[offset / 8] | (name[i].to_u64() << ((offset % 8) * 8))
+    }
+    words
+}
+
+/// ReOpenFile confers DELETE on this exact file. Neither source nor
+/// destination is ever reconstructed from a path to the parent directory.
+/// Reopened handles are synchronous and immediately closed after the call.
+priv fn rename(root: u64, file: u64, leaf: str, replace: bool) -> bool
+    needs { System } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let info = rename_info(root, leaf, replace)?
+        let source = Native.reopen(file, DELETE, SHARE_ALL, 0)
+        if source == std.u64.MAX { fail std.os.Errno { code: std.os.EACCES } }
+        defer { let _ = Native.close(source) }
+        let io = [0u64, 0u64]
+        let kind = if replace { RENAME_INFO_EX } else { RENAME_INFO }
+        let status = Native.set_info(source, mut io, info, (info.len() * 8).to_u32(), kind)
+        if status == 0 { return true }
+        if !replace && status == 0xc0000035 { return false } // STATUS_OBJECT_NAME_COLLISION
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+    fail std.os.Errno { code: std.os.ENOSYS }
+}
+
+priv fn install(dir: std.os.DirFd, fd: std.os.Fd, leaf: str, replace: bool) -> bool
+    needs { System } fails { std.os.Errno } {
+    let result = std.os.with_win32_handle(dir.borrow()) { root =>
+        std.os.with_win32_handle(fd.borrow()) { file =>
+            try rename(root, file, leaf, replace)
+        }
+    }
+    let .Some(.Some(out)) = result else { fail std.os.Errno { code: std.os.EBADF } }
+    out?
+}
+
+priv fn stat(dir: std.os.DirFd, leaf: str) -> std.sys.Stat
+    needs { std.os.Libc } fails { std.os.Errno } {
+    std.sys.stat_meta(dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?)
+}
+
+/// Replacing a file also replaces its security descriptor. Verify the
+/// owner, group and DACL match the new sibling before writing any content.
+/// Fail closed on files with special attributes or named NTFS streams.
+priv fn ordinary(original: u64, staging: u64) -> bool needs { System } {
+    if std.os.target() is .Windows {
+        let basic = [0u64; 5]
+        if Native.query(original, 0, mut basic, 40) == 0 { return false }
+        // FileBasicInfo allows just FILE_ATTRIBUTE_NORMAL and ARCHIVE.
+        if (basic[4] & 0xffffff5f) != 0 { return false }
+        let stream = [0u64; 64]
+        if Native.query(original, 7, mut stream, 512) == 0 { return false }
+        // FileStreamInfo must have one 14-byte "::$DATA" UTF-16 name.
+        if stream[0] != (14u64 << 32) || stream[3] != 0x00440024003a003a ||
+            (stream[4] & 0xffffffffffff) != 0x004100540041 { return false }
+        let a = Vec.filled<u64>(8192, 0)
+        let b = Vec.filled<u64>(8192, 0)
+        let size_a = 0u32
+        let size_b = 0u32
+        if Native.security(original, 7, mut a, 65536, mut size_a) == 0 ||
+            Native.security(staging, 7, mut b, 65536, mut size_b) == 0 { return false }
+        return size_a > 0 && size_a == size_b && a == b
+    }
+    false
+}
+
+priv fn compatible(guard: std.os.Fd, fd: std.os.Fd) -> bool needs { System } {
+    std.os.with_win32_handle(guard.borrow()) { old =>
+        std.os.with_win32_handle(fd.borrow()) { stage => ordinary(old, stage) } ?? false
+    } ?? false
+}
+
+priv fn stage_file(dir: std.os.DirFd, fd: std.os.Fd, tmp: str, bytes: [u8])
+    needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.write_all(fd, bytes)?
+    std.os.sync_ordered(fd)?
+    let stage = std.sys.stat_meta(fd.fstat()?)
+    if !(stage.kind is .File) || stage.nlink != 1 || stage.file_id().is_none() || stage != stat(dir, tmp)? {
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+}
+
+/// Publish a fully-written sibling on a local NTFS volume. False indicates
+/// that an editor must re-read the file. No path-based fallback on failure.
+pub fn publish(dir: std.os.DirFd, leaf: str, before: Option<std.sys.Stat>, bytes: [u8]) -> bool
+    needs { System, std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+    if !std.os.windows() { fail std.os.Errno { code: std.os.ENOSYS } }
+    if !bw.windows_leaf(leaf) || leaf.len() > 255 || leaf.contains("~") { fail std.os.Errno { code: std.os.EINVAL } }
+    let nonce = bw.id()
+    if nonce.is_empty() { fail std.os.Errno { code: std.os.EIO } }
+    let tmp = ".bw-sandbox-$nonce"
+    let fd = dir.open_at_bytes(tmp, std.sys.open_flags(.CreateNew) | std.os.o_nofollow(), 0o600)?
+    let committed = false
+    defer {
+        std.os.close_quiet(move fd)
+        if !committed { let _ = (try dir.unlink_at(tmp, 0)).ok() }
+    }
+    if before is .Some(old) {
+        if !(old.kind is .File) || old.nlink != 1 || old.file_id().is_none() || old.dev != std.sys.stat_dev(dir.borrow().fstat()?) ||
+            (old.mode & 0o222) == 0 { fail std.os.Errno { code: std.os.EACCES } }
+        // Windows does not lock directory handles. Hold the old file locked
+        // through replacement. A second editor must recheck its snapshot.
+        let guard = dir.open_at_bytes(leaf, std.sys.open_flags(.ReadNonBlockNoFollow), 0)?
+        defer std.os.close_quiet(move guard)
+        std.os.flock(guard, .ExclusiveNonBlocking)?
+        if std.sys.stat_meta(guard.fstat()?) != old || stat(dir, leaf)? != old { return false }
+        if !compatible(guard, fd) { fail std.os.Errno { code: std.os.EACCES } }
+        stage_file(dir, fd, tmp, bytes)?
+        if stat(dir, leaf)? != old { return false }
+        committed = install(dir, fd, leaf, true)?
+    } else {
+        stage_file(dir, fd, tmp, bytes)?
+        committed = install(dir, fd, leaf, false)?
+    }
+    committed
+}

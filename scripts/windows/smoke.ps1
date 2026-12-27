@@ -116,10 +116,11 @@ try {
     Write-Host 'Checking CLI discovery, settings and project persistence'
     if (!(Invoke-Fixture $cli @('--help')).Contains('werk rpc methods')) { throw 'Missing CLI help.' }
     $methods = @(Invoke-WerkRpc methods)
-    foreach ($name in 'createProject', 'newThread', 'getSettings', 'readFile', 'listDir', 'searchCode', 'runTurn') {
+    foreach ($name in 'createProject', 'newThread', 'getSettings', 'readFile', 'listDir', 'searchCode', 'runTurn',
+                       'saveFile', 'saveFileAsset', 'createEntry', 'searchFiles', 'watchFiles') {
         if ($name -cnotin $methods) { throw "Missing Windows method $name." }
     }
-    foreach ($name in 'saveFile', 'openTerminalTab', 'terminalWrite', 'commitChanges', 'addCredential') {
+    foreach ($name in 'deletePath', 'renamePath', 'openTerminalTab', 'terminalWrite', 'commitChanges', 'addCredential') {
         if ($name -cin $methods) { throw "Unexpected Windows method $name." }
     }
     $null = Invoke-WerkRpc updateSettings @(@{ policy = 'ask' })
@@ -130,7 +131,7 @@ try {
         throw 'Could not reopen a thread.'
     }
 
-    Write-Host 'Checking bounded workspace reads and rejected writes'
+    Write-Host 'Checking bounded workspace reads and NTFS file operations'
     $file = Join-Path $checkout 'hello.txt'
     $text = "Olá from the checkout`n"
     [IO.File]::WriteAllText($file, $text)
@@ -150,11 +151,49 @@ try {
     [IO.File]::WriteAllText($other, 'outside fixture')
     $junction = Join-Path $checkout 'junction'
     $null = New-Item -ItemType Junction -Path $junction -Target $outside
-    try { $null = Invoke-WerkRpc readFile @('junction/other.txt') -Refused }
-    finally { [IO.Directory]::Delete($junction) }
-    $denial = Invoke-WerkRpc saveFile @('hello.txt', 'changed', $text) -Refused
-    if (!$denial.Contains('unavailable on Windows') -or [IO.File]::ReadAllText($file) -cne $text) {
-        throw 'An unsupported edit was not rejected safely.'
+    try {
+        $null = Invoke-WerkRpc readFile @('junction/other.txt') -Refused
+        $null = Invoke-WerkRpc saveFile @('junction/other.txt', 'incorrect', 'outside fixture') -Refused
+        $null = Invoke-WerkRpc saveFile @('junction/new.txt', 'incorrect', $null) -Refused
+        if ([IO.File]::ReadAllText($other) -cne 'outside fixture' -or [IO.File]::Exists((Join-Path $outside 'new.txt'))) {
+            throw 'A save traversed a junction.'
+        }
+    } finally { [IO.Directory]::Delete($junction) }
+
+    $link = Join-Path $checkout 'link.txt'
+    $null = New-Item -ItemType HardLink -Path $link -Target $file
+    try {
+        $null = Invoke-WerkRpc readFile @('link.txt') -Refused
+        $null = Invoke-WerkRpc saveFile @('hello.txt', 'incorrect', $text) -Refused
+    } finally { [IO.File]::Delete($link) }
+    Set-Content -LiteralPath $file -Stream 'werk-fixture' -Value 'keep' -NoNewline
+    try {
+        $null = Invoke-WerkRpc saveFile @('hello.txt', 'incorrect', $text) -Refused
+        if ((Get-Content -LiteralPath $file -Stream 'werk-fixture' -Raw) -cne 'keep') {
+            throw 'A save discarded an alternate data stream.'
+        }
+    } finally { Remove-Item -LiteralPath $file -Stream 'werk-fixture' }
+
+    $stale = Invoke-WerkRpc saveFile @('hello.txt', 'wrong', 'stale')
+    if ($stale.saved -ne $false -or $stale.text -cne $text -or [IO.File]::ReadAllText($file) -cne $text) {
+        throw 'A stale save changed a file or lost the current text.'
+    }
+    $null = Invoke-WerkRpc watchFiles @('')
+    $saved = Invoke-WerkRpc saveFile @('hello.txt', 'updated', $text)
+    if (!$saved.saved -or [IO.File]::ReadAllText($file) -cne 'updated') { throw 'Windows text replacement failed.' }
+    if (!(Invoke-WerkRpc pollFiles).dirs.Contains($mount)) { throw 'The file watcher missed an edit.' }
+    $null = Invoke-WerkRpc unwatchFiles
+    $created = Invoke-WerkRpc saveFile @('src/新規.txt', 'new file', $null)
+    if (!$created.saved -or [IO.File]::ReadAllText((Join-Path $checkout 'src/新規.txt')) -cne 'new file') {
+        throw 'A new Unicode path did not save.'
+    }
+    $null = Invoke-WerkRpc warmFileSearch
+    if ("$mount/src/新規.txt" -cnotin @(Invoke-WerkRpc searchFiles @('', '新規'))) {
+        throw 'The filename index missed a saved file.'
+    }
+    $denial = Invoke-WerkRpc deletePath @('hello.txt') -Refused
+    if (!$denial.Contains('unavailable on Windows') -or [IO.File]::ReadAllText($file) -cne 'updated') {
+        throw 'An unsupported deletion was not rejected safely.'
     }
     $null = Invoke-WerkRpc getTabs @() -Refused
     Write-Host 'Checking packaged web listener and login page'

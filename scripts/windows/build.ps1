@@ -118,7 +118,8 @@ try {
     if ($Regression) {
         $env:BLOOD_NO_VERDICT_CACHE = '1'
         & $Blood --frozen check werkcli.main desktop.main desktop.verify.main web.main
-        & $Blood --frozen test --engine native packages/bw packages/protocol packages/sandbox/host_paths_tests.blood @(
+        & $Blood --frozen test --engine native packages/bw packages/protocol packages/winfiles @(
+            'packages/sandbox/host_paths_tests.blood', 'packages/files/host_paths_tests.blood',
             'apps/web/boundary_tests.blood', 'apps/web/views_tests.blood', 'apps/web/http_tests.blood',
             'apps/web/loopback_tests.blood', 'apps/web/recovery_tests.blood'
         )

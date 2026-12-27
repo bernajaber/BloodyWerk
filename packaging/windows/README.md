@@ -30,11 +30,20 @@ and makes no permanent PATH changes.
   model replies, questions and cancellation, settings, tasks, scratchpads,
   file browsing and code search. The CLI exposes its Windows RPC list with
   `werk.exe rpc methods`. Use forward slashes for paths inside a checkout.
-- Checkout tools are read-only. File changes, shell commands, terminal tabs,
-  port management, Git worktrees and commits, forge integration, local MCP
-  command transports, imports, session bundle export, and Unix platform
-  helpers are unavailable. Approval cannot enable an unsupported command.
-  Open files with an external editor to modify them.
+- Save ordinary UTF-8 text files on local NTFS using the editor or the
+  `saveFile` RPC. The CLI also supports `createEntry`, `saveFileAsset`,
+  filename indexing, change polling and the find bar. Agent edits use the
+  same replacement mechanism and respect the selected approval policy.
+  Read-only and review modes block writes even after approval.
+- Existing files must have ordinary attributes, a single link and data
+  stream, and the same owner, group and access permissions as a new file in
+  the same folder. A failed check leaves the file untouched. File saves
+  require NTFS support for handle-relative replacement on Windows 10 1709
+  or newer. Use an external editor for files with special metadata.
+- Rename, deletion, shell commands, terminal tabs, port management, Git
+  worktrees and commits, forge integration, local MCP command transports,
+  imports, session bundle export, and Unix platform helpers are unavailable.
+  Approval cannot enable an unsupported command.
 - Use local drive paths and ordinary filenames. UNC and device paths, NTFS
   alternate streams, ambiguous DOS names, and workspace traversal through
   junctions are unsupported. Avoid tilde aliases in workspace file requests.
@@ -72,7 +81,7 @@ pwsh -NoProfile -File ./scripts/windows/ci.ps1
 The command installs the pinned official Blood 0.0.25 Windows x86-64 release
 in `.local/windows-blood-0.0.25`, restores the standard-library proof
 timestamps, fetches the locked dependencies and checks the selected native
-entry points. It runs Blood protocol, sandbox and web tests, builds the
+entry points. It runs Blood protocol, NTFS, sandbox and web tests, builds the
 release executables and a separate integration verifier, and checks AMD64
 PE32+ headers. It extracts a fresh copy of the ZIP and verifies every file.
 The smoke run uses a temporary profile and checkout with spaces and Unicode,

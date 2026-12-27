@@ -7,16 +7,18 @@ interpreter belong to their respective host packages.
 
 ## Calling the package
 
-The only package dependency is `bw`. Blood 0.0.25 needs `ffi: Ffi {}` for
-standard-library POSIX descriptor operations. The package declares no foreign
-functions and links no additional library. The application entry point or test
-provides `std.sys.Host` and `std.os.Libc`. Public calls have no `fails` effect.
+The package depends on `bw` and `winfiles`. Blood 0.0.25 needs `ffi: Ffi {}`
+for descriptor operations. The application entry point or test provides
+`std.sys.Host`, `std.os.Libc` and `sandbox.FileSystem`. Public calls have no
+`fails` effect. Windows uses [handle-relative NTFS saves](../winfiles/README.md)
+and supports the ordinary read and edit policies. It rejects `run_command`
+under every policy, including after an explicit approval.
 
 ```blood
 pub fn definitions(policy: str, review: bool) -> str
 pub fn requires_approval(name: str, input: str, policy: str) -> bool
 pub fn execute(name: str, input: str, cwd: str, policy: str, approved: bool, review: bool) -> str
-    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random }
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, sandbox.FileSystem }
 
 pub fn match_lines(pattern: str, ignore_case: bool, lines: Vec<str>, limit: u64) -> str
 pub fn read_text(path: str, cwd: str, policy: str, review: bool, offset: u64, limit: u64) -> str
