@@ -144,6 +144,7 @@ priv fn cloud_round_trip(config: Config, control: std.sync.Atomic<u32>)
     let workspace = r#"{"name":"getWorkspace","args":[]}"#
     let first = response_text(route(config, mut state, req, workspace, 1005)?)
     assert bw.flag(first, "ok") && first.contains("Remote record")
+    write_cloud_pads(config, mut state, req, account)?
     let saved = open_store(config, account, 1005)?
     assert !saved.db.pending_workspace && !(std.sys.Fs.exists("${saved.dir}/index.json") ?? true)
 
@@ -153,9 +154,11 @@ priv fn cloud_round_trip(config: Config, control: std.sync.Atomic<u32>)
     assert usable(fresh, replica.registry, digest(token)).is_some()
     let restored = response_text(route(fresh, mut replica, req, workspace, 1006)?)
     assert bw.flag(restored, "ok") && restored.contains("Remote record")
+    restore_cloud_pads(fresh, mut replica, req, account)?
     assert Durable.load(account)?.revision == saved.revision
     let output = response_text(sync_test(fresh, account, "GET", "/api/snapshot", "")?)
     assert output.contains("Portable") && output.contains("Restored") && output.contains("AP8A")
+    assert !output.contains("Private note") && !output.contains("scratchpad")
     let empty = response_text(sync_test(fresh, ACCOUNT_B, "GET", "/api/snapshot", "")?)
     assert !empty.contains("Permanent") && !empty.contains("AP8A")
 
@@ -235,6 +238,7 @@ test "real GCS via loopback preserves sessions, account objects and workspace ac
                     control.store(1, .Release)
                     (result, worker.join_ok())
                 }
+                if result is .Err(err) { std.sys.Stdio.write_err_bytes("Cloud fixture failed (${err.status}) ${err.message}\n")? }
                 result?
                 assert bucket.conflicts >= 2 && bucket.files.contains("bloodywerk/v1/registry.json")
             }
@@ -257,10 +261,19 @@ priv fn cloud_client(port: u16, operator: str, session: str) -> str
         let blob = r#"{"version":1,"blobs":{"themes/first.bin":"AP8A"}}"#
         let _ = smoke_http(port, request_wire("POST", "/api/sync/meta", token, meta), 200)?
         let _ = smoke_http(port, request_wire("POST", "/api/sync/blobs-batch", token, blob), 200)?
+        let pad = r#"{"op":"scratchpad.upsertEntry","args":[{"padId":"notes","key":"one","content":"Packaged test"}]}"#
+        let entry = reply_body(smoke_http(port, request_wire("POST", "/api/storage", token, pad), 200)?)
+        if !bw.flag(entry, "ok") || bw.num(bw.raw(entry, "value"), "version") != 1 { fail smoke_failure("packaged cloud scratchpad write") }
         return token
     }
     let snapshot = reply_body(smoke_http(port, request_wire("GET", "/api/snapshot", session, ""), 200)?)
     if !snapshot.contains("Restored project") || !snapshot.contains("AP8A") { fail smoke_failure("packaged cloud restore") }
+    if snapshot.contains("Packaged test") { fail smoke_failure("private scratchpad exported") }
+    let read = r#"{"name":"readScratchpadEntries","args":[{"padId":"notes","key":"one"}]}"#
+    let entries = reply_body(smoke_http(port, request_wire("POST", "/api/call", session, read), 200)?)
+    if bw.text(bw.at(bw.raw(entries, "value"), 0), "content") != "Packaged test" {
+        fail smoke_failure("packaged cloud scratchpad restore")
+    }
     let call = r#"{"name":"getWorkspace","args":[]}"#
     let workspace = reply_body(smoke_http(port, request_wire("POST", "/api/call", session, call), 200)?)
     if !bw.flag(workspace, "ok") || !workspace.contains("Restored project") { fail smoke_failure("packaged cloud workspace") }
@@ -339,7 +352,86 @@ priv fn cloud_stream_outage(config: Config, mut state: State, token: str, contro
     // Force an idle authority check without waiting for the next heartbeat.
     state.checked_registry = 0
     poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 1_000_000)?
-    if !state.registry.credentials.is_empty() || !read_some(client, mut data)? {
-        fail smoke_failure("idle stream kept cached authority during storage outage")
+    if !state.registry.credentials.is_empty() { fail smoke_failure("cached authority during storage outage") }
+    if sockets[0] is .Some(_) { fail smoke_failure("idle stream open after authority failure") }
+    // The OS may need a scheduling turn to deliver the FIN to the client.
+    for _ in 0..100 {
+        if read_some(client, mut data)? { return }
+        std.sys.Clock.sleep(std.time.millis(1))
     }
+    fail smoke_failure("idle stream missing EOF after server close")
+}
+
+priv fn write_cloud_pads(config: Config, mut state: State, session: Request, account: str)
+    needs { DataIO, std.sys.Clock, std.sys.Random, std.os.Libc, Dispatch, OAuthTransport, std.r#test.Asserts }
+    fails { Problem }
+{
+    let req = session.clone()
+    req.origin = "writer"
+    req.path = "/api/storage"
+    let upsert = r#"{"op":"scratchpad.upsertEntry","args":[{"padId":"notes","key":"one","content":"Private note","expectedVersion":0}]}"#
+    let reply = route(config, mut state, req, upsert, 1005)?
+    let raw = response_text(reply)
+    assert bw.flag(raw, "ok") && bw.text(bw.raw(raw, "value"), "content") == "Private note"
+    assert !raw.contains("document") && !raw.contains("entries") && reply.pushes.len() == 2
+    assert reply.pushes[0].account == account && bw.text(reply.pushes[0].payload, "name") == "scratchpadChanged"
+    assert bw.text(bw.raw(reply.pushes[0].payload, "payload"), "padId") == "notes"
+    assert reply.pushes[1].sync && reply.pushes[1].account == account && reply.pushes[1].origin == "writer"
+    assert bw.text(reply.pushes[1].payload, "scope") == "all"
+    let first = open_store(config, account, 1005)?
+    let .Some(reference) = first.db.scratchpad else { fail smoke_failure("missing remote scratchpad") }
+    let conflict = route(config, mut state, req, upsert, 1005)?
+    check_pad_conflict(conflict, "one", 0, 1)
+    assert Durable.load(account)?.revision == first.revision
+    assert !bw.flag(response_text(route(config, mut state, req, r#"{"op":"scratchpad.restore","args":[{}]}"#, 1005)?), "ok")
+    assert (try route(config, mut state, req, r#"{"op":"scratchpad.pruneExpired","args":[9999999999999]}"#, 1005)).is_err()
+    req.path = "/api/call"
+    for name in ["snapshot", "pruneExpired", "scratchpad_apply", "scratchpad.snapshot"] {
+        let invoke = "{\"name\":${bw.q(name)},\"args\":[]}"
+        let denied = route(config, mut state, req, invoke, 1005) catch { e => answer_error(e) }
+        assert denied.status == 400 || !bw.flag(response_text(denied), "ok")
+    }
+    let invalid = r#"{"name":"upsertScratchpadEntry","args":[{"padId":"notes","key":"one","expectedVersion":-1}]}"#
+    assert !bw.flag(response_text(route(config, mut state, req, invalid, 1005)?), "ok")
+    let append = r#"{"name":"appendScratchpadEntry","args":[{"padId":"notes","keyPrefix":"fixture","content":"Second note"}]}"#
+    let appended = response_text(route(config, mut state, req, append, 1005)?)
+    assert bw.text(bw.raw(appended, "value"), "key").starts_with("fixture:")
+    assert !appended.contains("Private note") && !appended.contains("document")
+    let expires = r#"{"name":"upsertScratchpadEntry","args":[{"padId":"notes","key":"short","ttlMs":1}]}"#
+    assert bw.flag(response_text(route(config, mut state, req, expires, 1005)?), "ok")
+    std.sys.Clock.sleep(std.time.millis(3))
+    req.path = "/api/storage"
+    let pruned = route(config, mut state, req, r#"{"op":"scratchpad.pruneExpired","args":[]}"#, 1005)?
+    assert response_text(pruned) == bw.ok("1") && pruned.pushes.len() == 2
+    assert bw.raw(pruned.pushes[0].payload, "payload") == "{}"
+    let next = open_store(config, account, 1005)?
+    assert next.revision != first.revision && !(std.sys.Fs.exists("${first.dir}/objects/${reference.sha256}") ?? true)
+    assert !(std.sys.Fs.exists("${account_root(config, account)}/scratchpad.json") ?? true)
+    compact(next)?
+    let .Some(current) = next.db.scratchpad else { fail smoke_failure("missing latest scratchpad") }
+    assert std.sys.Fs.exists("${next.dir}/objects/${current.sha256}") ?? false
+}
+
+priv fn restore_cloud_pads(config: Config, mut state: State, session: Request, account: str)
+    needs { DataIO, std.sys.Clock, std.sys.Random, std.os.Libc, Dispatch, OAuthTransport, std.r#test.Asserts }
+    fails { Problem }
+{
+    let req = session.clone()
+    req.path = "/api/storage"
+    let snapshot = r#"{"op":"scratchpad.snapshot","args":[]}"#
+    let restored = route(config, mut state, req, snapshot, 1006)?
+    assert restored.pushes.is_empty()
+    let raw = response_text(restored)
+    assert raw.contains("Private note") && raw.contains("Second note") && !raw.contains("document")
+    assert bw.items(bw.raw(bw.raw(raw, "value"), "entries")).len() == 2
+    let pruned = route(config, mut state, req, r#"{"op":"scratchpad.pruneExpired","args":[]}"#, 1006)?
+    assert response_text(pruned) == bw.ok("0") && pruned.pushes.is_empty()
+    let other = storage_route(config, Principal { account: ACCOUNT_B }, req, snapshot, 1006)?
+    assert bw.raw(bw.raw(response_text(other), "value"), "entries") == "[]"
+    assert Durable.load(ACCOUNT_B)?.revision == ""
+    let doc = r#"{"op":"documents.read","args":["scratchpad.json"]}"#
+    assert response_text(route(config, mut state, req, doc, 1006)?) == bw.ok("null")
+    let .Some(current) = open_store(config, account, 1006)?.db.scratchpad else { fail smoke_failure("missing reference") }
+    let manifest = response_text(sync_test(config, account, "GET", "/api/sync/manifest", "")?)
+    assert !manifest.contains(current.sha256)
 }

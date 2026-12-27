@@ -44,7 +44,7 @@ Local test sign-in, shared folders, extra host methods, model turns and a public
 | `gcs` | Cloud Storage | Cloud Storage | Google sign-in |
 | `postgres-gcs` | Cloud SQL | Cloud Storage | Google sign-in, proxy image, database grants |
 
-Every mode needs the state disk for local profiles, settings, scratchpad, working files, locks and caches. Choose a fresh deployment for a different layout. The guest pins the sign-in and storage modes on disk, and the [storage adapter](../../packages/cloudstore/README.md) checks its destination. Changing variables does not migrate data. Never run two servers against the same database or bucket.
+Every mode needs the state disk for local profiles, settings, working files, locks and caches. Local mode also stores scratchpads there. Cloud storage persists each account’s scratchpad with its own workspace revision. Choose a fresh deployment for a different layout. The guest pins the sign-in and storage modes on disk, and the [storage adapter](../../packages/cloudstore/README.md) checks its destination. Changing variables does not migrate data. Never run two servers against the same database or bucket.
 
 ## Bootstrap
 

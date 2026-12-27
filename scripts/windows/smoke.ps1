@@ -1,0 +1,173 @@
+#Requires -Version 7.4
+[CmdletBinding()]
+param([string]$BinDir, [switch]$Regression)
+. "$PSScriptRoot/common.ps1"
+Assert-WindowsHost
+if (!$BinDir) { $BinDir = $Bin }
+$BinDir = (Resolve-Path -LiteralPath $BinDir).Path
+$cli = Join-Path $BinDir 'werk.exe'
+$desktop = Join-Path $BinDir 'BloodyWerk.exe'
+$web = Join-Path $BinDir 'bloodywerk-web.exe'
+foreach ($exe in $cli, $desktop, $web) { Assert-NativeExecutable $exe }
+$verifier = Join-Path $Repo 'build/windows/verify-desktop.exe'
+if ($Regression) { Assert-NativeExecutable $verifier }
+
+# Give the real binaries their own home, fixed executable search path and
+# empty environment. No developer profile, API keys or inherited proxies.
+function New-FixtureProcess([string]$Program, [string[]]$Arguments) {
+    $info = [Diagnostics.ProcessStartInfo]::new($Program)
+    $info.UseShellExecute = $false
+    $info.WorkingDirectory = $checkout
+    $info.Environment.Clear()
+    foreach ($entry in $fixture.GetEnumerator()) { $info.Environment[$entry.Key] = $entry.Value }
+    foreach ($arg in $Arguments) { $info.ArgumentList.Add($arg) }
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $info.StandardInputEncoding = $utf8
+    $info.StandardOutputEncoding = $utf8
+    $info.StandardErrorEncoding = $utf8
+    $info
+}
+
+function Stop-FixtureProcess([Diagnostics.Process]$Process) {
+    try {
+        if (!$Process.HasExited) {
+            $Process.Kill($true)
+            if (!$Process.WaitForExit(5000)) { throw 'Could not stop the isolated smoke process.' }
+        }
+    } finally { $Process.Dispose() }
+}
+
+function Invoke-Fixture([string]$Program, [string[]]$Arguments, [string]$Stdin = '',
+                        [int]$ExpectedExit = 0, [int]$Seconds = 45) {
+    $process = [Diagnostics.Process]::Start((New-FixtureProcess $Program $Arguments))
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if ($Stdin.Length) { $process.StandardInput.Write($Stdin) }
+        $process.StandardInput.Close()
+        if (!$process.WaitForExit($Seconds * 1000)) { throw "Timeout running $Program $Arguments" }
+        if (!$stdout.Wait(5000) -or !$stderr.Wait(5000)) { throw "Output pipes remained open for $Program" }
+        if ($process.ExitCode -ne $ExpectedExit) {
+            throw "$Program $Arguments exited $($process.ExitCode), expected $ExpectedExit. $($stderr.Result) $($stdout.Result)"
+        }
+        $stdout.Result
+    } finally { Stop-FixtureProcess $process }
+}
+
+function Invoke-WerkRpc([string]$Method, [object[]]$Values = @(), [switch]$Refused) {
+    $request = ConvertTo-Json -InputObject $Values -Depth 12 -Compress
+    $reply = Invoke-Fixture $cli @('rpc', $Method, '--cwd', $checkout) $request ([int]$Refused.IsPresent)
+    $envelope = ConvertFrom-Json -InputObject $reply -AsHashtable -Depth 100
+    if ($envelope.ok -isnot [bool] -or $envelope.ok -eq $Refused.IsPresent) { throw "Invalid $Method reply." }
+    if ($Refused) {
+        if ([string]::IsNullOrWhiteSpace($envelope.error)) { throw "Missing refusal for $Method." }
+        return $envelope.error
+    }
+    if (!$envelope.Contains('value')) { throw "Missing result for $Method." }
+    $envelope.value
+}
+
+function Test-PackagedWeb {
+    $info = New-FixtureProcess $web @()
+    $info.Environment['BLOODYWERK_WEB_PORT'] = '0'
+    $info.Environment['BLOODYWERK_WEB_TOKEN'] = [Guid]::NewGuid().ToString('N')
+    $info.Environment['BLOODYWERK_WEB_ACCESS_KEY'] = [Guid]::NewGuid().ToString('N')
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $process.StandardInput.Close()
+        $line = $process.StandardOutput.ReadLineAsync()
+        if (!$line.Wait(15000) -or $line.Result -notmatch '^BloodyWerk web listening at http://127\.0\.0\.1:(\d{1,5})$') {
+            throw 'The packaged web process did not announce its loopback listener.'
+        }
+        $origin = "http://127.0.0.1:$($Matches[1])"
+        $handler = [Net.Http.HttpClientHandler]::new()
+        $handler.UseProxy = $false
+        $handler.AllowAutoRedirect = $false
+        $client = [Net.Http.HttpClient]::new($handler)
+        try {
+            $client.Timeout = [TimeSpan]::FromSeconds(10)
+            $ready = $client.GetStringAsync("$origin/healthz").GetAwaiter().GetResult()
+            $login = $client.GetStringAsync("$origin/").GetAwaiter().GetResult()
+            if ($ready -cne "ok`n" -or !$login.Contains('Web access key')) { throw 'Unexpected web response.' }
+        } finally { $client.Dispose() }
+    } finally { Stop-FixtureProcess $process }
+}
+
+$temp = [IO.Directory]::CreateTempSubdirectory('BloodyWerk ü ')
+try {
+    $checkout = $temp.CreateSubdirectory('Checkout 仕事').FullName
+    $profileDir = $temp.CreateSubdirectory('Home').FullName
+    $fixture = @{
+        SystemRoot = $env:SystemRoot
+        WINDIR = $env:SystemRoot
+        PATH = Join-Path $env:SystemRoot 'System32'
+        HOME = $profileDir
+        USERPROFILE = $profileDir
+        APPDATA = $temp.CreateSubdirectory('Roaming').FullName
+        LOCALAPPDATA = $temp.CreateSubdirectory('Local').FullName
+        TEMP = $temp.FullName
+        TMP = $temp.FullName
+        BLOODYWERK_HOME = Join-Path $profileDir 'Test data'
+        BLOOD_UI_FORCE_WARP = '1'
+    }
+    Write-Host 'Checking CLI discovery, settings and project persistence'
+    if (!(Invoke-Fixture $cli @('--help')).Contains('werk rpc methods')) { throw 'Missing CLI help.' }
+    $methods = @(Invoke-WerkRpc methods)
+    foreach ($name in 'createProject', 'newThread', 'getSettings', 'readFile', 'listDir', 'searchCode', 'runTurn') {
+        if ($name -cnotin $methods) { throw "Missing Windows method $name." }
+    }
+    foreach ($name in 'saveFile', 'openTerminalTab', 'terminalWrite', 'commitChanges', 'addCredential') {
+        if ($name -cin $methods) { throw "Unexpected Windows method $name." }
+    }
+    $null = Invoke-WerkRpc updateSettings @(@{ policy = 'ask' })
+    if ((Invoke-WerkRpc getSettings).policy -cne 'ask') { throw 'Settings were not saved.' }
+    $project = Invoke-WerkRpc createProject @(@{ name = 'Fixture'; folders = @($checkout) })
+    $thread = Invoke-WerkRpc newThread @($project.id)
+    if (!$thread.id -or (Invoke-WerkRpc getSession @($thread.id)).threadId -cne $thread.id) {
+        throw 'Could not reopen a thread.'
+    }
+
+    Write-Host 'Checking bounded workspace reads and rejected writes'
+    $file = Join-Path $checkout 'hello.txt'
+    $text = "Olá from the checkout`n"
+    [IO.File]::WriteAllText($file, $text)
+    $mount = Split-Path -Leaf $checkout
+    $entries = @(Invoke-WerkRpc listDir @($mount))
+    if ($entries.Count -ne 1 -or $entries[0].name -cne 'hello.txt') { throw 'Unexpected directory listing.' }
+    if ((Invoke-WerkRpc readFile @('hello.txt', 'source')).text -cne $text) { throw 'Incorrect file contents.' }
+    $hits = @(Invoke-WerkRpc searchCode @('', 'checkout'))
+    if ($hits.Count -ne 1 -or $hits[0].line -ne 1 -or $hits[0].path -cne "$mount/hello.txt") {
+        throw 'Search did not find the fixture.'
+    }
+    foreach ($path in '../outside', '.git/config', 'git~1/config', 'hello.txt:stream', 'hello.txt.', 'NUL.txt') {
+        $null = Invoke-WerkRpc readFile @($path) -Refused
+    }
+    $outside = $temp.CreateSubdirectory('Outside').FullName
+    $other = Join-Path $outside 'other.txt'
+    [IO.File]::WriteAllText($other, 'outside fixture')
+    $junction = Join-Path $checkout 'junction'
+    $null = New-Item -ItemType Junction -Path $junction -Target $outside
+    try { $null = Invoke-WerkRpc readFile @('junction/other.txt') -Refused }
+    finally { [IO.Directory]::Delete($junction) }
+    $denial = Invoke-WerkRpc saveFile @('hello.txt', 'changed', $text) -Refused
+    if (!$denial.Contains('unavailable on Windows') -or [IO.File]::ReadAllText($file) -cne $text) {
+        throw 'An unsupported edit was not rejected safely.'
+    }
+    $null = Invoke-WerkRpc getTabs @() -Refused
+    Write-Host 'Checking packaged web listener and login page'
+    Test-PackagedWeb
+    if ($Regression) {
+        Write-Host 'Exercising the desktop worker with a loopback model, cancellation and persisted records'
+        $null = Invoke-Fixture $verifier @($cli) -Seconds 180
+    }
+    Write-Host 'Checking the native desktop window, D3D12 WARP and sibling worker'
+    $uiProject = $temp.CreateSubdirectory('Desktop workspace').FullName
+    $null = Invoke-Fixture $desktop @('--smoke', '--project', $uiProject, '--page', 'Files') -Seconds 60
+    $workspace = Invoke-WerkRpc getWorkspace
+    $folders = @($workspace.projects | ForEach-Object { $_.sources } | ForEach-Object { $_.path })
+    if ($uiProject -notin $folders) { throw 'The desktop did not attach its project through the packaged CLI.' }
+    Write-Host 'Windows executable smoke checks passed.'
+} finally { $temp.Delete($true) }

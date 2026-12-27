@@ -8,7 +8,7 @@ See [API.md](API.md) for HTTP examples, sync formats, storage operations and com
 
 ## Build and verify
 
-Use Blood 0.0.25 from the workspace root. The build uses the workspace members `apps/server`, `packages/bw`, `packages/cloudstore`, `packages/protocol`, `packages/workspace`, `packages/host` and the host’s transitive workspace dependencies.
+Use Blood 0.0.25 from the workspace root. The build uses the workspace members `apps/server`, `packages/bw`, `packages/cloudstore`, `packages/protocol`, `packages/tasks`, `packages/workspace`, `packages/host` and the host’s transitive workspace dependencies.
 
 ```sh
 blood check apps/server
@@ -19,9 +19,9 @@ blood build server.main -o ./apps/server/dist/server
 apps/server/scripts/smoke-headless.sh "$PWD/apps/server/dist/server"
 ```
 
-The smoke script accepts `BLOOD=/path/to/blood`. By default it prefers the repository’s local toolchain if present. It runs a Blood client against the specified executable, using a temporary home, a random test bearer and an OS-assigned IPv4 loopback port. It tests public readiness, bearer auth, local PKCE login, authenticated host and sync calls, revocation, the exclusive state lock and SIGTERM shutdown. A loopback Chat Completions fixture checks a new conversation, resume, SSE, account isolation and cancellation. A loopback GCS fixture verifies that a second run of the packaged binary can restore a session, workspace and binary object with an empty local cache. The native test suite also exercises conflicting writes, storage loss and an isolated OAuth transport. No live credentials or provider access are needed. The tests require `/usr/bin/curl` with support for `%header{}` in `--write-out`.
+The smoke script accepts `BLOOD=/path/to/blood`. By default it prefers the repository’s local toolchain if present. It runs a Blood client against the specified executable, using a temporary home, a random test bearer and an OS-assigned IPv4 loopback port. It tests public readiness, bearer auth, local PKCE login, authenticated host and sync calls, revocation, the exclusive state lock and SIGTERM shutdown. A loopback Chat Completions fixture checks a new conversation, resume, SSE, account isolation and cancellation. A loopback GCS fixture verifies that a second run of the packaged binary can restore a session, workspace, private scratchpad and binary object with an empty local cache. The native test suite also exercises conflicting writes, storage loss and an isolated OAuth transport. No live credentials or provider access are needed. The tests require `/usr/bin/curl` with support for `%header{}` in `--write-out`.
 
-The package declares `ffi: Ffi {}` and grants its `host` dependency `allow_ffi: true`. There are no extra registry packages or global workspace grants. The executable provides `std.sys.Host`, `std.os.Libc`, pooled tasks and then `std.sys.Env.Snapshot` for workers. The listener needs networking, polling, clock, randomness, filesystem access, signal handling and standard I/O. Preview reads use the standard library’s descriptor-relative filesystem APIs. The host also needs DNS, subprocesses, environment and tasks. The cloud adapter uses the standard library’s filesystem and subprocess services. Run as a dedicated unprivileged OS user, with a minimal service environment and a private home.
+The package declares `ffi: Ffi {}` and grants its `host` dependency `allow_ffi: true`. The server adds no global workspace grants. Keep the root `package.lock` available for dependencies of the host such as the `files` package’s Blood `regex` dependency. The executable provides `std.sys.Host`, `std.os.Libc`, pooled tasks and then `std.sys.Env.Snapshot` for workers. The listener needs networking, polling, clock, randomness, filesystem access, signal handling and standard I/O. Preview reads use the standard library’s descriptor-relative filesystem APIs. The host also needs DNS, subprocesses, environment and tasks. The cloud adapter uses the standard library’s filesystem and subprocess services. Run as a dedicated unprivileged OS user, with a minimal service environment and a private home.
 
 ## Start on loopback
 
@@ -57,7 +57,7 @@ The table gives suffixes for `BLOODYWERK_`. Empty values fall through to `N8N_WE
 
 | Suffix | Meaning |
 | --- | --- |
-| `TOKEN_FILE` or `TOKEN` | Required operator bearer. Prefer a single-link regular file of at most 1 KiB with mode 0400 or 0600. Token length is 32–512 ASCII bearer characters. `SERVER_TOKEN` is a fallback for `TOKEN`. Use only one source. |
+| `TOKEN_FILE` or `TOKEN` | Required operator bearer. Prefer a bearer file. It must be a single-link regular file of at most 1 KiB with mode 0400 or 0600. Token length is 32–512 ASCII bearer characters. `SERVER_TOKEN` is a fallback for `TOKEN`. Use only one source. |
 | `HOST` | `127.0.0.1` by default. `localhost` and `::1` also select loopback. See the proxy restrictions below for `0.0.0.0`. |
 | `PORT` | Defaults to the unprefixed `PORT`, then 4317. Zero requests an ephemeral port printed at startup. |
 | `DATA_DIR` | Defaults to the first existing `~/.n8n-werk-server`, `~/.n8n-loop-server` or `~/.rokura-server`, otherwise the first path. Use a new explicit directory for this build. |
@@ -105,7 +105,7 @@ The service creates `DATA_DIR/server` with mode 0700. In local mode it stores a 
 
 Choose one mode with the following environment variables. Each name in the table takes the `BLOODYWERK_` prefix. Pairing requires local storage. Cloud persistence requires `SIGN_IN=google` or the isolated loopback test mode `SIGN_IN=local`. Leave `FOLDERS` unset. Use an independent database and bucket for each deployment.
 
-| Authenticated health `storage` | Configuration | Registry and sync indexes | Immutable thread and blob bytes |
+| Authenticated health `storage` | Configuration | Registry and sync indexes | Thread, blob and scratchpad storage |
 | --- | --- | --- | --- |
 | `local` | No database or bucket configured | Local JSON | Local files |
 | `postgres` | `DATABASE_URL_FILE` | PostgreSQL | PostgreSQL |
@@ -120,13 +120,15 @@ GCS uses system curl and verified HTTPS to `storage.googleapis.com`. The bucket 
 
 Keep a persistent private `DATA_DIR` for all modes. A backend identifier is pinned in `DATA_DIR/server/backend`. Startup refuses to switch that directory to a different destination, silently fall back to local storage, or initialize a cloud backend over an existing local profile. Changes publish object bytes first, then conditionally replace a versioned account index or registry. A competing write returns HTTP 409. Read the latest state before retrying. Cloud registry reads authorize requests and periodically revalidate live streams. Loss of registry access clears cached account authority and requests cancellation of an active turn.
 
-Use **one active server** per backend. The cloud adapter persists the account registry, sync indexes, histories and blobs. It can populate an empty local cache from them. The native host profile, settings vault, scratchpad, working files and derived indexes still live on the service machine. Back up local and remote state consistently. Cloud writes and native host changes are separate commits. Remote immutable objects, including orphans from interrupted publication, are retained. Local compaction only cleans the local cache. Plan storage monitoring and backups accordingly.
+Use **one active server** per backend. The cloud adapter persists the account registry, sync indexes, histories, blobs and account scratchpads. It can populate an empty local cache from them. Each scratchpad uses one private object per account, checked against the previous index revision. The scratchpad limit is 64 MiB in cloud modes and 128 MiB in a local profile. Use `scratchpad.snapshot` to export active entries. A previous build’s machine-local scratchpad is never imported automatically into cloud storage.
+
+The native host profile, settings vault, working files and derived indexes still live on the service machine. Back up local and remote state consistently. Cloud writes and native host changes are separate commits. Remote immutable objects, including orphans from interrupted publication, are retained. Local compaction only cleans the local cache. Plan storage monitoring and backups accordingly.
 
 ### Packaging
 
 The packaged runtime targets **Linux with glibc**. Build `dist/server` on a compatible Linux host and architecture using the command above. A macOS executable cannot run in these images. The Docker context contains only the executable. Review the image base and dependency versions before production use.
 
-- `Dockerfile` creates a non-root Debian runtime with UID/GID 10001, system certificates, curl, Git, the PostgreSQL client, a loopback readiness check and a writable state directory.
+- `Dockerfile` creates a non-root Debian runtime with UID/GID 10001, system certificates, curl, Git, the PostgreSQL client, a loopback readiness check and a writable state directory. The default bearer file is `/run/secrets/operator` and the data directory is `/var/lib/bloodywerk`. Both can be overridden with the usual prefixed file and directory variables. The image honors an injected `PORT`.
 - `docker-compose.yml` uses Linux host networking to bind the host’s loopback address. It drops capabilities, mounts a named state volume and a read-only operator secret, and uses a read-only root filesystem. Set `BLOODYWERK_OPERATOR_FILE` to an absolute path owned by UID 10001 with mode 0400 or 0600. Compose file-backed secrets can retain the original host ownership. Check access without making the file public. `.env.example` lists the interpolation variables.
 - `Dockerfile.headless` is an extract-only image with `/opt/bloodywerk/server`. The target must supply a compatible runtime and platform tools. Verify the extracted executable with the smoke script before installing it.
 
@@ -148,7 +150,7 @@ BLOODYWERK_OPERATOR_FILE="$BLOODYWERK_TOKEN_FILE" docker compose -f apps/server/
 | `sign-in.ts`, `mcp-oauth-proxy.ts` | `sign_in.blood` and `oauth.blood` implement login and provider exchanges |
 | Authenticated turn extension | `turns.blood` and `turn_worker.blood` call `host.stream_server_turn` and publish progress through SSE |
 | PostgreSQL and GCS account storage | `backend.blood` delegates to the workspace’s `cloudstore` package |
-| Storage and sync adapters used by `server.ts` | `store.blood`, `sync.blood`, `meta.blood`, `blobs.blood`, `workspace.blood`, `storage.blood`, `records.blood`, `thread_log.blood`, `patch.blood`, `search.blood` and `recovery.blood` |
+| Storage and sync adapters used by `server.ts` | `store.blood`, `sync.blood`, `meta.blood`, `blobs.blood`, `workspace.blood`, `storage.blood`, `scratchpad.blood`, `records.blood`, `thread_log.blood`, `patch.blood`, `search.blood` and `recovery.blood` |
 | `no-app.ts` and deployment files | Headless operation with optional trusted static files, local runtime images and native smoke checks |
 
 This port uses its own file, database and object formats. It does not automatically import legacy data. Managed cloud sandboxes, distributed event delivery, automatic job dispatch, hosted telemetry and a bundled browser app are outside this package. Socket I/O is nonblocking. Host RPC, storage and OAuth exchanges run synchronously on the poll loop and can delay other clients. The HTTP interface exposes a reviewed subset of host methods. See [API.md](API.md) for workspace conflict behavior and protocol differences.
