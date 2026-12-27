@@ -1,0 +1,156 @@
+/// Transfers run in supervised process groups. The WebKit main thread
+/// remains responsive to another tab, a superseding navigation, or stop.
+namespace webpanel
+
+priv const MAX_JOBS: u64 = 4
+priv const MAX_JOB_OUTPUT: u64 = 8_388_608
+
+priv struct Job {
+    tab: str
+    existing: Option<u64>
+    child: std.sys.IoChild
+    client: Option<std.os.Fd>
+    deadline: u64
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    eof: bool = false
+}
+
+priv fn reply(move client: Option<std.os.Fd>, body: str) needs { std.sys.Net, std.sys.Clock } {
+    if move client is .Some(fd) { deliver(move fd, body) }
+}
+
+priv fn abort_job(move job: Job, body: str) needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let Job { child, client, .. } = move job
+    child.abort()
+    reply(move client, body)
+}
+
+priv fn cancel(mut jobs: Vec<Job>, mut tab: Tab) needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+    if !tab.loading { return }
+    tab.loading = false
+    for k in 0..jobs.len() {
+        if jobs[k].tab != tab.id { continue }
+        let job = jobs.swap_remove(k) catch { std.NotFound {} => return }
+        abort_job(move job, bw.ok(tab_value(tab)))
+        return
+    }
+}
+
+priv fn spawn_fetch(request: Request) -> std.sys.IoChild needs { std.sys.Process } fails { Invalid } {
+    let exe = std.sys.Process.self_path() ?? ""
+    if !exe.starts_with("/") { fail Invalid {} }
+    let cmd = std.sys.command(exe)
+    cmd.args = ["--fetch"]
+    cmd.cwd = "/"
+    cmd.timeout_ns = LOAD_NS
+    cmd.env = .Some(["LC_ALL=C", "PATH=/usr/bin:/bin"])
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => fail Invalid {} }
+    child.write_all(std.json.encode(request)) catch { std.sys.IoError { .. } => { child.abort(); fail Invalid {} } }
+    child.close_stdin()
+    move child
+}
+
+priv fn begin(mut jobs: Vec<Job>, mut tab: Tab, request: Request, existing: Option<u64>, move client: Option<std.os.Fd>)
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+    if (try target(request.url, request.local)).is_err() { reply(move client, failed_load(tab)); return }
+    cancel(mut jobs, mut tab)
+    if jobs.len() >= MAX_JOBS {
+        reply(move client, bw.err("Wait for a pending page load or stop one."))
+        return
+    }
+    let child = spawn_fetch(request) catch { Invalid {} => { reply(move client, failed_load(tab)); return } }
+    tab.loading = true
+    jobs.push_linear(Job { tab: tab.id.clone(), existing, child: move child, client: move client,
+        deadline: std.sys.Clock.now().saturating_add(LOAD_NS) })
+}
+
+priv fn navigate(mut jobs: Vec<Job>, mut tab: Tab, args: Vec<str>, move client: std.os.Fd)
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let .Some(url) = platform.web.parse(bw.unquote(args[1]), true) else { deliver(move client, bw.err(BAD_CALL)); return }
+    let local = local_host(url.host)
+    if args.len() == 3 && bw.flag(args[2], "loopbackOnly") && !local {
+        deliver(move client, failed_load(tab))
+        return
+    }
+    begin(mut jobs, mut tab, Request { url: url.text, local }, .None, .Some(move client))
+}
+
+priv fn go(mut jobs: Vec<Job>, mut tab: Tab, where: str, move client: std.os.Fd)
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+    cancel(mut jobs, mut tab)
+    let entry: Option<u64> = match where {
+        "back" if tab.index > 0 => .Some(tab.index - 1)
+        "forward" if tab.index + 1 < tab.history.len() => .Some(tab.index + 1)
+        "reload" if !tab.history.is_empty() => .Some(tab.index)
+        _ => .None
+    }
+    if entry is .Some(index) {
+        if platform.web.parse(tab.history[index], false) is .Some(url) {
+            let request = Request { url: url.text.clone(), local: local_host(url.host) }
+            begin(mut jobs, mut tab, request, entry, .Some(move client))
+            return
+        }
+    }
+    deliver(move client, bw.ok(tab_value(tab)))
+}
+
+priv fn job_done(mut job: Job, now: u64) -> bool {
+    if now >= job.deadline { return true }
+    for _ in 0..32 {
+        let n = job.child.read_stdout_within(mut job.bytes, 0) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return false
+            std.sys.IoError { .. } => return true
+        }
+        if job.bytes.len() > MAX_JOB_OUTPUT { return true }
+        if n == 0 { job.eof = true; return true }
+    }
+    false
+}
+
+priv fn finish(mut tabs: Tabs, move job: Job) needs { Panel } {
+    let .Some(i) = find_tab(tabs, job.tab) else { abort_job(move job, bw.err(CLOSED)); return }
+    tabs.all[i].loading = false
+    if !job.eof { abort_job(move job, failed_load(tabs.all[i])); return }
+    let Job { child, client, bytes, existing, .. } = move job
+    let status = try child.close_exit()
+    if !(status is .Ok(.Code(0))) { reply(move client, failed_load(tabs.all[i])); return }
+    let raw = bytes.to_str() ?? ""
+    let loaded = std.json.decode<Loaded>(raw) catch { std.json.Bad { .. } => {
+        reply(move client, failed_load(tabs.all[i]))
+        return
+    } }
+    let redirected = loaded.redirected && existing.is_none()
+    commit_page(mut tabs, i, move loaded, existing) catch { Invalid {} => {
+        reply(move client, failed_load(tabs.all[i]))
+        return
+    } }
+    let value = tab_value(tabs.all[i])
+    reply(move client, bw.ok(if redirected { bw.put(value, "redirected", "true") } else { value }))
+}
+
+priv fn advance(mut tabs: Tabs, mut jobs: Vec<Job>) needs { Panel } {
+    let now = std.sys.Clock.now()
+    let k = jobs.len()
+    while k > 0 {
+        k -= 1
+        if !job_done(mut jobs[k], now) { continue }
+        let job = jobs.swap_remove(k) catch { std.NotFound {} => continue }
+        finish(mut tabs, move job)
+    }
+    for i in 0..tabs.all.len() {
+        let window = tabs.all[i].content.window
+        if window == 0 { continue }
+        if Cocoa.flag(window, Cocoa.sel(c"isVisible")) == 0 && Cocoa.flag(window, Cocoa.sel(c"isMiniaturized")) == 0 {
+            hide(mut tabs.all[i].content)
+            tabs.all[i].bounds = .None
+            trim_hidden(mut tabs)
+            continue
+        }
+        let .Some(chosen) = take_link(tabs.all[i].content.delegate) else { continue }
+        let .Some(link) = tabs.all[i].doc.links.get_cloned(chosen) else { continue }
+        let .Some(url) = platform.web.parse(tab_url(tabs.all[i]), false) else { continue }
+        begin(mut jobs, mut tabs.all[i], Request { url: move link, local: local_host(url.host) }, .None, .None)
+    }
+}

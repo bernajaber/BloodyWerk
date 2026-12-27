@@ -1,0 +1,198 @@
+/// WebKit never connects to an origin. A cancellable worker makes one
+/// credential-free GET at a time. It resolves each hop once and pins curl's
+/// connection to an approved numeric address, including after redirects.
+namespace webpanel
+
+priv const REDIRECTS: u64 = 8
+
+@derive(std.Json)
+priv struct Request { url: str, local: bool }
+
+@derive(std.Json)
+priv struct Loaded {
+    url: str
+    redirected: bool
+    doc: Document
+}
+
+priv fn local_host(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+}
+
+priv fn public_ip(ip: str) -> bool {
+    if (try std.sys.Ipv4Addr.parse(ip)) is .Ok(v4) {
+        let o = v4.octets()
+        return !(o[0] == 0 || o[0] == 10 || o[0] == 127 || o[0] >= 224 ||
+            (o[0] == 100 && o[1] >= 64 && o[1] <= 127) ||
+            (o[0] == 169 && o[1] == 254) ||
+            (o[0] == 172 && o[1] >= 16 && o[1] <= 31) ||
+            (o[0] == 192 && (o[1] == 168 || (o[1] == 0 && (o[2] == 0 || o[2] == 2)) ||
+                (o[1] == 88 && o[2] == 99))) ||
+            (o[0] == 198 && (o[1] == 18 || o[1] == 19 || (o[1] == 51 && o[2] == 100))) ||
+            (o[0] == 203 && o[1] == 0 && o[2] == 113))
+    }
+    let v6 = std.sys.Ipv6Addr.parse(ip) catch { std.Malformed { .. } => return false }
+    let bytes = v6.octets()
+    // Global unicast only. Exclude special-purpose, documentation and
+    // transition ranges (including IPv4-mapped IPv6 and 6to4).
+    (bytes[0] & 0xe0) == 0x20 &&
+        !(bytes[0] == 0x20 && bytes[1] == 1 && (bytes[2] <= 1 || (bytes[2] == 13 && bytes[3] == 184))) &&
+        !(bytes[0] == 0x20 && bytes[1] == 2) &&
+        !(bytes[0] == 0x3f && bytes[1] == 0xff && bytes[2] < 16)
+}
+
+priv fn domain_name(host: str) -> bool {
+    if !host.contains(".") || host.len() > 252 || host.ends_with(".localhost") || host.ends_with(".local") ||
+        host.ends_with(".internal") || host.ends_with(".home.arpa") || host.ends_with(".onion") { return false }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            if !std.text.is_ascii_alnum(label.byte(i)) && label.byte(i) != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn target(input: str, local: bool) -> std.url.Url fails { Invalid } {
+    let .Some(url) = platform.web.parse(input, false) else { fail Invalid {} }
+    if url.text.len() > 8192 || local_host(url.host) != local { fail Invalid {} }
+    if !local {
+        if url.port.is_some() && !(url.port is .Some(443)) && !(url.port is .Some(80)) { fail Invalid {} }
+        if !url.host.starts_with("[") && !domain_name(url.host) { fail Invalid {} }
+    }
+    url
+}
+
+priv fn destination(host: str) -> str needs { std.sys.Dns } fails { Invalid } {
+    if host == "localhost" || host == "127.0.0.1" { return "127.0.0.1" }
+    if host == "[::1]" { return "::1" }
+    if host.starts_with("[") && host.ends_with("]") {
+        let ip = host[1..host.len() - 1].clone()
+        if !public_ip(ip) { fail Invalid {} }
+        return ip
+    }
+    if (try std.sys.Ipv4Addr.parse(host)).is_ok() {
+        if !public_ip(host) { fail Invalid {} }
+        return host.clone()
+    }
+    if !domain_name(host) { fail Invalid {} }
+    let ips = std.sys.Dns.resolve("$host.") ?? []
+    if ips.is_empty() { fail Invalid {} }
+    let selected = ips[0].clone()
+    for ip in ips {
+        if !public_ip(ip) { fail Invalid {} }
+        if selected.contains(":") && !ip.contains(":") { selected = ip.clone() }
+    }
+    selected
+}
+
+priv fn get_command(asset: bool = false) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.env = .Some(["LC_ALL=C"])
+    cmd.cwd = "/"
+    cmd.timeout_ns = if asset { 2_000_000_000 } else { 12_000_000_000 }
+    let bound = if asset { MAX_ASSET } else { MAX_HTML }
+    cmd.args = ["--disable", "--silent", "--globoff", "--proto", "=http,https",
+        "--proxy", "", "--noproxy", "*", "--disallow-username-in-url", "--max-redirs", "0",
+        "--max-time", if asset { "1.5" } else { "10" }, "--connect-timeout", "4", "--max-filesize", "$bound",
+        "--user-agent", "BloodyWerk/1.0", "--write-out", "\n%{json}", "--config", "-"]
+    cmd
+}
+
+priv fn connection(url: std.url.Url, ip: str) -> str fails { Invalid } {
+    let port = url.port ?? (if url.scheme == "https" { 443 } else { 80 })
+    let literal = if ip.contains(":") { "[$ip]" } else { ip.clone() }
+    if local_host(url.host) {
+        let expected = if url.host == "[::1]" { "::1" } else { "127.0.0.1" }
+        if ip != expected { fail Invalid {} }
+    } else {
+        if !public_ip(ip) { fail Invalid {} }
+        if (url.host.starts_with("[") || (try std.sys.Ipv4Addr.parse(url.host)).is_ok()) &&
+            literal != url.host { fail Invalid {} }
+    }
+    if url.text.contains("\\") || url.text.contains("\"") { fail Invalid {} }
+    for c in url.text.chars() { if c < 33 || c > 126 { fail Invalid {} } }
+    // The URL never appears in argv or an environment variable. --connect-to
+    // applies to every host/port, preserving the original Host header and SNI.
+    let end = url.text.find("#") ?? url.text.len()
+    "connect-to = \"::$literal:$port\"\nurl = \"${url.text[0..end]}\"\n"
+}
+
+priv fn transfer(config: str, asset: bool = false) -> std.bytes.Bytes needs { std.sys.Process } fails { Invalid } {
+    let opts = std.sys.SpawnOptions.piped()
+    // Share the fetch worker's group so a stop closes this transfer as well.
+    opts.own_group = false
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(get_command(asset), opts) catch { std.sys.IoError { .. } => fail Invalid {} }
+    child.write_all(config) catch { std.sys.IoError { .. } => { child.abort(); fail Invalid {} } }
+    child.close_stdin()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_some(mut buf) catch { std.sys.IoError { .. } => { child.abort(); fail Invalid {} } }
+        if buf.len() > MAX_HTML + 65536 { child.abort(); fail Invalid {} }
+        if n == 0 { break }
+    }
+    let exit = child.close_exit() catch { std.sys.IoError { .. } => fail Invalid {} }
+    if !(exit is .Code(0)) { fail Invalid {} }
+    buf
+}
+
+priv struct Response { redirect: str = "", mime: str = "", length: u64 = 0 }
+
+priv fn response(wire: std.bytes.Bytes, ip: str) -> Response fails { Invalid } {
+    let bytes = wire.view_of()
+    let last = wire.len()
+    while last > 0 && bytes[last - 1] != '\n' { last -= 1 }
+    if last == 0 || last > MAX_HTML + 1 || wire.len() - last > 65536 { fail Invalid {} }
+    let meta = wire.to_str_range(last, wire.len()) catch { std.Malformed { .. } => fail Invalid {} }
+    if !bw.unique_json(meta) || bw.text(meta, "remote_ip") != ip { fail Invalid {} }
+    let code = bw.num(meta, "http_code")
+    if code == 301 || code == 302 || code == 303 || code == 307 || code == 308 {
+        let location = bw.text(meta, "redirect_url")
+        if location.is_empty() || location.len() > 8192 { fail Invalid {} }
+        return Response { redirect: move location }
+    }
+    if code < 200 || code > 599 || (code >= 300 && code < 400) { fail Invalid {} }
+    let header = bw.text(meta, "content_type")
+    let mime = std.text.ascii_lower_str(header.split(";")[0].trim())
+    Response { mime: move mime, length: last - 1 }
+}
+
+priv fn response_html(wire: std.bytes.Bytes, details: Response) -> str fails { Invalid } {
+    let mime = details.mime
+    if mime == "image/jpeg" || mime == "image/gif" || mime == "image/png" || mime == "image/webp" {
+        let encoded = std.enc.base64_str(wire.view_of()[0..details.length], .Standard)
+        return "<img alt=\"Image\" style=\"max-width:100%\" src=\"data:$mime;base64,$encoded\">"
+    }
+    let body = wire.to_str_range(0, details.length) catch { std.Malformed { .. } => fail Invalid {} }
+    if mime == "text/plain" || mime == "application/json" || mime == "text/css" {
+        let escaped = body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        return "<pre style=\"white-space:pre-wrap;overflow-wrap:anywhere\">$escaped</pre>"
+    }
+    if mime != "text/html" && mime != "application/xhtml+xml" && mime != "image/svg+xml" && !mime.is_empty() {
+        fail Invalid {}
+    }
+    body
+}
+
+priv fn fetch(request: Request) -> Loaded needs { std.sys.Process, std.sys.Dns, std.sys.Clock } fails { Invalid } {
+    let url = target(request.url, request.local)?
+    let visited: Vec<str> = []
+    for _ in 0..=REDIRECTS {
+        if visited.contains(url.text) { fail Invalid {} }
+        visited.push(url.text.clone())
+        let ip = destination(url.host)?
+        let wire = transfer(connection(url, ip)?)?
+        let details = response(wire, ip)?
+        if !details.redirect.is_empty() {
+            let next = target(details.redirect, request.local)?
+            if url.scheme == "https" && next.scheme != "https" { fail Invalid {} }
+            url = move next
+            continue
+        }
+        let writer = markup(response_html(wire, details)?, url.text)?
+        let doc = include_resources(move writer, url, ip)
+        return Loaded { url: url.text.clone(), redirected: visited.len() > 1, doc: move doc }
+    }
+    fail Invalid {}
+}

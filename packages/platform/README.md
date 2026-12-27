@@ -2,18 +2,19 @@
 
 `platform.methods()` lists the supported RPC names. `platform.call(name, args, root, cwd)` takes a JSON argument array as text and returns a JSON envelope with either `ok: true, value` or `ok: false, error`. The host supplies the standard Blood filesystem, environment, process, clock, network and random services. The package depends on `bw` and the workspace `settings` package. It uses no external Blood packages.
 
-The port implements 32 of the 33 upstream invocation names in the six assigned groups, plus `pickFolders` and `wslDistros`. Five additional names support local confirmation, native browser opening, layout and power management. There are no Electron renderer push events.
+The port implements all 33 upstream invocation names in the six assigned groups, plus `pickFolders` and `wslDistros`. Six additional names support local confirmation, browser opening and layout, static page previews and power management. There are no Electron renderer push events.
 
 ## Host integration
 
-- Link the package using `Dep { name: "platform" }`. The only platform-specific FFI is confined to the optional macOS authorization probe. The entry point `platform.microphone.main` builds a separate executable. On macOS, build with `blood build platform.microphone.main -o bloodywerk-mic`, then package and sign it beside `werk`. Leave it out on Linux. The main RPC path does not need raw framework authority.
-- Keep the desktop-only methods local, including `platformConfirm`, `browserLaunch`, `platformBrowserLayout`, `platformRunningWork` and `platformHoldAwake`. The worker calls `werk rpc platformHoldAwake '[]'` with a single-use lease identifier in a minimal environment. Route it to this package using the same `BLOODYWERK_HOME`. It must be able to run concurrently with the initiating RPC.
+- Link the package using `Dep { name: "platform" }`. This package confines its platform-specific FFI to the optional macOS authorization probe. The entry point `platform.microphone.main` builds a separate executable. On macOS, build with `blood build platform.microphone.main -o bloodywerk-mic`, then package and sign it beside `werk`. Leave it out on Linux. The main RPC path does not need raw framework authority.
+- On macOS arm64, build `blood build webpanel.main -o bloodywerk-webpanel` and package and sign the helper beside `werk`. The separate [webpanel package](../webpanel/README.md) owns the WebKit FFI. The desktop can send Stop or Close concurrently with a pending navigation.
+- Keep all browser methods and `platformPagePreview` local, along with `platformConfirm`, `platformRunningWork` and `platformHoldAwake`. The worker calls `werk rpc platformHoldAwake '[]'` with a single-use lease identifier in a minimal environment. Route it to this package using the same `BLOODYWERK_HOME`. It must be able to run concurrently with the initiating RPC.
 - Use the original app root for development-profile management. After a selection change, the host can reopen its stores using the `path` from `devData`. The UI can read `appearance` from the same result. This package cannot restart other host processes or modify another package’s open stores.
 - At startup, call `setKeepAwake` with `[{}]` to apply a saved preference. Pass `platformRunningWork` an upstream `RunningWork` snapshot on changes and at least once per minute during active turns. Send `[null]` when the source becomes unavailable. Without these reports, agent mode remains inactive and `updateRunningWork` returns `null`.
 - While `updateState.manualRequest.status` is `waiting`, send fresh work reports every two seconds, including when idle. Only a work report can advance a deferred request. Show **Open release page** and **Cancel** in the desktop UI. An `opened` status acknowledges the browser handoff. The app cannot determine whether a package was verified or installed.
 - Update the `VERSION` constant in `update.blood` alongside the CLI and desktop versions for releases. The current version is `0.1.0`.
 
-Local state lives under `<root>/platform`. Paths supplied by RPC clients cannot choose an installation target, executable, reset directory, network endpoint or process to terminate. Data files are replaced atomically, and state transitions that need read-modify-write use sibling locks. An existing symlink in place of a managed directory is rejected.
+Local state lives under `<root>/platform`. Paths supplied by RPC clients cannot choose an installation target, executable, reset directory or process to terminate. Browser addresses follow the navigation policy below. Data files are replaced atomically, and state transitions that need read-modify-write use sibling locks. An existing symlink in place of a managed directory is rejected.
 
 ## System and development data
 
@@ -54,15 +55,21 @@ Cloning is a bounded import of portable entries from the original Werk data layo
 
 | Method | Arguments | Behavior |
 | --- | --- | --- |
-| `browserTabs`, `browserOpen`, `browserClose` | `[]`, `[threadId]`, `[tabId]` | List, create or close thread-owned tabs. Closing drops the local history. |
-| `browserNavigate` | `[tabId,input,options?]` | Saves a normalized web address or a DuckDuckGo query. Optional booleans are `loopbackOnly` and `openExternal`. Only a direct user gesture should set `openExternal:true`. |
-| `browserGo` | `[tabId,"back" or "forward" or "reload"]` | Moves through saved history. Reload asks before reopening the address in the system browser. Stop must be handled there. |
-| `browserLaunch` | `[tabId,true]` | Explicitly opens the current address using macOS `open` or Linux `xdg-open`. |
-| `browserSetCurrent`, `browserSetBounds` | `[tabId]`, `[tabId,{x,y,width,height} or null]` | Stores focus and layout metadata for a native consumer. |
+| `browserTabs`, `browserOpen`, `browserClose` | `[]`, `[threadId]`, `[tabId]` | List, create or close thread-owned tabs. Closing discards the tab's history. |
+| `browserNavigate` | `[tabId,input,options?]` | Loads a normalized HTTP(S) address or a DuckDuckGo query. Set `loopbackOnly:true` in the options to require a loopback destination at every redirect. |
+| `browserGo` | `[tabId,"back" or "forward" or "reload" or "stop"]` | Loads a history entry, reloads the current document or cancels a pending transfer. |
+| `browserThumb` | `[tabId]` | Returns a 640-pixel-wide JPEG data URL from a hidden WKWebView, or `null` for a blank, displayed, closed or uncapturable tab. |
+| `browserLaunch` | `[tabId,true]` | Explicitly opens a public address using the system browser. Supply the confirmation only after a direct user gesture. |
+| `browserSetCurrent`, `browserSetBounds` | `[tabId]`, `[tabId,{x,y,width,height} or null]` | Selects a tab or places its dedicated WebKit window in screen points. Null or empty bounds hide the window. |
 | `platformBrowserLayout` | `[]` | Returns `{current,tabs:[{id,bounds}]}`. |
+| `platformPagePreview` | `[html]` | Renders up to 1 MiB of inline project HTML to a 1280 × 800 JPEG data URL in an isolated one-shot helper. No network, linked files, scripts or project path are available. |
 | `linkPreview` | `[httpsUrl]` | Returns the upstream `ok`, `unsupported`, `not-found` or `error` result for a supported item. |
 
-The native browser owns rendering. Local snapshots report the host as the title and no pending local load. A successful launch means the OS opener accepted the request. The host cannot observe redirects or final page success, capture thumbnails, stop external loads, embed a browser or control the user’s existing tabs. `browserThumb` is therefore omitted. Loopback-only navigations to other hosts return a transient `loadFailed`. Loopback-only entries cannot be handed to an external browser because redirects would escape that restriction. Each of up to 100 tabs retains at most 100 history entries, with an 8 MiB aggregate storage limit. Addresses stay on disk. Avoid sensitive queries or paths. Embedded logins and common authentication and signature parameters are refused.
+The macOS helper renders passive HTML, inline styles and SVG with a nonpersistent WebKit data store. Browser pages may also include bounded same-origin stylesheets and raster images. Only a user navigation, history action or page link can start an anonymous GET. Redirects cannot switch between public and loopback addresses or downgrade HTTPS. Public connections require globally routable addresses on ports 80 or 443. Local requests permit only `localhost`, `127.0.0.1` and `[::1]`. The helper refuses external launch of local pages. Embedded credentials and common authentication and signature parameters are refused. Avoid sensitive queries and paths.
+
+Successful navigation returns the actual page title, current URL, loading status and history flags. A redirect or failure sets a transient `redirected` or `loadFailed` flag. Failure preserves the committed page. Read `browserTabs` to refresh after a link click. The helper keeps up to 100 tabs with 100 history entries each in memory, with a 16 MiB aggregate document and address limit. Closing the last tab or quitting the owning desktop or shell ends the session. See [webpanel](../webpanel/README.md) for build instructions, testing, limits and isolation.
+
+On systems without the helper, the existing address-only fallback stores up to 8 MiB of navigation history on disk. Tab titles show host names, bounds and focus are metadata, and moving through history does not start a load. Reload asks before reopening an address externally. A local caller may also request `openExternal:true` during navigation after a user gesture. The fallback refuses external launch of loopback-only entries. Loaded-page thumbnails, Stop and static previews return explicit unsupported errors. The host cannot observe the result of a system-browser launch.
 
 GitHub issue and pull request cards require `BLOODYWERK_PUBLIC_PREVIEWS=1` for anonymous access or `BLOODYWERK_GITHUB_TOKEN` for authenticated access. Linear issue cards use `BLOODYWERK_LINEAR_KEY`. The returned Linear issue URL must match both the requested workspace and issue key. Only validated identifiers are sent to fixed API endpoints. No arbitrary URL is fetched. Plain or other unmanaged connections return `unsupported`. No MCP connection lookup or persistent card cache is used.
 

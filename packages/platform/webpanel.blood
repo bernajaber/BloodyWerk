@@ -1,0 +1,142 @@
+/// Only the executable packaged next to the host is eligible. WebKit runs
+/// in its own process with a private home, separate from the user's profile,
+/// project, API keys, browser settings and desktop application environment.
+namespace platform
+
+priv const PANEL_UNAVAILABLE: str = "The macOS WebKit helper is unavailable. Check the BloodyWerk installation."
+priv const PANEL_LIMIT: u64 = 4_194_304
+
+priv fn web_executable(exe: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !exe.starts_with("/") || has_control(exe) { return "" }
+    let dir = std.path.parent(exe) ?? return ""
+    let file = std.path.join(dir, "bloodywerk-webpanel")
+    let info = std.sys.Fs.lstat(file) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return ""
+        std.sys.IoError { .. } => fail problem(PANEL_UNAVAILABLE)
+    }
+    if info.kind != .File || (info.mode & 0o111) == 0 || (info.mode & 0o022) != 0 {
+        fail problem("Refusing an unsafe WebKit helper.")
+    }
+    file
+}
+
+priv fn web_directory(root: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(platform_dir(root)?, "webpanel")
+    for dir in [path.clone(), "$path/tmp"] {
+        ensure_dir(dir)?
+        let st = std.sys.Fs.lstat(dir) catch { std.sys.IoError { .. } => fail storage() }
+        if st.kind != .Dir || (st.mode & 0o077) != 0 { fail storage() }
+    }
+    path
+}
+
+priv fn web_command(exe: str, dir: str, owner: u64, preview: bool) -> std.sys.Command {
+    let cmd = std.sys.command(exe)
+    cmd.cwd = dir.clone()
+    cmd.args = [if preview { "--preview" } else { "--rpc" }]
+    cmd.timeout_ns = if preview { 20_000_000_000 } else { 50_000_000_000 }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=$dir", "CFFIXED_USER_HOME=$dir",
+        "TMPDIR=$dir/tmp/", "BLOODYWERK_WEB_OWNER=$owner"])
+    cmd
+}
+
+priv fn panel_reply(cmd: std.sys.Command, request: str) -> str needs { std.sys.Process } fails { Error } {
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => fail problem(PANEL_UNAVAILABLE) }
+    child.write_all(request) catch { std.sys.IoError { .. } => { child.abort(); fail problem(PANEL_UNAVAILABLE) } }
+    child.close_stdin()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_some(mut buf) catch { std.sys.IoError { .. } => {
+            child.abort()
+            fail problem("The WebKit helper stopped responding.")
+        } }
+        if buf.len() > PANEL_LIMIT { child.abort(); fail problem("WebKit response too large.") }
+        if n == 0 { break }
+    }
+    let status = child.close_exit() catch { std.sys.IoError { .. } => fail problem(PANEL_UNAVAILABLE) }
+    if !(status is .Code(0)) { fail problem("WebKit could not complete the request.") }
+    let body = buf.to_str() catch { std.Malformed { .. } => fail problem(PANEL_UNAVAILABLE) }
+    if !bw.unique_json(body) { fail problem(PANEL_UNAVAILABLE) }
+    if !bw.flag(body, "ok") {
+        let message = bw.text(body, "error")
+        if message.is_empty() || message.len() > 256 || has_control(message) { fail problem(PANEL_UNAVAILABLE) }
+        fail problem(message)
+    }
+    bw.raw(body, "value")
+}
+
+/// Validate the same closed set of method signatures on both ends of the
+/// worker socket. The browser worker never accepts paths or script arguments.
+priv fn web_signature(name: str, args: Vec<str>) fails { Error } {
+    if name == "browserTabs" || name == "platformBrowserLayout" {
+        if !args.is_empty() { fail invalid() }
+        return
+    }
+    if args.is_empty() { fail invalid() }
+    let id = string_arg(args[0], 200)?
+    if name == "browserOpen" {
+        if args.len() != 1 { fail invalid() }
+        return
+    }
+    if !browser_id(id) { fail invalid() }
+    match name {
+        "browserClose" | "browserThumb" | "browserSetCurrent" => if args.len() != 1 { fail invalid() }
+        "browserLaunch" => if args.len() != 2 || args[1] != "true" { fail invalid() }
+        "browserSetBounds" => {
+            if args.len() != 2 { fail invalid() }
+            if args[1] == "null" { return }
+            let _ = fields(args[1], ["x", "y", "width", "height"])?
+            let bounds = std.json.decode<Bounds>(args[1]) catch { std.json.Bad { .. } => fail invalid() }
+            if !valid_bounds(bounds) { fail invalid() }
+        }
+        "browserNavigate" => {
+            if args.len() != 2 && args.len() != 3 { fail invalid() }
+            let _ = address(bw.unquote(args[1]))?
+            if args.len() == 3 {
+                for key in fields(args[2], ["loopbackOnly"])? { let _ = bool_arg(bw.raw(args[2], key))? }
+            }
+        }
+        "browserGo" => {
+            if args.len() != 2 { fail invalid() }
+            match bw.unquote(args[1]) { "back" | "forward" | "reload" | "stop" => {}, _ => fail invalid() }
+        }
+        _ => fail invalid()
+    }
+}
+
+pub fn platform.web.accepts(name: str, args: Vec<str>) -> bool { (try web_signature(name, args)).is_ok() }
+
+priv fn preview_argument(args: Vec<str>) -> str fails { Error } {
+    if args.len() != 1 { fail invalid() }
+    let html = bw.unquote(args[0])
+    if html.trim().is_empty() || html.len() > 1_048_576 || html.contains("\0") { fail invalid() }
+    args[0].clone()
+}
+
+priv fn web_call(name: str, args: Vec<str>, root: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, Desktop, Power } fails { Error } {
+    let preview = name == "platformPagePreview"
+    let exe = if std.os.target() == .MacOs && std.os.host_cpu() == .Aarch64 {
+        web_executable(std.sys.Process.self_path() ?? "")?
+    } else { "" }
+    if exe.is_empty() {
+        if preview { fail problem(PANEL_UNAVAILABLE) }
+        return browser(name, args, root)?
+    }
+    let request = if preview { preview_argument(args)? } else {
+        web_signature(name, args)?
+        "{\"name\":${bw.q(name)},\"args\":[${std.text.join(args, ",")}]}"
+    }
+    let owner = if name == "browserOpen" { Power.owner()? } else { 0 }
+    let cmd = web_command(exe, web_directory(root)?, owner, preview)
+    let value = panel_reply(cmd, request)?
+    if name == "browserLaunch" {
+        let url = browser_url(bw.unquote(value))?
+        if loopback(url.host) { fail problem("Loopback-only pages cannot be opened externally.") }
+        Desktop.launch(url.text)?
+        return "null"
+    }
+    value
+}

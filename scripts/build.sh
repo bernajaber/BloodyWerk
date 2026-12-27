@@ -8,7 +8,15 @@ export PATH="$PWD/.local/toolchain:$PATH"
 blood pkg fetch
 build() {
   echo "Building $2"
-  blood --frozen build "$1" -o "build/bin/$2" ${BLOODYWERK_BUILD_MODE:+"$BLOODYWERK_BUILD_MODE"}
+  # The bundled helpers include their own runtimes. Full LTO on macOS
+  # eliminates unused code across package boundaries in each executable.
+  if [ "${BLOODYWERK_BUILD_MODE:-}" = --dev ]; then
+    blood --frozen build "$1" -o "build/bin/$2" --dev
+  elif [ "$(uname -s)" = Darwin ] && [ "$1" != server.main ] && [ "$1" != web.main ]; then
+    blood --frozen build "$1" -o "build/bin/$2" --release --opt z --lto full
+  else
+    blood --frozen build "$1" -o "build/bin/$2" --release
+  fi
 }
 case "${BLOODYWERK_BUILD_MODE:-}" in
   ''|--dev) ;;
@@ -19,7 +27,10 @@ case "${1:-all}" in
   all|desktop)
     build desktop.main BloodyWerk
     build terminalhost.worker.main bloodywerk-terminal
-    if [ "$(uname -s)" = Darwin ]; then build platform.microphone.main bloodywerk-mic; fi
+    if [ "$(uname -s)" = Darwin ]; then
+      build platform.microphone.main bloodywerk-mic
+      build webpanel.main bloodywerk-webpanel
+    fi
     build werkcli.main werk
     if [ "${1:-all}" = all ]; then
       build server.main bloodywerk-server
@@ -29,6 +40,7 @@ case "${1:-all}" in
   cli)
     build werkcli.main werk
     build terminalhost.worker.main bloodywerk-terminal
+    if [ "$(uname -s)" = Darwin ]; then build webpanel.main bloodywerk-webpanel; fi
     ;;
   server) build server.main bloodywerk-server ;;
   web) build web.main bloodywerk-web ;;

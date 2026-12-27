@@ -1,0 +1,129 @@
+/// One authenticated, local Unix stream per RPC. The launcher gives the
+/// worker a private working directory so socket names are short even for
+/// data roots longer than Darwin's sockaddr_un. No web payloads on disk.
+namespace webpanel
+
+priv const SOCKET: str = "webpanel-v1.sock"
+priv const OWNER: str = "BLOODYWERK_WEB_OWNER"
+priv const MAX_PACKET: u64 = 4_194_304
+priv const MAX_CALL: u64 = 65_536
+priv const SEND_NS: u64 = 1_000_000_000
+priv const LOAD_NS: u64 = 30_000_000_000
+
+priv fn private_home() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return false }
+    if home == "/" || !home.starts_with("/") || std.sys.Env.var("HOME") != .Some(home.clone()) ||
+        std.sys.Env.var("CFFIXED_USER_HOME") != .Some(home.clone()) { return false }
+    let info = std.sys.Fs.lstat(home) catch { std.sys.IoError { .. } => return false }
+    info.kind == .Dir && (info.mode & 0o077) == 0
+}
+
+priv fn peer_ok(fd: std.os.Fd) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let peer = std.sys.Unix.peer(fd) catch { std.sys.IoError { .. } => return false }
+    if std.os.current_euid() != .Some(peer.uid()) { return false }
+    (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+}
+
+priv fn send_packet(fd: std.os.Fd, body: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if body.is_empty() || body.len() > MAX_PACKET || body.contains("\0") { return false }
+    let bytes = std.bytes.Bytes.with_capacity(body.len() + 1)
+    bytes.push_str(body)
+    bytes.push_byte(0)
+    let deadline = std.sys.Clock.now().saturating_add(SEND_NS)
+    let offset: u64 = 0
+    while offset < bytes.len() && std.sys.Clock.now() < deadline {
+        let sent = std.sys.Net.send_from(fd, bytes, offset) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+            std.sys.IoError { .. } => return false
+        }
+        if sent == 0 { return false }
+        offset += sent
+    }
+    offset == bytes.len()
+}
+
+priv fn receive_packet(fd: std.os.Fd, limit: u64, timeout: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { Invalid } {
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now().saturating_add(timeout)
+    while bytes.len() <= limit && std.sys.Clock.now() < deadline {
+        let n = std.sys.Net.recv_upto(fd, mut bytes, 65_536) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue }
+            std.sys.IoError { .. } => fail Invalid {}
+        }
+        if n == 0 || bytes.len() > limit + 1 { fail Invalid {} }
+        if bytes.view_of()[bytes.len() - 1] == 0 {
+            let value = bytes.to_str_range(0, bytes.len() - 1) catch { std.Malformed { .. } => fail Invalid {} }
+            if !bw.unique_json(value) { fail Invalid {} }
+            return value
+        }
+    }
+    fail Invalid {}
+}
+
+priv fn deliver(move fd: std.os.Fd, body: str) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = send_packet(fd, body)
+}
+
+priv fn socket_file() -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(SOCKET) catch { std.sys.IoError { .. } => return false }
+    info.kind == .Other && (info.mode & 0o170000) == 0o140000 && (info.mode & 0o077) == 0 && info.nlink == 1
+}
+
+priv fn dial() -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Fs, std.sys.Net } {
+    if !socket_file() { return .None }
+    let fd = std.sys.Unix.connect(SOCKET) catch { std.sys.IoError { .. } => return .None }
+    if !peer_ok(fd) { std.sys.Net.close_quiet(move fd); return .None }
+    .Some(move fd)
+}
+
+priv fn start_server() -> std.os.Fd
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Invalid } {
+    let guard = std.sys.Fs.lock_path_within("startup", std.time.millis(9000)) catch {
+        std.sys.IoError { .. } => fail Invalid {}
+    }
+    defer std.sys.Fs.Lock.release(move guard)
+    if move dial() is .Some(live) { return move live }
+    let exe = std.sys.Process.self_path() ?? ""
+    if !exe.starts_with("/") { fail Invalid {} }
+    let cmd = std.sys.command(exe)
+    cmd.args = ["--serve"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, detached: true,
+        own_group: false, reset_sigpipe: true
+    }) catch { std.sys.IoError { .. } => fail Invalid {} }
+    for _ in 0..400 {
+        if !((try child.wait_within(20_000_000)) is .Ok(.None)) { child.abort(); fail Invalid {} }
+        if move dial() is .Some(fd) {
+            match child.detach() {
+                .Ok(_) => return move fd
+                .Err(std.sys.IoDetachError { child: failed, .. }) => {
+                    failed.abort()
+                    std.sys.Net.close_quiet(move fd)
+                    fail Invalid {}
+                }
+            }
+        }
+    }
+    child.abort()
+    fail Invalid {}
+}
+
+priv fn client(request: str) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Invalid } {
+    if request.len() > MAX_CALL { fail Invalid {} }
+    let method = bw.text(request, "name")
+    let fd = match move dial() {
+        .Some(connected) => move connected
+        .None => match method {
+            "browserOpen" => start_server()?
+            "browserTabs" => return bw.ok("[]")
+            "platformBrowserLayout" => return bw.ok(r#"{"current":"","tabs":[]}"#)
+            "browserThumb" | "browserClose" | "browserSetBounds" | "browserSetCurrent" => return bw.ok("null")
+            _ => return bw.err("That browser tab is closed.")
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    if !send_packet(fd, request) { fail Invalid {} }
+    receive_packet(fd, MAX_PACKET, LOAD_NS + 8_000_000_000)?
+}

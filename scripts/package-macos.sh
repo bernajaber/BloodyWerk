@@ -29,7 +29,7 @@ mkdir -p "$bin" "$res/notices" "$icons" "$tmp/extracted" "$tmp/mount"
 cp apps/desktop/Info.plist "$app/Contents/"
 plutil -lint "$app/Contents/Info.plist"
 cp LICENSE NOTICE "$res/"
-cp notices/* "$res/notices/"
+cp -R notices/. "$res/notices/"
 # Rasterize only the in-repository vector asset. icns contains normal and
 # Retina renditions for each Finder size, including the 1024 px master.
 sips -s format png assets/icon.svg --out "$tmp/master.png" >/dev/null
@@ -43,7 +43,7 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$res/AppIcon.icns"
 
-for name in werk bloodywerk-terminal bloodywerk-mic BloodyWerk; do
+for name in werk bloodywerk-terminal bloodywerk-mic bloodywerk-webpanel BloodyWerk; do
   file "build/bin/$name" | grep -q 'Mach-O 64-bit executable arm64' || exit 1
   install -m 755 "build/bin/$name" "$bin/$name"
   # The complete unstripped files stay in build/bin for debugging.
@@ -55,7 +55,7 @@ done
 codesign --force --sign - --timestamp=none "$app"
 verify() {
   codesign --verify --deep --strict "$1"
-  for b in BloodyWerk werk bloodywerk-terminal bloodywerk-mic; do
+  for b in BloodyWerk werk bloodywerk-terminal bloodywerk-mic bloodywerk-webpanel; do
     test -x "$1/Contents/MacOS/$b"
     cmp "$bin/$b" "$1/Contents/MacOS/$b"
   done

@@ -46,9 +46,12 @@ if [ "$(uname -s)" = Darwin ]; then
         "$packed/BloodyWerk" --project "$tmp/project" --smoke
     build/bin/verify-desktop "$packed/werk"
     blood --frozen test apps/cli -k 'CLI end to end' --timeout 150
+    blood --frozen test packages/webpanel -k 'WebKit end to end' --timeout 150
     blood --frozen build benchwerk.main -o build/bin/benchwerk
     build/bin/benchwerk static native > build/native-macos.json
     build/bin/checkwerk budget build/native-macos.json
+    build/bin/benchwerk run native 3 > build/runtime-macos.json
+    build/bin/benchwerk budget build/runtime-macos.json benchmarks/macos-runtime-budget.json
 else
     ./scripts/linux/package.sh --from-build
     ./scripts/upstream.sh verify
