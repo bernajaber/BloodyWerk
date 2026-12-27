@@ -4,9 +4,12 @@
 namespace models
 
 priv struct History {
+    binding: str = "",
     system: Vec<str> = [],
     items: Vec<str> = [],
     results: Vec<str> = [],
+    media: Vec<str> = [],
+    images: Vec<str> = [],
     mentioned_json: bool = false,
 }
 
@@ -14,6 +17,7 @@ priv struct Parts {
     text: Vec<str> = [],
     content: Vec<str> = [],
     images: Vec<str> = [],
+    media: bool = false,
 }
 
 priv fn valid_function(name: str) -> bool {
@@ -105,12 +109,11 @@ priv fn media_as_text(text: str) -> bool {
     false
 }
 
-priv fn text_part(mut parts: Parts, text: str, role: str, protocol: Protocol) fails { Error } {
+priv fn text_part(mut parts: Parts, text: str, protocol: Protocol) fails { Error } {
     if media_as_text(text) { fail problem("The request contains media serialized as text. Send an image part instead.") }
     let quoted = bw.q(text)
     let part = match protocol {
         .Gemini => "{\"text\":$quoted}",
-        .Responses if role == "assistant" => "{\"type\":\"output_text\",\"text\":$quoted}",
         .Responses => "{\"type\":\"input_text\",\"text\":$quoted}",
         _ => "{\"type\":\"text\",\"text\":$quoted}",
     }
@@ -157,13 +160,20 @@ priv fn image_part(mut parts: Parts, image: str, protocol: Protocol) fails { Err
 priv fn message_parts(raw: str, role: str, protocol: Protocol) -> Parts fails { Error } {
     let parts = Parts {}
     if raw.starts_with("\"") {
-        text_part(mut parts, bw.unquote(raw), role, protocol)?
+        text_part(mut parts, bw.unquote(raw), protocol)?
     } else if raw.starts_with("[") {
         for part in bounded_items(raw, MAX_PARTS)? {
             match bw.text(part, "type") {
-                "text" if bw.raw(part, "text").starts_with("\"") => text_part(mut parts, bw.text(part, "text"), role, protocol)?,
-                "image_url" if role == "user" => image_part(mut parts, bw.raw(part, "image_url"), protocol)?,
-                _ => fail problem("Unsupported message content. Use text or user image_url parts."),
+                "text" if bw.raw(part, "text").starts_with("\"") => text_part(mut parts, bw.text(part, "text"), protocol)?,
+                "image_url" if role == "user" || role == "tool" => {
+                    image_part(mut parts, bw.raw(part, "image_url"), protocol)?
+                    parts.media = true
+                },
+                "file" if role == "user" || role == "tool" => {
+                    pdf_part(mut parts, bw.raw(part, "file"), protocol)?
+                    parts.media = true
+                },
+                _ => fail problem("Unsupported message content. Use text, image_url or inline PDF file parts."),
             }
         }
     } else if role != "assistant" || raw != "null" {
@@ -173,14 +183,25 @@ priv fn message_parts(raw: str, role: str, protocol: Protocol) -> Parts fails { 
 }
 
 priv fn flush_results(mut history: History, protocol: Protocol) {
-    if history.results.is_empty() { return }
-    let key = if protocol == .Gemini { "parts" } else { "content" }
-    history.items.push("{\"role\":\"user\",\"$key\":${array(history.results)}}")
-    history.results.clear()
+    if !history.results.is_empty() {
+        let key = if protocol == .Gemini { "parts" } else { "content" }
+        history.items.push("{\"role\":\"user\",\"$key\":${array(history.results)}}")
+        history.results.clear()
+    }
+    flush_media(mut history, protocol)
 }
 
-priv fn tool_result(mut history: History, protocol: Protocol, id: str, name: str, text: str) {
+priv fn tool_result(mut history: History, protocol: Protocol, id: str, name: str, text: str, parts: Parts) fails { Error } {
     let output = bw.q(text)
+    if parts.media {
+        if protocol == .Responses || protocol == .Messages {
+            output = array(parts.content)
+        } else {
+            gather_media(mut history, parts, protocol)?
+            let note = "[Attachment in the next user message.]"
+            output = if text.is_empty() { bw.q(note) } else { bw.q("$text\n\n$note") }
+        }
+    }
     let call_id = bw.q(id)
     let tool = bw.q(name)
     match protocol {
@@ -225,13 +246,13 @@ priv fn add_message(mut history: History, protocol: Protocol, message: str, mut 
     let raw = bw.raw(message, "content")
     let parts = message_parts(raw, role, protocol)?
     let text = std.text.join(parts.text, "\n")
-    if protocol == .Chat && !history.mentioned_json && mentions_json(text) { history.mentioned_json = true }
+    if !history.mentioned_json && mentions_json(text) { history.mentioned_json = true }
     let calls = bw.raw(message, "tool_calls")
     if calls != "null" && (role != "assistant" || !calls.starts_with("[")) { fail problem("Unexpected tool_calls.") }
     if role == "tool" {
         let id = bw.text(message, "tool_call_id")
         let .Some(name) = pending.remove(id) else { fail problem("Tool output has no matching call.") }
-        tool_result(mut history, protocol, id, name, text)
+        tool_result(mut history, protocol, id, name, text, parts)?
         return
     }
     if pending.len() != 0 { fail problem("Missing output for an assistant tool call.") }
@@ -262,8 +283,13 @@ priv fn add_message(mut history: History, protocol: Protocol, message: str, mut 
             history.items.push(out)
         },
         .Responses => {
+            if role == "assistant" && !uses.is_empty() && !history.binding.is_empty() &&
+                replay_assistant(mut history, bw.raw(message, "responseState"), text, uses) { return }
             if !parts.content.is_empty() && (!text.is_empty() || uses.is_empty()) {
-                history.items.push("{$intro,\"content\":${array(parts.content)}}")
+                // A stateless assistant replay is an easy input message, not
+                // a stored output item with a provider-side id and annotations.
+                let content = if role == "assistant" { bw.q(text) } else { array(parts.content) }
+                history.items.push("{$intro,\"content\":$content}")
             }
             for item in uses { history.items.push(item.clone()) }
         },
@@ -277,13 +303,20 @@ priv fn add_message(mut history: History, protocol: Protocol, message: str, mut 
 }
 
 priv fn history_for(request: str, protocol: Protocol) -> History fails { Error } {
+    scoped_history(request, protocol, "")?
+}
+
+priv fn scoped_history(request: str, protocol: Protocol, binding: str) -> History fails { Error } {
     let raw = bw.raw(request, "messages")
     if !raw.starts_with("[") { fail problem("Expected messages in OpenAI chat format.") }
     let messages = bounded_items(raw, 8192)?
     if messages.is_empty() { fail problem("Expected between 1 and 8192 messages.") }
-    let history = History {}
+    let history = History { binding: binding.clone() }
     let pending: Map<str, str> = Map.new()
-    for msg in messages { add_message(mut history, protocol, msg, mut pending)? }
+    for msg in messages {
+        add_message(mut history, protocol, msg, mut pending)?
+        if !history.binding.is_empty() { history.binding = replay_digest("${history.binding}${replay_digest(msg)}") }
+    }
     if pending.len() != 0 { fail problem("Missing output for an assistant tool call.") }
     flush_results(mut history, protocol)
     if history.items.is_empty() { fail problem("A conversation requires a non-system message.") }

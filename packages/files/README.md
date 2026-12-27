@@ -53,7 +53,7 @@ Square brackets in the arguments column represent the positional tuple. A traili
 
 File artifacts include `folder` and `relative`. `type` determines whether the artifact carries `text`, an image data URL, a sandboxed HTML/PDF/audio/video `url`, or an unsupported `reason`. A directory also has `dir:true`.
 
-Search options are `{caseSensitive,wholeWord,regex,include,exclude}`. The last two are comma-separated glob strings. Omitted options use smart-case literal matching. A repository marker enables hidden files by default. File searches honor nested `.gitignore`, `.ignore` and `.rgignore` rules, including common negations, anchoring and double stars. The filename index also includes ignored `.env*` names inside repositories. The include/exclude implementation covers common brace alternatives and globs. It does not read global Git configuration or provide every Git ignore or ripgrep glob extension. Regex mode needs `rg` on PATH. It receives a private pattern file and bounded, descriptor-checked UTF-8 source on stdin.
+Search options are `{caseSensitive,wholeWord,regex,include,exclude}`. The last two are comma-separated glob strings. Omitted options use smart-case literal matching. A repository marker enables hidden files by default. File searches honor nested `.gitignore`, `.ignore` and `.rgignore` rules, including common negations, anchoring and double stars. The filename index also includes ignored `.env*` names inside repositories. The include/exclude implementation covers common brace alternatives and globs. It does not read global Git configuration or provide every Git ignore or ripgrep glob extension. Regex mode compiles the query once using Blood’s native `regex.Matcher` and searches bounded, descriptor-checked UTF-8 source one line at a time. The query and source stay in process. Unsupported constructs such as backreferences and lookbehind return an error.
 
 Comment operations are `{op:"add",group,page,version,anchor,text}`, `{op:"reply",id,text}`, `{op:"status",id,status}`, `{op:"delete",id}` and `{op:"sent",ids}`. Anchors are `{kind:"point",x,y}` or `{kind:"element",selector,tag,text,fx,fy}`. Replies reopen resolved pins. The oldest resolved pin is pruned first at the 500-pin limit. Project artifacts use successful page and code guide calls from the 30 most recent eligible workspace threads, grouped per thread and ordered by latest completion.
 
@@ -88,12 +88,12 @@ Use one private `root` per host session or coordinate its consumers. Each root h
 
 ## Upstream mapping and verification
 
-The wire specification lives in Werk's `packages/protocol/src/host-api/ipc.ts` and `ipc-channels.ts`. Under `packages/host/src/` the corresponding behavior comes from `handlers/file-handlers.ts`, `workspace/workspace-fs.ts`, `workspace/file-index.ts`, `threads/attachments.ts`, `threads/artifacts.ts`, `file-watch.ts`, `canvas/comments.ts`, `canvas/preview-cas.ts`, `canvas/preview-files.ts`, `canvas/canvas-assets.ts` and `canvas/save-page.ts`. Tests exercise upstream explorer, preview, save-page, comment and artifact examples in isolated Blood `TempDir` fixtures, including workspace-generated attachment IDs, real regex subprocesses and native thumbnail resizing when available.
+The wire specification lives in Werk's `packages/protocol/src/host-api/ipc.ts` and `ipc-channels.ts`. Under `packages/host/src/` the corresponding behavior comes from `handlers/file-handlers.ts`, `workspace/workspace-fs.ts`, `workspace/file-index.ts`, `threads/attachments.ts`, `threads/artifacts.ts`, `file-watch.ts`, `canvas/comments.ts`, `canvas/preview-cas.ts`, `canvas/preview-files.ts`, `canvas/canvas-assets.ts` and `canvas/save-page.ts`. Tests exercise upstream explorer, preview, save-page, comment and artifact examples in isolated Blood `TempDir` fixtures, including workspace-generated attachment IDs, native regular expressions and native thumbnail resizing when available.
 
-Run from the repository root with Blood 0.0.25 and ripgrep installed.
+Run from the repository root with Blood 0.0.25 installed.
 
 ```sh
-EXTRA_PKGS="workspace gitops" .local/verify files check packages/files
-EXTRA_PKGS="workspace gitops" .local/verify files lint packages/files
-EXTRA_PKGS="workspace gitops" .local/verify files test packages/files
+blood --frozen check packages/files
+blood --frozen lint packages/files
+blood --frozen test packages/files
 ```

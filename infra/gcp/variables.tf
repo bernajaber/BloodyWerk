@@ -211,6 +211,11 @@ variable "storage" {
     condition     = contains(["disk", "postgres", "postgres-gcs", "gcs"], var.storage)
     error_message = "Choose disk, postgres, postgres-gcs or gcs."
   }
+
+  validation {
+    condition     = var.storage == "disk" || var.sign_in == "google"
+    error_message = "Managed account storage requires Google sign-in. Pairing only supports disk."
+  }
 }
 
 variable "sql_proxy_image" {

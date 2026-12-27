@@ -57,14 +57,14 @@ The table gives suffixes for `BLOODYWERK_`. Empty values fall through to `N8N_WE
 
 | Suffix | Meaning |
 | --- | --- |
-| `TOKEN_FILE` or `TOKEN` | Required operator bearer. Prefer a private regular file of at most 1 KiB. Token length is 32–512 ASCII bearer characters. `SERVER_TOKEN` is a fallback for `TOKEN`. Use only one source. |
+| `TOKEN_FILE` or `TOKEN` | Required operator bearer. Prefer a single-link regular file of at most 1 KiB with mode 0400 or 0600. Token length is 32–512 ASCII bearer characters. `SERVER_TOKEN` is a fallback for `TOKEN`. Use only one source. |
 | `HOST` | `127.0.0.1` by default. `localhost` and `::1` also select loopback. See the proxy restrictions below for `0.0.0.0`. |
 | `PORT` | Defaults to the unprefixed `PORT`, then 4317. Zero requests an ephemeral port printed at startup. |
 | `DATA_DIR` | Defaults to the first existing `~/.n8n-werk-server`, `~/.n8n-loop-server` or `~/.rokura-server`, otherwise the first path. Use a new explicit directory for this build. |
 | `SIGN_IN` | `pairing` by default. `local` is an unverified email flow for isolated HTTP loopback tests. `google` enables account sign-in. |
 | `PUBLIC_URL` | Canonical origin, default `http://localhost:<port>`. Use an HTTPS origin for a proxy. No user info, base path, query or fragment. |
 | `ALLOWED_EMAILS` and `ALLOWED_DOMAINS` | Comma-separated, case-insensitive. A match in either list allows the address. Empty lists allow every address accepted by the configured sign-in provider. |
-| `LOGIN_TOKEN_FILE` or `LOGIN_TOKEN` | Optional, independent Google sign-in bearer restricted to `/auth/`. It must differ from the operator token. |
+| `LOGIN_TOKEN_FILE` or `LOGIN_TOKEN` | Optional, independent Google sign-in bearer restricted to `/auth/`. It must differ from the operator token. The same file permissions apply. |
 | `FOLDERS` | Existing directory shared with all paired devices. Pairing mode only. Without it the server creates an isolated working directory and rejects machine-local project sources. |
 | `WEB_DIR` | Optional existing directory containing trusted web files and any `kit/` resources. Leave unset for a headless service. |
 | `EXTRA_METHODS` | Comma-separated upstream remote invoke names. Only the operator in pairing mode can use this extension. Leave empty unless the host methods and their side effects have been reviewed. |
@@ -99,7 +99,7 @@ The server accepts a text prompt and optional project or thread IDs. It uses a p
 
 ## Data and deployment
 
-The service creates `DATA_DIR/server` with mode 0700. In local mode it stores a versioned `registry.json` with account metadata and SHA-256 bearer digests, the owner profile in `owner/` (or `owner-<folder-digest>/` when a shared folder is configured), signed-in profiles in `accounts/<id>/`, isolated working directories in `working/`, and portable data in `sync/<id>/`. The registry allows 4,096 accounts and 4,096 device/session credentials with an 8 MiB limit. Tokens persist until revoked. Pending pairing codes and login attempts live only in memory. The process rejects malformed registries and insecure state directory modes. Local data, including conversations, is sensitive and is stored in plaintext. Secret-bearing settings require the host’s OS credential vault. The supplied container has no unlocked vault, so settings that require a Keychain or Secret Service entry can fail there. Use OS access controls and encrypted storage.
+The service creates `DATA_DIR/server` with mode 0700. In local mode it stores a versioned `registry.json` with account metadata and SHA-256 bearer digests, the owner profile in `owner/` (or `owner-<folder-digest>/` when a shared folder is configured), signed-in profiles in `accounts/<id>/`, isolated working directories in `working/`, and portable data in `sync/<id>/`. The registry allows 4,096 accounts and 4,096 device/session credentials with an 8 MiB limit. Tokens persist until revoked. Pending pairing codes and login attempts live only in memory. The process rejects malformed registries and insecure state directory modes. Once a directory has been initialized, local markers guard against silently recreating a missing registry or account index. Local data, including conversations, is sensitive and is stored in plaintext. Secret-bearing settings require the host’s OS credential vault. The supplied container has no unlocked vault, so settings that require a Keychain or Secret Service entry can fail there. Use OS access controls and encrypted storage.
 
 ### Account persistence
 
@@ -112,11 +112,11 @@ Choose one mode with the following environment variables. Each name in the table
 | `gcs` | `GCS_BUCKET` and `GCS_ACCESS_TOKEN_FILE` | GCS | GCS |
 | `postgres-gcs` | Both sets of settings | PostgreSQL | GCS |
 
-Cloud credential files must be absolute, single-link regular files accessible only by the owner, preferably mode 0400 or 0600. Keep them outside all served or shared trees. For each credential configure one of the file or direct environment forms. The database URL is read on startup. The GCS client reopens the token file for each request, so a separate trusted service can atomically rotate short-lived access tokens.
+Cloud credential files must be absolute, single-link regular files of at most 16 KiB, with mode 0400 or 0600. Keep them outside all served or shared trees. For each credential configure one of the file or direct environment forms. The database URL is read on startup. The GCS client reopens the token file for each request, so a separate trusted service can atomically rotate short-lived access tokens.
 
 PostgreSQL uses the system `psql` client. Use a dedicated database role with permission to initialize and own the `bloodywerk_store_v1` schema and create temporary tables. Superusers and roles that bypass row-level security are refused. Supply a `postgresql://user:password@host:5432/database` URL with correctly percent-encoded credentials through the secret manager. TLS defaults to `sslmode=verify-full` with the system CA bundle or `DB_CA_FILE`. Only a loopback database may opt into `sslmode=disable`. Custom `DATA_SCHEMA` values are unsupported.
 
-GCS uses system curl and verified HTTPS to `storage.googleapis.com`. The bucket must already exist. Grant only the required object read, creation and replacement permissions under `bloodywerk/v1/`. No end-user request selects the endpoint. `GCS_API_BASE_URL` permits a loopback fixture for isolated tests. Never use it with production credentials.
+GCS uses system curl and verified HTTPS to `storage.googleapis.com`. The bucket must already exist. Grant `storage.objects.get` and `storage.objects.create` under `bloodywerk/v1/`. GCS-only storage also needs `storage.objects.delete` to replace mutable registry and index objects. A format marker prevents switching an existing bucket between GCS-only and combined PostgreSQL modes. See the [cloudstore guide](../../packages/cloudstore/README.md) for grants, recovery and testing. No end-user request selects the endpoint. `GCS_API_BASE_URL` permits a loopback fixture for isolated tests. Never use it with production credentials.
 
 Keep a persistent private `DATA_DIR` for all modes. A backend identifier is pinned in `DATA_DIR/server/backend`. Startup refuses to switch that directory to a different destination, silently fall back to local storage, or initialize a cloud backend over an existing local profile. Changes publish object bytes first, then conditionally replace a versioned account index or registry. A competing write returns HTTP 409. Read the latest state before retrying. Cloud registry reads authorize requests and periodically revalidate live streams. Loss of registry access clears cached account authority and requests cancellation of an active turn.
 
@@ -127,7 +127,7 @@ Use **one active server** per backend. The cloud adapter persists the account re
 The packaged runtime targets **Linux with glibc**. Build `dist/server` on a compatible Linux host and architecture using the command above. A macOS executable cannot run in these images. The Docker context contains only the executable. Review the image base and dependency versions before production use.
 
 - `Dockerfile` creates a non-root Debian runtime with UID/GID 10001, system certificates, curl, Git, the PostgreSQL client, a loopback readiness check and a writable state directory.
-- `docker-compose.yml` uses Linux host networking to bind the host’s loopback address. It drops capabilities, mounts a named state volume and a read-only operator secret, and uses a read-only root filesystem. Set `BLOODYWERK_OPERATOR_FILE` to an absolute path readable by UID 10001. Compose file-backed secrets can retain the original host ownership. Check access without making the file public. `.env.example` lists the interpolation variables.
+- `docker-compose.yml` uses Linux host networking to bind the host’s loopback address. It drops capabilities, mounts a named state volume and a read-only operator secret, and uses a read-only root filesystem. Set `BLOODYWERK_OPERATOR_FILE` to an absolute path owned by UID 10001 with mode 0400 or 0600. Compose file-backed secrets can retain the original host ownership. Check access without making the file public. `.env.example` lists the interpolation variables.
 - `Dockerfile.headless` is an extract-only image with `/opt/bloodywerk/server`. The target must supply a compatible runtime and platform tools. Verify the extracted executable with the smoke script before installing it.
 
 The following commands build locally and check the Compose configuration. They do not start a service.

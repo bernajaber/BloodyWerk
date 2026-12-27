@@ -70,6 +70,8 @@ run "private_managed_sync_preserves_posix_state_and_least_privilege" {
       one(google_storage_bucket.blobs[0].lifecycle_rule[0].condition).days_since_noncurrent_time == 30 &&
       !strcontains(output.blobs_bucket, var.project_id) &&
       google_service_account.host.account_id != google_service_account.objects[0].account_id &&
+      length(google_storage_bucket_iam_member.replace_heads) == 0 &&
+      strcontains(google_storage_bucket_iam_member.objects[0].condition[0].expression, "/objects/bloodywerk/v1/") &&
       toset(google_project_iam_custom_role.objects[0].permissions) == toset(["storage.objects.get", "storage.objects.create"]) &&
       toset(google_project_iam_custom_role.mint[0].permissions) == toset(["iam.serviceAccounts.getAccessToken"])
     )
@@ -102,7 +104,10 @@ run "gcs_only_can_conditionally_replace_indexes" {
     condition = (
       length(google_sql_database_instance.postgres) == 0 &&
       length(google_project_iam_member.sql) == 0 &&
-      toset(google_project_iam_custom_role.objects[0].permissions) == toset(["storage.objects.get", "storage.objects.create", "storage.objects.delete"]) &&
+      toset(google_project_iam_custom_role.objects[0].permissions) == toset(["storage.objects.get", "storage.objects.create"]) &&
+      toset(google_project_iam_custom_role.replace_heads[0].permissions) == toset(["storage.objects.delete"]) &&
+      strcontains(google_storage_bucket_iam_member.replace_heads[0].condition[0].expression, "registry.json") &&
+      strcontains(google_storage_bucket_iam_member.replace_heads[0].condition[0].expression, "resource.name.endsWith('/index.json')") &&
       strcontains(google_compute_instance.server[0].metadata_startup_script, "BLOODYWERK_GCS_ACCESS_TOKEN_FILE") &&
       !strcontains(google_compute_instance.server[0].metadata_startup_script, "BLOODYWERK_DATABASE_URL") &&
       !strcontains(google_compute_instance.server[0].metadata_startup_script, "bloodywerk-sql.service")

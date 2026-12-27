@@ -1,0 +1,155 @@
+/// OpenAI stateless function calling. Only the vendor's completed encrypted
+/// reasoning items may survive a model turn. Message and call markers record
+/// output order without storing a second copy of the assistant's content.
+namespace models
+
+priv struct Replay {
+    binding: str = "",
+    slots: Map<u64, str> = Map.new(),
+    size: u64 = 0,
+    encrypted: bool = false,
+}
+
+priv fn replay_digest(value: str) -> str { std.enc.hex_32(std.crypto.sha256(value)) }
+
+/// Match the exact saved connection, model, auth mode and optional run ID.
+/// Never derive this routing check from a key or token. Unbound requests and
+/// compatible gateways continue to use ordinary stateless messages.
+priv fn replay_seed(request: str, t: Target) -> str {
+    if t.protocol != .Responses || t.base != PLAN_BASE || (t.provider != "openai" && t.provider != "openai-responses") ||
+        bw.text(request, "keySource") != "credential" { return "" }
+    let id = bw.text(request, "credentialId")
+    if id.is_empty() || id.len() > 512 { return "" }
+    let mode = if t.plan.is_some() { "chatgpt-subscription" } else { "api-key" }
+    let fields: Vec<str> = [t.provider.clone(), t.model.clone(), t.base.clone(), mode, id, bw.text(request, "cacheKey")]
+    replay_digest(std.json.encode(fields))
+}
+
+priv fn replay_tag(binding: str, text: str, items: str) -> str {
+    replay_digest("$binding${replay_digest(text)}${replay_digest(items)}")
+}
+
+priv fn call_marker(id: str, name: str, args: str) -> str {
+    let fields: Vec<str> = [id.clone(), name.clone(), args.trim()]
+    let digest = replay_digest(std.json.encode(fields))
+    "{\"call\":\"$digest\"}"
+}
+
+/// Project the vendor item onto a fixed set of fields in both directions.
+/// Keep the required empty summary. Ignore summaries, plaintext content,
+/// annotations and all other data, even when supplied alongside ciphertext.
+priv fn encrypted_item(item: str) -> str {
+    if bw.text(item, "type") != "reasoning" || item.len() > MAX_ARGS || !bw.unique_json(item) { return "" }
+    if bw.raw(item, "status") != "null" && bw.text(item, "status") != "completed" { return "" }
+    let id = bw.text(item, "id")
+    let data = bw.text(item, "encrypted_content")
+    if !id.starts_with("rs_") || id.len() <= 3 || id.len() > 512 || data.is_empty() || data.starts_with("sk-") { return "" }
+    for i in 3..id.len() {
+        let c = id.byte(i)
+        if !alnum(c) && c != '-' && c != '_' { return "" }
+    }
+    for i in 0..data.len() {
+        let c = data.byte(i)
+        if !alnum(c) && c != '-' && c != '_' && c != '+' && c != '/' && c != '=' && c != '.' { return "" }
+    }
+    "{\"type\":\"reasoning\",\"id\":${bw.q(id)},\"encrypted_content\":${bw.q(data)},\"summary\":[]}"
+}
+
+priv fn remember_slot(mut trace: Replay, slot: u64, value: str) {
+    if trace.binding.is_empty() { return }
+    if slot >= MAX_PARTS || value.is_empty() || trace.size + value.len() > MAX_ARGS || trace.slots.contains(slot) {
+        trace = Replay {}
+        return
+    }
+    trace.size += value.len()
+    trace.slots.insert(slot, value.clone())
+}
+
+priv fn remember_reasoning(mut trace: Replay, slot: u64, item: str) {
+    // An output_item.done takes precedence over its repetition in the
+    // final snapshot. Never record an output_item.added fragment.
+    if trace.binding.is_empty() || trace.slots.contains(slot) { return }
+    let clean = encrypted_item(item)
+    if !clean.is_empty() { trace.encrypted = true }
+    remember_slot(mut trace, slot, clean)
+}
+
+priv fn replay_phase(item: str) -> str {
+    let phase = bw.text(item, "phase")
+    if phase == "commentary" || phase == "final_answer" { return ",\"phase\":${bw.q(phase)}" }
+    ""
+}
+
+priv fn remember_message(mut trace: Replay, slot: u64, item: str) {
+    if trace.binding.is_empty() || trace.slots.contains(slot) { return }
+    let visible = Reply {}
+    text_content(mut visible, bw.raw(item, "content")) catch { Error { .. } => { trace = Replay {}; return } }
+    remember_slot(mut trace, slot, "{\"bytes\":${visible.text.len()}${replay_phase(item)}}")
+}
+
+priv fn response_state(mut r: Reply, t: Target) -> str {
+    if !r.replay.encrypted || r.tools.is_empty() { return "" }
+    for call in r.tools {
+        if call.id.is_empty() { return "" }
+        remember_slot(mut r.replay, call.slot, call_marker(call.id, call.name, call.arguments))
+    }
+    if r.replay.binding.is_empty() { return "" }
+    let items: Vec<str> = []
+    let bytes: u64 = 0
+    let count = r.replay.slots.len()
+    for i in 0..count {
+        let .Some(part) = r.replay.slots.remove(i) else { return "" }
+        bytes += bw.num(part, "bytes")
+        items.push(part)
+    }
+    if bytes != r.text.len() { return "" }
+    let raw = array(items)
+    let tag = replay_tag(r.replay.binding, r.text, raw)
+    let state = "{\"context\":\"$tag\",\"items\":$raw}"
+    if state.len() > MAX_ARGS || (!t.key.is_empty() && state.contains(t.key)) { return "" }
+    if t.plan is .Some(grant) { if state.contains(grant.access) { return "" } }
+    state
+}
+
+priv fn turn_result(mut r: Reply, t: Target, streamed: bool) -> str fails { Error } {
+    let result = reply_json(mut r, "${t.provider}/${t.model}", streamed)?
+    let state = response_state(mut r, t)
+    if state.is_empty() { return result }
+    bw.put(result, "responseState", state)
+}
+
+/// Rebuild only from the current validated tool calls and visible text.
+/// Bad, stale or oversized state is optional. Do not change history until
+/// the entire sequence has been checked.
+priv fn replay_assistant(mut history: History, state: str, text: str, calls: Vec<str>) -> bool {
+    if !state.starts_with("{") || state.len() > MAX_ARGS || !bw.unique_json(state) { return false }
+    let raw = bw.raw(state, "items")
+    if bw.text(state, "context") != replay_tag(history.binding, text, raw) { return false }
+    let items = bounded_items(raw, MAX_PARTS) catch { Error { .. } => return false }
+    let result: Vec<str> = []
+    let offset: u64 = 0
+    let index: u64 = 0
+    let encrypted = false
+    for part in items {
+        if bw.text(part, "type") == "reasoning" {
+            let clean = encrypted_item(part)
+            if clean.is_empty() { return false }
+            result.push(clean)
+            encrypted = true
+        } else if bw.raw(part, "call") != "null" {
+            if index >= calls.len() { return false }
+            let call = calls[index]
+            if part != call_marker(bw.text(call, "call_id"), bw.text(call, "name"), bw.text(call, "arguments")) { return false }
+            result.push(call.clone())
+            index += 1
+        } else {
+            let n = bw.num(part, "bytes")
+            if n == 0 || n > text.len() - offset || !text.is_char_boundary(offset + n) { return false }
+            result.push("{\"role\":\"assistant\",\"content\":${bw.q(text[offset..offset + n])}${replay_phase(part)}}")
+            offset += n
+        }
+    }
+    if !encrypted || offset != text.len() || index != calls.len() { return false }
+    for row in result { history.items.push(row.clone()) }
+    true
+}

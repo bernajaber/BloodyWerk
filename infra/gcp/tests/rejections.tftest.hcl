@@ -121,7 +121,12 @@ run "gcs_is_not_a_posix_mount" {
 
 run "postgres_needs_pinned_proxy" {
   command = plan
-  variables { storage = "postgres" }
+  variables {
+    sign_in         = "google"
+    allowed_domains = ["example.org"]
+    storage         = "postgres"
+    secret_versions = { operator = 1, tls-cert = 1, tls-key = 1, login = 1, google-client-id = 1, google-client-secret = 1 }
+  }
   expect_failures = [var.sql_proxy_image]
 }
 
@@ -167,4 +172,11 @@ run "oversized_service_account_id" {
     service_name    = "an-excessively-long-deployment-name"
   }
   expect_failures = [var.service_name]
+}
+
+
+run "pairing_requires_a_local_registry" {
+  command = plan
+  variables { storage = "gcs" }
+  expect_failures = [var.storage]
 }

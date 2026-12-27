@@ -81,6 +81,10 @@ Moving forward from a user gate pauses for approval unless forced. Moving backwa
 | `appendScratchpadEntry` | `[{padId,keyPrefix?,content?,data?,actor?,ttlMs?}]` | Entry with a timestamp and unique suffix |
 | `deleteScratchpadEntry` | `[padId,keyOrId]` | Boolean |
 
+The trusted storage functions `scratchpad_snapshot(root)` and `scratchpad_prune(root)` return every live entry and the number removed, respectively. A version conflict returns `SCRATCHPAD_VERSION_CONFLICT` with `padId`, `key`, `expected` and `actual` from the same transaction. Missing entries have version zero.
+
+For remote storage, `scratchpad_apply(method, args, previous)` accepts the eight operations above, `snapshot` or `pruneExpired`. It reads a trusted v1 document or an empty initial string and returns a value and the next serialized document. The server must supply the current account's document and commit the result against the same head revision. Clients cannot set the clock or supply a document over RPC.
+
 Writes can create pads implicitly using `padTitle`, `padDescription`, `padKind` and `padTtlMs`. Pad kinds are general, status-ledger and trace-audit. Content and compact structured data each have a 16,000 UTF-16 unit limit. `expectedVersion:0` is create-only. Omit the version for an unconditional upsert. An entry TTL overrides the pad setting, with a seven-day default and maximum. Every operation prunes expired entries inside the lock. An expired entry can be recreated at version one.
 
 ### Todos

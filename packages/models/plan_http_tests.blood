@@ -1,0 +1,136 @@
+namespace models
+
+/// Exercise the real curl pipe, headers, deadline and decoder with a
+/// synthetic grant. This adapter exists only in the test compilation.
+priv layer FixturePlanHttp(port: u16): PlanHttp needs { std.sys.Process, std.sys.Clock, Cancellation, Deltas } {
+    fn send(url: str, headers: Vec<str>, body: str, seconds: u64, mut live: Live) -> HttpResponse fails { Error } {
+        let path = if body.is_empty() { "/v1/models" } else { "/v1/responses" }
+        assert url == "https://api.openai.com$path"
+        assert headers.contains("Authorization: Bearer synthetic.plan-grant")
+        assert seconds > 0 && seconds <= 300
+        send_cancellable("http://127.0.0.1:$port$path", headers, body, seconds, mut live)?
+    }
+}
+
+priv fn fixture_plan_turn(port: u16, request: str) -> str
+    needs { std.sys.Clock, std.sys.Process, std.sys.Env, Cancellation, Deltas } {
+    provide { FixturePlanHttp(port) } {
+        let value = run_completion(request) catch { Error { message } => return bw.err(message) }
+        bw.ok(value)
+    }
+}
+
+priv fn serve_plan(request: str, responses: Vec<str>) -> (str, Vec<str>)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.tasks.Tasks, Cancellation, Deltas }
+    fails { std.sys.IoError } {
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { serve(listener, responses) }
+        let reply = fixture_plan_turn(port, request)
+        (reply, server.join_ok())
+    }
+}
+
+test "ChatGPT streams the first visible delta before completion and accounts for cached and reasoning tokens" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, RecordDeltas() } {
+        let first = events([r#"{"type":"response.output_text.delta","delta":"Olá"}"#])
+        let last = events([
+            r#"{"type":"response.output_text.done","text":"Olá 🌎"}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Olá 🌎"}]}],"usage":{"input_tokens":17,"output_tokens":8,"input_tokens_details":{"cached_tokens":7},"output_tokens_details":{"reasoning_tokens":2}}}}"#,
+        ])
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (result, sent) = scope {
+            let server = fork { gated_response(listener, first, last) }
+            let reply = fixture_plan_turn(port, bw.put(PLAN_FIXTURE, "stream", "true"))
+            (reply, server.join_ok())
+        }
+        assert sent && bw.flag(result, "ok")
+        assert Received.pieces() == ["Olá", " 🌎"]
+        let value = bw.raw(result, "value")
+        assert bw.text(value, "text") == "Olá 🌎" && bw.text(value, "model") == "openai/gpt-6.1-sol"
+        let usage = bw.raw(value, "usage")
+        assert bw.num(usage, "input") == 17 && bw.num(usage, "cacheRead") == 7
+        assert bw.num(usage, "output") == 8 && bw.num(usage, "reasoning") == 2
+    }
+}
+
+test "ChatGPT always requests SSE and consumes a complete namespaced call when callbacks are disabled" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, RecordDeltas() } {
+        let name = plan_name("weather.city")
+        let wire = events([
+            r#"{"type":"response.output_text.delta","delta":"Checking"}"#,
+            "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"name\":\"$name\",\"namespace\":\"werk\",\"type\":\"function_call\",\"call_id\":\"a\",\"arguments\":\"\"}}",
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"city\":"}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"\"Málaga\"}"}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":90,"output_tokens":10}}}"#,
+        ])
+        let request = bw.put(PLAN_FIXTURE, "tools", r#"[{"type":"function","function":{"name":"weather.city"}}]"#)
+        request = bw.put(request, "stream", "false")
+        request = bw.put(request, "maxTokens", "512")
+        request = bw.put(request, "cacheKey", bw.q("workspace-key-123"))
+        request = bw.put(request, "headers", r#"{"X-Secret":"hidden"}"#)
+        let (result, seen) = serve_plan(request, [fixture_reply(200, wire)])?
+        assert seen.len() == 1 && seen[0].starts_with("POST /v1/responses ")
+        assert seen[0].contains("Authorization: Bearer synthetic.plan-grant")
+        assert seen[0].contains("Accept: text/event-stream") && !seen[0].contains("X-Secret")
+        for key in ["session-id", "thread-id", "x-client-request-id"] { assert seen[0].contains("$key: workspace-key-123") }
+        let body = request_body(seen[0])
+        assert !body.contains("synthetic") && !body.contains("max_output_tokens") && !body.contains("access")
+        assert bw.flag(body, "stream") && bw.raw(body, "store") == "false"
+        assert Received.pieces().is_empty() && bw.flag(result, "ok")
+        let value = bw.raw(result, "value")
+        assert bw.text(value, "text") == "Checking" && bw.text(value, "finishReason") == "tool_calls"
+        let call = bw.at(bw.raw(value, "toolCalls"), 0)
+        assert bw.text(call, "name") == "weather.city" && bw.text(call, "id") == "a"
+        assert bw.text(call, "arguments") == r#"{"city":"Málaga"}"#
+    }
+}
+
+test "ChatGPT discovery sends a bearer only to the account catalog and preserves visible service order" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, Quiet } {
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let data = r#"{"models":[{"slug":"hidden","visibility":"hide"},{"slug":"unlisted"},{"slug":"gpt-6.1-sol","display_name":"Zürich","visibility":"list","context_window":222000,"access":"synthetic.plan-grant"},{"slug":"gpt-new","display_name":"Alpha","visibility":"list"},{"slug":"gpt-new","visibility":"list"},{"slug":"../oops","visibility":"list"}],"data":[{"id":"ignored"}]}"#
+        let replies: Vec<str> = [fixture_reply(200, data)]
+        let (answer, seen) = scope {
+            let server = fork { serve(listener, replies) }
+            let result = provide { FixturePlanHttp(port) } { try discover_plan(PLAN_FIXTURE, Catalog {}) }
+            (result, server.join_ok())
+        }
+        assert seen.len() == 1 && seen[0].starts_with("GET /v1/models ")
+        assert seen[0].contains("Accept: application/json") && request_body(seen[0]).is_empty()
+        let body = answer?
+        assert !body.contains("synthetic") && !body.contains("hidden") && !body.contains("ignored")
+        let rows = bw.items(body)
+        assert rows.len() == 2 && bw.text(rows[0], "id") == "gpt-6.1-sol"
+        assert bw.text(rows[0], "name") == "Zürich" && bw.num(rows[0], "contextWindow") == 222000
+        assert bw.text(rows[1], "name") == "Alpha"
+    }
+}
+
+test "ChatGPT failures never retry a denied grant or plan limit or expose echoes in deltas or errors" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, RecordDeltas() } {
+        let request = bw.put(PLAN_FIXTURE, "stream", "true")
+        let error = r#"{"error":{"message":"synthetic.plan-grant","code":"subscription_sharing_usage_limit_exceeded"}}"#
+        for status in [401u64, 403, 429, 302] {
+            let reply = if status == 429 { fixture_reply(status, error) }
+                else { fixture_reply(status, r#"{"detail":"synthetic.plan-grant"}"#) }
+            let (result, seen) = serve_plan(request, [reply])?
+            assert seen.len() == 1 && !bw.flag(result, "ok") && !result.contains("synthetic")
+            assert result.contains("HTTP $status")
+            if status == 401 { assert result == bw.err("$PLAN_RECONNECT (HTTP 401)") }
+            if status == 429 { assert result.contains("https://chatgpt.com/settings/usage") }
+        }
+        assert Received.pieces().is_empty()
+        let late = events([r#"{"type":"response.output_text.delta","delta":"prefix"}"#,
+            "{\"type\":\"response.failed\",\"response\":$error}"])
+        let (result, seen) = serve_plan(request, [fixture_reply(200, late)])?
+        assert seen.len() == 1 && Received.pieces() == ["prefix"]
+        assert !bw.flag(result, "ok") && !result.contains("synthetic") && result.contains("subscription_sharing_usage_limit_exceeded")
+    }
+}

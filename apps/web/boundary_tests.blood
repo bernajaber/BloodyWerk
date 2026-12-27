@@ -1,0 +1,134 @@
+namespace web
+
+priv const TEST_TOKEN: str = "example-api-token-0123456789-not-real"
+priv const TEST_ACCESS: str = "example-web-login-0123456789-not-real"
+
+priv fn fixture(port: u16 = 9) -> Config {
+    Config { port: 4318, endpoint: "http://127.0.0.1:$port", token: TEST_TOKEN, access_digest: digest(TEST_ACCESS) }
+}
+
+priv fn submitted(body: str) -> Request fails { Error } {
+    Request { method: "POST", fields: fields(body)? }
+}
+
+test "A web endpoint must be one origin and plain HTTP may only address loopback" {
+    for value in ["http://127.0.0.1:4317", "http://[::1]:1222", "http://localhost", "https://workspace.example:8443"] {
+        assert endpoint("$value/")? == value
+    }
+    for value in ["", "/api", "http://machine", "http://127.0.0.1.example", "https://user@example.org", "file:///a",
+        "https://example.org:0", "http://127.0.0.1:/", "https://example.org/a", "https://example.org?q=1",
+        "https://example.org#x", "https://example.org\nurl = \"example\"", "http://127.1", "http://0.0.0.0", "https://host%2f"] {
+        assert (try endpoint(value)).is_err()
+    }
+    assert valid_secret(TEST_ACCESS) && !valid_secret("short") && !valid_secret("$TEST_TOKEN\n")
+    let cfg = fixture()
+    let cmd = command(12)
+    assert cmd.program == "/usr/bin/curl" && cmd.args[0] == "-q" && cmd.env == .Some(["LC_ALL=C"])
+    assert !cmd.args.contains("--location") && !cmd.args.contains("--insecure")
+    assert !std.text.join(cmd.args, " ").contains(TEST_TOKEN)
+    let wire = upstream_input(cfg, .Call, r#"{"text":"Message\nurl = \"malformed\""}"#)?
+    assert wire.contains("Authorization: Bearer $TEST_TOKEN") && !wire.contains("\nurl =")
+    assert !wire.contains(TEST_ACCESS)
+}
+
+test "HTTP form framing rejects cross-origin sends, duplicate fields and ambiguous requests" {
+    let lead = "POST /send HTTP/1.1\r\nHost: 127.0.0.1:4318\r\nOrigin: http://127.0.0.1:4318\r\n"
+    let payload = "prompt=Hi+there%21&run=1"
+    let raw = "${lead}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${payload.len()}\r\n\r\n$payload"
+    let frame = Frame {}
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(raw)
+    for i in 0..buf.len() {
+        assert !read_request(buf.view_range(0, i), mut frame, 4318)?
+    }
+    assert read_request(buf.view_of(), mut frame, 4318)?
+    assert field(frame.request, "prompt") == "Hi there!"
+    for bad in [raw.replace("Host: 127.0.0.1", "Host: example.org"), raw.replace("http://127.0.0.1", "http://127.0.0.2"),
+        raw.replace("Origin:", "Unused:"), raw.replace("Origin:", "Sec-Fetch-Site: cross-site\r\nOrigin:"),
+        raw.replace("Origin:", "Transfer-Encoding: chunked\r\nOrigin:"), raw.replace("Origin:", "Content-Length: 1\r\nOrigin:"),
+        raw.replace("POST /send", "POST //send"), raw.replace("POST /send", "POST /send?run=3"), raw.replace("Origin:", "Host: other\r\nOrigin:")] {
+        let req = Frame {}
+        assert (try read_request(bad, mut req, 4318)).is_err()
+    }
+    for q in ["csrf=a&csrf=b","prompt=%GG","bad%00key=x","a=b%00","key=%FF","k=x%0Ay"] { assert (try fields(q)).is_err() }
+}
+
+test "One HttpOnly sign-in owns an expiring session with independent form protection" {
+    provide { std.sys.Host } {
+        let cfg = fixture()
+        let state = State {}
+        let login = submitted("key=$TEST_ACCESS")?
+        let response = sign_in(cfg, mut state, login, 100)?
+        assert response.cookie.contains("HttpOnly; SameSite=Strict") && !response.cookie.contains(TEST_TOKEN) && !response.cookie.contains(TEST_ACCESS)
+        let req = submitted("csrf=wrong")?
+        req.cookie = response.cookie.split(";")[0].clone()
+        assert !authenticated(mut state.session, req, cfg.port, 120)
+        req.fields.insert("csrf", state.session.csrf.clone())
+        assert authenticated(mut state.session, req, cfg.port, 150)
+        let before = req.cookie.clone()
+        req.cookie = "$before; $before"
+        assert !authenticated(mut state.session, req, cfg.port, 180)
+        req.cookie = before
+        let rotated = sign_in(cfg, mut state, login, 200)?
+        assert !authenticated(mut state.session, req, cfg.port, 210)
+        req.cookie = rotated.cookie.split(";")[0].clone()
+        req.fields.insert("csrf", state.session.csrf.clone())
+        assert authenticated(mut state.session, req, cfg.port, 300)
+        assert !authenticated(mut state.session, req, cfg.port, 300 + IDLE)
+        for _ in 0..8 { assert (try sign_in(cfg, mut state, submitted("key=wrong")?, 400)).is_err() }
+        assert (try sign_in(cfg, mut state, login, 500)).is_err()
+        let _ = sign_in(cfg, mut state, login, 65000)?
+        let _ = sign_out(cfg, mut state)
+        assert state.session.digest.is_empty()
+    }
+}
+
+test "Turn input permits only a prompt and current project and thread IDs" {
+    let state = State {}
+    let req = submitted("run=0&prompt=Hello%0D%0Athere%21&thread=abc&project=p")?
+    let turn = requested_turn(state, req, 500)?
+    assert bw.text(turn.body, "prompt") == "Hello\nthere!" && bw.text(turn.body,"projectId") == "p"
+    assert bw.keys(turn.body).len() == 3 && bw.text(turn.body,"threadId") == "abc"
+    for bad in ["run=0&prompt=hi&policy=auto", "run=0&prompt=hi&endpoint=example", "run=1&prompt=hi", "run=0&prompt=hi&thread=../a", "run=0&prompt=++"] {
+        assert (try requested_turn(state, submitted(bad)?, 500)).is_err()
+    }
+    state.turn = turn
+    assert (try requested_turn(state, req, 501)).is_err()
+}
+
+test "The event stream handles a split Unicode scalar and ignores other sessions, old sequences and notices" {
+    let stream = Stream {}
+    let turn = Turn { prompt: "Hi", project: "p", active: true }
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n: connected\n\n"
+    for row in [
+        r#"{"type":"turn.started","text":"Hi","projectId":"other","sessionId":"b","seq":1}"#,
+        r#"{"type":"assistant.delta","text":"other","sessionId":"b","seq":2}"#,
+        r#"{"type":"turn.started","text":"Hi","projectId":"p","sessionId":"a","seq":0}"#,
+        r#"{"type":"assistant.delta","text":"Hello 🌍","sessionId":"a","seq":1}"#,
+        r#"{"type":"assistant.delta","text":"again","sessionId":"a","seq":1}"#,
+        r#"{"type":"assistant.delta","text":"other","sessionId":"b","seq":2}"#
+    ] { response.push("data: {\"name\":\"event\",\r\ndata: \"payload\":$row}\r\n\r\n") }
+    response.push("data: {\"name\":\"settingsChanged\",\"payload\":{\"text\":\"private\"}}\n\n")
+    let bytes: [u8] = response
+    for i in 0..bytes.len() {
+        stream.bytes.push_bytes(bytes[i..i+1])
+        stream_received(mut stream, mut turn)?
+    }
+    assert turn.stream && turn.observed && turn.answer == "Hello 🌍" && turn.thread == "a"
+    complete(mut turn, bw.ok(r#"{"status":"completed","threadId":"a","text":"Final","usage":{"inputTokens":4,"outputTokens":3}}"#))?
+    assert !turn.active && turn.answer == "Final" && turn.tokens == 7
+}
+
+test "Errors, redirects, untrusted HTML and reflected API secrets never become responses" {
+    let cfg = fixture()
+    for raw in [
+        "HTTP/1.1 302 Found\r\nLocation: https://other.test\r\n\r\n{}",
+        "HTTP/1.1 401 Denied\r\nContent-Type: application/json\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"debug\":\"$TEST_TOKEN\"}"
+    ] { assert (try document(raw, TEST_TOKEN)).is_err() }
+    let reply = serialize(cfg, Response { body: TEST_TOKEN }, false).to_str()?
+    assert reply.contains("500 Internal Server Error") && !reply.contains(TEST_TOKEN)
+    let redirected = serialize(cfg, redirect("//example.org"), false).to_str()?
+    assert !redirected.contains("Location:") && redirected.contains("default-src 'none'") && redirected.contains("no-referrer")
+}

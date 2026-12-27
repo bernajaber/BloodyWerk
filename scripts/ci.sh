@@ -1,6 +1,7 @@
 #!/bin/sh
 # The release CLI, supervisor and server used by the tests come from this checkout.
 set -eu
+umask 022
 cd "$(dirname "$0")/.."
 ./scripts/bootstrap.sh
 export PATH="$PWD/.local/toolchain:$PATH"
@@ -25,6 +26,7 @@ mkdir "$tmp/project" "$tmp/home"
 export BLOOD_NO_VERDICT_CACHE=1
 export BLOODYWERK_TEST_BIN="$PWD/build/bin/werk"
 export BLOODYWERK_SERVER_TEST_BIN="$PWD/build/bin/bloodywerk-server"
+export BLOODYWERK_WEB_TEST_BIN="$PWD/build/bin/bloodywerk-web"
 export BLOODYWERK_TERMINAL_WORKER="$PWD/build/bin/bloodywerk-terminal"
 export BLOODYWERK_HOME="$tmp/state"
 

@@ -17,9 +17,9 @@ cd "$name"
 
 Keep the extracted directory together. The desktop uses its sibling `werk`
 for local requests and finds wgpu-native in `../lib` relative to the executable.
-The terminal helper is `bin/bloodywerk-terminal`. The separate
-`bin/bloodywerk-server` needs its own configuration and does not start when
-the archive is unpacked. The compiler is only needed for source builds.
+The terminal helper is `bin/bloodywerk-terminal`. The API server and web UI
+are separate programs. Neither starts automatically. The compiler is only
+needed for source builds.
 
 The desktop needs X11 or Wayland, fonts and a working Vulkan driver. These
 packages cover the Ubuntu runtime and common local tools. Mesa includes
@@ -48,12 +48,67 @@ and `share/icons/hicolor/scalable/apps/bloodywerk.svg` to the same relative
 locations below `$HOME/.local/share` (starting at `applications/` and `icons/`).
 The archive installs nothing automatically.
 
+## Run the web UI locally
+
+`bin/bloodywerk-web` serves one operator on a trusted computer. It uses
+`/usr/bin/curl` to talk to the API server and renders HTML in Blood. The web
+UI and server run without a display, Vulkan, Node or a static asset directory.
+For web use alone, install `ca-certificates`, `curl`, `git` and `openssl`.
+
+Run the following once to create two independent keys in a new private
+directory outside any workspace. Keep these files for subsequent starts.
+The API bearer authorizes access to the workspace. Only the separate
+browser key belongs in the sign-in form.
+
+```sh
+(
+  set -eu
+  umask 077
+  dir="$HOME/.bloodywerk-service"
+  mkdir "$dir"
+  openssl rand -hex 32 > "$dir/operator.token"
+  openssl rand -hex 32 > "$dir/browser.key"
+)
+```
+
+From the extracted archive, start the API server in one terminal. This
+example uses a new local data directory and the default pairing mode.
+The clean environment keeps other service and provider settings out of
+both processes. No model turns are enabled by these commands.
+
+```sh
+env -i HOME="$HOME" PATH=/usr/bin:/bin \
+  BLOODYWERK_TOKEN_FILE="$HOME/.bloodywerk-service/operator.token" \
+  BLOODYWERK_DATA_DIR="$HOME/.bloodywerk-service/state" \
+  ./bin/bloodywerk-server
+```
+
+From the same archive in a second terminal, start the web UI.
+
+```sh
+env -i HOME="$HOME" PATH=/usr/bin:/bin \
+  BLOODYWERK_WEB_ENDPOINT=http://127.0.0.1:4317 \
+  BLOODYWERK_WEB_TOKEN_FILE="$HOME/.bloodywerk-service/operator.token" \
+  BLOODYWERK_WEB_ACCESS_KEY_FILE="$HOME/.bloodywerk-service/browser.key" \
+  ./bin/bloodywerk-web
+```
+
+Open the printed address (by default `http://127.0.0.1:4318`) locally and
+sign in with the contents of `browser.key`. Keep the token and key private.
+Both files must be regular, single-link files with mode 0400 or 0600. The
+browser connection uses plain HTTP on loopback. Do not forward the port or
+expose it through a public proxy. Use Ctrl+C in each terminal to stop.
+Signing out ends the browser session and leaves the API bearer valid.
+
 ## Build from the source checkout
 
 Use a clean Ubuntu 24.04 amd64 or arm64 machine with the standard updates
 and universe repositories enabled. Only the apt provisioning step uses root.
 Ubuntu supplies Clang 19, the platform headers and the test tools. Package
 patch levels follow Ubuntu updates. No third-party apt repository is needed.
+On x86_64, the compiler itself requires x86-64-v3. Some emulators report
+`x86_64` but expose only x86-64-v2. Setting `BLOOD_CPU=generic` affects the
+generated program and leaves the compiler's own CPU requirement unchanged.
 
 ```sh
 sudo ./scripts/linux/install-deps.sh
@@ -63,18 +118,20 @@ sudo ./scripts/linux/install-deps.sh
 The package command installs the renderer locally, then calls
 `scripts/build.sh all`. The shared build uses `scripts/bootstrap.sh` for the
 pinned Blood 0.0.25 compiler, fetches the locked dependencies and builds all
-four executables. For a build with separate CI steps, use the following
-commands from the checkout after apt provisioning.
+five executables. To rebuild just the web UI, run `./scripts/build.sh web`.
+The corresponding API command is `./scripts/build.sh server`.
+
+## CI integration
+
+After apt provisioning, run `./scripts/ci.sh` in a Git checkout for the full
+CI job. This includes tests against the real helper binaries and requires
+network access to verify the upstream Werk revision. To build and package
+Linux separately, run these commands from the checkout root.
 
 ```sh
+umask 022
 ./scripts/linux/setup.sh
 export BLOOD_CC="$PWD/.local/linux-wgpu/bin/clang"
-./scripts/bootstrap.sh
-export PATH="$PWD/.local/toolchain:$PATH"
-blood pkg fetch
-blood --frozen check
-blood --frozen lint
-blood --frozen test --all-reaching
 ./scripts/build.sh all
 ./scripts/linux/package.sh --from-build
 ```
@@ -86,7 +143,7 @@ the sibling `include` tree for the external UI package. The Linux driver
 requires the renderer at compile time. Packaging also checks that the
 desktop links wgpu-native, both display backends and the text libraries.
 
-`--from-build` expects all four release executables in `build/bin`. It does
+`--from-build` expects all five release executables in `build/bin`. It does
 not rebuild them. Packaging strips staged copies, removes build-time search
 paths and sets the desktop's ELF runpath to `$ORIGIN/../lib`. GNU tar and gzip
 normalize file order, ownership and timestamps for repeatable archives of

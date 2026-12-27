@@ -13,7 +13,9 @@ terraform {
 }
 
 provider "google" {
-  project = var.project_id
-  region  = var.region
-  zone    = "${var.region}-${var.zone_suffix}"
+  project               = var.project_id
+  region                = var.region
+  zone                  = "${var.region}-${var.zone_suffix}"
+  user_project_override = true
+  billing_project       = var.project_id
 }

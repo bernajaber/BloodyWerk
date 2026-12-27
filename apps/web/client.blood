@@ -1,0 +1,151 @@
+/// curl only handles transport and the system trust store. The executable,
+/// options and destinations are fixed here. Bearer, URL and JSON use stdin.
+namespace web
+
+priv const MAX_REPLY: u64 = 16 * MIB
+priv const MAX_UPSTREAM_HEADERS: u64 = 32768
+
+@derive(Copy)
+priv enum Route { Capabilities, Call, Events, Turn, Cancel }
+
+priv fn route_path(route: Route) -> str {
+    match route {
+        .Capabilities => "/api/capabilities"
+        .Call => "/api/call"
+        .Events => "/api/events"
+        .Turn => "/api/turn"
+        .Cancel => "/api/turn/cancel"
+    }
+}
+
+priv fn command(seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.cwd = "/"
+    cmd.env = .Some(["LC_ALL=C"])
+    cmd.stderr = .Null
+    cmd.args = [
+        "-q", "--silent", "--globoff", "--http1.1", "--no-buffer", "--include",
+        "--proto", "=https,http", "--tlsv1.2", "--noproxy", "*", "--max-redirs", "0",
+        "--connect-timeout", "4", "--max-time", "$seconds", "--max-filesize", "$MAX_REPLY",
+        "--config", "-"
+    ]
+    cmd.timeout_ns = (seconds + 1) * 1_000_000_000
+    cmd
+}
+
+priv fn quoted(raw: str) -> str {
+    let val = raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$val\""
+}
+
+priv fn upstream_input(cfg: Config, route: Route, body: str) -> str fails { Error } {
+    let url = endpoint(cfg.endpoint)?
+    url.push(route_path(route))
+    if !valid_secret(cfg.token) { fail denied() }
+    let accept = if route is .Events { "text/event-stream" } else { "application/json" }
+    let config = "url = ${quoted(url)}\nheader = \"Authorization: Bearer ${cfg.token}\"\n"
+    config.push("header = \"X-N8N-Loop-API: 2\"\nheader = \"Accept: $accept\"\n")
+    if !(route is .Capabilities) && !(route is .Events) {
+        if body.len() > MAX_TURN || !body.starts_with("{") || !bw.unique_json(body) { fail malformed() }
+        config.push("header = \"Content-Type: application/json\"\nheader = \"Expect:\"\ndata-raw = ${quoted(body)}\n")
+    }
+    config
+}
+
+priv fn launch(cfg: Config, route: Route, body: str, seconds: u64) -> std.sys.PipeChild
+    needs { std.sys.Process } fails { Error }
+{
+    let input = upstream_input(cfg, route, body)?
+    let child = std.sys.spawn_stdin(command(seconds)) catch { _ => fail offline() }
+    child.write_all(input) catch {
+        _ => { child.abort(); fail offline() }
+    }
+    child.close_stdin()
+    child
+}
+
+priv fn upstream_error(status: u64) -> Error {
+    match status {
+        401 => problem("The workspace session has ended. Reconnect the web app with an authorized bearer.", 401)
+        403 => problem("The server denied this action. Check the configured bearer and account access.", 502)
+        409 => problem("The workspace is busy or has conflicting edits. Reload it before making changes.", 409)
+        426 => problem("The server needs a newer client. Upgrade BloodyWerk and reconnect.", 502)
+        429 => problem("The server is busy. Wait a minute before trying again.", 429)
+        413 => problem("The server could not accept a request of this size.", 413)
+        _ if status >= 300 && status < 400 => problem("The configured server redirected this request. Check its endpoint.", 502)
+        _ => offline()
+    }
+}
+
+/// Returns the body offset after the last informational response. A response
+/// with the wrong media type or a redirect never reaches the JSON/SSE reader.
+priv fn upstream_headers(bytes: [u8], stream: bool) -> Option<u64> fails { Error } {
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find(bytes, start, bytes.len(), b"\r\n\r\n")
+        if end > MAX_UPSTREAM_HEADERS { fail empty_result() }
+        if end == bytes.len() { return .None }
+        let text = std.bytes.to_str(bytes[start..end]) catch { _ => fail empty_result() }
+        let lines = text.split("\r\n")
+        if lines.is_empty() { fail empty_result() }
+        let status = lines[0].split(" ")
+        if status.len() < 2 || !status[0].starts_with("HTTP/1.") || status[1].len() != 3 || !digits(status[1]) { fail empty_result() }
+        let code = std.num.parse_u64(status[1]) ?? 0
+        start = end + 4
+        if code == 100 || code == 103 { continue }
+        if code != 200 { fail upstream_error(code) }
+        let expected = if stream { "text/event-stream" } else { "application/json" }
+        let found = false
+        for i in 1..lines.len() {
+            let line = std.text.ascii_lower_str(lines[i])
+            if !line.starts_with("content-type:") { continue }
+            if found || line[13..].clone().split(";")[0].trim() != expected { fail empty_result() }
+            found = true
+        }
+        if !found { fail empty_result() }
+        return .Some(start)
+    }
+}
+
+priv fn document(bytes: [u8], token: str) -> str fails { Error } {
+    let .Some(offset) = upstream_headers(bytes, false)? else { fail empty_result() }
+    let text = std.bytes.to_str(bytes[offset..]) catch { _ => fail empty_result() }
+    if text.len() > MAX_REPLY || text.contains(token) || !text.trim_start_view().starts_with("{") || !bw.unique_json(text) { fail empty_result() }
+    text
+}
+
+priv fn unwrap_reply(json: str) -> str fails { Error } {
+    if bw.raw(json, "ok") == "false" {
+        if bw.text(json, "error") == "Cancelled" { fail problem("The turn was stopped.", 409) }
+        fail problem("The server could not complete this request. Check your selection and try again.", 422)
+    }
+    if !bw.flag(json, "ok") || !bw.keys(json).contains("value") { fail empty_result() }
+    bw.raw(json, "value")
+}
+
+priv fn exchange(cfg: Config, route: Route, body: str) -> str needs { std.sys.Process } fails { Error } {
+    let child = launch(cfg, route, body, 10)?
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_some(mut out) catch {
+            _ => { child.abort(); fail offline() }
+        }
+        if out.len() > MAX_REPLY + MAX_UPSTREAM_HEADERS { child.abort(); fail empty_result() }
+        if n == 0 { break }
+    }
+    let status = child.close_exit() catch { _ => fail offline() }
+    if status != .Code(0) { fail offline() }
+    let raw = document(out.view_of(), cfg.token)?
+    if route is .Capabilities { return raw }
+    unwrap_reply(raw)?
+}
+
+priv fn rpc(cfg: Config, method: str, args: str = "[]") -> str needs { std.sys.Process } fails { Error } {
+    match method {
+        "getWorkspace" | "getEarlierThreadEvents" | "listProjectThreads" | "searchThreads"
+        | "getSettings" | "updateSettings" | "createProject" | "newThread" | "renameThread"
+        | "pinThread" | "archiveThreads" | "markThreadsRead" => ()
+        _ => fail denied()
+    }
+    exchange(cfg, .Call, "{\"name\":${bw.q(method)},\"args\":$args}")?
+}

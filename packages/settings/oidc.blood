@@ -48,7 +48,7 @@ priv fn verify_signature(root: str, key: str, input: str, signed: str)
     needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
     let der = rsa_public_key(key)?
     let signature = std.enc.base64_decode_vec(signed, .UrlNoPad) ?? []
-    if signature.len() < 256 || signature.len() > 1024 { fail identity_error() }
+    if signature.len() < 256 || signature.len() > 1024 || std.enc.base64_str(signature, .UrlNoPad) != signed { fail identity_error() }
     let dir = std.path.join(root, "settings/.verify-${new_id()?}")
     std.sys.Fs.create_dir_mode(dir, 0o700) catch { std.sys.IoError { .. } => fail storage_error() }
     defer { std.sys.Fs.remove_tree(dir) ?? () }
@@ -64,58 +64,84 @@ priv fn verify_signature(root: str, key: str, input: str, signed: str)
 
 priv fn decode_segment(segment: str) -> str fails { Error } {
     let bytes = std.enc.base64_decode_vec(segment, .UrlNoPad) ?? []
-    let value = std.text.from_utf8(bytes) ?? ""
-    if !bw.valid(value) || !value.starts_with("{") { fail identity_error() }
-    let seen = Set.new<str>()
-    for name in bw.keys(value) { if !seen.insert(name.clone()) { fail identity_error() } }
+    if bytes.is_empty() || std.enc.base64_str(bytes, .UrlNoPad) != segment { fail identity_error() }
+    let value = (std.text.from_utf8(bytes) ?? "").trim()
+    if !bw.unique_json(value) || !value.starts_with("{") { fail identity_error() }
     value
 }
 
 priv fn signing_key(raw: str, kid: str) -> str fails { Error } {
     if !bw.unique_json(raw) { fail identity_error() }
+    let chosen = ""
     for key in bw.items(bw.raw(raw, "keys")) {
         if bw.text(key, "kty") != "RSA" || (kid != "" && bw.text(key, "kid") != kid) { continue }
         if has(key, "use") && bw.text(key, "use") != "sig" { continue }
         if has(key, "alg") && bw.text(key, "alg") != "RS256" { continue }
-        return key.clone()
+        if has(key, "key_ops") && !bw.items(bw.raw(key, "key_ops")).contains(bw.q("verify")) { continue }
+        if chosen != "" { fail identity_error() }
+        chosen = key.clone()
     }
-    fail identity_error()
+    if chosen == "" { fail identity_error() }
+    chosen
 }
 
-priv fn check_claims(claims: str, client: str, nonce: str, now: u64) -> str fails { Error } {
-    if bw.text(claims, "iss") != ISSUER || bw.text(claims, "nonce") != nonce || nonce == "" { fail identity_error() }
+priv fn jwks() -> str needs { Runner } fails { Error } {
+    let reply = http_request("$ISSUER/.well-known/jwks.json", [], "")?
+    if reply.status != 200 || !bw.unique_json(reply.body) || bw.items(bw.raw(reply.body, "keys")).is_empty() {
+        fail problem("Could not load OpenAI signing keys. Try again later.")
+    }
+    reply.body.clone()
+}
+
+/// Use only the pinned issuer's keys. JWT header URLs are never followed.
+priv fn verified_claims(root: str, keys: str, token: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
+    if token == "" || token.len() > 32_000 { fail identity_error() }
+    let pieces = token.split(".")
+    if pieces.len() != 3 { fail identity_error() }
+    let header = decode_segment(pieces[0])?
+    if bw.text(header, "alg") != "RS256" || has(header, "crit") || has(header, "b64") { fail identity_error() }
+    let kid = bw.text(header, "kid")
+    if kid.trim() == "" || has_control(kid) || kid.len() > 512 { fail identity_error() }
+    let key = signing_key(keys, kid)?
+    verify_signature(root, key, "${pieces[0]}.${pieces[1]}", pieces[2])?
+    decode_segment(pieces[1])?
+}
+
+priv fn valid_lifetime(claims: str, now: u64) -> bool {
+    let expires = bw.num(claims, "exp")
+    if expires <= now || expires > 9_007_199_254_740 { return false }
+    for name in ["nbf", "iat"] {
+        if !has(claims, name) { continue }
+        let time = std.json.decode<u64>(bw.raw(claims, name)) ?? std.u64.MAX
+        if time >= expires || (time > now && time - now > 5) { return false }
+    }
+    true
+}
+
+priv fn check_claims(claims: str, client: str, nonce: str, now: u64, refresh: bool) -> str fails { Error } {
+    if !issued_client(client) || bw.text(claims, "iss") != ISSUER || !valid_lifetime(claims, now) { fail identity_error() }
+    if !has(claims, "iat") || (has(claims, "sid") && bw.text(claims, "sid").trim() == "") { fail identity_error() }
+    if nonce == "" || ((!refresh || has(claims, "nonce")) && !std.crypto.ct_eq(bw.text(claims, "nonce"), nonce)) { fail identity_error() }
     let aud = bw.raw(claims, "aud")
+    if has(claims, "azp") && bw.text(claims, "azp") != client { fail identity_error() }
     if bw.unquote(aud) != client {
         let audiences = bw.items(aud)
-        if !audiences.contains(bw.q(client)) || (audiences.len() > 1 && bw.text(claims, "azp") != client) {
-            fail identity_error()
+        let selected = false
+        for raw in audiences {
+            let audience = bw.unquote(raw)
+            if audience == "" { fail identity_error() }
+            if audience == client { selected = true }
         }
+        if !selected || (audiences.len() > 1 && bw.text(claims, "azp") != client) { fail identity_error() }
     }
-    let expires = bw.num(claims, "exp")
-    if expires == 0 || (expires < now && now - expires > 60) { fail identity_error() }
-    if has(claims, "nbf") {
-        let start = integer(bw.raw(claims, "nbf"), 0, 9_007_199_254_740_991)?
-        if start > now && start - now > 60 { fail identity_error() }
-    }
-    let id = string(bw.raw(claims, "sub"), 1000)?
-    if id.is_empty() { fail identity_error() }
+    let id = bw.text(claims, "sub")
+    if id.trim() == "" || !fits(id, 1000) || has_control(id) { fail identity_error() }
     let result = bw.put("{}", "accountId", bw.q(id))
     let email = bw.text(claims, "email").trim()
-    if fits(email, 320) && !has_control(email) && email.contains("@") && !email.contains(" ") {
+    if fits(email, 320) && !has_control(email) && email.contains("@") && !email.contains(" ") &&
+        (!has(claims, "email_verified") || bw.flag(claims, "email_verified")) {
         result = bw.put(result, "email", bw.q(email))
     }
     result
-}
-
-priv fn verify_identity(root: str, token: str, client: str, nonce: str, now: u64) -> str
-    needs { Runner, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
-    let pieces = token.split(".")
-    if pieces.len() != 3 || client == "" { fail identity_error() }
-    let header = decode_segment(pieces[0])?
-    if bw.text(header, "alg") != "RS256" || has(header, "crit") || has(header, "b64") { fail identity_error() }
-    let jwks = http_request("$ISSUER/.well-known/jwks.json", [], "")?
-    if jwks.status != 200 { fail identity_error() }
-    let key = signing_key(jwks.body, bw.text(header, "kid"))?
-    verify_signature(root, key, "${pieces[0]}.${pieces[1]}", pieces[2])?
-    check_claims(decode_segment(pieces[1])?, client, nonce, now)?
 }

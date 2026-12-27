@@ -13,6 +13,8 @@ blood build werkcli.main --release -o ./werk
 
 Running `./werk` in a terminal opens chat. Type `/help` for commands, `/memory` to review pending memory changes, and `/exit` or Ctrl-D to leave. Use `./werk threads` to see the twenty most recent visible threads for the closest enclosing project. Add `--all` to include all visible threads across projects. `./werk resume ID` replays the last three turns and opens any outstanding approval. Closing the input before answering leaves that approval pending.
 
+In a saved conversation, `/btw QUESTION` asks the selected model a side question using prior messages. The question and answer stay outside the thread transcript. The host keeps the latest answer in the profile and records usage. A detached worker has no tools and uses the configured model or environment. Ctrl-C cancels the side question. The terminal streams its response by byte offset. Resuming also renders saved cards, code guides and page links. The host serves compressed pages through the `werk-preview` scheme.
+
 ```sh
 ./werk settings
 ./werk settings set policy ask
@@ -24,9 +26,15 @@ Running `./werk` in a terminal opens chat. Type `/help` for commands, `/memory` 
 
 `mcp add NAME URL` registers a remote server. Use `mcp add NAME /absolute/command -- ARG ...` for a local server. Register only trusted commands. `mcp sign-in NAME` requests OAuth through the host. `mcp set-secret NAME` requires a terminal for hidden input and a working OS keyring. It sends the secret only to the credential operation. Keep secrets out of command arguments and prompts.
 
-`login`, `login --server URL`, `login claude`, `login chatgpt` and `logout` use the account or subscription setup supplied by the host. Live sign-in depends on the selected server, its client registration and the machine's credential services. The offline tests do not sign in to a personal account.
-
 On a supported terminal the message prompt offers arrow-key editing, Home and End, Up and Down to recall messages, and bracketed paste. Ctrl-C clears the prompt or asks a running turn to stop. Press it again at the prompt to leave. Message history lives only for this chat and is limited to 100 entries and 128 KiB. Card answers and hidden credential prompts stay out of it. On a redirected terminal, `TERM=dumb` or a system without pollable terminal input the CLI uses plain line input.
+
+## Sign in
+
+`./werk login`, `./werk login --server URL` and `./werk logout` use the host's account service. Live sign-in depends on the server, its client registration and the machine's credential services.
+
+For an eligible installation on your own machine, use `./werk login chatgpt` in an interactive terminal. Open the displayed authorization page in your browser. After consent, copy the complete loopback callback URL from the address bar, even if the page cannot load. Paste it at the hidden terminal prompt. Leave the prompt empty to cancel. Never put the callback in a command argument, a chat message or a log. A new authorization page may appear once if the provider asks for a retry. Check any consent message before assuming model access is available.
+
+The manual flow also works over SSH and requires an unlocked system keyring. Only an explicitly configured local desktop host with `BLOODYWERK_DESKTOP=1` starts the browser and callback listener automatically. The host enforces its own sign-in eligibility rules. Claude personal subscription sign-in is disabled. For Claude, add an approved Anthropic API key in Settings → Models. The offline tests use synthetic callbacks and never sign in to a personal account.
 
 ## Run one turn
 
@@ -50,9 +58,32 @@ printf '%s\n' 'Summarize README.md' | ./werk \
 - Exit codes for turns are 0 for completion, 1 for failure, 2 for invalid setup, 3 for a step or context limit and 130 for cancellation. SIGINT and SIGTERM during a running turn request cancellation. The host attempts both exports independently on graceful completion or cancellation. A hard kill can leave temporary state and incomplete files.
 - Stdout, event data, profile contents and transcripts can contain private material. Inspect exported bundles before sharing them.
 
+## Send a text turn to a server
+
+Use a trusted [BloodyWerk server](../server/README.md#optional-text-only-turns) with turns enabled and a dedicated bearer for this client. Keep the token in a private regular file. The example assumes the server is already running on loopback.
+
+```sh
+export BLOODYWERK_TOKEN_FILE="$HOME/.bloodywerk-service/client.token"
+origin=http://127.0.0.1:4317
+./werk --server "$origin" -p "Hello" --output json
+# Set thread_id to the sessionId returned by the first command.
+thread_id='replace-with-session-id'
+./werk --server "$origin" --thread-id "$thread_id" -p "Continue"
+printf '%s\n' 'Another question' | ./werk resume "$thread_id" --server "$origin" --output stream-json
+./werk --server "$origin"
+```
+
+Use the first result's `sessionId` as `thread_id`. Omit `--thread-id` to begin a conversation. Add `--project-id ID` to select a project on the server. Remote chat reuses its returned thread automatically and prints a resume command. A resumed server turn uses the existing conversation on the server. Prior messages are not downloaded for display.
+
+- The CLI sends only `prompt`, optional `threadId` and optional `projectId` to `POST /api/turn`. A prompt must have non-whitespace text, no NUL and at most 32,768 UTF-8 bytes. The server controls its model and stores the conversation. There is no local CLI profile, project context, tool access or artifact export in this mode.
+- Use an HTTPS origin, or HTTP on `127.0.0.1`, `localhost` or `[::1]`. Credentials, queries, fragments, paths and redirects are refused. The CLI invokes system curl with a clean environment and sends the bearer and JSON through its stdin. Avoid passing sensitive prompts on the command line.
+- The server accepts bearers of 32–512 ASCII characters. Set one of `BLOODYWERK_TOKEN_FILE` or `BLOODYWERK_TOKEN`. A token file must be a regular file of at most 1 KiB with mode 0400 or 0600, one hard link and no symlink. The same legacy prefixes and `SERVER_TOKEN` fallback as the server are supported.
+- Text, JSON and stream JSON use the same result format as local turns. Remote `stream-json` prints the events for this request when its response arrives. The shared account event feed can contain other clients' conversations.
+- Ctrl-C and SIGTERM during a turn attempt one authenticated `POST /api/turn/cancel` for the current bearer. Use a separate bearer per client. A cancellation request cannot recall a prompt the provider has already received. Exit 130 reports interruption even if the server could not confirm cancellation.
+
 ## Local desktop transport
 
-`werk rpc NAME` accepts a JSON argument array via stdin or as a single additional argument. Omit an empty array at a terminal. Object keys must be distinct. A normal response is a single line of the form `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. RPC exits are 0 for a successful envelope, 1 for a host error and 2 for invalid CLI input. This interface grants the same local access as the user running the program. Pass only trusted requests.
+`werk rpc NAME` accepts a JSON argument array via stdin or as a single additional argument. Use stdin for sensitive requests. `completeChatGptSignIn` requires its array on stdin. Omit an empty array at a terminal. Object keys must be distinct. A normal response is a single line of the form `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. RPC exits are 0 for a successful envelope, 1 for a host error and 2 for invalid CLI input. This interface grants the same local access as the user running the program. Pass only trusted requests.
 
 ```sh
 ./werk rpc getWorkspace '[]'
@@ -68,20 +99,26 @@ printf '%s\n' '[{"prompt":"Summarize this project","policy":"read-only","interac
 ```sh
 blood test werkcli --timeout 60
 blood build werkcli.main --release -o ./werk
+blood build server.main --release -o ./bloodywerk-server
 BLOOD_NO_VERDICT_CACHE=1 BLOODYWERK_TEST_BIN="$PWD/werk" \
+  BLOODYWERK_SERVER_TEST_BIN="$PWD/bloodywerk-server" \
   blood test werkcli -k 'CLI end to end' --timeout 45
 ```
 
-The first command exercises the parser, in-memory command fixtures, renderer, approvals, output formatting, signal handling and linked host. The last command launches the specified executable in isolated temporary directories. The same suite can run against a packaged binary by changing `BLOODYWERK_TEST_BIN` to its absolute path. Tests use a loopback HTTP server and system curl. The server withholds its response until the CLI emits `turn.started`, then withholds the final text until the CLI emits the first assistant fragment. Other cases cover a real SIGINT to the packaged child, independent export failure, a project file read at the step limit, the desktop RPC transcript, and carrying an unanswered desktop question across EOF and two CLI invocations.
+The first command exercises the parser, in-memory command fixtures, renderer, approvals, output formatting, signal handling and linked host. The last command launches the specified executables in isolated temporary directories. Set `BLOODYWERK_TEST_BIN` to an absolute path to test a packaged CLI and its detached worker. Supplying both binary paths also tests conversation history and provider cancellation through a real server. All fixture traffic stays on loopback.
+
+The provider withholds its response until the CLI emits `turn.started`, then withholds the final text until the CLI emits the first assistant fragment. Other cases cover a real SIGINT, independent export failure, a project file read at the step limit, the desktop RPC transcript, carrying an unanswered question across EOF and two CLI invocations, staged skills, MCP grants and redaction, upstream search, saved display artifacts, side questions, server authentication and redirect refusal.
+
+The import test delegates to a second model, verifies the three usage rows in order, closes the temporary profile and stages the exported bundle for the desktop picker. It then imports through RPC and verifies that a follow-up provider request contains the prior answer with the synthetic secret removed.
 
 ## Upstream correspondence
 
 | Upstream under `apps/cli/src` | Blood implementation |
 | --- | --- |
 | `index.ts`, `main.ts`, `args.ts`, `first-run.ts` | `main.blood`, `args.blood`, `chat.blood` |
-| `commands/chat.ts`, `host/cards.ts`, `host/notify.ts` | `chat.blood`, `cards.blood`, `line.blood`, `terminal.blood` and terminal notifications |
-| `commands/info.ts`, `commands/login.ts`, `host/oauth.ts` | `info.blood`, `settings.blood`, `login.blood`, `mcp.blood` |
+| `commands/chat.ts`, `host/cards.ts`, `host/notify.ts` | `chat.blood`, `cards.blood`, `line.blood`, `terminal.blood`, `btw.blood` and terminal notifications |
+| `commands/info.ts`, `commands/login.ts`, `host/oauth.ts` | `info.blood`, `settings.blood`, `login.blood`, `chatgpt.blood`, `mcp.blood` |
 | `commands/print.ts`, `output.ts`, `render.ts`, `artifacts.ts` | `output.blood`, `progress.blood`, `render.blood`, `artifacts.blood` |
 | `host/connect.ts`, `host/turn.ts`, `host/run-model.ts`, `run-artifacts.ts` | `rpc.blood` and the shared `host`, `models`, `bundles` and `ledger` packages |
 
-BloodyWerk uses direct local host calls and profile-backed persistence. It does not attach to upstream's Electron host socket. The CLI uses the terminal bell for approvals and long turns. Native desktop notifications are outside this CLI implementation. The first-run notice describes BloodyWerk's local storage and provider access.
+BloodyWerk uses direct local host calls and profile-backed persistence. It does not attach to upstream's Electron host socket. The CLI uses the terminal bell for approvals and long turns. Native desktop notifications are outside this CLI implementation. The first-run notice describes BloodyWerk's local storage and provider access. `server.blood` and `transport.blood` implement the optional BloodyWerk HTTP turn client.

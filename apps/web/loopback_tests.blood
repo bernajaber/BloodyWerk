@@ -1,0 +1,146 @@
+/// Test the real curl adapter against an ephemeral loopback fixture. Every
+/// request and reply is synthetic. Bound the waits even if the client fails.
+namespace web
+
+priv fn fixture_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    errdefer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    move socket
+}
+
+priv fn wait_for_client(listener: std.os.Fd, deadline: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    while std.sys.Clock.now() < deadline {
+        let client = std.sys.Net.accept_nonblocking(listener) catch {
+            e => {
+                if !(e.kind is .WouldBlock) && !e.is_interrupted() { fail e }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        return move client
+    }
+    fail std.sys.io(.TimedOut, "")
+}
+
+priv fn wire_body(wire: str) -> str {
+    let end = wire.find("\r\n\r\n") catch { std.NotFound {} => return "" }
+    wire[end + 4..].clone()
+}
+
+priv fn fixture_read(fd: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    std.sys.Net.set_nonblocking(fd, true)?
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < deadline && bytes.len() < MIB {
+        let n = std.sys.Net.recv(fd, mut bytes) catch {
+            e => {
+                if !(e.kind is .WouldBlock) && !e.is_interrupted() { fail e }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        if n == 0 { break }
+        let raw = bytes.to_str() ?? ""
+        let end = raw.find("\r\n\r\n") catch { std.NotFound {} => continue }
+        let length: u64 = 0
+        for line in raw[0..end].lines() {
+            if std.text.ascii_lower_str(line).starts_with("content-length:") {
+                length = std.num.parse_u64(line[15..].trim()) ?? 0
+            }
+        }
+        if bytes.len() >= end + 4 + length {
+            std.sys.Net.set_nonblocking(fd, false)?
+            return raw
+        }
+    }
+    fail std.sys.io(.TimedOut, "")
+}
+
+priv fn fixture_send(fd: std.os.Fd, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, "$header$body")?
+}
+
+priv fn answer_once(listener: std.os.Fd, deadline: u64, body: str) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    let socket = wait_for_client(listener, deadline)?
+    defer std.sys.Net.close_quiet(move socket)
+    let wire = fixture_read(socket, deadline)?
+    fixture_send(socket, body)?
+    wire
+}
+
+priv fn test_headers(request: str, method: str, path: str) -> bool {
+    request.starts_with("$method $path HTTP/1.1\r\n") && request.contains("\r\nAuthorization: Bearer $TEST_TOKEN\r\n")
+        && request.contains("\r\nX-N8N-Loop-API: 2\r\n") && !request.contains(TEST_ACCESS)
+}
+
+priv fn cancellable_fixture(listener: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    let first = answer_once(listener, deadline, r#"{"serverTurns":true}"#)?
+    if !test_headers(first, "GET", "/api/capabilities") { return false }
+    let sse = wait_for_client(listener, deadline)?
+    defer std.sys.Net.close_quiet(move sse)
+    let subscription = fixture_read(sse, deadline)?
+    if !test_headers(subscription, "GET", "/api/events") { return false }
+    std.sys.Net.send(sse, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: connected\n\n")?
+    let turn = wait_for_client(listener, deadline)?
+    defer std.sys.Net.close_quiet(move turn)
+    let request = fixture_read(turn, deadline)?
+    if !test_headers(request, "POST", "/api/turn") { return false }
+    let body = wire_body(request)
+    if bw.text(body,"prompt") != "Hello 🌍\n\"quoted\"" || bw.text(body,"threadId") != "a" || bw.keys(body).len() != 2 { return false }
+    let prompt = bw.raw(body,"prompt")
+    let rows = [
+        "{\"type\":\"turn.started\",\"sessionId\":\"a\",\"seq\":4,\"text\":$prompt}",
+        r#"{"type":"assistant.delta","sessionId":"a","seq":5,"text":"In progress…"}"#
+    ]
+    for row in rows { std.sys.Net.send(sse, "data: {\"name\":\"event\",\"payload\":$row}\n\n")? }
+    // A client that waits for the final body before updating cannot pass.
+    let cancel = answer_once(listener, deadline, bw.ok("true"))?
+    if !test_headers(cancel, "POST", "/api/turn/cancel") || wire_body(cancel) != "{}" { return false }
+    fixture_send(turn, bw.ok(r#"{"threadId":"a","text":"Partial answer","status":"cancelled"}"#))?
+    true
+}
+
+priv fn cancel_from_preview(cfg: Config) -> bool needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let pump = fresh_pump()
+    defer close_pump(move pump)
+    let state = State { session: Session { digest: "fixture" } }
+    let req = submitted("run=0&thread=a&prompt=Hello+%F0%9F%8C%8D%0A%22quoted%22")?
+    let sent = start_turn(cfg, mut state, req, bw.now())?
+    if sent.location != "/live" || !state.turn.active { return false }
+    let deadline = std.sys.Clock.now() + 6_000_000_000
+    let observed = false
+    while state.turn.active && std.sys.Clock.now() < deadline {
+        advance(cfg, mut pump, mut state)
+        if state.turn.active && !observed && state.turn.answer == "In progress…" {
+            if (try stop_turn(cfg, mut state, submitted("run=0")?)).is_ok() { return false }
+            let _ = stop_turn(cfg, mut state, submitted("run=1")?)?
+            observed = state.turn.stopping
+        }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    observed && !state.turn.active && state.turn.answer == "Partial answer" && state.turn.notice == "The turn was stopped."
+}
+
+test "Loopback subscription sees live text before the final reply and only cancels its active turn" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = fixture(std.sys.Net.local_port(listener)?)
+        let (client, server) = scope {
+            let worker = fork { try cancellable_fixture(listener) }
+            let answer = try cancel_from_preview(cfg)
+            (answer, worker.join_ok())
+        }
+        assert client? && server?
+    }
+}

@@ -1,0 +1,135 @@
+/// Browser-facing requests exercise the same poll loop as the executable.
+/// Leave a connection open to simulate a browser preconnecting while idle.
+namespace web
+
+priv fn visit(port: u16, path: str, cookie: str = "", form_body: str = "", status: u64 = 200) -> str
+    needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError, Error }
+{
+    let method = if form_body.is_empty() { "GET" } else { "POST" }
+    let wire = "$method $path HTTP/1.1\r\nHost: ${host(port)}\r\nConnection: close\r\n"
+    if !cookie.is_empty() { wire.push("Cookie: $cookie\r\n") }
+    if !form_body.is_empty() {
+        wire.push("Origin: http://${host(port)}\r\nSec-Fetch-Site: same-origin\r\n")
+        wire.push("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${form_body.len()}\r\n")
+    }
+    wire.push("\r\n$form_body")
+    let timeout = std.os.Timespec { sec: 2, nsec: 0 }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.Some(timeout))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd,wire)?
+    let reply = fixture_read(fd,std.sys.Clock.now()+6_000_000_000)?
+    if !reply.starts_with("HTTP/1.1 $status ") { fail problem("Unexpected status from $method $path, expected $status.") }
+    if !reply.contains("Cache-Control: no-store") || !reply.contains("default-src 'none'") || reply.contains(TEST_TOKEN) || reply.contains(TEST_ACCESS) {
+        fail problem("Browser response header or isolation failure.")
+    }
+    reply
+}
+
+priv fn header_value(response: str, name: str) -> str {
+    let prefix = "$name: "
+    for line in response.split("\r\n") {
+        if line.is_empty() { break }
+        if line.starts_with(prefix) { return line[prefix.len()..].clone() }
+    }
+    ""
+}
+
+priv fn login_cookie(reply: str) -> str fails { Error } {
+    let row = header_value(reply,"Set-Cookie")
+    if !row.contains("; HttpOnly; SameSite=Strict;") { fail problem("No session cookie.") }
+    row.split(";")[0].clone()
+}
+
+priv fn csrf_token(page: str) -> str fails { Error } {
+    let parts = page.split("name=\"csrf\" value=\"")
+    if parts.len() < 2 { fail problem("Missing form key.") }
+    let value = parts[1].split("\"")[0].clone()
+    if value.len() != 43 || !ascii_token(value) { fail problem("Malformed form key.") }
+    value
+}
+
+priv fn browse_fixture(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let idle = std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.None)?
+    defer std.sys.Net.close_quiet(move idle)
+    if !visit(port,"/")?.contains("Web access key") || wire_body(visit(port,"/healthz")?) != "ok\n" { return false }
+    let css = visit(port,"/style.css")?
+    if !css.contains("Content-Type: text/css") || !css.contains("@media") { return false }
+    let old = login_cookie(visit(port,"/signin","","key=$TEST_ACCESS",303)?)?
+    let signed = visit(port,"/signin","","key=$TEST_ACCESS",303)?
+    let cookie = login_cookie(signed)?
+    if header_value(signed,"Location") != "/" || cookie == old || !visit(port,"/",old)?.contains("Web access key") { return false }
+    let _ = visit(port,"/api/call",cookie,"",404)?
+    let html = wire_body(visit(port,"/thread?t=t",cookie)?)
+    if !html.contains("<strong>Final answer</strong>") || !html.contains("First &amp; best") || !html.contains("action=\"/send\"") { return false }
+    let csrf = csrf_token(html)?
+    let _ = visit(port,"/thread/pin",cookie,"t=b&csrf=wrong",403)?
+    let result = visit(port,"/thread/pin",cookie,"t=b&csrf=$csrf",303)?
+    if header_value(result,"Location") != "/thread?t=b" { return false }
+    let out = visit(port,"/signout",cookie,"csrf=$csrf",303)?
+    if !header_value(out,"Set-Cookie").contains("Max-Age=0") { return false }
+    visit(port,"/thread?t=t",cookie)?.contains("Web access key")
+}
+
+priv fn api_fixture(listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now()+10_000_000_000
+    let caps = answer_once(listener,end,r#"{"serverTurns":true}"#)?
+    if !test_headers(caps,"GET","/api/capabilities") { return false }
+    for row in [
+        ("getWorkspace","[]",WS),
+        ("getEarlierThreadEvents",r#"["t",9007199254740991,200]"#,HISTORY),
+        ("pinThread",r#"["b",true]"#,"null")
+    ] {
+        let wire = answer_once(listener,end,bw.ok(row.2))?
+        if !test_headers(wire,"POST","/api/call") { return false }
+        let data = wire_body(wire)
+        if bw.text(data,"name") != row.0 || bw.raw(data,"args") != row.1 { return false }
+    }
+    true
+}
+
+priv fn web_loop(cfg: Config, listener: std.os.Fd, done: std.sync.Atomic<u32>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Process } fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    register(listener,mut poller)?
+    let sockets = Vec.new_linear<Option<std.os.Fd>>()
+    defer close_all(move sockets)
+    let peers: Vec<Peer> = []
+    let state = State {}
+    let deadline = std.sys.Clock.now()+12_000_000_000
+    while done.load(.Acquire) == 0 && std.sys.Clock.now() < deadline {
+        cycle(cfg,mut state,listener,mut poller,mut sockets,mut peers,10_000_000)?
+    }
+}
+
+test "Browser HTTP signs in, navigates, posts authenticated thread changes and signs out during an idle preconnect" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let api = fixture_listener()?
+        defer std.sys.Net.close_quiet(move api)
+        let cfg = fixture(std.sys.Net.local_port(api)?)
+        let port = std.sys.Net.local_port(listener)?
+        cfg.port = port
+        let done = std.sync.Atomic.new<u32>(0)
+        let (server,browser,upstream) = scope {
+            let upstream = fork { try api_fixture(api) }
+            let browser = fork {
+                let result = try {
+                    browse_fixture(port) catch {
+                        std.sys.IoError { .. } => fail problem("Browser connection failed.")
+                        e => fail e
+                    }
+                }
+                done.store(1,.Release)
+                result
+            }
+            let served = try web_loop(cfg,listener,done)
+            (served,browser.join_ok(),upstream.join_ok())
+        }
+        server?
+        assert browser?
+        assert upstream?
+    }
+}

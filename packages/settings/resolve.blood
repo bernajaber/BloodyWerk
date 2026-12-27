@@ -9,9 +9,11 @@ priv fn connection_url(c: str, adapter: str) -> str {
     native_base(adapter)
 }
 
-priv fn private_credential(root: str, store: Store, id: str) -> str needs { Runner } {
+priv fn private_credential(root: str, store: Store, id: str) -> str needs { Runner, std.sys.Env } {
     let c = by_id(store.credentials, id)
     if c == "null" { return "null" }
+    if claude_subscription(c) || bw.flag(c, "disconnecting") { return "null" }
+    if subscription(c) && (!own_machine() || bw.text(c, "hostId") != store.host) { return "null" }
     let value = credential_value(root, c)
     let result = pick(c, credential_fields())
     let base = bw.text(c, "baseURL")
@@ -19,16 +21,16 @@ priv fn private_credential(root: str, store: Store, id: str) -> str needs { Runn
     result = set_text(result, "baseUrl", base)
     result = set_text(result, "baseURL", base)
     if subscription(c) {
-        let available = has_saved_key(root, store.host, c)
-        if available && bw.text(c, "authKind") == "claude-subscription" {
-            result = bw.put(result, "subscription", bw.put(pick(value, ["accountId", "configDir"]), "kind", bw.q("claude-cli")))
-        } else if available {
-            // A subscription token is not an API key. Never hand refresh or
-            // identity tokens to ordinary model adapters.
-            result = bw.put(result, "subscription", bw.put(pick(value, ["accountId", "access", "expires"]), "kind", bw.q("chatgpt-oauth")))
-        }
-        return bw.put(result, "usable", flag(available))
+        if !plan_ready(value) || bw.text(c, "providerId") != "openai" || bw.text(c, "adapter") != "openai" ||
+            base != RESOURCE { return "null" }
+        let grant = bw.put(pick(value, ["access", "expires"]), "kind", bw.q("chatgpt-oauth"))
+        // A pending refresh is private to the resolver. Re-check it under the
+        // registration lock even if a clock change moved the expiry window.
+        if bw.flag(c, "refreshPending") { grant = bw.put(grant, "expires", "0") }
+        result = bw.put(result, "subscription", grant)
+        return bw.put(result, "usable", "true")
     }
+    if personal_claude_key(value) { return "null" }
     if value == "" && bw.text(c, "slot") != "" {
         // A locked keychain must never silently switch a keyed connection to anonymous or ADC.
         return bw.put(result, "usable", "false")
@@ -41,15 +43,21 @@ priv fn private_credential(root: str, store: Store, id: str) -> str needs { Runn
     bw.put(result, "usable", flag(value != "" || supports_adc(c) || supports_no_key(c)))
 }
 
-pub fn credential(root: str, id: str) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
-    provide { SystemRunner } {
-        let lock = lock_store(root) catch { Error { .. } => return "null" }
-        defer std.sys.Fs.Lock.release(move lock)
-        let store = load_store(root) catch { Error { .. } => return "null" }
-        let result = private_credential(root, store, id)
-        if bw.flag(result, "usable") { result } else { "null" }
+priv fn unavailable(message: str) -> str {
+    bw.put(r#"{"unavailable":true}"#, "error", bw.q(message))
+}
+
+priv fn missing_plan(index: Index, id: str) -> str {
+    if id.starts_with("claude-subscription/") { return unavailable(CLAUDE_KEY_REQUIRED) }
+    let path = id.split("/")
+    if path.len() == 3 {
+        let c = by_id(index.credentials, path[1])
+        if subscription(c) && !bw.flag(c, "hasKey") && bw.text(c, "statusMessage") != "" {
+            return unavailable(bw.text(c, "statusMessage"))
+        }
+        if subscription(c) { return unavailable(NO_PLAN_MODELS) }
     }
+    unavailable(NEED_RECONNECT)
 }
 
 priv fn usable_model(index: Index, m: str) -> bool {
@@ -60,7 +68,7 @@ priv fn usable_model(index: Index, m: str) -> bool {
 
 priv fn default_model(index: Index, default_id: str) -> str {
     let selected = by_id(index.models, default_id)
-    if usable_model(index, selected) { return selected }
+    if plan_id(default_id) || usable_model(index, selected) { return selected }
     for model in index.models { if usable_model(index, model) { return model.clone() } }
     if selected != "null" { return selected }
     if index.models.is_empty() { "null" } else { index.models[0].clone() }
@@ -84,6 +92,8 @@ priv fn from_spec(index: Index, store: Store, spec: str) -> str needs { std.sys.
     if spec == "" || spec == "default" {
         let current = default_model(index, bw.text(store.prefs, "defaultModelId"))
         if current != "null" { return current }
+        if plan_id(bw.text(store.prefs, "defaultModelId")) { return "null" }
+        for c in index.credentials { if subscription(c) { return "null" } }
         for name in ["anthropic", "openai", "google", "google-vertex"] {
             if has_env(name) {
                 let p = provider_for(store, name) catch { Error { .. } => return "null" }
@@ -94,6 +104,7 @@ priv fn from_spec(index: Index, store: Store, spec: str) -> str needs { std.sys.
     }
     let named = by_name(index, spec)
     if named != "null" { return named }
+    if plan_id(spec) { return "null" }
     let cut = std.num.min(spec.find("/") ?? spec.len(), spec.find(":") ?? spec.len())
     let id = spec[..cut].clone()
     if id == "custom" { return "null" }
@@ -116,8 +127,29 @@ priv fn from_spec(index: Index, store: Store, spec: str) -> str needs { std.sys.
 
 priv fn resolve_model(root: str, store: Store, requested: str) -> str needs { Runner, std.sys.Env } {
     let index = build_index(root, store)
-    let m = from_spec(index, store, requested.trim())
-    if m == "null" { return "null" }
+    let spec = requested.trim()
+    let use_default = spec == "" || spec == "default"
+    let target = if use_default { bw.text(store.prefs, "defaultModelId") } else { spec.clone() }
+    if use_default && target == "" {
+        for c in index.credentials {
+            if subscription(c) && !bw.flag(c, "hasKey") { return unavailable(bw.text(c, "statusMessage")) }
+        }
+    }
+    let prior = by_id(store.models, target)
+    let prior_credential = by_id(store.credentials, bw.text(prior, "credentialId"))
+    if (plan_id(target) || subscription(prior_credential)) && by_id(index.models, target) == "null" {
+        if claude_subscription(prior_credential) { return unavailable(CLAUDE_KEY_REQUIRED) }
+        return missing_plan(index, target)
+    }
+    let m = from_spec(index, store, spec)
+    if m == "null" {
+        if use_default {
+            for c in index.credentials {
+                if subscription(c) { return unavailable(bw.text(c, "statusMessage")) }
+            }
+        }
+        return "null"
+    }
     let p = bw.text(m, "providerId")
     let model = bw.text(m, "modelId")
     let id = bw.text(m, "credentialId")
@@ -128,6 +160,12 @@ priv fn resolve_model(root: str, store: Store, requested: str) -> str needs { Ru
     let base = ""
     if id != "" {
         let c = private_credential(root, store, id)
+        if plan_id(bw.text(m, "id")) || subscription(c) {
+            if !own_machine() { return unavailable(LOCAL_PLAN_ONLY) }
+            if bw.text(c, "authKind") != "chatgpt-subscription" || bw.text(m, "source") != "catalog" ||
+                p != "openai" || bw.text(m, "adapter") != "openai" || !offered(index, m) ||
+                bw.text(c, "baseURL") != RESOURCE { return unavailable(NEED_RECONNECT) }
+        }
         if c == "null" || !bw.flag(c, "usable") { return "null" }
         let adapter = if bw.text(c, "providerId") == "bifrost" { gateway_adapter(model) } else { bw.text(c, "adapter") }
         if !compatible(c, bw.text(m, "adapter")) { return "null" }
@@ -136,6 +174,7 @@ priv fn resolve_model(root: str, store: Store, requested: str) -> str needs { Ru
         out = merge(out, pick(c, ["apiKey", "authKind", "subscription", "project", "location", "keyless"]))
         out = bw.put(out, "keySource", bw.q("credential"))
     } else {
+        if plan_id(bw.text(m, "id")) { return unavailable(NEED_RECONNECT) }
         // Detached models can only receive the provider's trusted endpoint.
         let info = provider(p) catch { Error { .. } => return "null" }
         if p == "custom" { return "null" }
@@ -156,12 +195,54 @@ priv fn resolve_model(root: str, store: Store, requested: str) -> str needs { Ru
     out
 }
 
+/// Internal snapshot only. The public wrappers check expiration and publish a
+/// replacement, if necessary, before handing anything to the model transport.
+priv fn connection_snapshot(root: str, spec: str, direct: bool) -> str needs { AuthIO } fails { Error } {
+    let lock = lock_store(root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let store = load_store(root)?
+    if !direct { return resolve_model(root, store, spec) }
+    let result = private_credential(root, store, spec)
+    if bw.flag(result, "usable") { result } else { "null" }
+}
+
+priv fn trusted_connection(root: str, spec: str, direct: bool) -> str
+    needs { AuthIO, std.sys.Process } fails { Error } {
+    let config = connection_snapshot(root, spec, direct)?
+    if !has(config, "subscription") { return config }
+    require_local_plan()?
+    let grant = bw.raw(config, "subscription")
+    let id = if direct { spec.clone() } else { bw.text(config, "credentialId") }
+    if bw.num(grant, "expires") <= bw.now() + 60_000 {
+        let current = prepare_plan(root, id, false)?
+        if !plan_ready(current.auth) { fail problem(plan_problem(current.auth)) }
+        let next = connection_snapshot(root, spec, direct)?
+        if !has(next, "subscription") || (!direct && (bw.text(next, "credentialId") != id ||
+            bw.text(config, "modelId") != bw.text(next, "modelId") || bw.text(next, "id") != bw.text(config, "id"))) {
+            fail changed_connection()
+        }
+        config = move next
+        grant = bw.raw(config, "subscription")
+    }
+    let now = bw.now()
+    if bw.num(grant, "expires") <= now { fail problem(NEED_RECONNECT) }
+    let pieces = bw.text(grant, "access").split(".")
+    if pieces.len() != 3 { fail problem(NEED_RECONNECT) }
+    let claims = decode_segment(pieces[1])?
+    if bw.num(claims, "nbf") > now / 1000 || !valid_lifetime(claims, now / 1000) {
+        fail problem("Check your system clock and reconnect your ChatGPT account.")
+    }
+    config
+}
+
+pub fn credential(root: str, id: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    provide { SystemRunner } { trusted_connection(root, id, true) ?? "null" }
+}
+
 pub fn resolve(root: str, model: str) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
     provide { SystemRunner } {
-        let lock = lock_store(root) catch { Error { .. } => return "null" }
-        defer std.sys.Fs.Lock.release(move lock)
-        let store = load_store(root) catch { Error { .. } => return "null" }
-        resolve_model(root, store, model)
+        trusted_connection(root, model, false) catch { Error { message } => unavailable(message) }
     }
 }

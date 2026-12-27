@@ -13,7 +13,7 @@ locals {
       versions      = { for name in local.secret_names : name => lookup(var.secret_versions, name, 0) }
       google_login  = local.google_login
       mcp_oauth     = var.enable_mcp_oauth
-      layout        = "v1:${var.sign_in}:${var.storage}"
+      layout        = var.storage == "disk" ? "v1:${var.sign_in}:disk" : "v1:${var.sign_in}:${var.storage}:${var.project_id}:${var.region}:${local.name}"
       postgres      = local.use_postgres
       database_user = urlencode(local.db_user)
       proxy_image   = var.sql_proxy_image
@@ -45,11 +45,12 @@ locals {
 }
 
 resource "google_compute_instance" "server" {
-  count        = var.deploy_server ? 1 : 0
-  name         = "${local.name}-server"
-  machine_type = var.machine_type
-  zone         = local.zone
-  labels       = local.labels
+  count                     = var.deploy_server ? 1 : 0
+  name                      = "${local.name}-server"
+  machine_type              = var.machine_type
+  allow_stopping_for_update = true
+  zone                      = local.zone
+  labels                    = local.labels
 
   boot_disk {
     auto_delete = true
@@ -103,5 +104,6 @@ resource "google_compute_instance" "server" {
     google_sql_user.server,
     google_service_account_iam_member.mint,
     google_storage_bucket_iam_member.objects,
+    google_storage_bucket_iam_member.replace_heads,
   ]
 }

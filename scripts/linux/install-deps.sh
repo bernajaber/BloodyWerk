@@ -2,8 +2,8 @@
 # Provision an Ubuntu 24.04 builder. Run explicitly as root on a disposable
 # runner. The compiler and wgpu-native are installed separately as the user.
 set -eu
-if [ "$(uname -s)" != Linux ] || ! grep -qx 'ID=ubuntu' /etc/os-release ||
-    ! grep -qx 'VERSION_ID="24.04"' /etc/os-release; then
+if [ "$(uname -s)" != Linux ] || ! grep -Fxq 'ID=ubuntu' /etc/os-release ||
+    ! grep -Fxq 'VERSION_ID="24.04"' /etc/os-release; then
   echo 'This apt setup targets Ubuntu 24.04.' >&2
   exit 2
 fi

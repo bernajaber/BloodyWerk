@@ -1,0 +1,110 @@
+/// A lock per local registration serializes rotating refresh grants. Network
+/// and signature work run outside the settings lock. Publication compares the
+/// original vault slot so an in-flight request cannot undo removal or reconnect.
+namespace settings
+
+priv struct PlanRecord {
+    record: str,
+    auth: str,
+}
+
+priv fn plan_lock(root: str, id: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(root, "settings/refresh-${sha_hex(id)}")
+    std.sys.Fs.lock_path(path) catch { std.sys.IoError { .. } => fail storage_error() }
+}
+
+priv fn read_plan(root: str, id: str) -> PlanRecord needs { AuthIO } fails { Error } {
+    require_local_plan()?
+    let lock = lock_store(root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let store = load_store(root)?
+    let c = reconnect(store, id, "openai")?
+    if c == "null" || bw.text(c, "hostId") != store.host { fail problem(NEED_RECONNECT) }
+    PlanRecord { record: c.clone(), auth: credential_value(root, c) }
+}
+
+priv fn current_plan(store: Store, previous: str) -> str fails { Error } {
+    let c = reconnect(store, bw.text(previous, "id"), "openai")?
+    if bw.text(c, "hostId") != store.host || bw.text(c, "slot") != bw.text(previous, "slot") ||
+        credential_binding(c) != credential_binding(previous) { fail changed_connection() }
+    c
+}
+
+priv fn publish_plan(root: str, previous: str, auth: str) -> PlanRecord needs { AuthIO } fails { Error } {
+    let lock = lock_store(root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let store = load_store(root)?
+    let c = current_plan(store, previous)?
+    let id = bw.text(c, "id")
+    save_plan(root, mut store, id, auth)?
+    commit(root, mut store)?
+    PlanRecord { record: by_id(store.credentials, id), auth: auth.clone() }
+}
+
+/// Mark the slot before sending a single-use grant. A crash or vault write
+/// failure after rotation must not cause a later process to replay that grant.
+priv fn mark_refresh(root: str, previous: str, pending: bool) needs { AuthIO } fails { Error } {
+    let lock = lock_store(root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let store = load_store(root)?
+    let c = current_plan(store, previous)?
+    let pos = index_by(store.credentials, "id", bw.text(c, "id"))
+    store.credentials[pos] = if pending { bw.put(c, "refreshPending", "true") } else { omit(c, "refreshPending") }
+    commit(root, mut store)?
+}
+
+priv fn rotate_plan(root: str, before: PlanRecord) -> PlanRecord needs { AuthIO, std.sys.Process } fails { Error } {
+    let auth = before.auth.clone()
+    let now = bw.now()
+    let saved = bw.num(auth, "savedAt")
+    if now < saved { fail problem("Check the system clock before using ChatGPT.") }
+    if now - saved >= REFRESH_LIFETIME {
+        return publish_plan(root, before.record, registration_only(auth, "reconnect"))?
+    }
+    if now < bw.num(auth, "earliestRefreshAt") {
+        if now >= bw.num(auth, "expires") { fail problem("ChatGPT access cannot be renewed yet. Check the clock and try later.") }
+        return before.clone()
+    }
+    // Obtain the issuer's verification keys before spending the refresh token.
+    let keys = jwks()?
+    mark_refresh(root, before.record, true)?
+    let token = token_request([
+        ("grant_type", "refresh_token"),
+        ("client_id", bw.text(auth, "clientId")),
+        ("refresh_token", bw.text(auth, "refresh")),
+    ], false, true) catch {
+        Error { message } => {
+            // Transport and infrastructure failures do not revoke the account.
+            mark_refresh(root, before.record, false)?
+            fail problem(message)
+        }
+    }
+    let ctx = GrantContext {
+        client: bw.text(auth, "clientId"), nonce: bw.text(auth, "nonce"), subject: bw.text(auth, "accountId"),
+        received: bw.now(), prior: auth.clone(),
+    }
+    let next = if token == "reconnect" { registration_only(auth, "reconnect") } else {
+        validate_grant(root, keys, token, ctx) ?? registration_only(auth, "reconnect")
+    }
+    // Save the replacement before any model-list or inference request can fail.
+    if grant_enabled(next) { next = catalog_error(next, RETRY_CATALOG) }
+    publish_plan(root, before.record, next)?
+}
+
+priv fn prepare_plan(root: str, id: str, rediscover: bool) -> PlanRecord needs { AuthIO, std.sys.Process } fails { Error } {
+    require_local_plan()?
+    let lock = plan_lock(root, id)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let record = read_plan(root, id)?
+    if bw.flag(record.record, "refreshPending") { fail problem(NEED_RECONNECT) }
+    if !grant_enabled(record.auth) { return record }
+    if bw.num(record.auth, "savedAt") > bw.now() { fail problem("Check the system clock before using ChatGPT.") }
+    let near_expiry = bw.num(record.auth, "expires") <= bw.now() + 60_000
+    if near_expiry { record = rotate_plan(root, record)? }
+    if !grant_enabled(record.auth) { return record }
+    if rediscover || has(record.auth, "catalogError") {
+        let listed = list_plan(record.auth)
+        if listed != record.auth { record = publish_plan(root, record.record, listed)? }
+    }
+    record
+}

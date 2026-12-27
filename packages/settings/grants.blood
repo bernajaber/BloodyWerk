@@ -1,0 +1,138 @@
+/// Only a signed grant from the pinned issuer can turn a verified identity
+/// into plan access. All registration fields and grants stay in the vault.
+namespace settings
+
+priv const NEED_CONSENT: str = "ChatGPT plan usage is disabled. Reconnect to enable plan usage or add an OpenAI API key."
+priv const NEED_RECONNECT: str = "Reconnect your ChatGPT account in Settings → Models."
+priv const REFRESH_LIFETIME: u64 = 2_592_000_000
+
+priv fn permitted_scopes(scope: str) -> bool {
+    if scope == "" || scope.len() > 2000 || has_control(scope) { return false }
+    let scopes = scope.split(" ")
+    for required in ["openid", "offline_access", "resource.invoke", PLAN_SCOPE] {
+        if !scopes.contains(required) { return false }
+    }
+    true
+}
+
+priv fn valid_registration(auth: str) -> bool {
+    if !bw.unique_json(auth) || bw.text(auth, "type") != "chatgpt_oauth" || !issued_client(bw.text(auth, "clientId")) { return false }
+    let subject = bw.text(auth, "accountId")
+    subject.trim() != "" && fits(subject, 1000) && !has_control(subject) &&
+        (!has(auth, "issuer") || bw.text(auth, "issuer") == ISSUER)
+}
+
+priv fn valid_refresh(value: str) -> bool {
+    value != "" && value.len() <= 32_000 && value == value.trim() && !has_control(value)
+}
+
+priv fn grant_enabled(auth: str) -> bool {
+    if !valid_registration(auth) || bw.text(auth, "issuer") != ISSUER || bw.text(auth, "state") != "active" { return false }
+    if !permitted_scopes(bw.text(auth, "scope")) || !valid_refresh(bw.text(auth, "refresh")) ||
+        bw.text(auth, "idToken") == "" || bw.text(auth, "nonce") == "" || bw.text(auth, "tokenType") != "Bearer" { return false }
+    let access = bw.text(auth, "access")
+    let saved = bw.num(auth, "savedAt")
+    let expires = bw.num(auth, "expires")
+    if expires > 9_007_199_254_740_991 || access.len() > 32_000 || saved == 0 || saved >= expires || expires - saved > 3_600_000 { return false }
+    // The OS vault is the trust boundary after verification. Reject legacy or
+    // damaged records instead of treating a non-empty string as a grant.
+    let pieces = access.split(".")
+    if pieces.len() != 3 || pieces[2] == "" { return false }
+    let claims = decode_segment(pieces[1]) ?? ""
+    access_bound(claims, auth) && bw.num(claims, "exp") >= (expires + 999) / 1000
+}
+
+priv fn access_bound(claims: str, registration: str) -> bool {
+    bw.text(claims, "iss") == ISSUER && bw.text(claims, "aud") == RESOURCE &&
+        bw.text(claims, "client_id") == bw.text(registration, "clientId") &&
+        bw.text(claims, "sub") == bw.text(registration, "accountId") &&
+        permitted_scopes(bw.text(claims, "scope"))
+}
+
+priv fn registration_only(auth: str, state: str) -> str {
+    let result = pick(auth, ["type", "issuer", "accountId", "clientId", "email"])
+    bw.put(result, "state", bw.q(state))
+}
+
+priv fn plan_problem(auth: str) -> str {
+    if bw.text(auth, "state") == "consent" { return NEED_CONSENT }
+    if grant_enabled(auth) && bw.text(auth, "catalogError") != "" { return bw.text(auth, "catalogError") }
+    if auth == "" { return "ChatGPT credentials are unavailable. Unlock the OS keychain and try again." }
+    NEED_RECONNECT
+}
+
+priv fn refresh_time(token: str) -> u64 fails { Error } {
+    if !has(token, "earliest_refresh_at") { return 0 }
+    let raw = bw.raw(token, "earliest_refresh_at")
+    if raw.starts_with("\"") {
+        let time = std.time.parse_rfc3339(bw.unquote(raw)) catch { std.Malformed { .. } => fail bad_token() }
+        if time.ns <= 0 { fail bad_token() }
+        return (time.ns / 1_000_000).to_u64()
+    }
+    let value = std.json.decode<u64>(raw) ?? std.u64.MAX
+    if value > 9_007_199_254_740_991 { fail bad_token() }
+    if value < 100_000_000_000 { value * 1000 } else { value }
+}
+
+priv struct GrantContext {
+    client: str,
+    nonce: str,
+    subject: str,
+    received: u64,
+    prior: str = "",
+}
+
+priv fn validate_grant(root: str, keys: str, token: str, ctx: GrantContext) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { Error } {
+    let renewing = ctx.prior != ""
+    let now = bw.now() / 1000
+    let auth = registration_only(ctx.prior, "active")
+    let id_token = bw.text(token, "id_token")
+    if !renewing || has(token, "id_token") {
+        let claims = verified_claims(root, keys, id_token)?
+        let identity = check_claims(claims, ctx.client, ctx.nonce, now, renewing)?
+        if ctx.subject != "" && bw.text(identity, "accountId") != ctx.subject {
+            fail problem("That is a different ChatGPT account. Add it as a new connection instead.")
+        }
+        if has(claims, "at_hash") {
+            let digest = std.crypto.sha256(bw.text(token, "access_token"))
+            if bw.text(claims, "at_hash") != std.enc.base64_str(digest[0..16], .UrlNoPad) { fail identity_error() }
+        }
+        auth = bw.put(identity, "type", bw.q("chatgpt_oauth"))
+        auth = bw.put(auth, "issuer", bw.q(ISSUER))
+        auth = bw.put(auth, "clientId", bw.q(ctx.client))
+        auth = bw.put(auth, "idToken", bw.q(id_token))
+    } else {
+        auth = bw.put(auth, "idToken", bw.raw(ctx.prior, "idToken"))
+    }
+    if !valid_registration(auth) { fail identity_error() }
+    auth = bw.put(auth, "nonce", bw.q(ctx.nonce))
+    // An omitted refresh scope retains the authorization already granted.
+    // An explicit reduction always wins over the previous token.
+    let scope = if renewing && !has(token, "scope") { bw.text(ctx.prior, "scope") } else { bw.text(token, "scope") }
+    if !permitted_scopes(scope) {
+        return bw.put(registration_only(auth, "consent"), "idToken", bw.raw(auth, "idToken"))
+    }
+    if std.text.ascii_lower_str(bw.text(token, "token_type")) != "bearer" { fail bad_token() }
+    let lifetime = bw.num(token, "expires_in")
+    let refresh = bw.text(token, "refresh_token")
+    if lifetime == 0 || lifetime > 3600 || !valid_refresh(refresh) ||
+        (renewing && refresh == bw.text(ctx.prior, "refresh")) { fail bad_token() }
+    let access = bw.text(token, "access_token")
+    let claims = verified_claims(root, keys, access)?
+    if !access_bound(claims, auth) || !valid_lifetime(claims, now) || !has(claims, "iat") || !has(claims, "nbf") ||
+        bw.num(claims, "nbf") > now ||
+        (renewing && access == bw.text(ctx.prior, "access")) { fail bad_token() }
+    let expiry = std.num.min(ctx.received + lifetime * 1000, bw.num(claims, "exp") * 1000)
+    if expiry <= bw.now() { fail bad_token() }
+    auth = bw.put(auth, "state", bw.q("active"))
+    auth = bw.put(auth, "scope", bw.q(scope))
+    auth = bw.put(auth, "tokenType", bw.q("Bearer"))
+    auth = bw.put(auth, "access", bw.q(access))
+    auth = bw.put(auth, "refresh", bw.q(refresh))
+    auth = bw.put(auth, "expires", "$expiry")
+    auth = bw.put(auth, "savedAt", "${ctx.received}")
+    auth = bw.put(auth, "earliestRefreshAt", "${refresh_time(token)?}")
+    if !grant_enabled(auth) { fail bad_token() }
+    auth
+}

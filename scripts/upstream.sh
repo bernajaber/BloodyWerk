@@ -45,4 +45,5 @@ if [ "$mode" = review ]; then
   git -C "$mirror" --no-pager diff --no-ext-diff --no-textconv --binary "$base" "$target" -- > build/upstream/werk.patch
 fi
 ./scripts/bootstrap.sh
+.local/toolchain/blood pkg fetch
 .local/toolchain/blood --frozen run syncwerk.main -- "$mode" "$mirror" "$target"

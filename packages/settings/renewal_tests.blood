@@ -1,0 +1,205 @@
+namespace settings
+
+priv fn count_requests(state: Fixtures, url: str) -> u64 {
+    let count: u64 = 0
+    for http in state.http {
+        if http.starts_with("url = \"${url}\"") { count += 1 }
+    }
+    count
+}
+
+priv fn set_reply(reply: str) needs { FixtureControl } {
+    let fixture = FixtureControl.snapshot()
+    fixture.token_response = reply.clone()
+    FixtureControl.replies(move fixture)
+}
+
+test "resolver renews once with the selected client and resource, then hands only current access to official endpoints" {
+    provide { SignedHost, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("bw-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prefs = connected_fixture(root)?
+        let c = first_credential(prefs)
+        let id = bw.text(c, "id")
+        let selected = bw.text(prefs, "defaultModelId")
+        assert selected == "chatgpt-subscription/$id/gpt-test-sol"
+        std.sys.Env.Test.set("OPENAI_BASE_URL", "https://elsewhere.invalid")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "should-not-be-used")
+        let before = trusted_connection(root, "default", false)?
+        let sub = bw.raw(before, "subscription")
+        assert bw.text(before, "model") == "openai/gpt-test-sol"
+        assert bw.text(before, "baseURL") == RESOURCE && bw.text(before, "baseUrl") == RESOURCE
+        assert bw.text(before, "adapter") == "openai" && !has(before, "apiKey")
+        assert bw.keys(sub) == ["access", "expires", "kind"] && bw.text(sub, "access") == TEST_ACCESS
+        assert bw.text(sub, "kind") == "chatgpt-oauth" && bw.num(sub, "expires") == 1_800_003_600_000
+        assert bw.text(before, "credentialId") == id && bw.text(before, "id") == selected
+        let state = FixtureControl.snapshot()
+        assert state.http.len() == 3
+        assert state.http[0].contains("grant_type=authorization_code") && state.http[0].contains("client_id=fixture-client")
+        assert state.http[0].contains("resource=${form_value(RESOURCE)}") && state.http[0].contains("redirect_uri=${form_value(MANUAL_URI)}")
+        assert state.http[2].starts_with("url = \"$RESOURCE/models\"") && state.http[2].contains("Bearer $TEST_ACCESS")
+        let original = read_plan(root, id)?
+        let old_slot = bw.text(original.record, "slot")
+        issue_grant(renewed_grant())
+        std.sys.Clock.Test.advance(std.time.millis(3_550_000))
+        let next = trusted_connection(root, selected, false)?
+        let renewed = bw.raw(next, "subscription")
+        assert bw.text(renewed, "access") == TEST_RENEWED && bw.num(renewed, "expires") == 1_800_007_150_000
+        let direct = trusted_connection(root, id, true)?
+        assert bw.raw(direct, "subscription") == renewed
+        let after = read_plan(root, id)?
+        assert bw.text(after.auth, "refresh") == "rotated-only-refresh" && bw.text(after.auth, "idToken") == TEST_RENEWED_ID
+        assert !has(after.record, "refreshPending") && bw.text(after.record, "slot") != old_slot
+        assert secret(root, old_slot) == ""
+        let finished = FixtureControl.snapshot()
+        assert finished.http.len() == 6 && !finished.unexpected
+        let refresh = finished.http[4]
+        assert refresh.starts_with("url = \"$ISSUER/api/accounts/oauth/token\"")
+        assert refresh.contains("grant_type=refresh_token") && refresh.contains("client_id=fixture-client")
+        assert refresh.contains("refresh_token=test-only-refresh") && refresh.contains("resource=${form_value(RESOURCE)}")
+        assert !refresh.contains("scope=") && !refresh.contains("client_secret") && !refresh.contains("dynamic_agent_client")
+        assert finished.http[5].contains("Bearer $TEST_RENEWED") && !finished.http[5].contains("rotated-only-refresh")
+        for value in ["test-only-refresh", "rotated-only-refresh", "fixture-client", "fixture-account", "sample@example.invalid",
+            TEST_ID_TOKEN, TEST_RENEWED_ID, "should-not-be-used", "elsewhere.invalid"] {
+            assert !next.contains(value) && !direct.contains(value) && !before.contains(value)
+            assert !prefs.contains(value) && !document(load_store(root)?).contains(value)
+        }
+        assert (try publish_plan(root, original.record, original.auth)).is_err()
+        assert bw.text(read_plan(root, id)?.auth, "refresh") == "rotated-only-refresh"
+    }
+}
+
+test "terminal refresh codes clear unusable tokens while preserving the registration and blocking every fallback" {
+    provide { SignedHost, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("bw-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prefs = connected_fixture(root)?
+        let id = bw.text(first_credential(prefs), "id")
+        let selected = bw.text(prefs, "defaultModelId")
+        let _ = invoke(root, "addCredential", r#"[{"name":"Separate paid account","providerId":"openai","apiKey":"unrelated-key"}]"#)
+        std.sys.Env.Test.set("OPENAI_API_KEY", "never-switch-to-env")
+        set_reply("{\"error\":{\"code\":\"refresh_token_reused\",\"message\":\"test-only-refresh\"}}\n401")
+        std.sys.Clock.Test.advance(std.time.millis(3_601_000))
+        let .Err(error) = try trusted_connection(root, "", false) else { fail invalid() }
+        assert error.message == NEED_RECONNECT
+        let account = read_plan(root, id)?
+        assert valid_registration(account.auth) && bw.text(account.auth, "state") == "reconnect"
+        assert bw.text(account.auth, "accountId") == "fixture-account" && bw.text(account.auth, "clientId") == "fixture-client"
+        for key in ["idToken", "access", "refresh", "nonce", "models"] { assert !has(account.auth, key) }
+        for spec in ["", "default", selected] {
+            let response = trusted_connection(root, spec, false)?
+            assert bw.flag(response, "unavailable") && bw.text(response, "error") == NEED_RECONNECT
+            assert !has(response, "model") && !has(response, "apiKey") && !has(response, "subscription")
+        }
+        assert trusted_connection(root, id, true)? == "null"
+        let again = start_chatgpt(root, id, MANUAL_URI, false)?
+        assert bw.text(again, "authorizeUrl").contains("client_id=fixture-client")
+        assert !again.contains("test-only-refresh") && !again.contains("prompt=consent")
+        assert count_requests(FixtureControl.snapshot(), "$ISSUER/api/accounts/oauth/token") == 2
+    }
+}
+
+test "infrastructure errors preserve the grant and do not publish private diagnostics" {
+    provide { SignedHost, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("bw-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prefs = connected_fixture(root)?
+        let id = bw.text(first_credential(prefs), "id")
+        let original = read_plan(root, id)?
+        std.sys.Clock.Test.advance(std.time.millis(3_550_000))
+        for raw in ["", "{\"error\":\"invalid_grant\",\"detail\":\"test-only-refresh\"}\n503", "{\"detail\":\"test-only-refresh\"}\n401", "{\"error\":\"invalid_client\"}\n400"] {
+            set_reply(raw)
+            let .Err(error) = try trusted_connection(root, "default", false) else { fail invalid() }
+            assert !error.message.contains("test-only-refresh")
+            let after = read_plan(root, id)?
+            assert after.auth == original.auth && !has(after.record, "refreshPending")
+            assert bw.text(after.record, "slot") == bw.text(original.record, "slot")
+        }
+        issue_grant(omit(omit(renewed_grant(), "scope"), "id_token"))
+        let restored = trusted_connection(root, id, true)?
+        assert bw.text(bw.raw(restored, "subscription"), "access") == TEST_RENEWED
+        let recovered = read_plan(root, id)?
+        assert bw.text(recovered.auth, "scope") == TEST_SCOPE && bw.text(recovered.auth, "idToken") == TEST_ID_TOKEN
+    }
+}
+
+test "refresh honors earliest_refresh_at, rejects damaged replacements and never replays a spent grant" {
+    provide { SignedHost, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("bw-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prefs = connected_fixture(root)?
+        let id = bw.text(first_credential(prefs), "id")
+        let original = read_plan(root, id)?
+        let delayed = bw.put(original.auth, "earliestRefreshAt", "1800003580000")
+        let _ = publish_plan(root, original.record, delayed)?
+        std.sys.Clock.Test.advance(std.time.millis(3_550_000))
+        issue_grant(omit(renewed_grant(), "refresh_token"))
+        let before = trusted_connection(root, id, true)?
+        assert bw.text(bw.raw(before, "subscription"), "access") == TEST_ACCESS
+        assert count_requests(FixtureControl.snapshot(), "$ISSUER/api/accounts/oauth/token") == 1
+        std.sys.Clock.Test.advance(std.time.millis(30_000))
+        assert (try trusted_connection(root, id, true)).is_err()
+        assert trusted_connection(root, id, true)? == "null"
+        let broken = read_plan(root, id)?
+        assert bw.text(broken.auth, "state") == "reconnect" && !has(broken.auth, "refresh")
+        assert count_requests(FixtureControl.snapshot(), "$ISSUER/api/accounts/oauth/token") == 2
+    }
+}
+
+test "vault failure after rotation leaves a durable guard until explicit reconnection" {
+    provide { SignedHost, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("bw-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prefs = connected_fixture(root)?
+        let id = bw.text(first_credential(prefs), "id")
+        std.sys.Clock.Test.advance(std.time.millis(3_550_000))
+        issue_grant(renewed_grant())
+        let denied = FixtureControl.snapshot()
+        denied.deny_writes = true
+        FixtureControl.replies(move denied)
+        assert (try trusted_connection(root, "", false)).is_err()
+        assert bw.flag(read_plan(root, id)?.record, "refreshPending")
+        let unlocked = FixtureControl.snapshot()
+        unlocked.deny_writes = false
+        FixtureControl.replies(move unlocked)
+        let .Err(blocked) = try trusted_connection(root, "", false) else { fail invalid() }
+        assert blocked.message == NEED_RECONNECT
+        assert count_requests(FixtureControl.snapshot(), "$ISSUER/api/accounts/oauth/token") == 2
+        let reconnect = start_chatgpt(root, id, MANUAL_URI, false)?
+        assert bw.text(reconnect, "authorizeUrl").contains("client_id=fixture-client")
+    }
+}
+
+test "terminal refresh classification uses exact OAuth errors only" {
+    for code in ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"] {
+        assert terminal_refresh(code)
+        assert oauth_code("{\"error\":\"$code\"}") == code
+        assert oauth_code("{\"detail\":{\"code\":\"$code\"}}") == code
+    }
+    for code in ["", "invalid_client", "temporarily_unavailable", "not_invalid_grant"] { assert !terminal_refresh(code) }
+}
+
+test "concurrent model resolution and discovery share a single rotating grant" {
+    provide { SignedHost, FixturesRunner(), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bw-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let prefs = connected_fixture(root)?
+        let id = bw.text(first_credential(prefs), "id")
+        issue_grant(renewed_grant())
+        std.sys.Clock.Test.advance(std.time.millis(3_550_000))
+        let (a, b) = scope {
+            let discovery = fork { trusted_connection(root, id, true) ?? "null" }
+            let model = trusted_connection(root, "default", false) ?? "null"
+            (model, discovery.join_ok())
+        }
+        assert bw.text(bw.raw(a, "subscription"), "access") == TEST_RENEWED
+        assert bw.text(bw.raw(b, "subscription"), "access") == TEST_RENEWED
+        assert count_requests(FixtureControl.snapshot(), "$ISSUER/api/accounts/oauth/token") == 2
+    }
+}

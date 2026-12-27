@@ -1,0 +1,174 @@
+/// A requested turn has one local submission number. A stale Stop button or
+/// a browser resubmission cannot start or cancel a different turn.
+namespace web
+
+priv struct Turn {
+    active: bool = false
+    stopping: bool = false
+    observed: bool = false
+    stream: bool = false
+    prompt: str = ""
+    project: str = ""
+    thread: str = ""
+    body: str = ""
+    answer: str = ""
+    notice: str = ""
+    model: str = ""
+    tokens: u64 = 0
+    last_seq: u64 = 0
+    start: u64 = 0
+}
+
+priv fn check_number(state: State, req: Request) fails { Error } {
+    if field(req, "run") != "${state.number}" { fail problem("This form is from a previous turn. Open the current thread and try again.", 409) }
+}
+
+priv fn requested_turn(state: State, req: Request, now: u64) -> Turn fails { Error } {
+    require_fields(req, ["run","prompt","thread","project"])?
+    if state.turn.active { fail problem("A turn is already in progress.", 409) }
+    check_number(state, req)?
+    let prompt = field(req, "prompt").replace("\r\n", "\n").replace("\r", "\n")
+    if prompt.trim().is_empty() || prompt.contains("\0") { fail problem("Enter a message before sending.") }
+    if prompt.len() > MAX_PROMPT { fail problem("Shorten this message to 32 KiB or less.", 413) }
+    let thread = field(req, "thread")
+    let project = field(req, "project")
+    let body = "{\"prompt\":${bw.q(prompt)}}"
+    if !thread.is_empty() {
+        if !identifier(thread) { fail malformed() }
+        body = bw.put(body, "threadId", bw.q(thread))
+    }
+    if !project.is_empty() {
+        if !identifier(project) { fail malformed() }
+        body = bw.put(body, "projectId", bw.q(project))
+    }
+    if body.len() > MAX_TURN { fail problem("This message is too large when encoded.", 413) }
+    Turn { active: true, prompt, thread, project, body, start: now }
+}
+
+priv fn start_turn(cfg: Config, mut state: State, req: Request, now: u64) -> Response
+    needs { std.sys.Process } fails { Error }
+{
+    let turn = requested_turn(state, req, now)?
+    let info = exchange(cfg, .Capabilities, "")?
+    if !bw.flag(info, "serverTurns") { fail problem("This server has not enabled text turns.", 409) }
+    state.turn = move turn
+    state.number += 1
+    redirect("/live")
+}
+
+priv fn stop_turn(cfg: Config, mut state: State, req: Request) -> Response
+    needs { std.sys.Process } fails { Error }
+{
+    require_fields(req, ["run"])?
+    check_number(state, req)?
+    if !state.turn.active || state.turn.stopping { return redirect("/live") }
+    let result = exchange(cfg, .Cancel, "{}")?
+    if result == "true" { state.turn.stopping = true }
+    else if result == "false" { state.turn.notice = "The server has no matching active turn. Waiting for its response." }
+    else { fail empty_result() }
+    redirect("/live")
+}
+
+priv fn complete(mut turn: Turn, move result: str) fails { Error } {
+    let value = unwrap_reply(result)?
+    let id = bw.text(value, "threadId")
+    if !identifier(id) || (!turn.thread.is_empty() && turn.thread != id) { fail empty_result() }
+    turn.thread = id.clone()
+    turn.model = bw.text(value, "model")
+    turn.answer = bw.text(value, "text")
+    let usage = bw.raw(value, "usage")
+    turn.tokens = bw.num(usage, "inputTokens").saturating_add(bw.num(usage, "outputTokens"))
+    turn.notice = match bw.text(value, "status") {
+        "cancelled" | "interrupted" => "The turn was stopped."
+        "completed" => ""
+        "awaiting-approval" => "A decision is required. Continue in the desktop app."
+        _ => "This turn could not be completed. Check the saved thread before trying again."
+    }
+    turn.active = false
+    turn.stopping = false
+    turn.body.clear()
+}
+
+priv fn fail_turn(mut turn: Turn, reason: Error) {
+    turn.notice = reason.message.clone()
+    turn.active = false
+    turn.stopping = false
+    turn.body.clear()
+}
+
+priv struct Stream {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    headers: bool = false
+    done: bool = false
+    first: u64 = 0
+    scan: u64 = 0
+    data: str = ""
+}
+
+/// Shared event streams also carry other thread, account and settings notices.
+/// Associate a new thread only after seeing this request's own turn.started.
+priv fn observe(mut turn: Turn, data: str) {
+    if !bw.unique_json(data) || bw.text(data, "name") != "event" { return }
+    let row = bw.raw(data, "payload")
+    let id = bw.text(row, "sessionId")
+    if !identifier(id) || (!turn.thread.is_empty() && id != turn.thread) { return }
+    let seq = std.num.parse_u64(bw.raw(row, "seq")) ?? std.u64.MAX
+    if seq > LAST_SEQUENCE { return }
+    let kind = bw.text(row, "type")
+    if !turn.observed {
+        if kind != "turn.started" || bw.text(row, "text") != turn.prompt { return }
+        if !turn.project.is_empty() && bw.text(row, "projectId") != turn.project { return }
+        turn.observed = true
+        turn.thread = id
+        turn.model = bw.text(bw.raw(bw.raw(row, "runtime"), "model"), "id")
+    } else if seq <= turn.last_seq { return }
+    turn.last_seq = seq
+    if turn.answer.len() >= MIB { return }
+    if kind == "assistant.delta" { turn.answer.push(bw.text(row, "text")) }
+    if kind == "assistant.message" { turn.answer = bw.text(row, "text") }
+}
+
+priv fn stream_received(mut feed: Stream, mut turn: Turn) fails { Error } {
+    let bytes = feed.bytes.view_of()
+    if bytes.len() > 8 * MIB { fail empty_result() }
+    if !feed.headers {
+        let .Some(first) = upstream_headers(bytes, true)? else { return }
+        feed.first = first
+        feed.scan = first
+        feed.headers = true
+        turn.stream = true
+    }
+    while feed.scan < bytes.len() {
+        let end = std.bytes.find_byte(bytes, feed.scan, bytes.len(), '\n')
+        if end - feed.first > MIB { fail empty_result() }
+        if end == bytes.len() { feed.scan = end; break }
+        let line = std.bytes.to_str(bytes[feed.first..end]) catch { _ => fail empty_result() }
+        feed.first = end + 1
+        feed.scan = feed.first
+        if line.is_empty() || line == "\r" {
+            if !feed.data.is_empty() { observe(mut turn, feed.data); feed.data.clear() }
+        } else if line.starts_with("data:") {
+            if !feed.data.is_empty() { feed.data.push("\n") }
+            feed.data.push(line[5..].trim())
+            if feed.data.len() > MIB { fail empty_result() }
+        }
+    }
+}
+
+/// The conversation remains usable if a reverse proxy disables SSE. A missing
+/// preview cannot replace the authoritative, separately authenticated result.
+priv fn read_events(mut child: std.sys.PipeChild, mut feed: Stream, mut turn: Turn, wait_ns: u64)
+    needs { std.sys.Process }
+{
+    if feed.done { return }
+    for i in 0..24 {
+        let n = child.read_within(mut feed.bytes, if i == 0 { wait_ns } else { 0 }) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return
+            std.sys.IoError { .. } => { feed.done = true; turn.stream = false; return }
+        }
+        if n == 0 { feed.done = true; turn.stream = false; return }
+        stream_received(mut feed, mut turn) catch {
+            Error { .. } => { feed.done = true; turn.stream = false; return }
+        }
+    }
+}

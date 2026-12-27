@@ -1,5 +1,5 @@
 #!/bin/sh
-# Stage a relocatable release and exercise a fresh extraction before publication.
+# Stage and test a relocatable archive before writing it to dist/.
 set -eu
 cd "$(dirname "$0")/../.."
 case "$#:${1:-}" in
@@ -34,7 +34,7 @@ desktop-file-validate packaging/linux/bloodywerk.desktop
 install -Dm644 packaging/linux/bloodywerk.desktop "$stage/share/applications/bloodywerk.desktop"
 install -Dm644 assets/icon.svg "$stage/share/icons/hicolor/scalable/apps/bloodywerk.svg"
 install -m 644 ".local/linux-wgpu/lib/libwgpu_native.so" "$stage/lib/"
-for exe in BloodyWerk werk bloodywerk-terminal bloodywerk-server; do
+for exe in BloodyWerk werk bloodywerk-terminal bloodywerk-server bloodywerk-web; do
   file="$stage/bin/$exe"
   install -m 755 "build/bin/$exe" "$file"
   if ! readelf -h "$file" | grep -F "Machine:" | grep -Fq "$machine"; then
