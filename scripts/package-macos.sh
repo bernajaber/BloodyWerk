@@ -47,7 +47,8 @@ for name in werk bloodywerk-terminal bloodywerk-mic BloodyWerk; do
   file "build/bin/$name" | grep -q 'Mach-O 64-bit executable arm64' || exit 1
   install -m 755 "build/bin/$name" "$bin/$name"
   # The complete unstripped files stay in build/bin for debugging.
-  codesign --remove-signature "$bin/$name" 2>/dev/null || true
+  # Keep the original link-edit layout through strip. Xcode 16 can leave a
+  # gap at the end of __LINKEDIT if the signature is removed first.
   strip -S -x "$bin/$name"
   codesign --force --sign - --timestamp=none "$bin/$name"
 done
