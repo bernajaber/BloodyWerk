@@ -13,6 +13,9 @@ priv struct PaneRecord {
     command: str
     created: u64
     expires: u64
+    client: str = ""
+    registration: str = ""
+    background: bool = false
     delivered: bool = false
     ack: Option<bool> = .None
     error: str = ""
@@ -23,20 +26,26 @@ priv fn pane_records(dir: str, now: u64) -> Vec<PaneRecord> needs { std.sys.Fs }
     let rows = parse<Vec<PaneRecord>>(data)?
     if rows.len() > 256 { fail problem("Invalid pane queue.") }
     let ids: Set<str> = Set.new()
+    let changed = false
     for row in mut rows {
         if !uuid(row.id) || !ids.insert(row.id.clone()) || !plain(row.thread, 200) ||
+            (!row.client.is_empty() && (!plain(row.client, 100) || !uuid(row.registration))) ||
             !row.cwd.starts_with("/") || row.expires < row.created || row.expires - row.created > 35_000 ||
             (!row.command.is_empty() && (!bw.unique_json(row.command) ||
                 bw.text(row.command, "requestId") != row.id || bw.text(row.command, "threadId") != row.thread)) {
             fail problem("Invalid pane request in local state.")
         }
         if row.ack.is_none() && (now >= row.expires || now < row.created) {
+            if !row.client.is_empty() { expire_pane_client(dir, now, row.registration)? }
+            changed = true
             row.ack = .Some(false)
             row.command.clear()
             row.error = "Renderer did not acknowledge the pane command in time."
         }
     }
+    let count = rows.len()
     rows.retain { r => now < r.expires || now - r.expires < 300_000 }
+    if changed || count != rows.len() { save_panes(dir, rows)? }
     rows
 }
 
@@ -49,18 +58,20 @@ priv fn save_panes(dir: str, rows: Vec<PaneRecord>) needs { std.sys.Fs } fails {
 priv fn pane_status(row: PaneRecord) -> str {
     let state = if row.ack == .Some(true) { "succeeded" } else if row.ack == .Some(false) { "failed" } else { "pending" }
     let value = "{\"requestId\":${bw.q(row.id)},\"state\":${bw.q(state)},\"createdAt\":${row.created},\"expiresAt\":${row.expires}"
+    if !row.client.is_empty() { value.push(",\"background\":${row.background}") }
     if row.ack == .Some(false) { value.push(",\"error\":${bw.q(row.error)}") }
     value.push("}")
     value
 }
 
-priv fn deliver_panes(mut rows: Vec<PaneRecord>, cwd: str, thread: str) -> str needs { std.sys.Fs } {
+priv fn deliver_panes(mut rows: Vec<PaneRecord>, cwd: str, thread: str, client: str) -> str needs { std.sys.Fs } {
     let commands: Vec<str> = []
     for row in mut rows {
-        if row.thread != thread || row.cwd != cwd || row.delivered || row.ack.is_some() { continue }
+        if row.client != client || row.delivered || row.ack.is_some() { continue }
+        if client.is_empty() && (row.thread != thread || row.cwd != cwd) { continue }
         let target = bw.raw(row.command, "target")
         if bw.text(target, "kind") == "file" {
-            pane_file(cwd, bw.text(target, "path")) catch {
+            pane_file(row.cwd, bw.text(target, "path")) catch {
                 Problem { message } => {
                     row.ack = .Some(false)
                     row.command.clear()
@@ -70,7 +81,14 @@ priv fn deliver_panes(mut rows: Vec<PaneRecord>, cwd: str, thread: str) -> str n
             }
         }
         row.delivered = true
+        if !client.is_empty() {
+            // A renderer may have switched threads while its command was in transit.
+            row.background = row.thread != thread
+            row.command = bw.put(row.command, "background", std.json.encode(row.background))
+            row.command = bw.put(row.command, "targetClientId", bw.q(row.client))
+        }
         commands.push(std.mem.take(mut row.command))
+        if !client.is_empty() { break }
     }
     "[${std.text.join(commands, ",")}]"
 }
@@ -85,35 +103,45 @@ priv fn acknowledge_pane(mut row: PaneRecord, raw: str) fails { Problem } {
     if !ok { row.error = if message.is_empty() { "Renderer rejected the pane command." } else { message } }
 }
 
+priv fn enqueue_pane(dir: str, cwd: str, now: u64, move rows: Vec<PaneRecord>, command: str, client: PaneClient) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let id = fresh()?
+    let browser = bw.text(bw.raw(command, "target"), "kind") == "browser"
+    let row = PaneRecord {
+        id: id.clone(), thread: bw.text(command, "threadId"), cwd: cwd.clone(),
+        client: client.id.clone(), registration: client.registration.clone(),
+        background: !client.id.is_empty() && client.thread != bw.text(command, "threadId"),
+        command: bw.put(command, "requestId", bw.q(id)), created: now,
+        expires: now + (if browser { 35_000 } else { 5000 }),
+    }
+    let ticket = pane_status(row)
+    if rows.len() >= 256 {
+        for i in 0..rows.len() {
+            if rows[i].ack.is_some() {
+                let _ = rows.remove(i) catch { NotFound {} => fail problem("Invalid pane queue index.") }
+                break
+            }
+        }
+    }
+    rows.push(move row)
+    save_panes(dir, rows)?
+    ticket
+}
+
 priv fn pane_queue_rpc(name: str, args: Vec<str>, dir: str, cwd: str) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError } {
     let now = bw.now()
     let rows = pane_records(dir, now)?
     if name == "terminalPaneCommand" {
-        let command = pane_command(args, cwd)?
-        let id = fresh()?
-        let browser = bw.text(bw.raw(command, "target"), "kind") == "browser"
-        let row = PaneRecord {
-            id: id.clone(), thread: bw.text(command, "threadId"), cwd: cwd.clone(),
-            command: bw.put(command, "requestId", bw.q(id)), created: now,
-            expires: now + (if browser { 35_000 } else { 5000 }),
+        let prepared = pane_command(args, cwd)?
+        if !prepared.grant.is_empty() {
+            pane_grant(bw.text(prepared.command, "threadId"), bw.text(prepared.command, "action"), prepared.grant)?
         }
-        let ticket = pane_status(row)
-        if rows.len() >= 256 {
-            for i in 0..rows.len() {
-                if rows[i].ack.is_some() {
-                    let _ = rows.remove(i) catch { NotFound {} => fail problem("Invalid pane queue index.") }
-                    break
-                }
-            }
-        }
-        rows.push(move row)
-        save_panes(dir, rows)?
-        return ticket
+        return enqueue_pane(dir, cwd, now, move rows, prepared.command, PaneClient {})?
     }
     argument_count(args, 1, 1)?
     if name == "terminalPendingPaneCommands" {
-        let result = deliver_panes(mut rows, cwd, id_value(args[0], 200)?)
+        let result = deliver_panes(mut rows, cwd, id_value(args[0], 200)?, "")
         save_panes(dir, rows)?
         return result
     }
@@ -121,7 +149,10 @@ priv fn pane_queue_rpc(name: str, args: Vec<str>, dir: str, cwd: str) -> str
     let id = if ack { bw.text(args[0], "requestId") } else { bw.unquote(args[0]) }
     if !uuid(id) { fail problem("Invalid pane request ID.") }
     for i in 0..rows.len() {
-        if rows[i].cwd != cwd || rows[i].id != id { continue }
+        if rows[i].id != id { continue }
+        // Assigned renderers may be looking at another checkout by the time
+        // they acknowledge. The private delivery carries a one-use UUID.
+        if rows[i].cwd != cwd && (!ack || rows[i].client.is_empty()) { continue }
         if !ack { return pane_status(rows[i]) }
         acknowledge_pane(mut rows[i], args[0])?
         save_panes(dir, rows)?

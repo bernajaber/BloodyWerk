@@ -1,0 +1,183 @@
+/// Short-lived renderer registrations shared across native host processes.
+/// A registration nonce distinguishes a fresh heartbeat from a timed-out
+/// dispatch to an earlier incarnation of the same client ID.
+namespace terminalhost
+
+@derive(std.Json)
+priv struct PaneClient {
+    id: str = ""
+    registration: str = ""
+    thread: str = ""
+    desktop: bool = false
+    seen: u64 = 0
+}
+
+priv fn pane_clients(dir: str, now: u64) -> Vec<PaneClient> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let .Some(data) = optional_file("$dir/pane-clients.json", 131_072)? else { return [] }
+    let list = parse<Vec<PaneClient>>(data)?
+    if list.len() > 32 { fail problem("Too many pane clients.") }
+    let ids = Set.new<str>()
+    for client in list {
+        if !plain(client.id, 100) || !ids.insert(client.id.clone()) || !uuid(client.registration) ||
+            (!client.thread.is_empty() && !plain(client.thread, 200)) {
+            fail problem("Invalid pane client registration.")
+        }
+    }
+    list.retain { c => c.seen <= now && now - c.seen <= 60_000 }
+    list
+}
+
+priv fn save_clients(dir: str, clients: Vec<PaneClient>) needs { std.sys.Fs } fails { Problem } {
+    save_file("$dir/pane-clients.json", std.json.encode(clients))?
+}
+
+priv fn expire_pane_client(dir: str, now: u64, registration: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let clients = pane_clients(dir, now)?
+    let before = clients.len()
+    clients.retain { c => c.registration != registration }
+    if before != clients.len() { save_clients(dir, clients)? }
+}
+
+priv fn register_pane_client(dir: str, now: u64, args: Vec<str>, poll: bool) -> PaneClient
+    needs { std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+    argument_count(args, 3, if poll { 3 } else { 4 })?
+    let thread = if args[0] == "null" { "" } else { id_value(args[0], 200)? }
+    let id = id_value(args[1], 100)?
+    let desktop = parse<bool>(args[2])?
+    let leaving = args.len() == 4 && parse<bool>(args[3])?
+    let clients = pane_clients(dir, now)?
+    if poll {
+        // Avoid rewriting the registry on every poll during a streaming turn.
+        for client in clients {
+            if client.id == id && client.thread == thread && client.desktop == desktop && now - client.seen < 20_000 {
+                return client.clone()
+            }
+        }
+    }
+    clients.retain { c => c.id != id }
+    let client = PaneClient { id, thread, desktop, seen: now, registration: fresh()? }
+    if !leaving {
+        if clients.len() == 32 {
+            let _ = clients.remove(0) catch { NotFound {} => fail problem("Invalid pane registry.") }
+        }
+        clients.push(client.clone())
+    }
+    save_clients(dir, clients)?
+    client
+}
+
+/// Matching the thread takes precedence over desktop capability. A more
+/// recent heartbeat breaks ties, including reports in the same millisecond.
+priv fn select_pane_client(clients: Vec<PaneClient>, thread: str) -> PaneClient fails { Problem } {
+    let best: u64 = 0
+    let selected = PaneClient {}
+    for client in clients {
+        let rank: u64 = if client.thread == thread { 3 } else { 1 }
+        if client.desktop { rank += 1 }
+        if rank > best || (rank == best && client.seen >= selected.seen) {
+            selected = client.clone()
+            best = rank
+        }
+    }
+    if best == 0 { fail problem("No connected renderer can receive pane commands.") }
+    selected
+}
+
+priv fn poll_panes(dir: str, now: u64, args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+    let rows = pane_records(dir, now)?
+    let client = register_pane_client(dir, now, args, true)?
+    for row in rows {
+        if row.client != client.id || row.delivered || row.ack.is_some() { continue }
+        let commands = deliver_panes(mut rows, "", client.thread, client.id)
+        save_panes(dir, rows)?
+        return bw.at(commands, 0)
+    }
+    "null"
+}
+
+priv fn issue_pane(dir: str, cwd: str, now: u64, args: Vec<str>, approved: bool, read_only: bool) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+    let prepared = pane_command(args, cwd)?
+    let rows = pane_records(dir, now)?
+    let client = select_pane_client(pane_clients(dir, now)?, bw.text(prepared.command, "threadId"))?
+    if !prepared.grant.is_empty() {
+        let closing = bw.text(prepared.command, "action") == "close"
+        if closing && read_only { fail problem("Closing a terminal is unavailable under read-only policy.") }
+        if !approved {
+            let action = if closing {
+                "{\"kind\":\"mcp\",\"server\":\"werk\",\"tool\":\"werk_panes\",\"input\":${args[2]}}"
+            } else {
+                "{\"kind\":\"mcp\",\"server\":\"browser\",\"tool\":\"browser_open\",\"input\":{\"url\":${bw.q(prepared.grant)}}}"
+            }
+            return "{\"approval\":$action}"
+        }
+    }
+    enqueue_pane(dir, cwd, now, move rows, prepared.command, client)?
+}
+
+priv fn observe_pane(dir: str, cwd: str, now: u64, args: Vec<str>, cancel: bool) -> str
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    argument_count(args, 1, 1)?
+    let id = bw.unquote(args[0])
+    if !uuid(id) { fail problem("Invalid pane request ID.") }
+    let rows = pane_records(dir, now)?
+    for i in 0..rows.len() {
+        if rows[i].id != id || rows[i].cwd != cwd || rows[i].client.is_empty() { continue }
+        if cancel && rows[i].ack.is_none() {
+            rows[i].command.clear()
+            rows[i].ack = .Some(false)
+            rows[i].error = "Pane command cancelled."
+            save_panes(dir, rows)?
+        }
+        return pane_status(rows[i])
+    }
+    fail problem("Unknown pane request in this checkout.")
+}
+
+/// Only the embedding host can request an approved submission. This enum
+/// never crosses the JSON RPC boundary or appears in the model schema.
+@derive(Copy)
+pub enum PaneWork {
+    Connected
+    Register
+    Poll
+    Submit { approved: bool, read_only: bool }
+    Status
+    Cancel
+}
+
+priv fn renderer_work(work: PaneWork, args: Vec<str>, root: str, cwd: str) -> str
+    needs { Access } fails { Problem, std.sys.IoError } {
+    if !(std.os.target() is .MacOs | .Linux) || !std.sys.allows_native_spawn() {
+        fail problem("This host does not support local pane commands.")
+    }
+    if work is .Connected && !std.sys.Fs.exists(std.path.join(root, "terminalhost/pane-clients.json"))? { return "false" }
+    let dir = state_dir(root)?
+    let lock = lock_catalog(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let now = bw.now()
+    match work {
+        .Connected => std.json.encode(!pane_clients(dir, now)?.is_empty())
+        .Register => {
+            let _ = register_pane_client(dir, now, args, false)?
+            "null"
+        }
+        .Poll => poll_panes(dir, now, args)?
+        .Submit { approved, read_only } => issue_pane(dir, absolute_dir(cwd)?, now, args, approved, read_only)?
+        .Status => observe_pane(dir, absolute_dir(cwd)?, now, args, false)?
+        .Cancel => observe_pane(dir, absolute_dir(cwd)?, now, args, true)?
+    }
+}
+
+pub fn renderer_panes(work: PaneWork, args: Vec<str>, root: str, cwd: str) -> str needs { Access } {
+    if args.len() > 4 { return bw.err("Too many pane arguments.") }
+    for arg in args {
+        if arg.len() > PANE_LIMIT || !bw.unique_json(arg) { return bw.err("Invalid pane request.") }
+    }
+    let value = renderer_work(work, args, root, cwd) catch {
+        Problem { message } => return bw.err(message)
+        std.sys.IoError { .. } => return bw.err("Could not access the local pane queue.")
+    }
+    bw.ok(value)
+}
