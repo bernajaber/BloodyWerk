@@ -81,6 +81,13 @@ backend with WARP. Any failed check stops packaging before publication.
 Outputs are `dist/BloodyWerk-windows-x86_64.zip` and its `.sha256` file.
 The job covers the Windows subset. Unix-only fixtures run on their own hosts.
 
+The desktop and verifier use Blood’s Windows `--emit ir` bootstrap because
+the 0.0.25 external-package scanner rejects assembly annotations in
+preprocessed SDK headers. The build verifies Blood’s generated bootstrap
+script and the staged UI files against pinned SHA-256 digests. It adds the
+SDK libraries listed by Blood’s UI packages to the generated link command.
+Neither the installed compiler nor its package cache is modified.
+
 For iteration, `./scripts/windows/build.ps1 -Target cli -Dev` builds just
 the CLI. `-Target desktop` also builds its CLI worker. `-Target web` builds
 the web client. The default builds all three under `build/windows/bin`.

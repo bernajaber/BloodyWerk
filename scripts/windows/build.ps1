@@ -42,10 +42,67 @@ function Enable-WindowsBuildTools {
     & $lld --version
 }
 
+# Blood 0.0.25 scans all preprocessed external headers for inline assembly.
+# Clang's Windows SDK headers include __asm__ even for the stock UI packages.
+# Use the official --emit ir bootstrap for the two targets that link Blood UI.
+function New-DesktopBootstrap([string]$Directory) {
+    $seed = Join-Path $Directory 'bootstrap.ps1'
+    Assert-FileHash $seed '5884f851dd646af4ac18c16d29f98e06629b3a32876b9828eea95c5d7b59cab9'
+
+    # Pin the complete native input set (including headers and shaders)
+    # independently of package.lock before compiling any of it with Clang.
+    $expected = @{}
+    foreach ($line in Get-Content -LiteralPath (Join-Path $Repo 'packaging/windows/ui.sha256')) {
+        if ($line -cnotmatch '^([0-9a-f]{64})  ([a-z0-9_.]+)$') { throw 'Malformed Windows UI checksum.' }
+        $expected.Add($Matches[2], $Matches[1])
+    }
+    $native = Join-Path $Directory 'native'
+    foreach ($file in Get-ChildItem -LiteralPath $native -Force -File -Recurse) {
+        if (!$expected.ContainsKey($file.Name)) { throw "Unexpected native input $($file.Name)." }
+        Assert-FileHash $file.FullName $expected[$file.Name]
+        $expected.Remove($file.Name)
+    }
+    if ($expected.Count) { throw "Incomplete Blood UI sources. Missing $($expected.Keys -join ', ')." }
+
+    # The generator includes the compiler's runtime libraries only. Add the
+    # SDK import libraries specified by the pinned ui and ui.desktop manifests.
+    $libraries = @(
+        'd3d12', 'dxgi', 'dwrite', 'dcomp', 'dwmapi', 'imm32', 'ole32', 'oleaut32',
+        'dxguid', 'user32', 'gdi32', 'shell32', 'uuid'
+    )
+    $flags = ($libraries | ForEach-Object { "'-l$_'" }) -join ', '
+    $template = [IO.File]::ReadAllText($seed)
+    $script = Join-Path $Directory 'desktop.ps1'
+    [IO.File]::WriteAllText($script, $template.Replace('$sysLibs = @(', ('$sysLibs = @(' + $flags + ', ')))
+    $script
+}
+
+function Build-Desktop([string]$Entry, [string]$Profile, [string]$Destination) {
+    $tmp = [IO.Directory]::CreateTempSubdirectory('werk-ui-')
+    $oldCC = $env:CC
+    try {
+        $ir = Join-Path $tmp.FullName 'ir'
+        & $Blood --frozen build $Entry $Profile --target x86_64-pc-windows-msvc --emit ir -o $ir
+        $script = New-DesktopBootstrap $ir
+        $env:CC = $env:BLOOD_CC
+        & $script
+        $exe = Join-Path $ir 'blood0.exe'
+        Assert-NativeExecutable $exe
+        [IO.File]::Copy($exe, $Destination, $true)
+    } finally {
+        $env:CC = $oldCC
+        $tmp.Delete($true)
+    }
+}
+
 function Build-Werk([string]$Entry, [string]$Destination) {
     $profile = if ($Dev) { '--dev' } else { '--release' }
     Write-Host "Building $Entry for native Windows x86-64 ($profile)"
-    & $Blood --frozen build $Entry $profile --target x86_64-pc-windows-msvc -o $Destination
+    if ($Entry.StartsWith('desktop.')) {
+        Build-Desktop $Entry $profile $Destination
+    } else {
+        & $Blood --frozen build $Entry $profile --target x86_64-pc-windows-msvc -o $Destination
+    }
     Assert-NativeExecutable $Destination
 }
 
