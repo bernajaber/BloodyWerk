@@ -20,6 +20,9 @@ All public functions have no `fails` clause. Except for the raw helpers in the l
 | `memory(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Clock, Random |
 | `memory_scanned(root, cwd, thread, input, policy, approved, secrets)` | The same tool with host-supplied protected values | Fs, Clock, Random |
 | `memory_changes(root, query)` | Newest revisions first with optional scopes, actor, since and limit | Fs, Clock |
+| `import_legacy_memory(root, legacy, remotes, secrets)` | Imported, moved and rejected counts or `null` when already imported or unavailable | Fs, Clock, Random |
+| `move_repo_memory(root, workspace)` | Counts of moved entries and placed remotes | Fs, Clock |
+| `missing_memory_code(workspace, scope, entries)` | Missing backticked symbols and paths keyed by entry id | Fs, Process |
 | `skill(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Env, Clock, Random |
 | `skill_pass(root, cwd, input, policy, approved)` | Maintenance preview or the applied operation | Fs, Env, Clock, Random |
 | `take_reply(root, thread, request_id)` | Matching one-shot question response or `null` | Fs, Clock |
@@ -41,9 +44,21 @@ All public functions have no `fails` clause. Except for the raw helpers in the l
 | `definitions(policy)` | Raw JSON array of OpenAI chat function descriptors | None |
 | `requires_approval(name, input, policy)` and `clean_text(s)` | Raw boolean and redacted plain string, respectively | None |
 
-### Host-provided memory models
+### Protected writes and optional telemetry
 
 The two scanned variants take a final `Vec<str>` of protected values for this request. The host supplies these separately from the user's input. The values are excluded from snapshots. They are checked when writing memory fields, approving pending proposals and restoring revisions. Use the regular calls when no additional values need screening.
+
+`memory_with_usage` and `call_with_usage` take the same parameters as their scanned counterparts and require the host service `MemoryTelemetry.track(record)`. The tool reports the operation, scope kind and search counts. The IPC wrapper reports success for manual changes, decisions and cleanup. No host telemetry service is used by the default calls.
+
+### Import and source checks
+
+Pass an explicitly chosen earlier data directory to `import_legacy_memory` with a JSON array of current checkout `path` and `remote` pairs, plus the same protected values as for scanned writes. It reads the old memory, workspace and watch JSON files without modifying them. Each directory is marked once by its path digest. Invalid individual entries and duplicates are skipped. Moved entries keep their dates and receive a revision. Rejected text is retained as a digest.
+
+Run `move_repo_memory` before starting skill edits. Supply `projects` with id, name and sources containing `repo.remote`, and an optional `threads` lookup from thread id to project id. The current checkout takes precedence over votes from entry sources. A skill move preserves existing destination files, leaving conflicts in their original folder. It reads the local Blood skills layout. File moves and the memory snapshot are separate operations, so an interrupted migration should be run again.
+
+`missing_memory_code` takes host-approved project or group metadata, including folder sources with absolute paths, plus an array of entries with id, text and optional details. It uses the local Git index with fetching disabled. Checks are bounded to sixty distinct names. A failed search leaves that name unmarked.
+
+### Host-provided memory models
 
 The optional `MemoryModel` service lets the host supply `generate(request)`, `cancelled()` and `on_call(record)`. The host owns the connection, enforces the requested timeout and stops in-flight work on cancellation. Requests include a prompt, system instructions, a schema name, output limit and no tools. Return JSON with `text`, optional `model`, `finishReason`, `usage` with `inputTokens` and `outputTokens`, or an `error`. A nonempty root enables a separate best-effort call log. It records counts, timings, model id and a bounded error, excluding prompts and responses. The host should keep sensitive content out of diagnostic messages.
 
@@ -219,4 +234,4 @@ BLOOD_NO_VERDICT_CACHE=1 .local/verify knowledge test --guard --slowest 8
 .local/verify knowledge lint
 ```
 
-Tests use Blood temporary directories and fixed environment maps for filesystem discovery. The suite covers memory revisions, proposal expiration and stale decisions, approval policies, large named groups, guarded review, event replay, standing rules, discovery cancellation, question delivery, staged bundles, marketplace plugin selection, learned skill use and restoration, maintenance checks, and safe handling of failed source refreshes. Repository tests validate command construction, cached snapshots and preflight errors without running Git, contacting the network, reading personal credentials or launching the desktop opener. A real clone, SSH authentication and OS document opening therefore remain integration checks.
+Tests use Blood temporary directories and fixed environment maps for filesystem discovery. The suite covers memory revisions, proposal expiration and stale decisions, approval policies, large named groups, guarded review, event replay, standing rules, discovery cancellation, question delivery, staged bundles, marketplace plugin selection, learned skill use and restoration, maintenance checks, and safe handling of failed source refreshes. Source checks create isolated local Git indexes. Repository tests validate clone command construction, cached snapshots and preflight errors without contacting the network, reading personal credentials or launching the desktop opener. A real clone, SSH authentication and OS document opening therefore remain integration checks.
