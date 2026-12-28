@@ -54,6 +54,8 @@ Project input accepts `name` and either `folders` or Werk's `sources`. A source 
 
 A group has `id`, `name`, `description`, `worktreeIds`, `issueIds`, `linearProjectIds` and `notes`. `taskIds` and `autoLinearStatus` are optional. Explicit `taskIds:[]` clears task links.
 
+Restored folder sources retain their names and IDs without granting access to paths on the sending computer. Legacy projects may supply `artifacts` or named `folders` when `sources` is missing. A folder with no local binding has no broken-path warning. An unavailable worktree from another computer reports that a local checkout is needed. Reconnecting a folder by name reuses the unbound source ID. Duplicate mount names use the first bound folder.
+
 Only changes to the public workspace advance its revision. The last 200 deltas are retained across calls and restarts. An unknown epoch, expired cursor or future sequence returns a full update. The feed keeps all threads in the active project plus pinned unarchived, unread, failed, interrupted, busy and queued threads. Recent threads fill remaining space up to 2,000. Priority threads may exceed that cap. Search and project pages use the complete index.
 
 ### Threads, history and views
@@ -64,7 +66,7 @@ Only changes to the public workspace advance its revision. The last 200 deltas a
 | `createReviewThread` | `[projectId,worktreeId?,title?]` | Opens an empty review thread and returns the ID string. |
 | `openThread` | `[threadId]` | Selects a thread and returns its summary and `threadId`. |
 | `openOverview`, `openBoard` | `[projectId]` | Opens the project page and clears the active thread. |
-| `coverThread` | `[covered]` | Tracks whether the active thread is visible for unread status. |
+| `coverThread` | `[covered]` | Tracks whether the active thread is visible. The desktop reports a hidden chat or a background window as covered. Returning to visible chat clears unread, interrupted and failed flags. |
 | `prefetchThread` | `[threadId]` | Reads the latest page for a known thread without selecting it. |
 | `renameThread`, `pinThread` | `[threadId,title]`, `[threadId,pinned]` | Changes display metadata while preserving recency. |
 | `markThreadsRead` | `[threadIds,read]` | Marks the selected set read or unread. |
@@ -77,10 +79,14 @@ Only changes to the public workspace advance its revision. The last 200 deltas a
 | `getToolCallDetail` | `[threadId,detailSeqs]` | Full `input`, `output` and `scriptSteps` when present, or `null`. Supply one to ten sequences. |
 | `forkThread` | `[threadId,turns]` | Opens a new thread with the first N finished turns, settings and available UUID-named attachments. Returns a summary including `forkedFrom` and `inheritedTurns`. |
 | `rewindThread` | `[threadId,turns,text]` | Keeps N finished turns in place and queues the edited next message with its original attachments. Returns the queued message. The host sends it. |
-| `getViewState`, `setViewState` | `[]`, `[key,value]` | Read the complete local view-state map or set one value. Passing `null` forgets the key. |
+| `getViewState`, `setViewState` | `[]`, `[key,value]` | Read the local view-state map or set one value. Passing `null` forgets the key. Repeating a value or deleting an absent key skips the write. View changes leave the workspace cursor unchanged. |
 | `getThreadLayout`, `setThreadLayout` | `[threadId]`, `[threadId,layout]` | Read or save the validated pane and tab layout. An unset layout returns `null`. |
 
 Session fields include `projectId`, `threadId`, `worktreeId`, `workspaceGroupId`, `status`, `modelId`, `modelLabel`, `contextWindow`, `threadPolicy`, `threadNetwork`, `threadEffort`, `threadFast`, `threadContextLimit`, `threadSubagentModelId` and `threadSubagentEffort`. The short aliases `policy`, `network`, `effort`, `fast` and `contextLimit` carry the same overrides. The host can supply pricing, spend, sandbox and prompt suggestions. This package leaves them null.
+
+When the host creates a thread or a pinned group conversation, `workspace.create_with_settings` commits the approved defaults with the new row. Children inherit the parent's access settings and, when the model matches, effort, fast mode and context limit. Legacy rows without overrides still follow current preferences. Provider credentials and permission rules are read at use time. The provider's context window remains an upper bound.
+
+The desktop marks the active conversation covered while the window is in the background or chat is absent from the visible panes. A split view with chat still visible counts as watching. Returning to a visible conversation clears its unread, interrupted and failed badges. Messages from bots, scheduled work, app actions and external channels cannot authorize composer-based memory capture, even if the caller supplies a `typed` flag.
 
 The session returns `events`, `queued`, `nextSeq`, `totalEventCount`, `earliestSeq`, `hasEarlierEvents`, `omittedFinishedTurns`, `detailsOmitted` and any project error. The initial transcript targets 400 compacted rows and a projected budget of 512 Ki UTF-16 code units. The latest turn stays intact. Large tool payloads can be requested by `detailSeqs`. Durable compaction joins adjacent assistant deltas, removes redundant tool output, bounds remaining chunks, and shortens oversized provider call IDs except where an artifact depends on the original ID.
 

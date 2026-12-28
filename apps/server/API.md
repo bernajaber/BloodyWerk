@@ -41,6 +41,8 @@ See `portable` and `workspace_mutation` in [rpc.blood](rpc.blood) and `scratchpa
 
 Subscribe to `GET /api/events` using a client that supports bearer headers. The server starts a `text/event-stream` with `: connected` and sends `data: {"name":"workspaceChanged","payload":…}` frames for native workspace changes. Other names include `sessionChanged`, `settingsChanged` and `scratchpadChanged`. A scratchpad change identifies the affected `padId` or sends an empty object after expiry cleanup. Refresh the entries after receiving the notice. A nonempty session event history is replaced with `events:[]` and `eventsOmitted:true`. Use `threadEventsSince` or `getSession` to refresh it.
 
+When `setViewState` commits a change, subscribers on the same account receive `viewStateChanged` with `{key,value}`. A null value means the key was removed. Identical writes and failed requests send no notice. Reconnect with `getViewState` to read the complete map.
+
 In account modes, `GET /api/sync/events` carries change notices such as `data: {"scope":"thread","threadId":"t1","origin":"laptop"}`. Scopes include `workspace`, `thread`, `documents` and `all`. Send the same non-secret `X-Werk-Origin` on the stream and writes to suppress the writer’s own notices. The server also accepts `X-Loop-Origin`. Both headers must agree when present. Each account sees only its own changes. Streams emit comment heartbeats about every 25 seconds. Reconnect and refresh state or the manifest after a disconnect. There is no event replay cursor.
 
 ## Text-only turns
