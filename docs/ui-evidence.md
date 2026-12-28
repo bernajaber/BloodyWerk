@@ -20,17 +20,22 @@ For an existing macOS application bundle, pass the absolute executable path insi
 build/bin/verify-ui "$PWD/dist/BloodyWerk.app/Contents/MacOS/BloodyWerk"
 ~~~
 
-## Windows integration
+## Run on Windows x64
 
-Use the repository's Windows x64 UI bootstrap in the regression build. The first line below belongs inside the existing build script's regression block, where `Build-Werk`, `$Repo` and `$Bin` are already defined. Run the verifier from the repository root so evidence lands under the normal build directory. Check its exit code.
+Follow the [Windows build prerequisites](../packaging/windows/README.md#build-from-source). From a checkout with LF line endings, run the Windows regression job in PowerShell 7.4 or newer.
 
 ~~~powershell
-Build-Werk 'desktop.ui_evidence.main' (Join-Path $Repo 'build/windows/verify-ui.exe')
-& (Join-Path $Repo 'build/windows/verify-ui.exe') (Join-Path $Bin 'BloodyWerk.exe')
-if ($LASTEXITCODE -ne 0) { throw "Native desktop verification failed" }
+pwsh -NoProfile -File ./scripts/windows/ci.ps1
 ~~~
 
-The verifier selects WARP on Windows. Linux uses the installed lvp ICD when available. Each platform needs a working Blood UI backend. A failed desktop launch, renderer error or missing screenshot fails the check. Cross-compiling the target only checks build compatibility. On Windows use the desktop or all target so both siblings are present.
+The regression build uses the same pinned UI bootstrap for the desktop and `desktop.ui_evidence.main`. CI runs the verifier from the repository root before packaging. To repeat just the UI check after a successful regression build, run the following from the root.
+
+~~~powershell
+& ./build/windows/verify-ui.exe (Resolve-Path ./build/windows/bin/BloodyWerk.exe).Path
+if ($LASTEXITCODE -ne 0) { throw 'Native desktop UI verification failed.' }
+~~~
+
+The verifier selects WARP on Windows. Linux uses the installed lvp ICD when available. Each platform needs a working Blood UI backend. A failed desktop launch, renderer error or missing screenshot fails the check. Cross-compiling the target only checks build compatibility. The [Windows protocol comparison](windows-parity.md) runs separately and gives no credit for UI checks.
 
 ## Reading the evidence
 
