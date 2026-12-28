@@ -4,10 +4,10 @@ This package implements the 26 Werk mod RPCs, four theme RPCs and two keymap RPC
 
 ## Host integration
 
-Add `Dep { name: "extensions" }` to the dispatcher's dependencies and route the names in `extensions.methods()` to this entry point.
+The host routes the names in `extensions.methods()` to this entry point. It checks the user's `featureFlags.mods` opt-in before discovering mods, including mod artifacts in pane navigation. Appearance calls remain available independently.
 
 ```blood
-pub fn call(name: str, args: str, root: str, cwd: str) -> str
+pub fn call(name: str, args: str, root: str, cwd: str, servers: Map<str, str> = Map.new()) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random }
 ```
 
@@ -72,6 +72,7 @@ A declaration's `rpc` object maps method names to one of the following operation
 | Declaration | Behavior |
 | --- | --- |
 | `{"op":"value","value":"pong"}` | Return static JSON |
+| `{"op":"value","file":"data/greeting.json"}` | Return a JSON value from a reviewed local data file. Up to 64 KiB per file and 256 KiB of imported declarations per mod. |
 | `{"op":"settings.get","key":"heading"}` | Resolve workspace override, global override, manifest default, then null |
 | `{"op":"storage.get","key":"body","scope":"workspace"}` | Read a private key, returning null if absent |
 | `{"op":"storage.set","key":"body"}` | Store the argument payload. A declared `value` overrides the payload |
