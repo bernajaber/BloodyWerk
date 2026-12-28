@@ -1,0 +1,167 @@
+/// The owner chooses a login from accountStatus before opening this adapter.
+/// It is a native API. No new host method accepts an arbitrary storage call.
+namespace remote
+
+pub struct StorageLogin {
+    pub server_url: str
+    pub connection_tag: str
+}
+
+priv fn storage_identity(c: Client) -> str {
+    let identity: Vec<str> = [c.config.slot.clone(),c.config.server_url.clone(),login_tag(c.config,c.session),
+        c.session.account_id.clone(),c.session.session_id.clone()]
+    fingerprint(std.json.encode(identity))
+}
+
+priv fn storage_client(dir: str) -> Client needs { std.sys.Fs, std.sys.Env, Desktop } fails { StorageFailure } {
+    let cfg = read_config(dir) catch { Error { .. } => fail storage_expired() }
+    if !cfg.synced || cfg.expired || cfg.slot.is_empty() { fail storage_expired() }
+    let c = client(dir,cfg,"") catch { Error { .. } => fail storage_expired() }
+    if c.session.server_url != cfg.server_url || !current_binding(dir,cfg) { fail storage_expired() }
+    c
+}
+
+priv fn open_storage(root: str, login: StorageLogin, options: StorageOptions) -> RemoteStorage
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, Desktop } fails { StorageFailure }
+{
+    if options.cache_ttl_ms > 60_000 || options.max_entries > 4096 || options.read_retries > 4 ||
+        options.timeout_ms < 1 || options.timeout_ms > 120_000 { fail storage_invalid() }
+    let selected = directory(root,false) catch { Error { .. } => fail storage_expired() }
+    let dir = canonical_profile(selected) catch { Error { .. } => fail storage_expired() }
+    let c = storage_client(dir)?
+    if login.server_url != c.config.server_url || login.connection_tag != login_tag(c.config,c.session) {
+        fail storage_expired()
+    }
+    let origin = bw.id()
+    if !valid_slot(origin) { fail storage_invalid() }
+    RemoteStorage {
+        account: storage_identity(c), dir, origin, options
+        transport: std.sync.Mutex.new<()>(())
+        memo: std.sync.Mutex.new<StorageMemo>(StorageMemo {})
+        reads: std.sync.SingleFlight.new<str,str,StorageFailure>()
+    }
+}
+
+pub fn open_remote_storage(root: str, login: StorageLogin, options: StorageOptions = StorageOptions {}) -> RemoteStorage
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process } fails { StorageFailure }
+{
+    provide { DesktopLive } { open_storage(root,login,options)? }
+}
+
+priv fn bound_storage(store: RemoteStorage) -> Client
+    needs { std.sys.Fs, std.sys.Env, Desktop } fails { StorageFailure }
+{
+    let c = storage_client(store.dir) catch {
+        StorageFailure { .. } => {
+            invalidate_remote_storage(store)
+            fail storage_expired()
+        }
+    }
+    if storage_identity(c) != store.account {
+        invalidate_remote_storage(store)
+        fail storage_expired()
+    }
+    c
+}
+
+priv fn storage_locked(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { StorageFailure } {
+    locked_operation(dir) catch { Error { .. } => fail StorageFailure {
+        code: "STORAGE_BUSY", message: "Finish the account operation in progress before using remote storage."
+    } }
+}
+
+/// The caller has the account lock. The loader is evaluated only by the
+/// single-flight leader, so read-only batches can share results without
+/// giving workers access to the vault or the caller's environment.
+priv fn storage_lookup(store: RemoteStorage, call: StorageCall, load: () -> Result<str,StorageFailure>) -> str
+    needs { std.sys.Clock } fails { StorageFailure }
+{
+    let key = fingerprint("${call.op}\n${call.args}")
+    let cache = call.mode is .Cached
+    let (ticket,hit) = storage_cached(store,key,cache,monotonic_ms())
+    if hit is .Some(value) { return value.clone() }
+    let result = store.reads.run_cloned("$key/$ticket") {
+        let (_,cached) = storage_cached(store,key,cache,monotonic_ms())
+        if cached is .Some(value) { return .Ok(value.clone()) }
+        let answer = load()
+        if cache && answer is .Ok(value) {
+            storage_remember(store,ticket,StorageRead {
+                key: key.clone(), scope: call.scope.clone(), value: value.clone(), at: monotonic_ms()
+            })
+        }
+        answer
+    } catch { std.tasks.Cancelled { .. } => fail StorageFailure {
+        code: "STORAGE_CANCELED", message: "The storage read was canceled."
+    } }
+    match result {
+        .Ok(value) => value
+        .Err(e) => fail e
+    }
+}
+
+priv fn storage_read(store: RemoteStorage, c: Client, call: StorageCall) -> str
+    needs { Access } fails { StorageFailure }
+{
+    let lock = storage_locked(store.dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if !current_binding(store.dir,c.config) { fail storage_expired() }
+    storage_lookup(store,call) { try storage_request(store,c,call) }?
+}
+
+priv fn storage_change(store: RemoteStorage, c: Client, call: StorageCall) -> str
+    needs { Access } fails { StorageFailure }
+{
+    let lock = storage_locked(store.dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let writing = call.op == "threadLog.write"
+    let id = bw.unquote(bw.at(call.args,0))
+    let previous: Option<StorageVersions> = if writing { storage_versions(store,id) } else { .None }
+    let preserve = match call.op {
+        "threadLog.appendJournal" | "threadLog.clearJournal" | "threadLog.acquireLease" |
+        "threadLog.releaseLease" | "threadLog.releaseOwnerLeases" => true
+        _ => false
+    }
+    let ticket = storage_drop(store,call.scope,preserve)
+    // Invalidate again even after an ambiguous failure. A waiting read
+    // cannot cache a stale response across either side of a write.
+    if writing {
+        let result = try storage_write_thread(store,c,call,previous)
+        let finished = storage_drop(store,call.scope,preserve)
+        match result {
+            .Ok(versions) => {
+                if finished == ticket+1 { remember_versions(store,finished,versions) }
+                return "null"
+            }
+            .Err(e) => fail e
+        }
+    }
+    defer { let _ = storage_drop(store,call.scope,preserve) }
+    storage_request(store,c,call)?
+}
+
+priv fn storage_call(store: RemoteStorage, op: str, args: str) -> str needs { Access } fails { StorageFailure } {
+    let call = storage_arguments(op,args,store.options.blobs)?
+    let c = bound_storage(store)?
+    let outcome = if call.mode is .Change {
+        store.transport.with { _guard => try storage_change(store,c,call) }
+    } else {
+        store.transport.with { _guard => try storage_read(store,c,call) }
+    }
+    if !current_binding(store.dir,c.config) {
+        invalidate_remote_storage(store)
+        fail storage_expired()
+    }
+    match outcome {
+        .Ok(value) => value
+        .Err(e) => fail e
+    }
+}
+
+/// Arguments are the operation's JSON tuple. On success, return only the
+/// decoded envelope's JSON value. Protocol failures carry structured fields.
+pub fn remote_storage_call(store: RemoteStorage, op: str, args: str = "[]") -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.os.Libc }
+    fails { StorageFailure }
+{
+    provide { HttpLive, DesktopLive } { storage_call(store,op,args)? }
+}

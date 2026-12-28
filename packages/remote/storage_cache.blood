@@ -1,0 +1,178 @@
+/// Caches belong to a single open login. A cache key contains a digest of
+/// normalized arguments, never a token, host path or raw request body.
+namespace remote
+
+priv const STORAGE_CACHE_BYTES: u64 = 16 * 1024 * 1024
+priv const STORAGE_PATCH_HASHES: u64 = 65_536
+
+@derive(Copy)
+pub struct StorageOptions {
+    pub cache_ttl_ms: u64 = 2000
+    pub max_entries: u64 = 256
+    pub read_retries: u64 = 2
+    pub timeout_ms: u64 = 60_000
+    pub compress: bool = true
+    pub blobs: bool = true
+}
+
+pub struct StorageFailure {
+    pub code: str
+    pub message: str
+    pub kind: str = ""
+    pub id: str = ""
+    pub pad_id: str = ""
+    pub key: str = ""
+    pub expected: Option<u64> = .None
+    pub actual: Option<u64> = .None
+}
+
+pub enum StorageScope {
+    All, Workspace, Documents, Logs, Blobs, Thread(str), Threads, Scratchpad
+}
+
+priv struct StorageRead {
+    key: str
+    scope: StorageScope
+    value: str
+    at: u64
+}
+
+priv struct StorageVersions {
+    id: str
+    version: u64
+    messages: Vec<str>
+    events: Vec<str>
+}
+
+priv struct StorageMemo {
+    generation: u64 = 0
+    recent: Vec<StorageRead> = []
+    saved: Vec<StorageVersions> = []
+}
+
+pub struct RemoteStorage {
+    priv dir: str
+    priv account: str
+    priv origin: str
+    priv options: StorageOptions
+    priv transport: std.sync.Mutex<()>
+    priv memo: std.sync.Mutex<StorageMemo>
+    priv reads: std.sync.SingleFlight<str,str,StorageFailure>
+}
+
+pub fn storage_origin(store: RemoteStorage) -> str { store.origin.clone() }
+
+pub fn close_remote_storage(move store: RemoteStorage) {
+    let RemoteStorage { transport, memo, reads, .. } = move store
+    std.sync.SingleFlight.release(move reads)
+    std.sync.Mutex.into_inner(move transport)
+    let _ = std.sync.Mutex.into_inner(move memo)
+}
+
+priv fn storage_expired() -> StorageFailure {
+    StorageFailure { code: "STORAGE_LOGIN", message: "Open a signed-in, synchronized account before using remote storage." }
+}
+
+priv fn storage_invalid() -> StorageFailure {
+    StorageFailure { code: "STORAGE_ARGUMENT", message: "Invalid or private remote storage data." }
+}
+
+priv fn storage_bad_reply() -> StorageFailure {
+    StorageFailure { code: "STORAGE_REPLY", message: "The account server returned an invalid storage reply." }
+}
+
+priv fn storage_affected(entry: StorageScope, scope: StorageScope) -> bool {
+    match scope {
+        .All => true
+        .Workspace => entry is .Workspace
+        .Documents => entry is .Documents
+        .Logs => entry is .Logs
+        .Blobs => entry is .Blobs
+        .Scratchpad => entry is .Scratchpad
+        .Threads => entry is .Threads || entry is .Thread(_)
+        .Thread(id) => {
+            if entry is .Thread(other) { return id == other }
+            entry is .Threads
+        }
+    }
+}
+
+/// A generation change also separates future waiters from the previous
+/// single-flight key. A read begun before a write cannot repopulate the LRU.
+priv fn storage_drop(store: RemoteStorage, scope: StorageScope, keep_patch: bool) -> u64 {
+    store.memo.with { mut state =>
+        state.generation += 1
+        state.recent.retain { entry => !storage_affected(entry.scope,scope) }
+        if !keep_patch {
+            if scope is .All || scope is .Threads { state.saved.clear() }
+            if scope is .Thread(id) { state.saved.retain { row => row.id != id } }
+        }
+        state.generation
+    }
+}
+
+pub fn invalidate_remote_storage(store: RemoteStorage, scope: StorageScope = .All) {
+    let _ = storage_drop(store,scope,false)
+}
+
+priv fn storage_cached(store: RemoteStorage, key: str, use_cache: bool, now: u64) -> (u64,Option<str>) {
+    store.memo.with { mut state =>
+        let generation = state.generation
+        if !use_cache || store.options.cache_ttl_ms == 0 || store.options.max_entries == 0 { return (generation,.None) }
+        state.recent.retain { row => row.at <= now && now - row.at < store.options.cache_ttl_ms }
+        for i in 0..state.recent.len() {
+            if state.recent[i].key != key { continue }
+            let hit = state.recent.remove(i) catch { NotFound => return (generation,.None) }
+            let data = hit.value.clone()
+            state.recent.push(move hit)
+            return (generation,.Some(move data))
+        }
+        (generation,.None)
+    }
+}
+
+priv fn storage_remember(store: RemoteStorage, ticket: u64, row: StorageRead) {
+    if store.options.max_entries == 0 || store.options.cache_ttl_ms == 0 || row.value.len() > STORAGE_CACHE_BYTES { return }
+    store.memo.with { mut state =>
+        if ticket != state.generation { return }
+        state.recent.retain { item => item.key != row.key }
+        let bytes = row.value.len()
+        for item in state.recent { bytes += item.value.len() }
+        let drop: u64 = 0
+        while drop < state.recent.len() && (state.recent.len()-drop >= store.options.max_entries || bytes > STORAGE_CACHE_BYTES) {
+            bytes -= state.recent[drop].value.len()
+            drop += 1
+        }
+        if drop > 0 {
+            state.recent.retain { _row => if drop == 0 { return true }; drop -= 1; false }
+        }
+        state.recent.push(row.clone())
+    }
+}
+
+priv fn storage_versions(store: RemoteStorage, id: str) -> Option<StorageVersions> {
+    store.memo.with { state =>
+        for row in state.saved { if row.id == id { return .Some(row.clone()) } }
+        .None
+    }
+}
+
+priv fn remember_versions(store: RemoteStorage, ticket: u64, versions: StorageVersions) {
+    let count = versions.messages.len() + versions.events.len()
+    if count > STORAGE_PATCH_HASHES { return }
+    store.memo.with { mut state =>
+        if ticket != state.generation { return }
+        state.saved.retain { item => item.id != versions.id }
+        let hashes = count
+        for item in state.saved { hashes += item.events.len()+item.messages.len() }
+        let drop: u64 = 0
+        while drop < state.saved.len() && (state.saved.len()-drop >= 64 || hashes > STORAGE_PATCH_HASHES) {
+            hashes -= state.saved[drop].events.len()+state.saved[drop].messages.len()
+            drop += 1
+        }
+        if drop > 0 {
+            state.saved.retain { _row => if drop == 0 { return true }; drop -= 1; false }
+        }
+        state.saved.push(versions.clone())
+    }
+}

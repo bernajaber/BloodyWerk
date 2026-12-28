@@ -8,6 +8,8 @@ Closing the app stops the worker. The saved grant lets the desktop resume when r
 
 The native account server requires a configured HTTPS endpoint, valid signed-in session and working OS keyring. See [connection requirements](README.md#connection-and-session-security). Review the local data before uploading. Free text, attachments, themes and learned Skills can contain sensitive information.
 
+For direct reads and explicit record changes in a trusted native host, see [signed-in account storage](STORAGE.md).
+
 ## Data shared with this account
 
 | Data | Behavior |
