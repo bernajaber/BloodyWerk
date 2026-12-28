@@ -204,6 +204,8 @@ Inputs accept declared string, integer, number and boolean fields, with optional
 
 The `threads.prompt` permission enables `threadPrompt` guidance. With `bots.prompt`, a mod can supply a `botPrompt` string or an object with `text`, an optional exact `botName` filter and an optional `externalChannel` flag. A reviewed `tools.register` RPC can activate its `tool` declaration for the current run. A `threads.extend` RPC can similarly register a `prompt`. A reload clears these registrations.
 
+Both registration methods can set `"onDenied":"message"` to return the permission error as text and leave the catalog unchanged. The host observes each conversation's tool catalog during discovery and clears obsolete entries when tools are added, removed or reloaded. A prompt edit alone does not trigger a tool notification.
+
 ### Host commands
 
 With Mods enabled, the local host offers `werk_mods` directly and through `call_tool` in the `werk` namespace. Bot calls are limited to `list` and `rpc`. Only declared `value`, `payload`, `published` and `session.info` operations are callable here. The host derives the workspace and thread from the active turn. A reply above 64,000 UTF-16 code units becomes a JSON preview with its original length. Never publish secrets in mod data or send them as tool inputs.
