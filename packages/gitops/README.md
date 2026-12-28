@@ -98,6 +98,10 @@ During a worktree merge, Git labels saved Local edits with both branch names and
 
 `worktree_mounts` takes registered sources and a stored worktree. Each Git folder projects onto the linked checkout at the same relative path. Unrelated folders stay shared. The caller validates these paths before granting access.
 
+Branch listings cache Git's sorted ref output for up to 30 seconds under `gitops/refs`. Changes to HEADs, loose or packed refs, worktree registrations or repository config invalidate a listing. Checkout ownership, query filters and mutations use fresh data. A failed read never enters the cache. Unsupported layouts fall back to Git.
+
+Fetch and pull retry only when Git reports remote-tracking ref contention or a packed-refs lock, after 200 and 600 milliseconds. Overlapping default-branch checks in checkouts of the same repository can share a completed fetch. Each project still makes its own decision about pulling into Local.
+
 ## Desktop branch controls
 
 These functions take the caller's current data and return display decisions. The caller owns selection, rendering, prompts and dispatch.
@@ -159,5 +163,6 @@ The protocol reference is Werk's `packages/protocol/src/host-api/{ipc-channels,i
 | `jobs_tests` | `src/git/git-queue.ts`, `test/git-queue.test.ts` |
 | `copy_tests`, `git_copy_tests`, `git_thread_start_tests` | `test/worktrees.test.ts`, `test/worktree-copy-setting.test.ts`, `test/worktree-service.test.ts` |
 | `merge_recovery_tests`, `git_place_tests` | `test/worktrees.test.ts`, `test/worktree-service.test.ts`, `src/sources.ts` |
+| `ref_cache_tests`, `ref_update_tests` | `test/ref-cache.test.ts`, `test/git-ref-lock.test.ts`, `src/git/ref-cache.ts`, `src/git/git.ts` |
 | `staged_diff_tests`, `thread_branches_tests` | `test/commit-message-handlers.test.ts`, `test/thread-branches.test.ts` |
 | `branch_controls_tests`, `error_summary_tests`, `marker_tests`, `tab_diffs_tests`, `finished_tests` | Desktop tests under `apps/desktop/test` for source-control-action, stale-branch, git-error, conflicts, tab-diffs and worktree-finished |
