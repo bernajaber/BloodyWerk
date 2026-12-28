@@ -1,0 +1,106 @@
+/// Only callers that open the same in-progress status read can share its
+/// answer. Even concurrent CLI processes use the same repository gate.
+namespace host
+
+priv linear struct StatusLease {
+    owner: Option<std.sys.Fs.Lock>
+    fd: std.os.Fd
+}
+
+priv fn status_key(project: str, args: str) -> str {
+    let requested = bw.unquote(bw.at(args, 1))
+    let placement = if requested == "" { "local" } else { requested.clone() }
+    let id = bw.text(project, "id")
+    let sources = bw.raw(project, "sources")
+    std.enc.hex_32(std.crypto.sha256("$id\0$placement\0$sources"))
+}
+
+priv fn status_file(where: GitPlace) -> str { "${where.gate}.reading" }
+priv fn status_guard(where: GitPlace) -> str { "${where.gate}.status" }
+
+// Writers detach the active read under the same gate used to join it.
+// Existing readers can finish, but the next request must start fresh.
+priv fn detach_status(where: GitPlace) needs { Services } {
+    std.sys.Fs.remove(status_file(where)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        std.sys.IoError { .. } => git_notice(where.local, "getWorktreeStatus", "Could not detach the current Git status read."),
+    }
+}
+
+priv fn close_status(move lease: StatusLease) needs { std.sys.Fs } {
+    let StatusLease { owner, fd } = move lease
+    std.sys.Fs.close_quiet(move fd)
+    if move owner is .Some(guard) { std.sys.Fs.Lock.release(move guard) }
+}
+
+priv fn start_status(where: GitPlace, key: str) -> Option<StatusLease> needs { Services } {
+    // Hold the gate only while choosing a reader. Git itself runs outside
+    // the gate, so a slow status never prevents a branch switch.
+    let gate = ordered_git_lock(where.gate, 25, "Git is busy.") ?? return .None
+    defer run_git_wake(where)
+    defer std.sys.Fs.Lock.release(move gate)
+    let claim = std.sys.Fs.try_lock_path(status_guard(where)) ?? return .None
+    if move claim is .Some(guard) {
+        detach_status(where)
+        let fd = std.sys.Fs.open(status_file(where), .ReadWriteCreateNew) catch {
+            std.sys.IoError { .. } => { std.sys.Fs.Lock.release(move guard); return .None }
+        }
+        std.sys.Fs.write_all(fd, key) catch {
+            std.sys.IoError { .. } => {
+                detach_status(where)
+                std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.Lock.release(move guard)
+                return .None
+            }
+        }
+        return .Some(StatusLease { owner: .Some(move guard), fd: move fd })
+    }
+    let fd = std.sys.Fs.open(status_file(where), .ReadNonBlockNoFollow) ?? return .None
+    let matches = (try std.sys.Fs.read_regular_bounded_fd(fd, 64)) is .Ok(data) && (data.to_str() ?? "") == key
+    if !matches || (try std.sys.Fs.lock(fd, .SharedNonBlocking)).is_err() {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    .Some(StatusLease { owner: .None, fd: move fd })
+}
+
+priv const STATUS_LIMIT: u64 = 4_194_304
+
+priv fn publish_status(where: GitPlace, lease: StatusLease, value: str) needs { Services } {
+    detach_status(where)
+    // Only a digest was visible by name. Deliver the response through
+    // already-open descriptors, never a persisted cache of branch state.
+    if value.len() > STATUS_LIMIT { return }
+    let .Ok(info) = try std.sys.Fs.stat_fd(lease.fd) else { return }
+    if info.nlink != 0 { return }
+    let .Err(std.sys.IoError { kind: .WouldBlock, .. }) = try std.sys.Fs.lock(lease.fd, .ExclusiveNonBlocking) else { return }
+    std.sys.Fs.write_all(lease.fd, value) catch {
+        std.sys.IoError { .. } => git_notice(where.local, "getWorktreeStatus", "The other Git status readers will retry.")
+    }
+}
+
+priv fn received_status(where: GitPlace, lease: StatusLease, key: str) -> Option<str> needs { Services } {
+    let done = std.sys.Fs.lock_path_within(status_guard(where), std.time.millis(10000), .Shared) ?? return .None
+    defer std.sys.Fs.Lock.release(move done)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(lease.fd, STATUS_LIMIT + 64) ?? return .None
+    let body = std.text.strip_prefix(bytes.to_str() ?? "", key) ?? return .None
+    if !bw.unique_json(body) || !one_of(["true", "false"], bw.raw(body, "ok")) { return .None }
+    .Some(body)
+}
+
+priv fn read_project_status(home: Home, project: str, args: str, additional: Vec<str>) -> str needs { Services } {
+    let ref = place(bw.text(project, "id"), "")
+    let key = status_key(project, args)
+    if (try bound_git(home, ref)) is .Ok(where) && where.local.cwd == home.cwd {
+        if move start_status(where, key) is .Some(lease) {
+            defer close_status(move lease)
+            if lease.owner.is_some() {
+                let value = gitops.host_status(git_location(home), args, additional)
+                publish_status(where, lease, value)
+                return value
+            }
+            if received_status(where, lease, key) is .Some(value) { return value }
+        }
+    }
+    gitops.host_status(git_location(home), args, additional)
+}
