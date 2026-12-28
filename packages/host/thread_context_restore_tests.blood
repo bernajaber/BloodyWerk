@@ -1,0 +1,116 @@
+namespace host
+
+priv const RESTORED_MODEL: str = "anthropic/claude-opus-5-6"
+
+priv fn reopen_context(events: str, history: Vec<str>, model: str) -> Option<ContextMeasurement> {
+    last_measured_context(prior_turn(events),history.view_of(),model)
+}
+
+priv fn saved_start() -> str {
+    let runtime = r#"{"model":{"id":"anthropic/claude-opus-5-6","name":"anthropic/claude-opus-5-6","providerName":"Anthropic"},
+        "effort":"medium","policy":"ask","network":"full","placement":"local","subagentModel":null,"observerModel":null,
+        "smallModel":null,"memoryWatch":"off","messageWhileRunning":"steer"}"#
+    "{\"type\":\"turn.started\",\"sessionId\":\"t1\",\"seq\":0,\"text\":\"hi\",\"runtime\":$runtime}"
+}
+
+priv fn saved_finish(status: str, at: str = "null") -> str {
+    let event = r#"{"type":"turn.finished","sessionId":"t1","seq":1,"usage":{"inputTokens":471571,"outputTokens":1779},"durationMs":1000}"#
+    event = bw.put(event,"status",bw.q(status))
+    if at == "null" { event } else { bw.put(event,"measuredContext",at) }
+}
+
+test "A reopened thread keeps the exact measured prefix across observations and a cancelled tail" {
+    let history: Vec<str> = [r#"{"role":"user"}"#,r#"{"role":"assistant"}"#]
+    let observed = r#"{"type":"memory.updated","sessionId":"t1","seq":2,"phase":"observed","reflected":false,"tokensBefore":0,"tokensAfter":2292,"messages":2}"#
+    let finish = saved_finish("completed",r#"{"tokens":473350,"messages":2}"#)
+    let events = core.array([saved_start(),finish,observed])
+    let .Some(full) = reopen_context(events,history,RESTORED_MODEL) else { assert false; return }
+    assert full.tokens == 473350 && full.messages == 2
+    history.push(r#"{"role":"user"}"#)
+    history.push(r#"{"role":"assistant"}"#)
+    let partial = core.array([saved_start(),saved_finish("cancelled",r#"{"tokens":20000,"messages":2}"#)])
+    let .Some(prefix) = reopen_context(partial,history,RESTORED_MODEL) else { assert false; return }
+    assert prefix.tokens == 20000 && prefix.messages == 2
+}
+
+test "A different model, rewind, memory resume or unpositioned finish invalidates the saved context count" {
+    let history: Vec<str> = [r#"{"role":"user"}"#,r#"{"role":"assistant"}"#]
+    let finish = saved_finish("completed",r#"{"tokens":473350,"messages":2}"#)
+    let events = core.array([saved_start(),finish.clone()])
+    assert reopen_context(events,history,"openai/gpt-5.2").is_none()
+    assert reopen_context(events,history.slice(0,1),RESTORED_MODEL).is_none()
+    let resumed = r#"{"type":"memory.updated","sessionId":"t1","seq":2,"phase":"resumed","tokensBefore":473350,"tokensAfter":2292}"#
+    assert reopen_context(core.array([saved_start(),finish,resumed]),history,RESTORED_MODEL).is_none()
+    let old = core.array([saved_start(),saved_finish("completed")])
+    assert reopen_context(old,history,RESTORED_MODEL).is_none()
+}
+
+
+test "Reopening never revives an older estimate beneath a newer unmeasured turn" {
+    let history: Vec<str> = [r#"{"role":"user"}"#,r#"{"role":"assistant"}"#]
+    let first = saved_finish("completed",r#"{"tokens":17,"messages":2}"#)
+    let next = r#"{"type":"turn.started","sessionId":"t1","seq":2,"text":"again"}"#
+    for point in ["null",r#"{"tokens":0,"messages":1}"#,r#"{"tokens":12,"messages":0}"#] {
+        let last = bw.put(saved_finish("failed",point),"seq","3")
+        let events = core.array([saved_start(),first.clone(),next.clone(),last])
+        assert reopen_context(events,history,RESTORED_MODEL).is_none()
+    }
+    assert reopen_context(core.array([saved_start(),first]),[],RESTORED_MODEL).is_none()
+}
+
+
+test "The reopened host budgets the new prompt on top of the saved provider measurement" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-measured-reopen")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Test } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            std.sys.Env.Test.set("HOME",h.root)
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let id = new_thread(h,"{}")?
+            let input = bw.put(turn_options(port,"hi"),"threadId",bw.q(id))
+            let reply = loop_model_reply("","Saved.",12340,7,2)
+            let (response,requests) = model_fixture(h,listener,input,[reply])
+            assert bw.text(verified(response),"status") == "completed" && requests.len() == 1
+            let next = normalize_options(bw.put(input,"prompt",bw.q("Continue with the next step.")))?
+            let run = prepare(h,id,next,bw.id())?
+            assert run.turn.messages.len() == 3 && run.turn.tokens == 0
+            // 12,340 input + 7 output - 2 hidden reasoning + 8 new prompt tokens.
+            let expected: u64 = 12353
+            let actual = projected_tokens(run,"{}")
+            std.r#test.assert_msg(actual == expected,"Expected $expected tokens after reopening, got $actual.")
+            // A fresh provider response replaces the previous measurement.
+            let fresh: Vec<str> = [loop_model_reply("","Continuing.",5998,2,0)]
+            let sent = scope {
+                let server = fork { serve(listener,fresh) }
+                ask_model(h,mut run)
+                server.join_ok()
+            }
+            assert sent.len() == 1 && run.turn.status == "completed"
+            assert run.turn.tokens == 6000 && run.memory.measured_at == run.turn.messages.len()
+            assert projected_tokens(run,"{}") == 6000
+            // Reopen after an interrupted answer for which only the
+            // original two rows were measured. Both later rows count.
+            queue_events(h,id,r#"[{"type":"turn.started","text":"Again."},
+                {"type":"assistant.delta","text":"Partial."},
+                {"type":"turn.finished","status":"cancelled","measuredContext":{"tokens":20000,"messages":2}}]"#)
+            let resumed = prepare(h,id,next,bw.id())?
+            assert resumed.turn.messages.len() == 5 && resumed.turn.tokens == 0
+            // Again. + Partial. + the new prompt add 42 characters.
+            assert projected_tokens(resumed,"{}") == 20012
+        }
+    }
+}
+
+test "An unstamped turn can save a new measurement after an earlier resume" {
+    let history: Vec<str> = [r#"{"role":"user"}"#,r#"{"role":"assistant"}"#]
+    let first = saved_finish("completed",r#"{"tokens":27,"messages":1}"#)
+    let resumed = r#"{"type":"memory.updated","sessionId":"t1","seq":2,"phase":"resumed","tokensBefore":27,"tokensAfter":12}"#
+    let after = r#"{"type":"turn.started","sessionId":"t1","seq":3,"text":"more"}"#
+    let latest = bw.put(saved_finish("failed",r#"{"tokens":91,"messages":2}"#),"seq","4")
+    let events = core.array([saved_start(),first,resumed,after,latest])
+    let .Some(point) = reopen_context(events,history,RESTORED_MODEL) else { assert false; return }
+    assert point.tokens == 91 && point.messages == 2
+}
