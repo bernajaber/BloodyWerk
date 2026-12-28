@@ -14,6 +14,8 @@ The command prints the path to a local `build/ui-pair/werk-ui.*/README.md` with 
 | 3 with a report | Both sequences completed. The report lists observed differences. |
 | Other failure | Setup, an action, a geometry or pixel assertion, a test, or cleanup failed. No paired verdict is published. |
 
+In the [recorded run](observed.md), Command+Shift+E opened Explorer beside Chat in Werk and preserved Forward. BloodyWerk replaced Chat with Files and cleared Forward. After reload, selecting the first browser and clicking Back returned to the second in Werk. BloodyWerk stayed on the first. Both retained the resized layout. The frames also show a separate native workspace toolbar above the panes, a terminal command field and a browser tab list within the browser body.
+
 ## What runs
 
 - Werk runs its unmodified [verify-werk CLI](https://github.com/n8n-io/werk/blob/81ba23b4a2e256d3b30e9b628ad0676ee753e8ae/.agents/skills/verify-werk/SKILL.md) in a hidden Electron development instance. Only that fixture uses the CLI’s renderer connection. The driver checks the fake endpoint and doctor results, uses the stock project and hello fixtures, and dismisses the delayed interview prompt. Its only direct setup call configures an idle shell.
