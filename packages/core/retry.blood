@@ -1,0 +1,222 @@
+/// Pure policy from Werk control/loop/model-retry.ts, errors.ts and safety.ts
+/// (Apache-2.0). The caller owns the clock, cancellation, I/O and sleep.
+namespace core
+
+priv const NO_RETRY: str = r#"{"retry":false,"delayMs":0}"#
+priv const RETRY_WINDOW: u64 = 60000
+priv const FAST_FAILURE: u64 = 30000
+
+pub fn retry_limits() -> str {
+    r#"{"maxAttempts":3,"slowWaitMs":20000,"firstResponseTimeoutMs":90000,"streamStallTimeoutMs":120000,"fastFailureMs":30000,"retryWindowMs":60000}"#
+}
+
+priv fn any_phrase(text: str, phrases: Vec<str>) -> bool {
+    for phrase in phrases { if text.contains(phrase) { return true } }
+    false
+}
+
+priv fn safety_finish(reason: str) -> bool {
+    match std.text.ascii_lower_str(reason.trim()) {
+        "content-filter" | "content_filter" | "refusal" | "safety" | "prohibited_content"
+        | "blocklist" | "spii" | "recitation" => true,
+        _ => false
+    }
+}
+
+priv fn status_of(error: str) -> u64 { default_num(error, "statusCode", bw.num(error, "status")) }
+
+/// An SDK retry can be wrapped by the loop, and the transport can in turn
+/// carry an underlying socket cause. Prefer the first actual HTTP response.
+priv fn provider_error(error: str) -> str {
+    let current = error.trim()
+    for _ in 0..6 {
+        if !current.starts_with("{") { break }
+        let last = bw.raw(current, "lastError")
+        if last != "null" {
+            current = last
+            continue
+        }
+        if status_of(current) > 0 || bw.raw(current, "isRetryable") != "null" { break }
+        let inner = bw.raw(current, "cause")
+        if !inner.starts_with("{") { inner = bw.raw(current, "error") }
+        if !inner.starts_with("{") { break }
+        current = inner
+    }
+    current
+}
+
+priv fn error_text(error: str) -> str {
+    let current = error.trim()
+    let parts: Vec<str> = []
+    for _ in 0..6 {
+        if !current.starts_with("{") { parts.push(current.clone()); break }
+        for field in ["message", "code", "type", "responseBody", "data", "error"] {
+            let value = bw.raw(current, field)
+            if value == "null" { continue }
+            if value.starts_with("\"") { parts.push(bw.unquote(value)) } else { parts.push(value) }
+        }
+        current = bw.raw(current, "cause")
+        if current == "null" { break }
+    }
+    std.text.ascii_lower_str(std.text.join(parts, " "))
+}
+
+priv fn policy_error(text: str) -> bool {
+    any_phrase(text, ["cyber_policy","content_policy_violation","safety_check","prohibited_content",
+        "usage polic","content management polic","blocked by safety","violates our content polic",
+        "violates our safety polic","violate our content polic","violate our safety polic",
+        "violates content polic","violates safety polic","content_filter","content-filter"])
+}
+
+priv fn stale_thinking(text: str, status: u64) -> bool {
+    status < 500 && ((text.contains("thinking") && any_phrase(text, ["signature","bound to a different conversation"]))
+        || any_phrase(text, ["thoughtsignature", "thought_signature", "thought signature"])
+        || (any_phrase(text, ["reasoning_details", "reasoning details"]) && text.contains("preserved")))
+}
+
+priv fn overflowing(text: str, status: u64) -> bool {
+    if status == 413 || text.contains("context_length_exceeded") { return true }
+    status < 500 && any_phrase(text, [
+        "context length","context_length","context-length","contextlength","context window",
+        "context_window","context-window","contextwindow","maximum context","prompt is too long",
+        "input is too long","too many tokens","too many images","too much media",
+        "exceeds the max","exceed the max","exceeds the context","exceed the context",
+        "maximum number of tokens","reduce the length","request too large","payload too large",
+        "image content cannot exceed"
+    ])
+}
+
+pub fn context_overflow(error: str) -> bool {
+    let inner = provider_error(error)
+    let status = status_of(inner)
+    overflowing(error_text(error), status) || (inner != error && overflowing(error_text(inner), status))
+}
+
+priv fn timeout_error(text: str) -> bool {
+    any_phrase(text, ["und_err_body_timeout","und_err_connect_timeout","etimedout","body timeout","connect timeout"])
+}
+
+priv fn transient_error(text: str) -> bool {
+    if any_phrase(text, ["und_err_headers_timeout","headers timeout"]) { return false }
+    timeout_error(text) || any_phrase(text, [
+        "und_err_socket","econnreset","epipe","econnrefused","eai_again","enotfound","enetunreach",
+        "terminated","other side closed","socket hang up","premature close","unexpected end of",
+        "stream reset","stream closed","stream aborted","stream interrupted","stream was reset",
+        "stream was closed","stream was aborted","stream was interrupted"
+    ])
+}
+
+priv fn retry_reason(status: u64, text: str) -> str {
+    match status {
+        429 => "429 rate limited",
+        503 | 529 => "$status overloaded",
+        408 | 504 | 522 | 524 => "$status timed out",
+        _ => {
+            if status >= 500 { return "$status server error" }
+            if status > 0 && status < 300 { return "Connection reset" }
+            if timeout_error(text) { return "Connection timed out" }
+            if transient_error(text) { return "Connection reset" }
+            "Connection error"
+        }
+    }
+}
+
+priv fn header(headers: str, name: str) -> str {
+    for key in bw.keys(headers) {
+        if std.text.ascii_lower_str(key) != name { continue }
+        let raw = bw.raw(headers, key)
+        if raw.starts_with("\"") { return bw.unquote(raw).trim() }
+        return raw
+    }
+    ""
+}
+
+priv fn date_delay(value: str, now: u64) -> Option<u64> {
+    // IMF-fixdate. nowMs is supplied explicitly to keep the policy deterministic.
+    if now == 0 { return .None }
+    let parts = value.split(" ")
+    if parts.len() != 6 || parts[5] != "GMT" { return .None }
+    let month = match parts[2] {
+        "Jan" => "01", "Feb" => "02", "Mar" => "03", "Apr" => "04",
+        "May" => "05", "Jun" => "06", "Jul" => "07", "Aug" => "08",
+        "Sep" => "09", "Oct" => "10", "Nov" => "11", "Dec" => "12",
+        _ => return .None
+    }
+    let iso = "${parts[3]}-$month-${parts[1]}T${parts[4]}Z"
+    let stamp = std.time.parse_rfc3339(iso) catch { std.Malformed { .. } => return .None }
+    if stamp.ns < 0 { return .None }
+    let ms = (stamp.ns / 1000000).to_u64()
+    if ms < now || ms - now >= RETRY_WINDOW { return .None }
+    .Some(ms - now)
+}
+
+priv fn retry_delay(error: str, state: str, fallback: u64) -> u64 {
+    let headers = bw.raw(error, "responseHeaders")
+    if headers == "null" { headers = bw.raw(error, "headers") }
+    let after = header(headers, "retry-after")
+    let value = std.num.parse_f64(header(headers, "retry-after-ms")) catch {
+        std.Malformed { .. } => {
+            let seconds = std.num.parse_f64(after) catch {
+                std.Malformed { .. } => return date_delay(after, bw.num(state, "nowMs")) ?? fallback
+            }
+            seconds * 1000.0
+        }
+    }
+    if !(value >= 0.0 && value < 60000.0) { return fallback }
+    (value + 0.5).to_u64()
+}
+
+priv fn bounded_delay(delay: u64, reason: str, tries: u64) -> str {
+    if tries >= 2 { return NO_RETRY }
+    "{\"retry\":true,\"delayMs\":$delay,\"reason\":${bw.q(reason)},\"maxAttempts\":2}"
+}
+
+/// Decide whether a model call may be retried. Return a raw JSON decision.
+/// Never return the provider's response body, credentials, or exception text.
+pub fn model_retry(error: str, state: str) -> str {
+    let tries = default_num(state, "tries", 1)
+    if tries == 0 || tries >= std.num.min(default_num(state, "maxAttempts", 3), 3)
+        || bw.flag(state, "cancelled") || bw.flag(state, "aborted") { return NO_RETRY }
+    let err = provider_error(error)
+    let status = status_of(err)
+    let text = error_text(error)
+    if err != error { text.push(" ${error_text(err)}") }
+    if bw.text(error, "source") == "safety" || bw.text(err, "source") == "safety"
+        || safety_finish(bw.text(error, "finishReason")) || safety_finish(bw.text(error, "rawFinishReason"))
+        || policy_error(text) || safety_finish(bw.text(err, "finishReason")) || safety_finish(bw.text(err, "rawFinishReason"))
+        || overflowing(text, status)
+        || stale_thinking(text, status) || status == 401 || status == 403 { return NO_RETRY }
+    let schedule = bw.raw(state, "backoffMs")
+    let delay: u64 = if tries == 1 { 2000 } else { 4000 }
+    if schedule.starts_with("[") {
+        let steps = std.json.decode<Vec<u64>>(schedule) ?? []
+        delay = if steps.is_empty() { 0 } else { std.num.min(steps[std.num.min(tries, steps.len()) - 1], RETRY_WINDOW) }
+    }
+    if bw.flag(state, "timedOut") { return bounded_delay(delay, "Response timed out", tries) }
+    if bw.flag(state, "stalled") { return bounded_delay(delay, "Stream stalled", tries) }
+    let transient = transient_error(text)
+    let defaults = status == 408 || status == 409 || status == 429 || status >= 500
+    let retryable = if bw.raw(err, "isRetryable") == "null" { defaults } else { bw.flag(err, "isRetryable") }
+    if !retryable && !transient && !(status > 0 && status < 300) { return NO_RETRY }
+    let received = bw.flag(state, "received")
+    let reason = retry_reason(status, text)
+    if !received && bw.num(state, "attemptMs") > FAST_FAILURE {
+        if transient && status < 300 { return bounded_delay(delay, reason, tries) }
+        return NO_RETRY
+    }
+    delay = retry_delay(err, state, delay)
+    let elapsed = default_num(state, "elapsedMs", bw.num(state, "attemptMs"))
+    if !received && (elapsed > RETRY_WINDOW || delay > RETRY_WINDOW - elapsed) { return NO_RETRY }
+    "{\"retry\":true,\"delayMs\":$delay,\"reason\":${bw.q(reason)}}"
+}
+priv fn default_num(obj: str, key: str, fallback: u64) -> u64 {
+    std.json.Cursor.new(obj).u64_or(key, fallback) ?? fallback
+}
+priv fn ident(s: str, max_bytes: u64) -> bool {
+    if s.is_empty() || s.len() > max_bytes { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}

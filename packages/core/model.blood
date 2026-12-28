@@ -10,7 +10,7 @@ pub fn arguments(input: str) -> str {
         if s.starts_with("json") || s.starts_with("JSON") { s = s[4..s.len()].trim() }
     }
     if !s.starts_with("{") || !s.ends_with("}") { return "" }
-    if bw.valid(s) { return s }
+    if bw.valid(s) { return if bw.unique_json(s) { s } else { "" } }
     let out = std.bytes.Bytes.new()
     let quoted = false
     let escaped = false
@@ -36,40 +36,7 @@ pub fn arguments(input: str) -> str {
         out.push_byte(c)
     }
     let fixed = out.to_str() ?? ""
-    if bw.valid(fixed) { fixed } else { "" }
-}
-
-priv fn safety(reason: str) -> bool {
-    match reason {
-        "content-filter" | "content_filter" | "refusal" | "safety" |
-        "prohibited_content" | "blocklist" | "spii" | "recitation" => true
-        _ => false
-    }
-}
-
-priv fn retry_empty(mut t: Turn, reason: str, reasoning: u64, now: u64) {
-    let malformed = reason == "tool_in_text" || reason == "malformed_function_call"
-    let transient = reason == "error"
-    let cap: u64 = if malformed || transient || reasoning > 0 { 2 } else { 1 }
-    if t.retries >= cap {
-        let message = if malformed { "The provider rejected a malformed tool call." }
-                      else if transient { "The provider interrupted the reply." }
-                      else { "The model returned no text or tool calls." }
-        terminate(mut t, "failed", message)
-        return
-    }
-    t.retries += 1
-    if transient { t.delay_ms = if t.retries == 1 { 1000 } else { 3000 } }
-    else {
-        let hint = if malformed {
-            if t.retries == 1 { "Use a structured tool call with valid JSON arguments." }
-            else { "Reply in plain text. Explain which operation could not run." }
-        } else { "Give the user a visible answer or make a tool call." }
-        t.messages.push(role_message("user", hint))
-    }
-    let phase = if transient { "waiting" } else { "retrying" }
-    let fields = "\"phase\":\"$phase\",\"attempt\":${t.retries + 1},\"maxAttempts\":${cap + 1},\"at\":$now,\"reason\":${bw.q(reason)},\"delayMs\":${t.delay_ms}"
-    emit(mut t, "model.status", fields)
+    if bw.unique_json(fixed) { fixed } else { "" }
 }
 
 priv fn message_calls(mut t: Turn, calls: Vec<str>, text: str, state: str) {
@@ -106,30 +73,49 @@ priv fn message_calls(mut t: Turn, calls: Vec<str>, text: str, state: str) {
     t.messages.push(message)
 }
 
-priv fn record_context(mut t: Turn, usage: str) {
+/// Provider usage always includes the full output. Only the text survives in
+/// final-answer context, whereas a tool continuation can retain reasoning.
+pub fn retained_output(value: str) -> u64 {
+    let usage = bw.raw(value, "usage")
+    let output = bw.num(usage, "output")
+    if !bw.items(bw.raw(value, "toolCalls")).is_empty() { return output }
+    if bw.text(value, "text").trim().is_empty() { return 0 }
+    std.u64.saturating_sub(output, bw.num(usage, "reasoning"))
+}
+
+priv fn record_context(mut t: Turn, value: str, breakdown: str) {
+    let usage = bw.raw(value, "usage")
     let input = bw.num(usage, "input")
     let output = bw.num(usage, "output")
     let read = bw.num(usage, "cacheRead")
     let write = bw.num(usage, "cacheWrite")
     let reasoning = bw.num(usage, "reasoning")
-    if input > 0 { t.tokens = input }
+    if input > 0 { t.tokens = input + std.num.min(std.u64.MAX - input, retained_output(value)) }
     let step = "{\"inputTokens\":$input,\"outputTokens\":$output,\"cacheReadTokens\":$read,\"cacheWriteTokens\":$write,\"reasoningTokens\":$reasoning}"
     let fields = "\"contextTokens\":${t.tokens},\"step\":$step"
+    if input > 0 && breakdown.starts_with("{") && bw.unique_json(breakdown) {
+        fields.push(",\"breakdown\":$breakdown")
+    }
     emit(mut t, "context.updated", fields)
 }
 
-/// One provider result. Empty retries do not consume the next parent step.
-/// The caller records every provider attempt separately in the usage ledger.
+/// Empty retries belong to the same parent step. The host records every
+/// provider attempt separately in the usage ledger.
 pub fn receive(mut t: Turn, value: str, now: u64) {
     receive_streamed(mut t, value, now, "")
 }
 
+pub fn receive_streamed(mut t: Turn, value: str, now: u64, prefix: str) {
+    receive_measured(mut t, value, now, prefix, "null")
+}
+
 /// A live transport may already have emitted a prefix of the response. Keep
 /// the canonical message whole and emit only the suffix missing from the log.
-pub fn receive_streamed(mut t: Turn, value: str, now: u64, prefix: str) {
+pub fn receive_measured(mut t: Turn, value: str, now: u64, prefix: str, breakdown: str) {
     if t.status != "running" || t.cursor < t.calls.len() { return }
     if t.retries == 0 { t.steps += 1 }
     t.delay_ms = 0
+    t.hint = ""
     t.calls.clear()
     t.cursor = 0
     let text = bw.text(value, "text")
@@ -137,39 +123,37 @@ pub fn receive_streamed(mut t: Turn, value: str, now: u64, prefix: str) {
         terminate(mut t, "failed", "The provider changed the streamed text while completing its response.")
         return
     }
-    let reason = std.text.ascii_lower_str(bw.text(value, "finishReason").trim())
-    let usage = bw.raw(value, "usage")
-    record_context(mut t, usage)
-    if safety(reason) {
-        let error = "The provider blocked this reply under its safety policy."
-        emit(mut t, "safety.notice", "\"kind\":\"blocked\",\"message\":${bw.q(error)},\"reason\":${bw.q(reason)}")
-        terminate(mut t, "failed", error)
+    if prefix.len() < text.len() {
+        emit(mut t, "assistant.delta", "\"text\":${bw.q(text[prefix.len()..])}")
+    }
+    let reason = bw.text(value, "finishReason").trim()
+    let raw = bw.text(value, "rawFinishReason").trim()
+    if safety_finish(raw) || (!safety_finish(reason) && !raw.is_empty()) { reason = raw }
+    let calls = bw.items(bw.raw(value, "toolCalls"))
+    let written = "${t.prior_text}$text"
+    record_context(mut t, value, breakdown)
+    if safety_finish(reason) {
+        t.text = written
+        blocked(mut t, reason, BLOCKED_REPLY)
         return
     }
-    let calls = bw.items(bw.raw(value, "toolCalls"))
-    if text.trim().is_empty() && calls.is_empty() {
-        retry_empty(mut t, reason, bw.num(usage, "reasoning"), now)
+    safety_notices(mut t, written, bw.text(value, "servedModel"))
+    if written.trim().is_empty() && calls.is_empty() {
+        let reasoning = bw.flag(value, "hadReasoning") || bw.num(bw.raw(value, "usage"), "reasoning") > 0
+        retry_empty(mut t, reason, reasoning, now)
         return
     }
     t.retries = 0
-    if !text.is_empty() {
-        if std.text.ascii_lower_str(text.trim()).starts_with("safety limit:") {
-            emit(mut t, "safety.notice", "\"kind\":\"held-back\",\"message\":\"The model declined part of this task.\"")
-        }
-        if prefix.len() < text.len() {
-            emit(mut t, "assistant.delta", "\"text\":${bw.q(text[prefix.len()..])}")
-        }
-    }
-    t.text = text.clone()
-    if reason == "length" || reason == "max_tokens" || reason == "max_output_tokens" {
-        terminate(mut t, "failed", "The reply was cut off because it reached the model output token limit.")
-    } else if reason == "error" || reason == "malformed_function_call" {
-        terminate(mut t, "failed", "The provider interrupted the reply.")
+    t.prior_text = ""
+    t.text = written.clone()
+    let failure = incomplete_reply(reason)
+    if failure != "null" {
+        terminate(mut t, "failed", bw.text(failure, "message"))
     } else if !calls.is_empty() {
-        message_calls(mut t, calls, text, bw.raw(value,"responseState"))
+        message_calls(mut t, calls, written, bw.raw(value, "responseState"))
         t.text = ""
     } else {
-        t.messages.push(role_message("assistant", text))
+        t.messages.push(role_message("assistant", written))
         terminate(mut t, "completed", "")
     }
 }
