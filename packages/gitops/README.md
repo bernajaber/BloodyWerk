@@ -49,6 +49,8 @@ The host ignores paths outside the project when grouping `stagePaths` and `unsta
 
 Selective commits build a private index from HEAD and refresh only the selected paths in the real index. A subfolder's staged commit uses a private copy that excludes other folders. Final changes in that copy carry back to the real index only for files that still match the planned version. Independently staged changes stay intact. Repository hooks remain disabled.
 
+When `commitAttribution` is enabled, the host adds the selected model and effort to staged thread commits and suggested messages. It records helper labels from the thread's agent events at turn completion. A successful thread commit consumes helper credit. A rejected commit, a suggestion or a Place commit leaves the credit available. Place commits keep the supplied message. Host callers can request the current trailer reminder with `git_commit_note`.
+
 For a local commit preview, pass authorized `CommitFolder` entries to `staged_diff`. The result contains the staged stat and patch plus up to fifteen recent commit subjects. The default limit is 60,000 UTF-16 units. A trailing notice counts omitted units. This helper reads only the requested folders and never sends patches to a model. The `suggestCommitMessage` RPC still returns a local subject based on file names.
 
 Thread diffs resolve successful tool edits by file and replay them against the same pinned Git blobs used to display each diff. Batches contain up to 32 paths. Each blob is read by byte length and checked for binary data before decoding. A missing HEAD entry stays distinct from a tracked empty file.
@@ -149,13 +151,16 @@ State lives under `<root>/gitops/`. The `projects`, `jobs`, `threads` and `fetch
 
 ## Verification and upstream mapping
 
-From the workspace root with the pinned compiler on PATH, run the package and the matching host fixtures.
+From the workspace root with the pinned compiler on PATH, use Bash or Zsh to run the package and its isolated host fixtures.
 
-```sh
+```bash
 export BLOOD_NO_VERDICT_CACHE=1
-scripts/build-queue.sh blood --frozen check packages/gitops packages/host
-scripts/build-queue.sh blood --frozen lint packages/gitops packages/host
-scripts/build-queue.sh scripts/test-native.sh packages/gitops packages/host/git_history_tests.blood packages/host/git_staging_tests.blood --timeout 150
+"$PWD/scripts/build-queue.sh" blood --frozen check packages/gitops packages/host
+"$PWD/scripts/build-queue.sh" blood --frozen lint packages/gitops packages/host
+"$PWD/scripts/build-queue.sh" "$PWD/scripts/test-native.sh" packages/gitops \
+  packages/host/git_{attribution,carry,copy,history,locks,place,queue,remote,safety,service}_tests.blood \
+  packages/host/git_{shared,staging,status,thread_start,turns,update,waiting,watch,worktrees}_tests.blood \
+  --timeout 180
 ```
 
 Append `--release` to the test command to exercise optimized code. The Blood tests use temporary repositories, fixture-only Git identities and an empty environment with Git restricted to file transport. A bare origin and second local clone exercise branch, push, fetch and pull workflows offline. The [pairing table](../../parity/pairs/git.tsv) identifies the exact original and native tests and any differences in coverage.
@@ -168,7 +173,9 @@ The protocol reference is Werk's `packages/protocol/src/host-api/{ipc-channels,i
 | `diff_tests`, `history_tests`, `transfer_tests`, `remote_tests` | `src/git/thread-git/local.ts`, `test/file-diffs.test.ts`, `test/branch-log.test.ts` |
 | `index_tests`, `shared_tests`, `thread_commit_tests` | `src/git/thread-commit.ts`, `test/thread-commit.test.ts` |
 | `worktrees_tests`, `integrate_tests`, `conflicts_tests` | `src/worktrees/worktrees.ts`, `src/worktrees/worktree-service.ts`, `src/git/conflicts.ts`, `test/worktrees.test.ts`, `test/worktree-service.test.ts`, and the stale-ID guard in `build/upstream/werk.patch` |
-| `jobs_tests` | `src/git/git-queue.ts`, `test/git-queue.test.ts` |
+| `jobs_tests`, `git_waiting_tests` | `src/git/git-queue.ts`, `test/git-queue.test.ts` |
+| `git_locks_tests`, `git_status_tests`, `slots_tests` | `test/git-locks.test.ts`, `test/worktree-service.test.ts`, `test/git-host.test.ts` |
+| `git_attribution_tests` | `test/commit-attribution.test.ts`, `src/handlers/thread-handlers.ts` |
 | `copy_tests`, `git_copy_tests`, `git_thread_start_tests` | `test/worktrees.test.ts`, `test/worktree-copy-setting.test.ts`, `test/worktree-service.test.ts` |
 | `merge_recovery_tests`, `git_place_tests` | `test/worktrees.test.ts`, `test/worktree-service.test.ts`, `src/sources.ts` |
 | `ref_cache_tests`, `ref_update_tests` | `test/ref-cache.test.ts`, `test/git-ref-lock.test.ts`, `src/git/ref-cache.ts`, `src/git/git.ts` |
