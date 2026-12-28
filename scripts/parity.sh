@@ -235,7 +235,9 @@ run_module() {
                 apps/desktop/test/cli-install.test.ts|apps/desktop/test/keep-awake.test.ts|apps/desktop/test/updater.test.ts)
                     set -- --experimental-test-module-mocks
                     ;;
-                apps/desktop/test/review-drafts.test.ts|apps/desktop/test/voice-realtime-clients.test.ts|apps/desktop/test/voice-shortcut.test.ts)
+                apps/desktop/test/review-drafts.test.ts|apps/desktop/test/voice-realtime-clients.test.ts|\
+                apps/desktop/test/voice-shortcut.test.ts|apps/desktop/test/view-cover.test.ts)
+                    if [ "$source" = apps/desktop/test/view-cover.test.ts ]; then test_isolation=process; fi
                     set -- --experimental-test-module-mocks
                     tsx_env=(TSX_TSCONFIG_PATH=apps/desktop/tsconfig.web.json)
                     tsx_mount=(--setenv TSX_TSCONFIG_PATH apps/desktop/tsconfig.web.json)
