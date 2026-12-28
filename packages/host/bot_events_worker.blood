@@ -1,0 +1,100 @@
+namespace host
+
+priv fn bot_stream_lease(home: Home, revision: str) -> str {
+    std.path.join(home.root,"bot-events-${std.enc.hex_32(std.crypto.sha256(revision))}.active")
+}
+
+priv fn bot_stream_ticket(home: Home, token: tasks.BotSubscription) -> Option<tasks.BotSubscription> needs { std.sys.Fs } {
+    for current in tasks.bot_subscriptions(home.root) {
+        if current.thread == token.thread && current.bot == token.bot && current.trigger == token.trigger &&
+            current.revision == token.revision { return .Some(current.clone()) }
+    }
+    .None
+}
+
+priv fn bot_stream_authorized(home: Home, token: tasks.BotSubscription) -> bool needs { Services } {
+    if bot_stream_ticket(home,token).is_none() { return false }
+    let bot = stored_bot(home,token.bot) catch { Problem { .. } => return false }
+    bot_connection_current(home,bot,token.proof,false)
+}
+
+priv fn record_bot_frame(home: Home, token: tasks.BotSubscription, stream: str, since: u64, frame: connectors.BotFrame)
+    -> bool needs { Services } {
+    let event = tasks.BotEventFrame { stream: stream.clone(), since, phase: frame.phase.clone(),
+        cursor: frame.cursor.clone(), gap: frame.gap, event: frame.event.clone(), snapshot: frame.snapshot.clone() }
+    provide { BotEventAccess(home,false) } { bw.flag(tasks.deliver_bot_event(home.root,token,event),"ok") }
+}
+
+priv layer BotStreamSink(home: Home, token: tasks.BotSubscription, stream: str, since: u64):
+    connectors.BotSink needs { Services } {
+    fn current() -> bool { bot_stream_authorized(home,token) }
+    fn pending() -> bool {
+        let .Some(current) = bot_stream_ticket(home,token) else { return false }
+        current.pending && bw.now() >= current.drain_at
+    }
+    fn read_allowed(tool: str) -> bool {
+        let bot = stored_bot(home,token.bot) catch { Problem { .. } => return false }
+        let prefs = app_prefs(home) catch { Problem { .. } => return false }
+        bot_read_allowed(bot,prefs,token.proof.condition,tool)
+    }
+    fn receive(frame: connectors.BotFrame) -> bool { record_bot_frame(home,token,stream,since,frame) }
+}
+
+priv fn bot_stream_worker(home: Home, request: str) -> u8 needs { Services } {
+    if home.root != home.cwd || !bot_stream_support() { return 2 }
+    for key in bw.keys(request) {
+        if !one_of(["root","cwd","kind","threadId","botId","id","revision"],key) { return 2 }
+    }
+    let revision = bw.text(request,"revision")
+    if !identifier(revision) || !identifier(bw.text(request,"botId")) { return 2 }
+    let path = bot_stream_lease(home,revision)
+    let .Some(lock) = std.sys.Fs.try_lock_path(path) catch { std.sys.IoError { .. } => return 1 } else { return 0 }
+    defer std.sys.Fs.Lock.release(move lock)
+    let delay: u64 = 1000
+    loop {
+        let found: Option<tasks.BotSubscription> = for current in tasks.bot_subscriptions(home.root) {
+            if current.thread == bw.text(request,"threadId") && current.bot == bw.text(request,"botId") &&
+                current.trigger == bw.text(request,"id") && current.revision == revision { break Option<tasks.BotSubscription>.Some(current.clone()) }
+        } else { Option<tasks.BotSubscription>.None }
+        let .Some(token) = found else { return 0 }
+        let stream = bw.id()
+        let since = bw.now()
+        if stream.is_empty() || !record_bot_frame(home,token,stream,since,connectors.BotFrame { phase: "opening" }) { return 1 }
+        let retry = provide { connectors.Uninterrupted, BotStreamSink(home,token,stream,since) } {
+            connectors.run_bot_events(home.root,bot_stream_config(token))
+        }
+        let phase = if retry { "disconnected" } else { "paused" }
+        let _ = record_bot_frame(home,token,stream,since,connectors.BotFrame { phase })
+        if !retry || !bot_stream_authorized(home,token) { return 0 }
+        if bw.now().saturating_sub(since) > 30000 { delay = 1000 }
+        std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+        delay = std.num.min(60_000,delay * 2)
+    }
+}
+
+priv fn bot_stream_selected(token: tasks.BotSubscription, bot: str, restart: str) -> bool {
+    if !bot.is_empty() && token.bot != bot { return false }
+    let server = bw.text(token.proof.condition,"name")
+    if restart.is_empty() { !token.paused } else { restart == server }
+}
+
+/// The worker loads the private condition and cursor itself. A second
+/// process can only contend for the lease, never advance the same stream.
+priv fn resume_bot_streams(home: Home, bot: str, restart: str) needs { Services } {
+    if !bot_stream_support() || !(std.sys.Fs.exists(std.path.join(home.root,"tasks.json")) ?? false) { return }
+    // Listing bots, ticking the scheduler and committing settings may all
+    // wake the same set of streams. Let one caller launch the workers.
+    let wake = std.path.join(home.root,"bot-events.dispatch")
+    let .Some(dispatch) = std.sys.Fs.try_lock_path(wake) catch { std.sys.IoError { .. } => return } else { return }
+    defer std.sys.Fs.Lock.release(move dispatch)
+    for token in tasks.bot_subscriptions(home.root) {
+        if !bot_stream_selected(token,bot,restart) { continue }
+        let path = bot_stream_lease(home,token.revision)
+        let .Some(lock) = std.sys.Fs.try_lock_path(path) catch { std.sys.IoError { .. } => continue } else { continue }
+        std.sys.Fs.Lock.release(move lock)
+        if !bot_stream_authorized(home,token) { continue }
+        let fields = "{\"kind\":\"bot-events\",\"id\":${bw.q(token.trigger)},\"threadId\":${bw.q(token.thread)}}"
+        let payload = bw.put(bw.put(fields,"botId",bw.q(token.bot)),"revision",bw.q(token.revision))
+        launch_worker(at_home(home.root,home.root),payload) catch { Problem { .. } => continue }
+    }
+}

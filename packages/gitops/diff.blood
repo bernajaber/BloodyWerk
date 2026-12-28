@@ -153,44 +153,120 @@ priv fn file_json(a: Blob, b: Blob, stat: Counts, excluded: bool) -> str {
     "{\"original\":${bw.q(a.value)},\"modified\":${bw.q(b.value)},${count_fields(c)}$more}"
 }
 
-priv fn diff_one(r: Repo, file: File, comparison: Diff) -> str needs { Disk } fails { Problem } {
+priv struct DiffHistory {
+    state: str = ""
+    edits: Map<str, FileEdits> = Map.new<str, FileEdits>()
+}
+
+// Replay against the same blobs used for the displayed diff. A second read
+// of HEAD here could combine two different revisions in a single response.
+priv fn render_file_diff(r: Repo, file: File, history: DiffHistory, before: Blob, after: Blob, c: Counts) -> str
+    needs { Disk, std.sys.Random } fails { Problem } {
+    if history.edits.get_view(file.rel) is .Some(group) {
+        if own_diff(history.state, r, file, group, before, after)? is .Some(own) { return own.clone() }
+    }
+    file_json(before, after, c, false)
+}
+
+priv fn diff_one(r: Repo, file: File, comparison: Diff, history: DiffHistory = DiffHistory {}) -> str
+    needs { Disk, std.sys.Random } fails { Problem } {
     let c = comparison.stats.get(file.rel) ?? Counts {}
     if c.binary { return file_json(Blob {}, Blob {}, c, false) }
     let before = blob(r, comparison.before, file.rel)?
     let after = if comparison.after == "" { disk_blob(r, file.rel, MAX_TEXT)? } else { blob(r, comparison.after, file.rel)? }
-    file_json(before, after, c, false)
+    render_file_diff(r, file, history, before, after, c)?
 }
 
 priv fn file_error(message: str) -> str { "{\"error\":${bw.q(message)}}" }
 
-// Parse a bounded batch by byte length. Newlines inside file contents never delimit records.
-// On a malformed response, re-read individually so a single invalid UTF-8 blob cannot shift the other paths.
+// Ask for one record at a time on Git's unbuffered batch pipe. Reading before
+// writing the next name also keeps long path lists from filling both pipes.
+priv fn cat_record(mut child: std.sys.PipeChild, spec: str, budget: u64) -> Blob
+    needs { std.sys.Process } fails { Problem } {
+    child.write_all("$spec\n") catch { e => fail io_problem(e) }
+    let bytes = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    let size: u64 = 0
+    loop {
+        let n = child.read_within(mut bytes, 120_000_000_000) catch { e => fail io_problem(e) }
+        if n == 0 { fail problem("Incomplete Git blob batch.") }
+        if offset == 0 {
+            let .Some(end) = std.bytes.find_byte_opt(bytes.view_of(), '\n') else {
+                if bytes.len() > spec.len() + 128 { fail problem("Invalid Git blob header.") }
+                continue
+            }
+            let header = bytes.to_str_range(0, end) catch { std.Malformed { .. } => fail problem("Invalid Git blob header.") }
+            if header == "$spec missing" { return Blob { missing: true } }
+            let fields = header.split(" ")
+            if fields.len() != 3 || fields[1] != "blob" { fail problem("Expected a Git blob.") }
+            size = number(fields[2])
+            if size > MAX_TEXT || size > budget { fail problem("Git blob batch is too large.") }
+            offset = end + 1
+        }
+        if bytes.len() < offset + size + 1 { continue }
+        if bytes.len() != offset + size + 1 || bytes.byte(offset + size) != '\n' {
+            fail problem("Invalid Git blob boundary.")
+        }
+        let data = bytes.view_range(offset, offset + size)
+        if std.bytes.find_byte_opt(data, 0) is .Some(_) { return Blob { binary: true } }
+        let value = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return Blob { binary: true } }
+        return Blob { value: move value }
+    }
+}
+
 priv fn cat_batch(r: Repo, specs: Vec<str>) -> Vec<Blob> needs { GitIO } fails { Problem } {
     if specs.is_empty() { return [] }
-    let result = feed(r, ["cat-file", "--batch"], "${std.text.join(specs, "\n")}\n")?
+    let cmd = command(r, ["cat-file", "--batch"])
+    cmd.stderr = .Null
+    let child = std.sys.spawn_stdin(cmd) catch { e => fail io_problem(e) }
     let out: Vec<Blob> = []
-    let cursor: u64 = 0
+    let remaining: u64 = 67_108_864
     for spec in specs {
-        let end = result.find_from("\n", cursor) catch { NotFound => fail problem("Incomplete Git blob batch.") }
-        let header = result[cursor..end].clone()
-        cursor = end + 1
-        if header == "$spec missing" {
-            out.push(Blob { missing: true })
-            continue
+        let b = cat_record(mut child, spec, remaining) catch {
+            e => {
+                std.sys.PipeChild.abort(move child)
+                fail e
+            }
         }
-        let fields = header.split(" ")
-        if fields.len() != 3 || fields[1] != "blob" { fail problem("Expected a Git blob.") }
-        let n = number(fields[2])
-        if n > MAX_TEXT || cursor + n >= result.len() || result.byte(cursor + n) != '\n' {
-            fail problem("Invalid or oversized Git blob.")
-        }
-        let text = result[cursor..cursor + n]
-        if text.contains("\0") { out.push(Blob { binary: true }) }
-        else { out.push(Blob { value: text.clone() }) }
-        cursor += n + 1
+        remaining -= b.value.len()
+        out.push(move b)
     }
-    if cursor != result.len() { fail problem("Unexpected Git batch data.") }
+    let code = std.sys.PipeChild.close_exit(move child) catch { e => fail io_problem(e) }
+    if code != .Code(0) { fail problem("Could not read the Git blob batch.") }
     out
+}
+
+// Pin HEAD once and release each chunk after replay. An empty file has a
+// blob, whereas an untracked file or a folder outside Git has no blob.
+@inline
+priv fn head_texts(r: Repo, files: Vec<File>, visit: (File, Blob) -> () fails E)
+    needs { GitIO } fails { Problem, E } {
+    if files.is_empty() { return }
+    let head = tip(r, "HEAD")
+    let pos: u64 = 0
+    while pos < files.len() {
+        let end = std.num.min(pos + 32, files.len())
+        let specs: Vec<str> = []
+        if head != "" {
+            for i in pos..end {
+                let rel = files[i].rel
+                if !rel.contains("\n") && !rel.contains("\r") { specs.push("$head:./$rel") }
+            }
+        }
+        let blobs = cat_batch(r, specs) ?? []
+        let next: u64 = 0
+        for i in pos..end {
+            let f = files[i]
+            let current = if f.rel.contains("\n") || f.rel.contains("\r") { blob(r, head, f.rel)? }
+                else {
+                    let b = blobs.replace(next, Blob {}) ?? blob(r, head, f.rel)?
+                    next += 1
+                    b
+                }
+            visit(f, current)?
+        }
+        pos = end
+    }
 }
 
 priv struct Batch {
@@ -206,7 +282,7 @@ priv fn diff_many(r: Repo, paths: Vec<str>, query: Batch) -> str needs { Disk, s
         Problem { message } => return array(Vec.filled(paths.len(), file_error(message))),
     }
     let out: Vec<str> = []
-    let histories = if query.state != "" { threads(query.state, r)? } else { Vec.new<Thread>() }
+    let history = DiffHistory { state: query.state.clone(), edits: file_edits(query.state, r, query.at)? }
     let pos: u64 = 0
     let size: u64 = 0
     while pos < paths.len() {
@@ -241,15 +317,6 @@ priv fn diff_many(r: Repo, paths: Vec<str>, query: Batch) -> str needs { Disk, s
                 }
             }
             let c = d.stats.get(f.rel) ?? Counts {}
-            if !histories.is_empty() {
-                let own = own_diff(query.state, r, query.at, f, histories) catch { Problem { message } => .Some(file_error(message)) }
-                if own is .Some(json) {
-                    size += json.len()
-                    if size > 67_108_864 { fail problem("The combined diff exceeds 64 MiB. Request fewer paths.") }
-                    out.push(json.clone())
-                    continue
-                }
-            }
             let at = offsets.get(f.rel) ?? blobs.len()
             let json = if at < blobs.len() {
                 let after = if d.after != "" { blobs[at + 1].clone() }
@@ -261,8 +328,8 @@ priv fn diff_many(r: Repo, paths: Vec<str>, query: Batch) -> str needs { Disk, s
                         }
                     }
                 }
-                file_json(blobs[at], after, c, false)
-            } else { diff_one(r, f, d) catch { Problem { message } => file_error(message) } }
+                render_file_diff(r, f, history, blobs[at], after, c) catch { Problem { message } => file_error(message) }
+            } else { diff_one(r, f, d, history) catch { Problem { message } => file_error(message) } }
             size += json.len()
             if size > 67_108_864 { fail problem("The combined diff exceeds 64 MiB. Request fewer paths.") }
             out.push(move json)

@@ -41,6 +41,12 @@ See `portable` and `workspace_mutation` in [rpc.blood](rpc.blood) and `scratchpa
 
 Subscribe to `GET /api/events` using a client that supports bearer headers. The server starts a `text/event-stream` with `: connected` and sends `data: {"name":"workspaceChanged","payload":…}` frames for native workspace changes. Other names include `sessionChanged`, `settingsChanged` and `scratchpadChanged`. A scratchpad change identifies the affected `padId` or sends an empty object after expiry cleanup. Refresh the entries after receiving the notice. A nonempty session event history is replaced with `events:[]` and `eventsOmitted:true`. Use `threadEventsSince` or `getSession` to refresh it.
 
+Core events arrive as `{"name":"event","payload":[…]}` in sequence order. Streamed text and tool output wait up to a 16 ms frame, and a turn boundary flushes the pending events. Connections receive every thread in their account by default. With `GET /api/events?threadId=t`, only thread `t` sends streamed chunks. Other threads still send their status changes.
+
+After a disconnect, request `threadEventsSince` with the last received sequence. The server keeps the latest turn in memory for up to ten minutes, 16,384 events or 4 MiB. It checks the account and stored transcript before replaying individual chunks. An expired, replaced or restarted stream uses the compacted log. Replace the local transcript when the response has `resumed:false`.
+
+When `setViewState` commits a change, subscribers on the same account receive `viewStateChanged` with `{key,value}`. A null value means the key was removed. Identical writes and failed requests send no notice. Reconnect with `getViewState` to read the complete map.
+
 In account modes, `GET /api/sync/events` carries change notices such as `data: {"scope":"thread","threadId":"t1","origin":"laptop"}`. Scopes include `workspace`, `thread`, `documents` and `all`. Send the same non-secret `X-Werk-Origin` on the stream and writes to suppress the writer’s own notices. The server also accepts `X-Loop-Origin`. Both headers must agree when present. Each account sees only its own changes. Streams emit comment heartbeats about every 25 seconds. Reconnect and refresh state or the manifest after a disconnect. There is no event replay cursor.
 
 ## Text-only turns
@@ -103,9 +109,11 @@ When a host already has the latest account revision, a thread upload refreshes o
 
 Deleting a synced row or replacing a collection does not command the native host to delete its own workspace or files. A failed local refresh leaves a durable pending marker for the next workspace request. `X-Bloodywerk-Workspace: pending` on a successful upload means the transport commit succeeded. On incompatible records or divergent histories, reads show the existing workspace with `X-Bloodywerk-Workspace: conflict`. Workspace mutations are blocked until the uploaded data is reconciled. Inspect and preserve both histories before replacing any conflicting entry.
 
-Successful native workspace mutations export only changed rows and event histories to sync, retaining existing model history. The native workspace and the account index are separate commits. A storage failure after a native mutation can require reconciliation. Re-read the workspace and manifest before retrying a write.
+Successful native workspace mutations export only changed rows and event histories to sync. A fork copies the matching provider history prefix. Editing an earlier message removes the superseded suffix, including all provider messages when editing the first turn. Steered input stays with its original turn. Active writer leases, unflushed journals and unmatchable histories block these edits before the native host changes state. Other updates retain existing model history. The native workspace and the account index are separate commits. A storage failure after a native mutation can require reconciliation. Re-read the workspace and manifest before retrying a write.
 
 ## Storage RPC
+
+The account store can pack repeated context sections and observation prefixes and suffixes inside a private `packedHistoryV1` object. Every API returns expanded provider messages. Existing plain histories remain readable. `threadLog.size` measures bytes on disk. Response limits also apply to the expanded records. Older server binaries cannot read the packed objects, so use an expanded account snapshot when moving to an older server.
 
 Send `POST /api/storage` with `{"op":"workspace.load","args":["projects"]}`. Arguments are positional. An empty result is represented by `value:null`. The following operations are available in account modes.
 

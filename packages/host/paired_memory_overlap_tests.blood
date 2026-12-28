@@ -1,0 +1,171 @@
+namespace host
+
+/// The two peers stay open together. The simulated observer cannot
+/// complete until the agent has asked for its next response.
+priv fn overlap_socket(listener: std.os.Fd, deadline: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { Problem } {
+    while std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        return move fd
+    }
+    fail problem("Timed out waiting for concurrent loopback requests.")
+}
+
+priv fn peer_closed(peer: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now()+3_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let n = std.sys.Net.recv(peer,mut bytes) catch {
+            std.sys.IoError { kind:.WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue }
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 { return true }
+    }
+    false
+}
+
+priv fn reply_during_observation(listener: std.os.Fd, observer: std.os.Fd, agent: std.os.Fd, mode: str)
+    -> bool needs { std.sys.Clock, std.sys.Net } fails { Problem } {
+    let memo = text_reply("<observations>Private memo.</observations>")
+    if mode == "cancelled" || mode == "failed" {
+        let reply = if mode == "cancelled" {
+            stream_reply([stream_delta("Done."),STREAM_TOOL_STOP.replace("tool_calls","stop"),"[DONE]"])
+        } else {
+            fixture_reply(400,r#"{"error":{"message":"provider boom"}}"#)
+        }
+        let _ = try std.sys.Net.send(agent,reply)
+        return peer_closed(observer)
+    }
+    if mode == "overflow" {
+        let _ = try std.sys.Net.send(agent,memory_overflow())
+        let _ = try std.sys.Net.send(observer,memo)
+    } else {
+        let call = bw.put(loop_call("read_file",r#"{"path":"b.txt"}"#),"id",bw.q("c2"))
+        let _ = try std.sys.Net.send(agent,loop_model_reply(call,"",6700,10,0))
+    }
+    let deadline = std.sys.Clock.now()+6_000_000_000
+    let next = overlap_socket(listener,deadline)?
+    defer std.sys.Net.close_quiet(move next)
+    let prompt = request_body(read_fixture(next,deadline))
+    let _ = try std.sys.Net.send(next,text_reply("Done."))
+    if mode == "overflow" { return prompt.contains("Private memo.") && !prompt.contains("alpha") }
+    let _ = try std.sys.Net.send(observer,memo)
+    prompt.contains("alpha") && prompt.contains("bravo") && !prompt.contains("Private memo.")
+}
+
+priv fn gated_memory_server(listener: std.os.Fd, mode: str) -> bool
+    needs { std.sys.Clock, std.sys.Net } fails { Problem } {
+    let call = bw.put(loop_call("read_file",r#"{"path":"a.txt"}"#),"id",bw.q("c1"))
+    let initial = serve(listener,[loop_model_reply(call,"",6500,10,0)])
+    if initial.len() != 1 { return false }
+    let deadline = std.sys.Clock.now()+6_000_000_000
+    let first = overlap_socket(listener,deadline)?
+    defer std.sys.Net.close_quiet(move first)
+    let one = request_body(read_fixture(first,deadline))
+    let second = overlap_socket(listener,deadline)?
+    defer std.sys.Net.close_quiet(move second)
+    let two = request_body(read_fixture(second,deadline))
+    let marker = "You are the Observer of a coding conversation"
+    if one.contains(marker) == two.contains(marker) || !one.contains("alpha") || !two.contains("alpha") { return false }
+    if one.contains(marker) { reply_during_observation(listener,first,second,mode)? }
+    else { reply_during_observation(listener,second,first,mode)? }
+}
+
+priv layer MemoryCancellation(cancel: bool, log: std.sync.Mutex<Vec<str>>, stop: std.sync.Atomic<u32>): Progress {
+    fn event(event: str) {
+        log.with { entries => entries.push(event.clone()) }
+        if cancel && bw.text(event,"type") == "assistant.delta" && bw.text(event,"text") == "Done." {
+            stop.store(1,std.sync.Ordering.Release)
+        }
+    }
+    fn cancelled() -> bool { stop.load(std.sync.Ordering.Acquire) != 0 }
+}
+
+priv fn run_with_cancellation(h: Home, mut r: Run, mode: str, log: std.sync.Mutex<Vec<str>>,
+    stop: std.sync.Atomic<u32>) -> str needs { Services } fails { Problem } {
+    provide { MemoryCancellation(mode == "cancelled",log,stop) } {
+        work(h,mut r)?
+        finalize_run(h,mut r)?
+    }
+}
+
+priv fn gated_turn(h: Home, listener: std.os.Fd, mode: str) -> str
+    needs { Services, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    assert bw.save(std.path.join(h.cwd,"a.txt"),"alpha\n")
+    assert bw.save(std.path.join(h.cwd,"b.txt"),"bravo\n")
+    let opts = bw.put(loop_prompt(std.sys.Net.local_port(listener)?,"go"),"contextLimit","10000")
+    opts = bw.put(opts,"observeOnFinish","false")
+    let id = new_thread(h,opts)?
+    let r = prepare(h,id,normalize_options(opts)?,bw.id())?
+    r.tools = sandbox.definitions(r.turn.policy,false)
+    r.system_prompt = context.system(r.options,h.cwd,"{}",r.tools)
+    let log = std.sync.Mutex.new<Vec<str>>([])
+    let stop = std.sync.Atomic.new<u32>(0)
+    let (outcome,verified) = scope {
+        let server = fork { gated_memory_server(listener,mode) ?? false }
+        let attempt = try run_with_cancellation(h,mut r,mode,log,stop)
+        let proven = server.join_ok()
+        (attempt,proven)
+    }
+    let live = log.into_inner()
+    let run = match outcome { .Ok(value) => value, .Err(e) => fail e }
+    std.r#test.assert_msg(verified,"$mode: $run")
+    assert core.array(live) == bw.raw(run,"events")
+    for i in 0..live.len() { assert bw.raw(live[i],"seq") == "$i" }
+    assert !run.contains("Private memo.") && !core.array(r.turn.rows).contains("Private memo.")
+    assert bw.text(live[live.len()-1],"type") == "turn.finished"
+    run
+}
+
+test "An in flight observation lets two further agent steps run before its reply" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-prefetch-overlap")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let run = gated_turn(h,listener,"ahead")?
+        assert bw.text(run,"status") == "completed" && bw.text(run,"text") == "Done."
+        let events = memory_events(run)
+        assert events.len() == 2 && bw.text(events[1],"phase") == "observed"
+    }
+}
+
+test "An overflow waits for the in flight observer and retries from its prefix once" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-prefetch-overflow")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let run = gated_turn(h,listener,"overflow")?
+        assert bw.text(run,"status") == "completed" && bw.text(run,"text") == "Done."
+        checked_resume(run)
+    }
+}
+
+test "A failed one shot closes its in flight observer without waiting for a reply" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-prefetch-failed")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let run = gated_turn(h,listener,"failed")?
+        assert bw.text(run,"status") == "failed" && memory_events(run).len() == 1
+    }
+}
+
+test "Cancellation on the last visible text closes an outstanding private observation" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-prefetch-cancel")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let run = gated_turn(h,listener,"cancelled")?
+        assert bw.text(run,"status") == "cancelled" && memory_events(run).len() == 1
+    }
+}

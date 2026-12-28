@@ -1,0 +1,116 @@
+namespace host
+
+/// Cancellation is delivered only after the private request is on the
+/// wire. Taking the ordinary turn lease here demonstrates that a model
+/// response is never awaited while holding that lease.
+priv fn stop_private_request(listener: std.os.Fd, root: str, id: str) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { Problem } {
+    let deadline = std.sys.Clock.now()+10_000_000_000
+    let peer = overlap_socket(listener,deadline)?
+    defer std.sys.Net.close_quiet(move peer)
+    let request = request_body(read_fixture(peer,deadline))
+    if !request.contains("You are the Observer") { return false }
+    let lock = std.sys.Fs.lock_path_within(turn_path(root,id,"run"),std.time.millis(100)) catch { _ => return false }
+    defer std.sys.Fs.Lock.release(move lock)
+    cancel_observation(root,id) && peer_closed(peer)
+}
+
+priv fn ready_to_observe(h: Home, listener: std.os.Fd) -> Run
+    needs { Runtime, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    let r = saved_run(h,listener,"finish this")?
+    let log = std.sync.Mutex.new<Vec<str>>([])
+    let attempt = try capture_run(h,mut r,listener,[text_reply("The answer.")],log)
+    let live = log.into_inner()
+    let (run,requests) = match attempt { .Ok(value) => value, .Err(e) => fail e }
+    assert bw.text(run,"status") == "completed" && requests.len() == 1
+    assert core.array(live) == bw.raw(run,"events")
+    r
+}
+
+test "Cancelling an in flight observer closes the socket and preserves the completed turn" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-cache-cancel")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let r = ready_to_observe(h,listener)?
+        let id = r.turn.id.clone()
+        let root = h.root.clone()
+        let stopped = scope {
+            let server = fork { stop_private_request(listener,root,id) ?? false }
+            settle_observation(h,mut r)
+            server.join_ok()
+        }
+        assert stopped && r.turn.status == "completed" && r.turn.text == "The answer."
+        assert cache_phases(r) == ["observing"] && r.memory.record == "{}"
+        let dir = observation_dir(h.root)
+        assert !std.sys.Fs.exists(observation_file(dir,id))? && !std.sys.Fs.exists(observation_file(dir,id,".watch"))?
+        let info = selected_session(h,id)?
+        assert bw.text(info,"status") == "idle" && context.history(session_events(h,id,info)?).contains("The answer.")
+        assert cancel_turn(h,id)? == "false"
+    }
+}
+
+test "A live observer holds a separate single writer lease and the host can cancel it while idle" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-cache-writer")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let r = ready_to_observe(h,listener)?
+        let id = r.turn.id.clone()
+        let dir = observation_dir(h.root,true)
+        let marker = observation_file(dir,id,".watch")
+        let ticket = "${observation_key(r.turn.project)}.${r.token}"
+        let lock = std.sys.Fs.lock_path_within(turn_path(h.root,id,"observer"),std.time.millis(100))?
+        defer std.sys.Fs.Lock.release(move lock)
+        assert save_private(marker,ticket)
+        settle_observation(h,mut r)
+        assert cache_phases(r).is_empty() && read_private(marker,160) == ticket
+        assert cancel_turn(h,id)? == "true"
+        assert !std.sys.Fs.exists(marker)? && cancel_turn(h,id)? == "false"
+    }
+}
+
+priv fn fetch_late_observation(listener: std.os.Fd, pending: FinalObservation, marker: str, ticket: str)
+    -> ObservationReply needs { Runtime, std.r#test.Asserts } {
+    provide { PostProgress(marker,ticket) } {
+        scope {
+            let server = fork { serve(listener,[cached_notes("obsolete after a rewind")]) }
+            let reply = request_observation(pending.conn,pending.job)
+            let sent = server.join_ok()
+            assert sent.len() == 1 && request_body(sent[0]).contains("The answer.")
+            assert bw.flag(reply.result,"ok") && reply.result.contains("obsolete after a rewind")
+            reply
+        }
+    }
+}
+
+test "A completed observer reply is discarded when history was rewritten without changing nextSeq" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-cache-late")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let r = ready_to_observe(h,listener)?
+        let id = r.turn.id.clone()
+        let dir = observation_dir(h.root,true)
+        let marker = observation_file(dir,id,".watch")
+        let ticket = "${observation_key(r.turn.project)}.${r.token}"
+        let .Some(pending) = start_final_observation(h,mut r,dir,marker,ticket) else { fail problem("Expected an active observer.") }
+        let reply = fetch_late_observation(listener,pending,marker,ticket)
+        // Exercise a journal rewrite outside the ordinary host handler.
+        let before = selected_session(h,id)?
+        let _ = workspace_value(h,"rewindThread","[${bw.q(id)},0,\"replacement\"]")?
+        let info = selected_session(h,id)?
+        assert bw.num(info,"nextSeq") == bw.num(before,"nextSeq") && read_private(marker,160) == ticket
+        commit_final_observation(h,mut r,dir,marker,ticket,pending,reply)
+        assert !std.sys.Fs.exists(observation_file(dir,id))? && cache_phases(r) == ["observing"]
+        assert session_events(h,id,selected_session(h,id)?)? == "[]"
+        assert !core.array(r.turn.rows).contains("obsolete after a rewind")
+        assert core.array(r.turn.rows).contains("memory.observer")
+    }
+}

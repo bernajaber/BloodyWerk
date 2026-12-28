@@ -1,0 +1,267 @@
+namespace host
+
+/// The upstream fixtures supply named tools with deterministic responses.
+/// The real loopback adapter, model scheduler, turn, event store and ledger
+/// handle each step here. Only these tools' in-memory I/O is stubbed.
+priv struct MemoryFixture {
+    result: str
+    agent: Vec<str> = []
+    observer: Vec<str> = []
+    history: str
+    log: str
+}
+
+priv fn memory_call(name: str, id: str, tokens: u64, label: str = "") -> str {
+    let args = if label.is_empty() { "{}" } else { "{\"label\":${bw.q(label)}}" }
+    loop_model_reply(bw.put(loop_call(name,args),"id",bw.q(id)),"",tokens,5,0)
+}
+
+priv fn memory_overflow() -> str {
+    fixture_reply(400,r#"{"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#)
+}
+
+priv fn memory_tool(mut r: Run, call: core.Call, outputs: Vec<str>, cursor: std.sync.Atomic<u64>)
+    needs { std.sys.Clock } fails { Problem } {
+    let n = cursor.fetch_add(1,std.sync.Ordering.AcqRel)
+    if n >= outputs.len() || !core.offers(r.tools,call.name) || call.invalid { fail problem("Unexpected fixture tool.") }
+    core.begin_tool(mut r.turn,bw.now())
+    if call.name == "ping" { std.sys.Clock.sleep(std.time.millis(30)) }
+    core.tool_result(mut r.turn,true,"${call.name} succeeded",outputs[n],bw.now())
+}
+
+priv layer FixtureMemoryTools(outputs: Vec<str>, cursor: std.sync.Atomic<u64>): Foreground needs { std.sys.Clock } {
+    fn execute(_home: Home, mut r: Run, call: core.Call, _scripts: scriptkit.SessionState) fails { Problem } {
+        memory_tool(mut r,call,outputs,cursor)?
+    }
+}
+
+priv fn drive_memory(h: Home, mut r: Run, outputs: Vec<str>, cursor: std.sync.Atomic<u64>)
+    needs { Runtime } fails { Problem } {
+    provide { FixtureMemoryTools(outputs,cursor) } { drive(h,mut r)? }
+}
+
+priv fn memory_fixture(h: Home, listener: std.os.Fd, prompt: str, window: u64,
+    replies: Vec<str>, outputs: Vec<str>, off: bool = false,
+    policy: context.MemoryPolicy = context.MemoryPolicy {}, separate: str = "") -> MemoryFixture
+    needs { Runtime, std.r#test.Asserts } fails { Problem } {
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail problem("No local fixture port.") }
+    let opts = bw.put(turn_options(port,prompt),"contextLimit","$window")
+    opts = bw.put(opts,"ephemeral","true")
+    let r = prepare(h,bw.id(),normalize_options(opts)?,bw.id())?
+    r.memory.policy = policy
+    if off {
+        r.options = bw.put(r.options,"memoryOff","true")
+        let (system,tools) = prompt_for(h,r.options,r.grants)?
+        r.system_prompt = system
+        r.tools = tools
+    } else {
+        let fixtures: Vec<str> = []
+        for tool in ["dump","read","ping","chunk","small"] {
+            fixtures.push(core.describe(tool,"Returns the fixture result",r#"{"label":{"type":"string"}}"#,"[]"))
+        }
+        r.tools = core.array(fixtures)
+        r.system_prompt = context.system(r.options,h.cwd,"{}",r.tools)
+    }
+    let cursor = std.sync.Atomic.new<u64>(0)
+    let done = std.sync.Atomic.new<u32>(0)
+    scope {
+        let server = fork {
+            if separate.is_empty() { serve_steps(listener,replies,done) } else { memory_replies(listener,replies,separate,done) }
+        }
+        let attempted = try drive_memory(h,mut r,outputs,cursor)
+        done.store(1,std.sync.Ordering.Release)
+        let requests = server.join_ok()
+        if attempted is .Err(e) { fail e }
+        let result = finalize_run(h,mut r)?
+        let captured = MemoryFixture { result, history:core.array(r.turn.messages), log:r.memory.record.clone() }
+        std.r#test.assert_msg(cursor.load(std.sync.Ordering.Acquire) == outputs.len(),r.turn.error)
+        for request in requests {
+            let body = request_body(request)
+            if body.contains("You are the Observer of a coding conversation") { captured.observer.push(body) }
+            else { captured.agent.push(body) }
+        }
+        let count = replies.len()+(if separate.is_empty() { 0 } else { 1 })
+        std.r#test.assert_msg(requests.len() == count,"expected $count, agent ${captured.agent.len()}, observer ${captured.observer.len()}, ${r.turn.error}")
+        captured
+    }
+}
+
+/// Concurrent requests may reach the listener in either order. Use the
+/// system prompt to route the observer without changing the agent script.
+priv fn memory_replies(listener: std.os.Fd, replies: Vec<str>, observer: str, done: std.sync.Atomic<u32>)
+    -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let seen: Vec<str> = []
+    let index: u64 = 0
+    let observed = false
+    let deadline = std.sys.Clock.now()+10_000_000_000
+    while done.load(std.sync.Ordering.Acquire) == 0 && std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let request = read_fixture(fd,deadline)
+        if request.is_empty() { break }
+        let is_observer = request_body(request).contains("You are the Observer of a coding conversation")
+        let extra = (is_observer && observed) || (!is_observer && index >= replies.len())
+        let reply = if extra { fixture_reply(400,r#"{"error":{"message":"Unexpected model request"}}"#) }
+            else if is_observer { observer.clone() } else { replies[index].clone() }
+        std.sys.Net.set_nonblocking(fd,false) catch { std.sys.IoError { .. } => break }
+        std.sys.Net.send(fd,reply) catch { std.sys.IoError { .. } => break }
+        seen.push(request)
+        deadline = std.sys.Clock.now()+10_000_000_000
+        if is_observer { observed = true } else { index += 1 }
+    }
+    seen
+}
+
+test "A nearly full turn resumes after a large tool output and keeps a stable prompt prefix" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-memory-build")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let run = memory_fixture(h,listener,"do the big thing",50000,[
+            memory_call("dump","c1",10),
+            text_reply("<observations>\n* 🔴 Agent dumped the build log; it ends in yes\n</observations>"),
+            memory_call("ping","c2",10),text_reply("Done.")
+        ],["y".repeat(192000),"pong"])?
+        assert bw.text(run.result,"status") == "completed"
+        assert run.observer.len() == 1 && run.agent.len() == 3
+        let seen = run.observer[0]
+        assert seen.contains("do the big thing") && seen.contains("Result of dump (c1)")
+        assert (seen.find("do the big thing") ?? seen.len()) < (seen.find("Result of dump (c1)") ?? 0)
+        let second = run.agent[1]
+        assert second.contains("<observations>") && second.contains("build log")
+        assert second.contains("partway through the user's request") && second.contains("do the big thing")
+        assert !second.contains("yyyy") && !second.contains("\"tool_call_id\":\"c1\"")
+        let third = bw.items(bw.raw(run.agent[2],"messages"))
+        assert core.array(third.slice(0,2)) == bw.raw(second,"messages")
+        assert run.agent[2].contains("\"tool_call_id\":\"c2\"")
+        assert run.history.contains("yyyy")
+        checked_resume(run.result)
+    }
+}
+
+test "Provider context overflow forces private observation once and rejects a repeated refusal" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-memory-refusal")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let observer = text_reply("<observations>\n* 🔴 Agent ran a tool\n</observations>")
+        let recovered = memory_fixture(h,listener,"go",100000,[
+            memory_call("ping","c1",10),memory_overflow(),observer.clone(),text_reply("Recovered!")
+        ],["pong"])?
+        assert bw.text(recovered.result,"status") == "completed" && bw.text(recovered.result,"text") == "Recovered!"
+        assert recovered.observer.len() == 1 && recovered.agent.len() == 3
+        assert !recovered.observer[0].contains("DURABLE FACTS") && !recovered.observer[0].contains("huge memory dump")
+        assert recovered.agent[2].contains("Agent ran a tool") && !recovered.agent[2].contains("\"tool_call_id\":\"c1\"")
+        let failed = memory_fixture(h,listener,"go again",100000,[
+            memory_call("ping","c1",10),memory_overflow(),observer,memory_overflow()
+        ],["pong"])?
+        assert bw.text(failed.result,"status") == "context-full"
+        assert failed.observer.len() == 1 && failed.agent.len() == 3
+    }
+}
+
+test "Second context overflow can recover after more than five percent of new text" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-memory-second")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let observer = text_reply("<observations>\n* 🟡 Read a file\n</observations>")
+        let output = "x".repeat(30000)
+        let run = memory_fixture(h,listener,"go",100000,[
+            memory_call("read","c1",10),memory_overflow(),observer.clone(),
+            memory_call("read","c3",10),memory_call("read","c4",10),memory_overflow(),observer,
+            text_reply("Done.")
+        ],[output.clone(),output.clone(),output])?
+        assert bw.text(run.result,"status") == "completed"
+        assert run.agent.len() == 6 && run.observer.len() == 2
+        assert !run.observer[1].contains("Result of read (c1)") && run.observer[1].contains("Result of read (c4)")
+        assert bw.num(run.log,"covers") == 7
+    }
+}
+
+test "At eighty four percent fixed overhead only one of five small steps compacts" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-memory-tiny")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let run = memory_fixture(h,listener,"run several small steps",50000,[
+            memory_call("ping","c1",42000),text_reply("<observations>\n* 🟡 step 1\n</observations>"),
+            memory_call("ping","c2",42000),memory_call("ping","c3",42000),
+            memory_call("ping","c4",42000),memory_call("ping","c5",42000),
+            text_reply("Done.")
+        ],["pong","pong","pong","pong","pong"])?
+        assert bw.text(run.result,"status") == "completed" && run.observer.len() == 1
+        checked_resume(run.result)
+    }
+}
+
+test "A repeated above window measurement after a tiny step stops instead of compacting forever" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-memory-over")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let run = memory_fixture(h,listener,"go",200000,[
+            memory_call("ping","c0",230000),text_reply("<observations>\n* 🟡 small step\n</observations>"),
+            memory_call("ping","c1",230000)
+        ],["pong","pong"])?
+        assert bw.text(run.result,"status") == "context-full"
+        assert run.agent.len() == 2 && run.observer.len() == 1
+        checked_resume(run.result)
+    }
+}
+
+test "Tiny steps below the wait threshold do not observe again after a resume" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-memory-post")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let run = memory_fixture(h,listener,"go",200000,[
+            memory_call("ping","c0",170000),text_reply("<observations>\n* 🟡 small step\n</observations>"),
+            memory_call("ping","c1",150000),memory_call("ping","c2",150000),memory_call("ping","c3",150000),
+            text_reply("Done.")
+        ],["pong","pong","pong","pong"])?
+        assert bw.text(run.result,"status") == "completed" && run.observer.len() == 1
+        assert run.agent.len() == 5 && bw.num(run.log,"covers") == 3
+    }
+}
+
+test "Disabling memory removes read history and skips observation" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-memory-off")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let run = memory_fixture(h,listener,"hello",200000,[text_reply("Hi.")],[],true)?
+        assert run.observer.is_empty() && run.agent.len() == 1
+        assert !core.offers(bw.raw(run.agent[0],"tools"),"read_history")
+    }
+}
+
+test "Read history follows a long result to its last page and rejects an out of range offset" {
+    let t = core.start("t","p",r#"{"prompt":"go"}"#,"[]",core.role_message("user","go"),0,1)
+    core.receive(mut t,r#"{"toolCalls":[{"id":"c1","name":"x","arguments":{}}]}"#,2)
+    core.begin_tool(mut t,3)
+    let big = "${"a".repeat(30000)}${"b".repeat(10000)}"
+    core.tool_result(mut t,true,"x",big,4)
+    let events = core.array(t.events)
+    let initial = verified(scriptkit.history(r#"{"toolCallId":"c1"}"#,events))
+    assert bw.text(initial,"output").ends_with("offset 30000]")
+    let next = verified(scriptkit.history(r#"{"toolCallId":"c1","offset":30000}"#,events))
+    assert bw.text(next,"output").ends_with("b".repeat(10000)) && !bw.text(next,"output").contains("more characters")
+    assert !bw.flag(scriptkit.history(r#"{"toolCallId":"c1","offset":999999}"#,events),"ok")
+}

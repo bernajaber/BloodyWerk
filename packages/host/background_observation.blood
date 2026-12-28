@@ -1,0 +1,86 @@
+/// One private observer can overlap the active turn. Only the foreground
+/// owns the Run and publishes events. Its task is always joined before
+/// pausing, leaving the turn or replacing the prompt prefix.
+namespace host
+
+priv layer ObserverProgress(stop: std.sync.Atomic<u32>): models.Cancellation {
+    fn cancelled() -> bool { stop.load(std.sync.Ordering.Acquire) != 0 }
+}
+
+/// The host's cancellation source may be a non-shareable terminal watcher.
+/// Only the foreground polls it. The worker gets a stop bit and a bounded
+/// snapshot of the variables the selected adapter can read.
+priv fn observe_in_flight(conn: str, job: ObservationJob, environment: std.sys.EnvMap,
+    done: std.sync.Atomic<u32>, stop: std.sync.Atomic<u32>)
+    -> ObservationReply needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    defer { done.store(1,std.sync.Ordering.Release) }
+    let env = environment.clone()
+    provide { std.sys.Env.Fixed(move env), ObserverProgress(stop) } {
+        request_observation(conn,job)
+    }
+}
+
+/// Advance ordinary steps without changing the cached prefix. Recheck
+/// the budget at each tool boundary and never run a second observer.
+priv fn continue_during_observation(base: Home, mut r: Run, conn: str, limits: str, done: std.sync.Atomic<u32>, scripts: scriptkit.SessionState)
+    -> bool needs { Runtime, Foreground } fails { Problem } {
+    let generation = r.memory.generation
+    if issue_model(base,mut r,conn,limits,true) { return true }
+    if r.turn.status == "completed" { take_steers(base,mut r)? }
+    let window = bw.num(r.options,"contextLimit")
+    while r.turn.status == "running" && done.load(std.sync.Ordering.Acquire) == 0 {
+        let home = at_home(base.root,r.cwd)
+        publish_step(home,mut r,scripts)?
+        if check_cancel(home,mut r) { break }
+        if core.current(r.turn) is .Some(call) {
+            Foreground.execute(home,mut r,call,scripts)?
+            if r.memory.generation != generation { break }
+            if r.turn.guard.stopped { take_steers(home,mut r)? }
+            continue
+        }
+        after_step_notes(mut r)
+        take_steers(home,mut r)?
+        if r.turn.status != "running" { break }
+        let current = request_media_limits(r,conn)
+        if context.wait_for_observation(projected_tokens(r,current),window,r.memory.policy) { break }
+        let next = begin_model(home,mut r)
+        if next.is_empty() { break }
+        let next_limits = request_media_limits(r,next)
+        if issue_model(home,mut r,next,next_limits,true) { return true }
+        if r.turn.status == "completed" { take_steers(home,mut r)? }
+    }
+    false
+}
+
+priv fn observe_ahead(home: Home, mut r: Run, conn: str, limits: str, covers: u64, scripts: scriptkit.SessionState)
+    needs { Runtime, Foreground } fails { Problem } {
+    if !begin_observation(home,mut r,covers) { return }
+    let job = observation_job(r,conn,covers,true)
+    let env = models.session_environment(conn)
+    let done = std.sync.Atomic.new<u32>(0)
+    let stop = std.sync.Atomic.new<u32>(0)
+    let (next,received) = scope {
+        let task = fork { observe_in_flight(conn,job,env,done,stop) }
+        let outcome = try continue_during_observation(home,mut r,conn,limits,done,scripts)
+        if outcome.is_err() || r.memory.generation != job.generation || (r.turn.status != "running" && (r.turn.status != "completed" || r.turn.id != r.owner)) {
+            stop.store(1,std.sync.Ordering.Release)
+        } else {
+            while done.load(std.sync.Ordering.Acquire) == 0 {
+                if check_cancel(home,mut r) {
+                    stop.store(1,std.sync.Ordering.Release)
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        }
+        (outcome,task.join_ok())
+    }
+    charge_observation(home,mut r,conn,received)
+    let overflow = match next { .Err(e) => fail e, .Ok(rejected) => rejected }
+    if stop.load(std.sync.Ordering.Acquire) != 0 || r.turn.status == "failed" || check_cancel(home,mut r) { return }
+    let _ = finish_observation(home,mut r,conn,job,received)
+    if overflow && r.turn.status == "running" {
+        let current = request_media_limits(r,conn)
+        if !recover_overflow(home,mut r,conn,current) && r.turn.status == "running" { no_room(mut r) }
+    }
+}

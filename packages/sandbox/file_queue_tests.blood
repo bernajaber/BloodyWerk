@@ -1,0 +1,349 @@
+namespace sandbox
+
+priv const GATE_NS: u64 = 4_000_000_000
+
+// The fixture gates the first successful disk read, then records reservations
+// so the test can choose an arrival order without relying on scheduler timing.
+priv struct TurnLog {
+    arrivals: u64 = 0
+    reads: Vec<str> = []
+    writes: u64 = 0
+}
+
+priv shareable service EditTrace {
+    fn arrived()
+    fn wait_for(index: u64) -> bool
+    fn reading(leaf: str) -> bool
+    fn open()
+    fn fail_write() -> bool
+    fn events() -> TurnLog
+}
+
+priv layer HeldRead(fail_first: bool): EditTrace {
+    let log: std.sync.Mutex<TurnLog> = std.sync.Mutex.new<TurnLog>(TurnLog {})
+    let first: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move first)
+    let second: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move second)
+    let third: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move third)
+    let resume: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move resume)
+
+    fn arrived() {
+        let n = log.with { mut state => state.arrivals += 1; state.arrivals }
+        if n == 2 { second.notify_all() }
+        if n == 3 { third.notify_all() }
+    }
+
+    fn wait_for(index: u64) -> bool {
+        match index {
+            1 => first.wait_timeout(GATE_NS),
+            2 => second.wait_timeout(GATE_NS),
+            3 => third.wait_timeout(GATE_NS),
+            _ => false,
+        }
+    }
+
+    fn reading(leaf: str) -> bool {
+        let n = log.with { mut state => state.reads.push(leaf.clone()); state.reads.len() }
+        if n != 1 { return true }
+        first.notify_all()
+        resume.wait_timeout(GATE_NS)
+    }
+
+    fn open() { resume.notify_all() }
+
+    fn fail_write() -> bool {
+        let n = log.with { mut state => state.writes += 1; state.writes }
+        fail_first && n == 1
+    }
+
+    fn events() -> TurnLog { log.with { state => state.clone() } }
+}
+
+priv layer ObservedTurns: FileTurns needs { FileTurns, EditTrace } {
+    fn reserve(key: str, id: u64, ready: std.sync.Shared<std.sync.WaitFlag>) -> bool {
+        let accepted = FileTurns.reserve(key, id, ready)
+        if accepted { EditTrace.arrived() }
+        accepted
+    }
+    ..
+}
+
+priv layer SlowFiles: Edits needs { Edits, EditTrace } {
+    fn read(dir: std.os.DirFd, leaf: str, original: std.sys.Stat) -> str fails { std.os.Errno, Refusal } {
+        let text = Edits.read(dir, leaf, original)?
+        if !EditTrace.reading(leaf) { fail refused("Timed out holding the fixture read") }
+        text
+    }
+
+    fn save(dir: std.os.DirFd, leaf: str, before: Option<std.sys.Stat>, text: str) fails { std.os.Errno, Refusal } {
+        if EditTrace.fail_write() { fail std.os.Errno { code: std.os.ENOSPC } }
+        Edits.save(dir, leaf, before, text)?
+    }
+    ..
+}
+
+priv fn queue_edit(root: str, path: str, old: str, replacement: str) -> str
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSession } {
+    let input = "{\"path\":${bw.q(path)},\"old_string\":${bw.q(old)},\"new_string\":${bw.q(replacement)}}"
+    execute_in_session("edit_file", input, FileContext { cwd: root.clone(), policy: "auto" })
+}
+
+test "Three parallel edits to different lines through relative and absolute paths all land" {
+    provide { std.sys.Host, std.os.Libc, FileSession, std.tasks.Tasks = std.tasks.PoolTasks, HeldRead(false), ObservedTurns, SlowFiles } {
+        let tmp = std.r#test.TempDir.with_prefix("queue-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let file = tmp.join("a.txt")?
+        std.sys.write_text(file, "one\ntwo\nthree\n")?
+        let (first, second, third, ordered) = scope {
+            let a = fork { queue_edit(root, "a.txt", "one", "ONE") }
+            let reading = EditTrace.wait_for(1)
+            let b = fork { queue_edit(root, "./a.txt", "two", "TWO") }
+            let queued = EditTrace.wait_for(2)
+            let c = fork { queue_edit(root, file, "three", "THREE") }
+            let held = EditTrace.wait_for(3) && EditTrace.events().reads == ["a.txt"]
+            EditTrace.open()
+            (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), reading && queued && held)
+        }
+        assert ordered
+        assert bw.flag(first, "ok") && bw.flag(second, "ok") && bw.flag(third, "ok")
+        assert std.sys.Fs.read_text(file)? == "ONE\nTWO\nTHREE\n"
+    }
+}
+
+test "A full write between an edit and a multi edit replaces the first change before the last two replacements" {
+    provide { std.sys.Host, std.os.Libc, FileSession, std.tasks.Tasks = std.tasks.PoolTasks, HeldRead(false), ObservedTurns, SlowFiles } {
+        let tmp = std.r#test.TempDir.with_prefix("queue-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let file = tmp.join("a.txt")?
+        std.sys.write_text(file, "one\ntwo\nthree\n")?
+        let write = r#"{"path":"a.txt","content":"one\ntwo\nthree\nfour\n"}"#
+        let edits = r#"{"path":"a.txt","edits":[{"old_string":"two","new_string":"TWO"},{"old_string":"four","new_string":"FOUR"}]}"#
+        let (first, second, third, ordered) = scope {
+            let a = fork { queue_edit(root, "a.txt", "one", "ONE") }
+            let reading = EditTrace.wait_for(1)
+            let b = fork { execute_in_session("write_file", write, FileContext { cwd: root.clone(), policy: "auto" }) }
+            let queued = EditTrace.wait_for(2)
+            let c = fork { execute_in_session("multi_edit", edits, FileContext { cwd: root.clone(), policy: "auto" }) }
+            let held = EditTrace.wait_for(3) && EditTrace.events().writes == 0
+            EditTrace.open()
+            (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), reading && queued && held)
+        }
+        assert ordered
+        assert bw.flag(first, "ok") && bw.flag(second, "ok") && bw.flag(third, "ok")
+        assert EditTrace.events().writes == 3
+        assert std.sys.Fs.read_text(file)? == "one\nTWO\nthree\nFOUR\n"
+    }
+}
+
+test "A failed match releases the next edit and the file can be edited again after the queue drains" {
+    provide { std.sys.Host, std.os.Libc, FileSession, std.tasks.Tasks = std.tasks.PoolTasks, HeldRead(false), ObservedTurns, SlowFiles } {
+        let tmp = std.r#test.TempDir.with_prefix("queue-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let file = tmp.join("a.txt")?
+        std.sys.write_text(file, "one\ntwo\n")?
+        let (missing, after, ordered) = scope {
+            let a = fork { queue_edit(root, "a.txt", "missing", "x") }
+            let reading = EditTrace.wait_for(1)
+            let b = fork { queue_edit(root, "a.txt", "two", "TWO") }
+            let held = EditTrace.wait_for(2) && EditTrace.events().reads == ["a.txt"]
+            EditTrace.open()
+            (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), reading && held)
+        }
+        assert ordered
+        assert !bw.flag(missing, "ok") && bw.text(missing, "error").contains("old_string not found")
+        assert bw.flag(after, "ok") && std.sys.Fs.read_text(file)? == "one\nTWO\n"
+        assert bw.flag(queue_edit(root, "a.txt", "one", "ONE"), "ok")
+        assert std.sys.Fs.read_text(file)? == "ONE\nTWO\n"
+    }
+}
+
+// Observe the typed OS error before execute translates it into a model reply.
+priv fn failed_publish(root: str) -> i32
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSession } {
+    let req = Request { path: "a.txt", edits: [Edit { old: "one", replacement: "ONE" }] }
+    try {
+        let _ = dispatch("edit_file", req, root, false)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+        Refusal { .. } => -1,
+    }
+}
+
+test "A disk full error from the first write releases the next edit of the same file" {
+    provide { std.sys.Host, std.os.Libc, FileSession, std.tasks.Tasks = std.tasks.PoolTasks, HeldRead(true), ObservedTurns, SlowFiles } {
+        let tmp = std.r#test.TempDir.with_prefix("queue-disk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let file = tmp.join("a.txt")?
+        std.sys.write_text(file, "one\n")?
+        let (failed, next, ordered) = scope {
+            let a = fork { failed_publish(root) }
+            let reading = EditTrace.wait_for(1)
+            let b = fork { queue_edit(root, "a.txt", "one", "uno") }
+            let held = EditTrace.wait_for(2) && EditTrace.events().reads == ["a.txt"]
+            EditTrace.open()
+            (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), reading && held)
+        }
+        assert ordered && failed == std.os.ENOSPC
+        assert bw.flag(next, "ok") && EditTrace.events().writes == 2
+        assert std.sys.Fs.read_text(file)? == "uno\n"
+        assert std.sys.Fs.list(root)?.len() == 1
+    }
+}
+
+test "Another file in the same directory finishes while the first edit is held after its read" {
+    provide { std.sys.Host, std.os.Libc, FileSession, std.tasks.Tasks = std.tasks.PoolTasks, HeldRead(false), ObservedTurns, SlowFiles } {
+        let tmp = std.r#test.TempDir.with_prefix("queue-siblings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let file = tmp.join("a.txt")?
+        let other = tmp.join("b.txt")?
+        std.sys.write_text(file, "a\n")?
+        std.sys.write_text(other, "b\n")?
+        let (first, second, held) = scope {
+            let a = fork { queue_edit(root, "a.txt", "a", "A") }
+            let reading = EditTrace.wait_for(1)
+            let b = queue_edit(root, "b.txt", "b", "B")
+            let unchanged = (std.sys.Fs.read_text(file) ?? "") == "a\n"
+            let done = (std.sys.Fs.read_text(other) ?? "") == "B\n"
+            EditTrace.open()
+            (std.tasks.Task.join_ok(move a), b, reading && unchanged && done)
+        }
+        assert held && bw.flag(second, "ok") && bw.flag(first, "ok")
+        assert std.sys.Fs.read_text(file)? == "A\n"
+        assert EditTrace.events().reads == ["a.txt", "b.txt"]
+    }
+}
+
+priv fn cancellation_error(root: str, old: str, replacement: str) -> str
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSession } {
+    let req = Request { path: "a.txt", edits: [Edit { old: old.clone(), replacement: replacement.clone() }] }
+    try {
+        let _ = dispatch("edit_file", req, root, false)?
+        ""
+    } catch {
+        Refusal { message } => message,
+        std.os.Errno { code } => "Unexpected filesystem failure ($code)",
+    }
+}
+
+// Only the waiting call is cancelled. Both neighbouring edits remain in the
+// parent scope, so the final edit must observe the first caller's new bytes.
+priv fn cancelled_waiter(root: str) -> str
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSession, EditTrace, std.tasks.Tasks } {
+    scope {
+        let token = std.tasks.scope_token()
+        let cancel = fork {
+            if EditTrace.wait_for(3) { token.cancel() }
+        }
+        let result = cancellation_error(root, "two", "TWO")
+        let _ = std.tasks.Task.join(move cancel)
+        result
+    }
+}
+
+test "Cancelling the middle edit skips its read and keeps the third edit behind the first" {
+    provide { std.sys.Host, std.os.Libc, FileSession, std.tasks.Tasks = std.tasks.PoolTasks, HeldRead(false), ObservedTurns, SlowFiles } {
+        let tmp = std.r#test.TempDir.with_prefix("queue-middle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let file = tmp.join("a.txt")?
+        std.sys.write_text(file, "one\ntwo\n")?
+        let (first, waiting, last, ordered) = scope {
+            let a = fork { queue_edit(root, "a.txt", "one", "ONE") }
+            let reading = EditTrace.wait_for(1)
+            let b = fork { cancelled_waiter(root) }
+            let queued = EditTrace.wait_for(2)
+            let c = fork { queue_edit(root, "a.txt", "one", "uno") }
+            let stopped = std.tasks.Task.join_ok(move b)
+            let held = EditTrace.events().reads == ["a.txt"]
+            EditTrace.open()
+            (std.tasks.Task.join_ok(move a), stopped, std.tasks.Task.join_ok(move c), reading && queued && held)
+        }
+        assert ordered && waiting.contains("cancelled")
+        assert bw.flag(first, "ok")
+        assert !bw.flag(last, "ok") && bw.text(last, "error").contains("old_string not found")
+        assert EditTrace.events().reads == ["a.txt", "a.txt"]
+        assert std.sys.Fs.read_text(file)? == "ONE\ntwo\n"
+    }
+}
+
+test "An already cancelled edit reports cancellation before the first read" {
+    provide { std.sys.Host, std.os.Libc, FileSession, std.tasks.Tasks = std.tasks.PoolTasks, HeldRead(false), ObservedTurns, SlowFiles } {
+        let tmp = std.r#test.TempDir.with_prefix("queue-cancelled")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = tmp.join("a.txt")?
+        std.sys.write_text(file, "one\n")?
+        EditTrace.open()
+        let result = scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            cancellation_error(tmp.path(), "one", "ONE")
+        }
+        assert result.contains("cancelled")
+        assert EditTrace.events().reads.is_empty() && EditTrace.events().arrivals == 0
+        assert std.sys.Fs.read_text(file)? == "one\n"
+    }
+}
+
+test "A full queue refuses a write before file creation and frees its capacity after release" {
+    provide { std.sys.Host, std.os.Libc, FileSession } {
+        let tmp = std.r#test.TempDir.with_prefix("queue-size")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let ids: Vec<u64> = []
+        for i in 0..MAX_FILE_TURNS {
+            ids.push(begin_write(root, "busy-$i")?)
+        }
+        let input = r#"{"path":"new.txt","content":"ready"}"#
+        let full = execute_in_session("write_file", input, FileContext { cwd: root.clone(), policy: "auto" })
+        assert !bw.flag(full, "ok") && bw.text(full, "error") == "Too many pending workspace writes"
+        assert std.sys.Fs.list(root)?.is_empty()
+        for id in ids { FileTurns.finish(id) }
+        assert bw.flag(execute_in_session("write_file", input, FileContext { cwd: root.clone(), policy: "auto" }), "ok")
+        assert std.sys.Fs.read_text(tmp.join("new.txt")?)? == "ready"
+    }
+}
+
+test "The host scheduler and writer agree on file spellings and directory keys without requiring the file to exist" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("queue-key")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let base = workspace(root)?
+        let file = tmp.join("sub/a.txt")?
+        let expected: Option<str> = .Some(workspace_key(base, "sub/a.txt"))
+        assert file_key("read_file", "{\"path\":${bw.q(file)}}", root) == expected
+        assert file_key("write_file", r#"{"path":"./sub/a.txt","content":"hi"}"#, root) == expected
+        assert file_key("edit_file", r#"{"path":"sub/a.txt","old_string":"x","new_string":"y"}"#, root) == expected
+        let edits = r#"{"path":"sub//a.txt","edits":[{"old_string":"x","new_string":"y"}]}"#
+        assert file_key("multi_edit", edits, root) == expected
+        assert file_key("list_files", "{}", root) == .Some(workspace_key(base, "."))
+        assert file_key("search", r#"{"path":"./sub","pattern":"x"}"#, root) == .Some(workspace_key(base, "sub"))
+        let variant = file_key("read_file", r#"{"path":"sub/A.txt"}"#, root)
+        assert (variant == expected) == (std.os.macos() || std.os.windows())
+        assert file_key("read_file", r#"{"path":"sub/"}"#, root).is_none()
+        assert file_key("write_file", r#"{"path":"sub/a.txt"}"#, root).is_none()
+        assert file_key("run_command", r#"{"command":"pwd"}"#, root).is_none()
+        assert std.sys.Fs.list(root)?.is_empty()
+    }
+}
+
+test "An identical single edit stops before reserving or reading a missing file" {
+    provide { std.sys.Host, std.os.Libc, FileSession, HeldRead(false), ObservedTurns, SlowFiles } {
+        let tmp = std.r#test.TempDir.with_prefix("edit-noop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let result = queue_edit(tmp.path(), "a.txt", "same", "same")
+        assert !bw.flag(result, "ok")
+        assert bw.text(result, "error") == "old_string and new_string are identical; nothing changed in a.txt. Change new_string or move on."
+        assert EditTrace.events().arrivals == 0 && EditTrace.events().reads.is_empty()
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+    }
+}

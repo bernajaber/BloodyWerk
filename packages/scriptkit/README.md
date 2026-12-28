@@ -18,12 +18,21 @@ library's `std.os.Libc` service. Windows edits share the sandbox's
   `std.sys.Random` and `sandbox.FileSystem`. Pass a JSON object with `title` and `script`. Werk's
   original `code` field is also accepted in place of `script`. The optional
   `timeout_ms` ranges from 1,000 to 300,000 and defaults to 120,000.
-- `history(input, events) -> str` is pure. Both entry points take the
+- `execute_in_session(session, input, root, cwd, thread, events, policy, review)`
+  shares a bounded JSON object across calls in a live run. Create a handle
+  with `session_state()` and use `defer session.close()`. The host creates a
+  separate handle for every run, including child agents. A resumed run
+  starts fresh. The one-shot `execute` interface always starts fresh.
+- `execute_with_catalog` and `execute_in_session_with_catalog` pass evaluated namespace,
+  tool, arguments and call order to a synchronous host callback. A callback
+  can return a JSON value, bounded images, a denial or a suspension. The host
+  checks the current account, policy and advertised tools for each call.
+- `history(input, events) -> str` is pure. These entry points take the
   current conversation's `CoreEvent[]` as JSON in `events`. Only the host
   chooses that event stream, the thread ID, project directory, app state
   root, policy, and review flag.
 
-Both operations return `bw.ok({summary, output, meta})` or `bw.err(message)`.
+The operations return `bw.ok({summary, output, meta})` or `bw.err(message)`.
 For scripts, `output` is a JSON **string** carrying the explicit `result`,
 optional `logs` and `failedEdits`, and `meta.calls` and `meta.durationMs`.
 No return or a return of `undefined` omits the result field. A timeout
@@ -55,6 +64,12 @@ return { count: paid.length, total: paid.reduce((n, row) => n + Number(row.amoun
 The lexer and precedence parser build a bounded tree before any file call.
 The interpreter walks that tree directly. Values are JSON data with an
 internal marker for `undefined`. Locals are scoped to one invocation.
+Use `state.name` or `state[key]` to save a JSON value for a later invocation
+on the same handle. Assigning `undefined` removes a field. State stays in
+memory and is limited to 256 KiB, 512 fields and 256 bytes per field name.
+Uncaught errors and timeouts discard the invocation's state changes.
+Changing the account root, project directory, thread, policy or review
+flag clears the object. An empty thread ID also clears it on each call.
 
 ```text
 body       = statement*
@@ -118,6 +133,26 @@ The script has no command, process, network or approval primitive.
   one file. A batch can report partial success. Under `ask` and `auto`
   use a separately approved direct tool. `read-only` and review reject writes.
 
+## Catalog calls and approvals
+
+Use `await call("demo", "list", {page: 1})` or `await demo.list({page: 1})`.
+The one-shot interface without a catalog denies both forms. A local variable
+that shadows a namespace stays local. The host recognizes the application’s
+legacy `loop` aliases and verifies that the canonical tool is available.
+
+Interactive approval suspends the outer tool. Approval resumes by evaluating
+the script again with a fresh state object. The host checks the exact script,
+ordered sequence of prior reads and results, arguments, approval event and
+active connection before dispatch. An earlier file edit or catalog mutation
+prevents replay. Changed inputs and repeated approvals fail closed. A read-only
+turn cannot create a write approval. Background, bot and assigned connections
+cannot use the interactive MCP write path.
+
+`fs.readImage` and catalog images use bounded image parts outside the JSON
+result. The host validates the image signature, media type, canonical base64,
+maximum of eight parts and 5,000,000 encoded bytes in total. The model receives
+typed image parts. Tool event metadata does not include the encoded data.
+
 ## History
 
 The standalone tool accepts `{}` to list turns, `turn` for one turn,
@@ -174,8 +209,8 @@ cooperative between interpreter steps and sandbox operations. A blocking
 sandbox operation can finish after the script's deadline. Values have
 copy semantics, Unicode scalar indexing, finite numeric arithmetic and no
 prototype chain. This subset omits the host JavaScript VM, arbitrary
-functions, TypeScript annotations, dynamic imports, image attachments,
-persistent session state, external namespaces, shell commands, background
+functions, TypeScript annotations, dynamic imports, durable session state,
+unregistered namespaces, shell commands, background
 jobs and cross-thread loading. Unsupported calls fail explicitly.
 
 ## Verification
@@ -184,11 +219,10 @@ Run these commands at the repository root. Filesystem tests use disposable
 `std.r#test.TempDir` fixtures. The timeout test drives Blood's test clock.
 
 ```sh
-EXTRA_PKGS=sandbox .local/verify scriptkit test
-EXTRA_PKGS=sandbox .local/verify scriptkit check
-EXTRA_PKGS=sandbox .local/verify scriptkit lint
-EXTRA_PKGS=sandbox .local/verify scriptkit test packages/scriptkit --guard
-EXTRA_PKGS=sandbox .local/verify scriptkit test packages/scriptkit/syntax_tests.blood --seeds 128 --guard
+export PATH="$PWD/.local/toolchain:$PATH"
+./scripts/build-queue.sh blood --frozen check packages/scriptkit packages/host
+./scripts/build-queue.sh blood --frozen lint packages/scriptkit
+BLOOD_NO_VERDICT_CACHE=1 ./scripts/build-queue.sh ./scripts/test-native.sh --engine native packages/scriptkit packages/host/script_*tests.blood
 ```
 
 The tests adapt cases from Werk's `packages/core/test/tools/run-script.test.ts`,

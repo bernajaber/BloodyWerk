@@ -1,0 +1,332 @@
+namespace knowledge
+
+priv struct ArchivedThread {
+    meta: str
+    history: Vec<str>
+    starts: Vec<u64>
+    text: Vec<str>
+    times: Vec<u64>
+    words: Vec<Vec<str>> = []
+}
+
+/// Build from a host-authorized snapshot. The visibility filter is an additional restriction.
+/// Keep current thread messages separately so past-thread search cannot echo the current prompt.
+pub struct ThreadIndex {
+    current: str
+    visibilities: Vec<str> = ["org"]
+    threads: Map<str, ArchivedThread> = Map.new()
+}
+
+priv fn can_read_thread(index: ThreadIndex, meta: str) -> bool {
+    if bw.text(meta, "id") == index.current { return false }
+    let visibility = if has(meta, "visibility") { bw.text(meta, "visibility") } else { "org" }
+    for field in ["hidden", "private", "memoryOff", "ephemeral"] { if bw.flag(meta, field) { return false } }
+    visibility != "" && index.visibilities.contains(visibility)
+}
+
+priv fn indexed_output(raw: str) -> str {
+    if is_string(raw) { return bw.unquote(raw) }
+    if !object(raw) { return "" }
+    let value = bw.raw(raw, "value")
+    if is_string(value) { return bw.unquote(value) }
+    if !value.trim().starts_with("[") { return raw.clone() }
+    let pieces: Vec<str> = []
+    for item in bw.items(value) {
+        let text = bw.text(item, "text")
+        if text != "" { pieces.push(text) }
+    }
+    std.text.join(pieces, "\n")
+}
+
+priv fn searchable_message(message: str) -> str {
+    let pieces: Vec<str> = []
+    for part in message_parts(message) {
+        let name = bw.text(part, "toolName")
+        let limit: u64 = 32000
+        let raw = match bw.text(part, "type") {
+            "text" => bw.text(part, "text"),
+            "tool-call" => {
+                limit = 1200
+                let input = bw.raw(part, "input")
+                if input == "null" { input = bw.raw(part, "args") }
+                let text = if is_string(input) { bw.unquote(input) } else if input == "null" { "" } else { input.clone() }
+                "$name $text"
+            },
+            "tool-result" => {
+                limit = 2000
+                let output = bw.raw(part, "output")
+                if output == "null" { output = bw.raw(part, "result") }
+                "$name ${indexed_output(output)}"
+            },
+            _ => continue
+        }
+        let clean = strip_blocks_joined(strip_blocks_joined(raw, "context", " "), "system_reminder", " ")
+        let body = compact(clean.replace(std.text.from_scalar(0), " "))
+        if body != "" { pieces.push(cut(body, limit)) }
+    }
+    cut(std.text.join(pieces, " "), 32000)
+}
+
+priv fn json_escape_unit(raw: str, index: u64) -> u64 {
+    if index + 6 > raw.len() || raw.byte(index) != '\\' || raw.byte(index + 1) != 'u' { return std.u64.MAX }
+    for offset in 2..6 { if !std.text.is_ascii_hexdigit(raw.byte(index + offset)) { return std.u64.MAX } }
+    std.num.parse_u64_radix(raw[index + 2..index + 6], 16) ?? std.u64.MAX
+}
+
+/// Replace escaped NUL and unmatched UTF-16 surrogates in keys and strings. Preserve valid pairs and literal backslashes.
+pub fn normalized_history_json(raw: str) -> str {
+    if !raw.contains("\\u") { return raw.clone() }
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) != '\\' { i += 1; continue }
+        let unit = json_escape_unit(raw, i)
+        if unit == std.u64.MAX { i += 2; continue }
+        if unit >= 0xd800 && unit <= 0xdbff {
+            let next = json_escape_unit(raw, i + 6)
+            if next >= 0xdc00 && next <= 0xdfff { i += 12; continue }
+        }
+        if unit == 0 || (unit >= 0xd800 && unit <= 0xdfff) {
+            out.push(raw[start..i])
+            out.push("�")
+            start = i + 6
+        }
+        i += 6
+    }
+    out.push(raw[start..raw.len()])
+    out
+}
+
+/// Interoperate with the upstream thread log checksum over the exact UTF-8 JSON bytes.
+pub fn normalized_archive_record(raw: str) -> str {
+    let body = normalized_history_json(raw)
+    if !object(body) || !bw.unique_json(body) { return bw.err("Invalid archived JSON record.") }
+    let hash = std.enc.base64_str(std.crypto.sha1(body), .Standard)
+    bw.ok("{\"body\":$body,\"hash\":${bw.q(hash)}}")
+}
+
+priv fn index_record(mut index: ThreadIndex, meta: str, messages: Vec<str>) -> u64 fails { Problem } {
+    require(bw.unique_json(meta) && object(meta), "Invalid thread metadata.")?
+    let id = identifier(bw.raw(meta, "id"))?
+    if !can_read_thread(index, meta) {
+        let _ = index.threads.remove(id)
+        return 0
+    }
+    let record = ArchivedThread { meta: meta.clone(), history: [], starts: [], text: [], times: [] }
+    // The persisted thread log numbers every user message, including steers. Messages preceding the
+    // first user and an assistant-only history both belong to turn one.
+    if !messages.is_empty() { record.starts.push(0) }
+    let seen_user = false
+    let time: u64 = 0
+    for original in messages {
+        let message = normalized_history_json(original)
+        require(bw.unique_json(message) && one_of(bw.text(message, "role"), ["user", "assistant", "tool", "system"]), "Invalid history message.")?
+        let at = bw.num(marks_of(message), "at")
+        if at > 0 { time = at }
+        if bw.text(message, "role") == "user" {
+            if seen_user { record.starts.push(record.history.len()) }
+            seen_user = true
+        }
+        record.times.push(time)
+        let body = searchable_message(message)
+        record.words.push(event_words(body))
+        record.text.push(body)
+        record.history.push(message)
+    }
+    index.threads.insert(id, record)
+    messages.len()
+}
+
+/// Re-indexing the same id replaces its previous history. Supplying a newly restricted
+/// visibility removes the old rows even when the host has stopped loading their messages.
+pub fn index_thread(mut index: ThreadIndex, metadata: str, messages: Vec<str>) -> str {
+    let n = index_record(mut index, metadata, messages) catch { err => return bw.err(err.message) }
+    bw.ok("$n")
+}
+
+priv fn index_window(thread: ArchivedThread, request: str) -> str {
+    let total = thread.starts.len()
+    let turn = bw.num(request, "turn")
+    if turn > 0 {
+        let messages: Vec<str> = if turn > total { [] } else {
+            thread.history.slice(thread.starts[turn - 1], thread.starts.get(turn) ?? thread.history.len())
+        }
+        return "{\"totalTurns\":$total,\"messages\":${array(messages)}}"
+    }
+    let offset = std.num.min(total, bw.num(request, "offset"))
+    let limit = history_limit(request, 30, 100)
+    let rows: Vec<str> = []
+    for i in offset..std.num.min(total, offset + limit) {
+        let start = thread.starts[i]
+        let n = (thread.starts.get(i + 1) ?? thread.history.len()) - start
+        rows.push("{\"turn\":${i + 1},\"preview\":${bw.q(thread_preview(thread.text[start]))},\"messages\":$n}")
+    }
+    "{\"totalTurns\":$total,\"turns\":${array(rows)}}"
+}
+
+// PostgreSQL left(search_text, 140) counts Unicode scalar values and adds no ellipsis.
+priv fn thread_preview(text: str) -> str {
+    let end: u64 = 0
+    let count: u64 = 0
+    while end < text.len() && count < 140 {
+        end += std.text.scalar_len(text.byte(end))
+        count += 1
+    }
+    text[0..end].clone()
+}
+
+priv fn hit_excerpt(text: str, query: str, terms: Vec<str>) -> str {
+    let value = text.lower()
+    let pos = value.find(query.lower()) ?? value.len()
+    let len = query.len()
+    if pos == value.len() {
+        for word in terms {
+            let offset = value.find(word) ?? value.len()
+            if offset < pos { pos = offset; len = word.len() }
+        }
+    }
+    if pos >= text.len() { return cut(text, 300) }
+    let left = text.floor_char_boundary(pos - std.num.min(pos, 100))
+    let at = text.floor_char_boundary(pos)
+    let end = text.floor_char_boundary(std.num.min(text.len(), pos + len))
+    let right = text.floor_char_boundary(std.num.min(text.len(), end + 200))
+    "${text[left..at]}<<${text[at..end]}>>${text[end..right]}"
+}
+
+priv fn archive_title_match(title: str, needle: str, parsed: EventTerms) -> bool {
+    if title.lower().contains(needle) { return true }
+    if parsed.exclusion || parsed.groups.len() != 1 || needle.contains("\"") || parsed.positive.len() < 2 { return false }
+    // A title is a short label. Permit a different word order only when all terms are present.
+    event_all(event_words(title), parsed.positive)
+}
+
+priv fn thread_coverage(words: Vec<str>, terms: Vec<str>) -> u64 {
+    let count: u64 = 0
+    for term in terms { if words.contains(term) { count += 1 } }
+    count
+}
+
+priv struct ThreadHit {
+    data: str
+    rank: u64
+    updated: u64
+}
+
+// A body match wins over a title match. Keep titles separate until we know whether there were
+// strict hits anywhere in the authorized set. A discarded fallback must not hide a matching title.
+priv fn find_archived(index: ThreadIndex, input: str) -> Vec<str> fails { Problem } {
+    let query = bw.text(input, "query").trim()
+    require(units(query) <= 4096, "Invalid thread search.")?
+    let parsed = event_terms(query, 16)
+    let needle = query.lower()
+    let project = bw.text(input, "project").trim().lower()
+    let since = date_bound(bw.text(input, "since").trim(), false) ?? 0
+    let until = date_bound(bw.text(input, "until").trim(), true) ?? std.u64.MAX
+    let limit = history_limit(input, 12, 30)
+    let strict: Vec<ThreadHit> = []
+    let partial: Vec<ThreadHit> = []
+    let titles: Vec<ThreadHit> = []
+    for id in index.threads.keys_view() {
+        let .Some(thread) = index.threads.get_view(id) else { continue }
+        let meta = thread.meta
+        if !can_read_thread(index, meta) { continue }
+        let updated = bw.num(meta, "updatedAt")
+        if updated < since || updated > until { continue }
+        let name = bw.text(meta, "projectName")
+        if project != "" && bw.text(meta, "projectId").lower() != project && !name.lower().contains(project) { continue }
+        let title = bw.text(meta, "title")
+        let result = "{\"threadId\":${bw.q(id)},\"title\":${bw.q(title)},\"updatedAt\":${bw.q(cut(timestamp(updated), 10))}}"
+        if name != "" { result = bw.put(result, "project", bw.q(name)) }
+        if query == "" {
+            titles.push(ThreadHit { data: bw.put(result, "snippet", "\"\""), updated, rank: 0 })
+            continue
+        }
+        let best_row: u64 = 0
+        let rank: u64 = 0
+        let density: u64 = 0
+        let turn: u64 = 0
+        let selected: u64 = 0
+        let exact = false
+        for i in 0..thread.words.len() {
+            if turn < thread.starts.len() && i == thread.starts[turn] { turn += 1 }
+            let words = thread.words[i]
+            let all = exact_event(words, parsed)
+            if !all && (exact || !strict.is_empty() || !partial_event(words, parsed.partial)) { continue }
+            // Compare threads by distinct terms, so repetitive tool output cannot swamp a more complete answer.
+            // Within each thread, choose the densest passage and then the newest message with the same rank.
+            let covered = thread_coverage(words, parsed.positive)
+            let score = word_rank(words, parsed.positive, 0)
+            if all == exact && (covered < rank || (covered == rank && score < density)) { continue }
+            best_row = i
+            selected = turn
+            rank = covered
+            density = score
+            exact = all
+        }
+        if !exact && archive_title_match(title, needle, parsed) {
+            titles.push(ThreadHit { data: bw.put(result, "snippet", bw.q("(matched title) $title")), updated, rank: 0 })
+        }
+        if selected == 0 { continue }
+        let snippet = hit_excerpt(thread.text[best_row], query, parsed.positive)
+        result = bw.put(result, "turn", "$selected")
+        let hit = ThreadHit { data: bw.put(result, "snippet", bw.q(snippet)), rank: rank + 1, updated }
+        if exact { strict.push(hit) } else { partial.push(hit) }
+    }
+    let matches = if strict.is_empty() { std.mem.take(mut partial) } else { std.mem.take(mut strict) }
+    let found: Set<str> = []
+    for row in matches { let _ = found.insert(bw.text(row.data, "threadId")) }
+    for title in titles {
+        if !found.contains(bw.text(title.data, "threadId")) { matches.push(title.clone()) }
+    }
+    matches.sort_by { a, b =>
+        if a.rank == b.rank { b.updated.cmp(a.updated) } else { b.rank.cmp(a.rank) }
+    }
+    let out: Vec<str> = []
+    for row in matches {
+        out.push(row.data.clone())
+        if out.len() == limit { break }
+    }
+    out
+}
+
+pub service ArchiveReads {
+    fn read_ids() -> Vec<str>
+}
+
+pub layer IndexedThreads(index: ThreadIndex): ThreadArchive, ArchiveReads {
+    let reads: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn load_full(thread: str) -> str {
+        let .Some(row) = index.threads.get_view(thread) else { return "null" }
+        if can_read_thread(index, row.meta) { array(row.history) } else { "null" }
+    }
+    fn read_window(thread: str, request: str) -> str {
+        let .Some(row) = index.threads.get_view(thread) else { return "null" }
+        if can_read_thread(index, row.meta) { index_window(row, request) } else { "null" }
+    }
+    fn search_threads(query: str) -> str { array(find_archived(index, query) ?? []) }
+    fn note_reads(ids: Vec<str>) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(reads, |mut list: Vec<str>| {
+            for id in ids { list.push(id.clone()) }
+            list = last_records(list, 500)
+        })
+    }
+    fn read_ids() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(reads, |mut list: Vec<str>| { std.mem.take(mut list) })
+    }
+}
+
+/// Fill absent search rows when a host supplies an index created before transcript indexing.
+/// An empty string is a real indexed row, including for messages made only of host context.
+pub fn backfill_search_text(mut index: ThreadIndex) -> u64 {
+    let count: u64 = 0
+    let rows = index.threads.values_view_mut()
+    for row in mut rows {
+        while row.text.len() < row.history.len() {
+            row.text.push(searchable_message(row.history[row.text.len()]))
+            count += 1
+        }
+        while row.words.len() < row.text.len() { row.words.push(event_words(row.text[row.words.len()])) }
+    }
+    count
+}

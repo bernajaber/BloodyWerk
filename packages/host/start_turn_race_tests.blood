@@ -1,0 +1,97 @@
+namespace host
+
+priv fn race_held(h: Home, id: str) -> bool needs { std.sys.Fs } {
+    let probe = std.sys.Fs.try_lock_path(turn_path(h.root, id, "run")) catch { std.sys.IoError { .. } => return false }
+    if move probe is .Some(lock) {
+        std.sys.Fs.Lock.release(move lock)
+        return false
+    }
+    true
+}
+
+priv struct StartingTurn {
+    rejected: str = "",
+    preflight: bool = false,
+    retained: bool = false,
+    request: str = "",
+    session: str = "",
+    active: bool = false,
+    reply: str = "",
+}
+
+/// The first turn owns its run lock but cannot resolve the selected checkout
+/// until the test releases the workspace lock. At this point there is no
+/// provider request or turn.started event to observe.
+priv fn race_preflight(h: Home, id: str, duplicate: str) -> StartingTurn needs { Runtime } {
+    let result = StartingTurn {}
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline && !race_held(h, id) {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    if race_held(h, id) {
+        result.preflight = bw.load(turn_path(h.root, id, "active"), "").is_empty()
+        result.rejected = stream_turn(duplicate, h.root, h.cwd)
+        result.retained = race_held(h, id)
+    }
+    result
+}
+
+priv fn race_response(h: Home, id: str, listener: std.os.Fd, mut result: StartingTurn) needs { Services } {
+    let deadline = std.sys.Clock.now() + 12_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        result.request = request_body(read_fixture(fd, deadline))
+        result.active = active_marker(h, id) ?? false
+        result.session = selected_session(h, id) ?? "null"
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        let _ = try std.sys.Net.send(fd, text_reply("OK"))
+        break
+    }
+}
+
+priv fn still_pending(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { kind, .. } => return !(kind is .WouldBlock) }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+test "A second start during checkout resolution cannot release the first turn lease or send a second provider request" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let options = turn_options(port, "routine 1")
+            let id = new_thread(h, options)?
+            let first = "[${bw.put(options, "threadId", bw.q(id))}]"
+            let second = "[${bw.put(turn_options(port, "routine 2"), "threadId", bw.q(id))}]"
+            let gate = std.sys.Fs.open("${h.root}/workspace/lock", .ReadWriteCreateNoFollow)?
+            std.sys.Fs.lock(gate, .Exclusive) catch { e => { std.sys.Fs.close_quiet(move gate); fail e } }
+            let result = scope {
+                let turn = fork { stream_turn(first, h.root, h.cwd) }
+                let probe = race_preflight(h, id, second)
+                std.sys.Fs.close_quiet(move gate)
+                race_response(h, id, listener, mut probe)
+                probe.reply = turn.join_ok()
+                probe
+            }
+            assert result.preflight && result.retained && result.active
+            assert !bw.flag(result.rejected, "ok") && bw.text(result.rejected, "error") == "Another turn is already running in this thread."
+            assert bw.text(result.session, "status") == "running"
+            assert queue_texts(bw.raw(result.session, "events"), "turn.started") == ["routine 1"]
+            assert result.request.contains("routine 1") && !result.request.contains("routine 2")
+            assert bw.text(verified(result.reply), "status") == "completed" && !still_pending(listener)
+            assert !race_held(h, id) && !active_marker(h, id)?
+            let saved = selected_session(h, id)?
+            assert bw.text(saved, "status") == "idle"
+            assert queue_texts(bw.raw(saved, "events"), "turn.started") == ["routine 1"]
+            assert queue_texts(bw.raw(saved, "events"), "turn.finished").len() == 1
+        }
+    }
+}

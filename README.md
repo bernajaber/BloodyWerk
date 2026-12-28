@@ -42,6 +42,8 @@ The last example needs a running local Ollama server with the selected model. Ch
 ```
 
 - [Upstream tracking](docs/upstream.md) explains the recorded revision, source inventory, API changes, patch review and explicit acceptance.
+- [Behavioral parity](tools/parityreport/README.md) explains the dashboard and regression checks. [Paired trials](tools/pairwerk/README.md) documents isolation and verified reference reuse.
+- [Test turnaround](benchmarks/turnaround.md) records the cold and warm measurements and the build queue settings on both Macs.
 - [Measurement guide](tools/benchwerk/README.md) defines the macOS comparison and raw samples.
 - [Protocol](packages/protocol/README.md) covers the reference IPC channels, schemas and validation.
 - [Workspace](packages/workspace/README.md) documents persistence, replay and recovery.

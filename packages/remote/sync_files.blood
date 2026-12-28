@@ -27,10 +27,46 @@ priv fn known_download(e: Engine, base: FileBase, hash: str, size: u64) -> bool 
     info.len == size && file_stamp(info) == base.cache_stamp
 }
 
-/// Construct a two-way transfer plan without reading the contents of any
+/// Use SHA-256 whenever the peer supplies it. The legacy listing pair is
+/// only a change hint for a previously fetched and verified HTTPS object.
+/// An unknown pair requires a GET even when the local size matches.
+priv fn listed_hash(info: BlobInfo, base: FileBase) -> str fails { Error } {
+    if info.sha256 is .Some(hash) { return hash.clone() }
+    let .Some(tag) = info.md5 else { fail problem(MANIFEST_ERROR) }
+    if tag == base.listing_md5 && base.listing_size == .Some(info.size) { base.cloud.clone() } else { "" }
+}
+
+priv fn received_hash(info: BlobInfo, data: [u8]) -> str fails { Error } {
+    if data.len() != info.size { fail problem(BLOB_IO) }
+    let hash = std.enc.hex_str(std.crypto.sha256(data))
+    if info.sha256 is .Some(expected) {
+        if hash != expected { fail problem(BLOB_IO) }
+    } else {
+        let .Some(tag) = info.md5 else { fail problem(MANIFEST_ERROR) }
+        if std.enc.hex_str(std.crypto.md5(data)) != tag { fail problem(BLOB_IO) }
+    }
+    hash
+}
+
+priv fn clear_listing(mut base: FileBase) {
+    base.listing_md5 = ""
+    base.listing_size = .None
+}
+
+priv fn mark_same_file(mut base: FileBase, hash: str) {
+    if base.cloud != hash {
+        base.cached = ""
+        base.cache_stamp = ""
+        clear_listing(mut base)
+    }
+    base.cloud = hash.clone()
+    base.synced = hash.clone()
+}
+
+/// Construct a transfer plan without reading the contents of any
 /// unchanged local file. Cloud-only files are cached by authenticated owner
 /// and cannot turn into a script, active Skill or an upload for another login.
-priv fn plan_files(mut e: Engine, local: Inventory, remote: Manifest, eager: bool) -> FilePlan
+priv fn plan_downloads(mut e: Engine, local: Inventory, remote: Manifest, eager: bool) -> FilePlan
     needs { std.sys.Fs } fails { Error } {
     let plan = FilePlan {}
     let seen = Set.new<str>()
@@ -43,22 +79,18 @@ priv fn plan_files(mut e: Engine, local: Inventory, remote: Manifest, eager: boo
             if local.purged.contains(id) || e.data.removed_threads.contains(id) { continue }
         }
         if !seen.insert(std.text.lower(key)) { fail problem(BLOB_IO) }
-        let .Some(info) = remote.blobs.get_view(key) else { fail problem(MANIFEST_ERROR) }
-        let .Some(hash) = info.sha256 else { fail problem(MANIFEST_ERROR) }
+        let .Some(info) = remote.blobs.get_cloned(key) else { fail problem(MANIFEST_ERROR) }
         let base = e.data.files.get(key) ?? FileBase {}
+        let hash = listed_hash(info, base)?
         let current = local.files.get_view(key)
         if current is .Some(item) && item.hash == hash && item.file.size == info.size {
-            if base.cloud != hash {
-                base.cached = ""
-                base.cache_stamp = ""
-            }
-            base.cloud = hash.clone()
-            base.synced = hash.clone()
+            mark_same_file(mut base, hash)
             e.data.files.insert(key.clone(), base)
             continue
         }
         let dirty = current.is_some() && base.hash != base.synced
-        if (dirty && hash == base.cloud && !base.synced.is_empty()) || known_download(e, base, hash, info.size)? {
+        if !hash.is_empty() && ((dirty && hash == base.cloud && !base.synced.is_empty()) ||
+            known_download(e, base, hash, info.size)?) {
             continue
         }
         if dirty || local.excluded.contains(key) { let _ = plan.conflicts.insert(key.clone()) }
@@ -66,6 +98,13 @@ priv fn plan_files(mut e: Engine, local: Inventory, remote: Manifest, eager: boo
         plan.pull_bytes = plan.pull_bytes.saturating_add(info.size)
         if plan.pull_bytes > SYNC_BLOB_LIMIT { fail problem(SYNC_SIZE_ERROR) }
     }
+    plan.download.sort_by { a, b => a.cmp(b) }
+    plan
+}
+
+/// A legacy GET may just have proved that a candidate local upload is
+/// identical. Compute the outbound list after that proof is durable.
+priv fn plan_uploads(e: Engine, local: Inventory, remote: Manifest, eager: bool, mut plan: FilePlan) fails { Error } {
     for key in local.files.keys_view() {
         if eager_file(key) != eager { continue }
         let .Some(item) = local.files.get_view(key) else { continue }
@@ -75,9 +114,7 @@ priv fn plan_files(mut e: Engine, local: Inventory, remote: Manifest, eager: boo
         plan.send_bytes = plan.send_bytes.saturating_add(item.file.size)
         if plan.send_bytes > SYNC_BLOB_LIMIT { fail problem(SYNC_SIZE_ERROR) }
     }
-    plan.download.sort_by { a, b => a.cmp(b) }
     plan.upload.sort_by { a, b => a.file.key.cmp(b.file.key) }
-    plan
 }
 
 priv fn matching_file(base: str, key: str, hash: str, length: u64) -> bool
@@ -114,6 +151,7 @@ priv fn save_download(mut e: Engine, key: str, hash: str, data: [u8], conflict: 
     if !stored { fail problem(BLOB_IO) }
     let .Some(saved) = local_file_stat(e.cache, target)? else { fail problem(BLOB_IO) }
     if saved.len != data.len() { fail problem(BLOB_IO) }
+    clear_listing(mut previous)
     previous.cloud = hash.clone()
     previous.cached = target
     previous.cache_stamp = file_stamp(saved)
@@ -121,7 +159,7 @@ priv fn save_download(mut e: Engine, key: str, hash: str, data: [u8], conflict: 
     if e.data.files.len() > FILE_LIMIT { fail problem(SYNC_SIZE_ERROR) }
 }
 
-priv fn receive_files(mut e: Engine, remote: Manifest, plan: FilePlan, mut op: Operation)
+priv fn receive_files(mut e: Engine, local: Inventory, remote: Manifest, plan: FilePlan, mut op: Operation)
     needs { Sync } fails { Error } {
     if plan.download.is_empty() { return }
     op.direction = "download"
@@ -130,16 +168,25 @@ priv fn receive_files(mut e: Engine, remote: Manifest, plan: FilePlan, mut op: O
     for key in plan.download {
         set_progress(e.client, mut op, "blobs", done, plan.download.len(), bytes, plan.pull_bytes)?
         let .Some(info) = remote.blobs.get_cloned(key) else { fail problem(MANIFEST_ERROR) }
-        let .Some(hash) = info.sha256 else { fail problem(MANIFEST_ERROR) }
         let req = signed_request(e.client, "/api/sync/blob?key=${component(key)}")
         req.limit = std.num.max(1u64, info.size)
         let reply = sync_request(e.client, req)?
         if reply.status == 404 { fail problem(CHANGED) }
         if reply.status != 200 { fail http_error(reply.status) }
         guard_payload(e.client, reply.body)?
-        if reply.body.len() != info.size || std.enc.hex_str(std.crypto.sha256(reply.body)) != hash { fail problem(BLOB_IO) }
+        let hash = received_hash(info, reply.body)?
         checkpoint(e.client.marker)?
-        save_download(mut e, key, hash, reply.body, plan.conflicts.contains(key))?
+        if local.files.get_view(key) is .Some(item) && item.file.size == info.size && item.hash == hash {
+            let .Some(base) = e.data.files.get_cloned(key) else { fail problem(CLOUD_STORAGE) }
+            mark_same_file(mut base, hash)
+            e.data.files.insert(key.clone(), base)
+        } else { save_download(mut e, key, hash, reply.body, plan.conflicts.contains(key))? }
+        if info.sha256.is_none() && info.md5 is .Some(tag) {
+            let .Some(base) = e.data.files.get_cloned(key) else { fail problem(CLOUD_STORAGE) }
+            base.listing_md5 = tag.clone()
+            base.listing_size = .Some(info.size)
+            e.data.files.insert(key.clone(), base)
+        }
         done += 1
         bytes += info.size
         if done % 25 == 0 { save_engine(e)? }
@@ -176,6 +223,7 @@ priv fn send_files(mut e: Engine, plan: FilePlan, mut op: Operation) needs { Syn
         for j in i..end {
             let key = plan.upload[j].file.key
             let .Some(base) = e.data.files.get_cloned(key) else { fail problem(CLOUD_STORAGE) }
+            clear_listing(mut base)
             base.cloud = plan.upload[j].hash.clone()
             base.synced = base.cloud.clone()
             base.cached = ""
@@ -192,7 +240,8 @@ priv fn send_files(mut e: Engine, plan: FilePlan, mut op: Operation) needs { Syn
 
 priv fn sync_files(mut e: Engine, local: Inventory, remote: Manifest, eager: bool, mut op: Operation)
     needs { Sync } fails { Error } {
-    let plan = plan_files(mut e, local, remote, eager)?
-    receive_files(mut e, remote, plan, mut op)?
+    let plan = plan_downloads(mut e, local, remote, eager)?
+    receive_files(mut e, local, remote, plan, mut op)?
+    plan_uploads(e, local, remote, eager, mut plan)?
     send_files(mut e, plan, mut op)?
 }

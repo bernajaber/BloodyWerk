@@ -30,7 +30,7 @@ An example `eventsArray` for a complete turn follows.
 ]
 ```
 
-The store supplies missing `seq` and `sessionId`. Producers may pass sparse, increasing sequence numbers. The whole batch fails on a stale sequence, foreign session, invalid event or invalid turn transition. A withdrawn cancelled turn is removed while its sequence numbers stay reserved. Read `nextSeq` before producing numbered events.
+The store supplies missing `seq` and `sessionId`. Producers may pass sparse, increasing sequence numbers. The whole batch fails on a stale sequence, foreign session, invalid event or invalid turn transition. A cancellation or context overflow marked `withdrawn:true` removes the turn while keeping its sequence numbers reserved. Read `nextSeq` before producing numbered events.
 
 ### Projects, groups and workspace updates
 
@@ -54,6 +54,8 @@ Project input accepts `name` and either `folders` or Werk's `sources`. A source 
 
 A group has `id`, `name`, `description`, `worktreeIds`, `issueIds`, `linearProjectIds` and `notes`. `taskIds` and `autoLinearStatus` are optional. Explicit `taskIds:[]` clears task links.
 
+Restored folder sources retain their names and IDs without granting access to paths on the sending computer. Legacy projects may supply `artifacts` or named `folders` when `sources` is missing. A folder with no local binding has no broken-path warning. An unavailable worktree from another computer reports that a local checkout is needed. Reconnecting a folder by name reuses the unbound source ID. Duplicate mount names use the first bound folder.
+
 Only changes to the public workspace advance its revision. The last 200 deltas are retained across calls and restarts. An unknown epoch, expired cursor or future sequence returns a full update. The feed keeps all threads in the active project plus pinned unarchived, unread, failed, interrupted, busy and queued threads. Recent threads fill remaining space up to 2,000. Priority threads may exceed that cap. Search and project pages use the complete index.
 
 ### Threads, history and views
@@ -64,7 +66,7 @@ Only changes to the public workspace advance its revision. The last 200 deltas a
 | `createReviewThread` | `[projectId,worktreeId?,title?]` | Opens an empty review thread and returns the ID string. |
 | `openThread` | `[threadId]` | Selects a thread and returns its summary and `threadId`. |
 | `openOverview`, `openBoard` | `[projectId]` | Opens the project page and clears the active thread. |
-| `coverThread` | `[covered]` | Tracks whether the active thread is visible for unread status. |
+| `coverThread` | `[covered]` | Tracks whether the active thread is visible. The desktop reports a hidden chat or a background window as covered. Returning to visible chat clears unread, interrupted and failed flags. |
 | `prefetchThread` | `[threadId]` | Reads the latest page for a known thread without selecting it. |
 | `renameThread`, `pinThread` | `[threadId,title]`, `[threadId,pinned]` | Changes display metadata while preserving recency. |
 | `markThreadsRead` | `[threadIds,read]` | Marks the selected set read or unread. |
@@ -77,10 +79,14 @@ Only changes to the public workspace advance its revision. The last 200 deltas a
 | `getToolCallDetail` | `[threadId,detailSeqs]` | Full `input`, `output` and `scriptSteps` when present, or `null`. Supply one to ten sequences. |
 | `forkThread` | `[threadId,turns]` | Opens a new thread with the first N finished turns, settings and available UUID-named attachments. Returns a summary including `forkedFrom` and `inheritedTurns`. |
 | `rewindThread` | `[threadId,turns,text]` | Keeps N finished turns in place and queues the edited next message with its original attachments. Returns the queued message. The host sends it. |
-| `getViewState`, `setViewState` | `[]`, `[key,value]` | Read the complete local view-state map or set one value. Passing `null` forgets the key. |
+| `getViewState`, `setViewState` | `[]`, `[key,value]` | Read the local view-state map or set one value. Passing `null` forgets the key. Repeating a value or deleting an absent key skips the write. View changes leave the workspace cursor unchanged. |
 | `getThreadLayout`, `setThreadLayout` | `[threadId]`, `[threadId,layout]` | Read or save the validated pane and tab layout. An unset layout returns `null`. |
 
 Session fields include `projectId`, `threadId`, `worktreeId`, `workspaceGroupId`, `status`, `modelId`, `modelLabel`, `contextWindow`, `threadPolicy`, `threadNetwork`, `threadEffort`, `threadFast`, `threadContextLimit`, `threadSubagentModelId` and `threadSubagentEffort`. The short aliases `policy`, `network`, `effort`, `fast` and `contextLimit` carry the same overrides. The host can supply pricing, spend, sandbox and prompt suggestions. This package leaves them null.
+
+When the host creates a thread or a pinned group conversation, `workspace.create_with_settings` commits the approved defaults with the new row. Children inherit the parent's access settings and, when the model matches, effort, fast mode and context limit. Legacy rows without overrides still follow current preferences. Provider credentials and permission rules are read at use time. The provider's context window remains an upper bound.
+
+The desktop marks the active conversation covered while the window is in the background or chat is absent from the visible panes. A split view with chat still visible counts as watching. Returning to a visible conversation clears its unread, interrupted and failed badges. Messages from bots, scheduled work, app actions and external channels cannot authorize composer-based memory capture, even if the caller supplies a `typed` flag.
 
 The session returns `events`, `queued`, `nextSeq`, `totalEventCount`, `earliestSeq`, `hasEarlierEvents`, `omittedFinishedTurns`, `detailsOmitted` and any project error. The initial transcript targets 400 compacted rows and a projected budget of 512 Ki UTF-16 code units. The latest turn stays intact. Large tool payloads can be requested by `detailSeqs`. Durable compaction joins adjacent assistant deltas, removes redundant tool output, bounds remaining chunks, and shortens oversized provider call IDs except where an artifact depends on the original ID.
 
@@ -98,10 +104,16 @@ The host owns live execution, cancellation, steering and the drain loop. Read th
 
 A queue attachment accepts `{"path":"/absolute/project/file"}` or `{"name":"notes.txt","mediaType":"text/plain","data":{"$bytes":"YWJj"}}`. A byte array also works. The limit is ten files of at most 20 MiB each. Paths must resolve into a bound folder or the chosen worktree. Files are copied without transcoding. Event metadata may instead contain a path string, a path object, or an existing attachment reference. Appending metadata never opens that path.
 
+The live host uses `queue_for_host` to submit messages and `delivery` to recheck the next eligible ID, pending steer or bot wake deadline. An explicit idle `mode: "queue"` stages a desktop draft. A plain idle send that starts immediately returns `null`. A message still waiting returns its saved entry. A raw workspace queue write never schedules a turn. Automatic delivery uses a saved model on the target thread and does not carry a temporary endpoint across turns.
+
+The host can use `change_bot_queue` to edit or withdraw a sender's own task, collect feedback from selected bots, hold bot delivery during a stage, or record activity. The transaction checks ownership and in-flight flags before changing the queue. A bot hold leaves regular user messages eligible.
+
 ## Host-only helpers
 
 These functions return the same JSON envelopes and require `std.sys.Fs`, `std.sys.Clock` and `std.sys.Random`. They are separate from RPC discovery. The host should also keep `newThreadWithId`, `appendEvents`, `resolveCwd`, `nextQueuedMessage` and `getThreadLayout` internal.
 
+- `workspace.task_catalog(root, selected)` returns the committed workspace cursor and thread summaries with their next event sequence. Pass a nonempty ID list to restrict the response to those threads. Omitting the list includes all summaries, projects and the active project ID. The helper reads the index without opening transcripts. New local review threads keep a private review marker across title changes. Older records without the marker cannot be identified by title alone.
+- `workspace.archive_for_host(root, args)` returns the pre-archive summaries of the threads actually archived. `workspace.delete_for_host(root, name, args)` accepts `deleteThread`, `deleteProject` or `deleteWorkspaceGroup` and returns the IDs actually removed. Groups report only unused conversations that were deleted. Both helpers also need `std.sys.Env` and `std.sys.Process`. Their public RPCs still return null.
 - `workspace.change_settings(root,thread_id,patch)` takes a JSON object string. Keys are `modelId`, `policy`, `network`, `effort`, `fast`, `contextLimit`, `subagentModelId` and `subagentEffort`. Omit fields to preserve them and send `null` to clear them. The result contains the session's setting fields and IDs.
 - `workspace.interrupt_orphan(root,thread_id,expected_next_seq)` takes the observed `nextSeq` as a `u64`. **Hold the host run lock and verify that there is no pending or resumable run first.** A matching unfinished turn gets a single interrupted finish with usage from its context and subagent steps. Approvals and pending steering clear. Returns `true` on recovery, `false` for an idle thread or stale observation. Reading the session alone cannot interrupt a live producer.
 - `workspace.snapshot(root)` exports idle conversations as `{version:1,collections:{projects,threads},threads:{[id]:{version:1,events,messages:[]}}}`. Limits are 20 MiB per log and 256 MiB for the workspace. It excludes local bindings, queue entries, settings overrides, attachment bytes, layouts and account files. It removes known root paths and masks recognized credential fields and patterns. Conversation text, tool data, names and links may still contain sensitive material.
