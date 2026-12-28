@@ -1,0 +1,154 @@
+namespace models
+
+priv const CLI_SIGNED_OUT: str = r#"{"loggedIn":false}"#
+priv const CLI_GOOD: str = r#"{"type":"result","subtype":"success","is_error":false,"result":"OK"}"#
+
+priv fn cli_plan(email: str, plan: str) -> str {
+    "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":${bw.q(email)},\"subscriptionType\":${bw.q(plan)}}"
+}
+
+priv struct CliScript {
+    version: str = "9.9.9 (Claude Code)",
+    before: str = CLI_SIGNED_OUT,
+    after: str = CLI_SIGNED_OUT,
+    verify: ClaudeCapture = ClaudeCapture { stdout: CLI_GOOD },
+    after_verify: ClaudeCapture = ClaudeCapture { stdout: CLI_GOOD },
+    login: ClaudeCapture = ClaudeCapture {},
+    marker: str = "",
+}
+
+priv struct CliLog {
+    steps: Vec<ClaudePhase> = [],
+    logged_in: bool = false,
+    terminated: bool = false,
+}
+
+priv service CliTrace { fn log() -> CliLog }
+
+priv layer RecordedCli(script: CliScript): ClaudeTranscript, CliTrace needs { std.sys.Fs } {
+    let state: Mutex<CliLog> = Mutex.new(CliLog {})
+    fn log() -> CliLog { state.with { s => s.clone() } }
+    fn canceled() -> bool { false }
+    fn terminate() { state.with { s => s.terminated = true } }
+    fn read(step: ClaudeRead) -> ClaudeCapture {
+        let after = state.with { s => s.steps.push(step.phase); s.logged_in }
+        let fresh = if script.marker.is_empty() { after } else { std.sys.Fs.exists(script.marker) ?? false }
+        match step.phase {
+            .Version => ClaudeCapture { stdout: script.version.clone() },
+            .Login => {
+                if script.login.code == 0 && !script.login.failed_to_start {
+                    state.with { s => s.logged_in = true }
+                    if !script.marker.is_empty() && !bw.save(script.marker, "1") { return ClaudeCapture { code: 1 } }
+                }
+                script.login.clone()
+            }
+            .Status => ClaudeCapture { stdout: if fresh { script.after.clone() } else { script.before.clone() } },
+            .Verify => if fresh { script.after_verify.clone() } else { script.verify.clone() },
+            .Picker => ClaudeCapture { code: 99 },
+        }
+    }
+}
+
+priv fn cli_failure(script: CliScript) -> ClaudeCliError needs { std.sys.Fs } fails { Error } {
+    provide { RecordedCli(script) } {
+        let .Err(error) = try review_claude_connection(ClaudeReview {}) else { fail problem("Expected a typed failure.") }
+        error
+    }
+}
+
+test "Werk separates the failed browser login message from the exit code and OAuth diagnostic" {
+    provide { std.sys.Host } {
+        let login = ClaudeCapture { code: 1, stdout: "Opening browser to sign in…\n", stderr: "OAuth error: access_denied\n" }
+        let err = cli_failure(CliScript { login })?
+        assert err.problem == .LoginFailed
+        assert err.code == "claude-cli.login-failed"
+        for fragment in ["OAuth error", "Opening browser", "exit 1"] { assert !err.message.contains(fragment) }
+        assert err.detail.contains("exited with code 1") && err.detail.contains("access_denied")
+    }
+}
+
+test "Werk reports an unreadable status after a successful exit as an incomplete login" {
+    provide { std.sys.Host } {
+        let login = ClaudeCapture { stdout: "Login successful.\n" }
+        let err = cli_failure(CliScript { before: "not json", after: "not json", login })?
+        assert err.problem == .LoginIncomplete && err.code == "claude-cli.login-incomplete"
+        assert !err.message.contains("Login successful") && err.detail.contains("Login successful")
+    }
+}
+
+test "Werk distinguishes API key status from an outdated Claude Code version" {
+    provide { std.sys.Host } {
+        let status = r#"{"loggedIn":true,"authMethod":"api_key"}"#
+        let key = cli_failure(CliScript { before: status.clone(), after: status })?
+        assert key.problem == .ApiKey && key.code == "claude-cli.api-key"
+        assert key.detail.contains("api_key")
+        let old = cli_failure(CliScript { version: "2.0.1 (Claude Code)" })?
+        assert old.problem == .Outdated && old.message.contains("2.0.1 is too old")
+    }
+}
+
+test "Werk reports signed out when a completed login still has a signed out status" {
+    provide { std.sys.Host } {
+        let err = cli_failure(CliScript {})?
+        assert err.problem == .SignedOut && err.code == "claude-cli.signed-out"
+    }
+}
+
+test "Werk inspection projects only the plan and email and omits signed out and API key sessions" {
+    assert inspect_claude_report(cli_plan("dev@example.com", "max")) == .Some(r#"{"email":"dev@example.com","plan":"max"}"#)
+    assert inspect_claude_report(CLI_SIGNED_OUT) is .None
+    assert inspect_claude_report(r#"{"loggedIn":true,"authMethod":"api_key","email":"dev@example.com"}"#) is .None
+}
+
+test "Werk accepts a verified existing plan without an interactive login" {
+    let fixture = CliScript { before: cli_plan("ok@example.com", "max"), login: ClaudeCapture { code: 99 } }
+    provide { std.sys.Host, RecordedCli(fixture) } {
+        let label = review_claude_connection(ClaudeReview {})?
+        assert label.email == "ok@example.com" && label.plan == "max"
+        assert CliTrace.log().steps == [.Version, .Status, .Verify]
+    }
+}
+
+test "Werk retries an expired session through login and checks the refreshed plan" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("loop-claude-expired-")?
+        defer temp.close_quiet()
+        let marker = "${temp.path()}/logged-in"
+        let stale = r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":401,"api_error_type":"authentication_error","result":"Failed to authenticate: OAuth session expired and could not be refreshed"}"#
+        let fixture = CliScript {
+            before: cli_plan("stale@example.com", "pro"), after: cli_plan("fresh@example.com", "pro"),
+            verify: ClaudeCapture { code: 1, stdout: stale }, marker: marker.clone(),
+        }
+        provide { RecordedCli(fixture) } {
+            let label = review_claude_connection(ClaudeReview {})?
+            assert label.email == "fresh@example.com" && label.plan == "pro"
+            assert bw.load(marker, "") == "1"
+            assert CliTrace.log().steps == [.Version, .Status, .Verify, .Login, .Status, .Verify]
+        }
+    }
+}
+
+test "Werk surfaces the rejection detail when verification fails again after login" {
+    provide { std.sys.Host } {
+        let status = cli_plan("bad@example.com", "pro")
+        let denied = r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":401,"api_error_type":"authentication_error","result":"Failed to authenticate. API Error: 401 OAuth access token is invalid."}"#
+        let reply = ClaudeCapture { code: 1, stdout: denied }
+        let err = cli_failure(CliScript { before: status.clone(), after: status, verify: reply.clone(), after_verify: reply })?
+        assert err.problem == .LoginFailed && err.detail.contains("OAuth access token is invalid")
+        assert !err.message.contains("OAuth access token")
+    }
+}
+
+test "Werk accepts a verified plan when the model is rate limited or overloaded" {
+    for status in [429u64, 529] {
+        let verification = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":$status,\"result\":\"Rate limit exceeded\"}"
+        let fixture = CliScript {
+            before: cli_plan("busy@example.com", "max"), verify: ClaudeCapture { code: 1, stdout: verification },
+            login: ClaudeCapture { code: 99 },
+        }
+        provide { std.sys.Host, RecordedCli(fixture) } {
+            assert review_claude_connection(ClaudeReview {})?.email == "busy@example.com"
+            assert !CliTrace.log().steps.contains(.Login)
+        }
+    }
+}

@@ -129,12 +129,18 @@ The host controls the workspace, approvals and process lifetime.
   filesOnly?}?)` returns structured `{path, line, text}` matches or a list
   of paths. The directory defaults to `.`. Limits and truncation follow
   the sandbox. Review enforces 200 lines per read and 30 matches per search.
-- Only host policy `yolo` with review disabled permits `fs.write(path, text)`,
+- An interactive local turn under `ask` may submit `fs.write(path, text)`
+  as its first tool operation. The host displays the complete text, up to
+  8192 bytes, and waits for explicit approval. Use a relative path in an
+  existing folder. The host rechecks the requested path, original file
+  state and saved permissions on replay. A steering message leaves this
+  approval open. Standalone scripts and background jobs cannot request it.
+- The `yolo` policy with review disabled permits `fs.write(path, text)`,
   `fs.edit(path, old, replacement, {replaceAll?}?)`,
   `fs.multiEdit(path, edits)` and `fs.batchEdit([{path, edits}])`.
   Edits accept camelCase or snake_case keys. Each multi-edit is atomic for
-  one file. A batch can report partial success. Under `ask` and `auto`
-  use a separately approved direct tool. `read-only` and review reject writes.
+  one file. A batch can report partial success. For other edits under `ask`
+  or `auto`, use a direct file tool. `read-only` and review reject writes.
 
 ## Sandboxed commands
 
@@ -268,9 +274,17 @@ record with the original input and output where available.
 
 Only visible user and assistant text and paired tool events are projected.
 Streaming fragments are combined, explicit finished output takes precedence
-over chunks, and withdrawn turns are removed. Both APIs reject cross-thread
-requests. The host must supply the actual history, including older events
-if they should remain searchable.
+over chunks, and withdrawn turns are removed. The host supplies the events.
+A foreground conversation may use an explicit `threadId` with `history.list`,
+`history.read` or `history.search` when project history is enabled. The host
+checks that the requested thread is idle and visible in the same local
+workspace group. A missing, inaccessible or moved thread fails closed.
+
+When the script catalog advertises `mem`, use `mem.query({sql})` for a
+read-only local search and `mem.read_history({thread_id, turn})` to verify
+the source. The host rechecks the live lease and group membership on each
+read. A separate connector named `mem` retains its own grant and cannot
+read this projection. See the [memory query limits](../knowledge/README.md).
 
 ## Bounds and differences from upstream
 

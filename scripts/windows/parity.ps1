@@ -118,6 +118,12 @@ function Install-PairReference {
     $runtime = @('windows', 'x86_64', [Environment]::OSVersion.Version.ToString(), $nodeHash,
         $pnpmVersion.Text.Trim(), 'windows-firewall', $firewallHash) -join [char]9
     [IO.File]::WriteAllText((Join-Path $dir 'runtime.tsv'), $runtime + [char]10, $Utf8)
+    # PairWerk prepares a test-only dependency graph in this private copy.
+    # Never modify the checkout used to build the desktop and verifier.
+    $source = Join-Path $dir 'implementation.zip'
+    $null = Invoke-PairProcess $Git @('--literal-pathspecs', 'archive', '--format=zip', "--output=$source",
+        $revision, '--', 'workspace.blood', 'package.lock', 'apps', 'packages', 'tools') $Repo $setup
+    [IO.Compression.ZipFile]::ExtractToDirectory($source, $implementation)
     $null = Invoke-PairProcess $Pair @('plan-windows', $dir) $Repo $setup -Summary
     $null = Invoke-PairProcess $pnpm @('--filter', '@n8n-werk/protocol', 'install', '--prod', '--frozen-lockfile',
         '--ignore-scripts', '--store-dir', (Join-Path $dir 'store')) $ref $setup -Seconds 600
@@ -139,7 +145,7 @@ function Invoke-NativePairs {
         $arguments += @('-k', $name)
     }
     # Preserve a complete failed verdict so PairWerk can report a divergence.
-    $run = Invoke-PairProcess $Blood $arguments $Repo $native -Seconds 600 -KeepExit
+    $run = Invoke-PairProcess $Blood $arguments $implementation $native -Seconds 600 -KeepExit
     [IO.File]::WriteAllText((Join-Path $dir 'native.json'), $run.Text, $Utf8)
     [IO.File]::WriteAllText((Join-Path $dir 'native.exit'), "$($run.Code)`n", $Utf8)
 }
@@ -180,6 +186,7 @@ $scratch = [IO.Directory]::CreateTempSubdirectory('bw-pair-')
 try {
     $dir = $scratch.FullName
     $ref = Join-Path $dir 'ref'
+    $implementation = Join-Path $dir 'implementation'
     $setup = New-PairEnvironment 'setup'
     $setup.GIT_CONFIG_NOSYSTEM = '1'
     $setup.GIT_CONFIG_GLOBAL = Join-Path $setup.HOME 'empty.gitconfig'

@@ -1,0 +1,251 @@
+/// A thread's committed history, visible events and running journal have
+/// separate read paths. The cache is published only after a durable commit.
+namespace hoststore
+
+priv const MESSAGES: str = "thread_messages"
+priv const EVENTS: str = "thread_events"
+priv const JOURNAL: str = "thread_journal"
+
+@derive(Eq)
+pub struct ThreadData {
+    pub history: Vec<str> = [],
+    pub events: Vec<str> = [],
+}
+
+pub struct Events {
+    pub events: Vec<str>,
+    pub journal: Vec<str>,
+    pub version: u64,
+    pub size: u64,
+}
+
+@derive(Copy, Eq)
+pub struct CacheStats {
+    pub threads: u64,
+    pub chars: u64,
+}
+
+priv struct Entry {
+    stamp: u64,
+    full: bool,
+    data: ThreadData,
+    cost: u64,
+}
+
+pub struct ThreadLog {
+    priv store: Storage,
+    priv budget: u64,
+    priv shared: bool,
+    priv meta: Map<str, Head> = Map.new(),
+    priv cache: Map<str, Entry> = Map.new(),
+    priv recent: Vec<str> = [],
+    priv cost: u64 = 0,
+}
+
+pub fn thread_log(store: Storage, budget: u64 = 8_000_000, shared: bool = false) -> ThreadLog {
+    ThreadLog { store: store.clone(), budget, shared }
+}
+
+pub fn ThreadLog.counts(log: ThreadLog) -> IoCount { log.store.counts() }
+
+pub fn ThreadLog.stats(log: ThreadLog) -> CacheStats {
+    CacheStats { threads: log.recent.len(), chars: log.cost }
+}
+
+pub fn ThreadLog.forget(mut log: ThreadLog) {
+    log.meta = Map.new()
+    log.cache = Map.new()
+    log.recent = []
+    log.cost = 0
+}
+
+priv fn array_length(rows: Vec<str>) -> u64 {
+    let n: u64 = 2
+    for i in 0..rows.len() {
+        if i != 0 { n += 1 }
+        for c in rows[i].chars() { n += if c > 65535 { 2 } else { 1 } }
+    }
+    n
+}
+
+priv fn touch(mut log: ThreadLog, id: str, keep: bool) {
+    let recent: Vec<str> = []
+    for item in log.recent { if item != id { recent.push(item.clone()) } }
+    if keep { recent.push(id.clone()) }
+    log.recent = move recent
+}
+
+priv fn drop_entry(mut log: ThreadLog, id: str) {
+    if log.cache.remove(id) is .Some(entry) { log.cost -= entry.cost }
+    touch(mut log, id, false)
+}
+
+priv fn cache_data(mut log: ThreadLog, head: Head, data: ThreadData, full: bool) {
+    log.meta.insert(head.id.clone(), head.clone())
+    drop_entry(mut log, head.id)
+    if head.version == 0 { return }
+    let cost = array_length(data.events) + if full { array_length(data.history) } else { 0 }
+    if cost > log.budget { return }
+    while log.cost > log.budget - cost && !log.recent.is_empty() {
+        let oldest = log.recent[0].clone()
+        drop_entry(mut log, oldest)
+    }
+    log.cache.insert(head.id.clone(), Entry { stamp: head.stamp, full, data: data.clone(), cost })
+    log.recent.push(head.id.clone())
+    log.cost += cost
+}
+
+priv fn thread_key(id: str) -> str fails { Failure } {
+    if id.is_empty() { fail problem("Missing thread identifier.") }
+    "t/$id"
+}
+
+priv fn current_head(mut log: ThreadLog, key: str) -> Head needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    if !log.shared && log.meta.lookup(key) is .Some(head) { return head }
+    let image = load_image(mut log.store, key, Read {})?
+    log.meta.insert(key.clone(), image.head.clone())
+    image.head
+}
+
+pub fn ThreadLog.version(mut log: ThreadLog, id: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    current_head(mut log, thread_key(id)?)?.version
+}
+
+pub fn ThreadLog.events_version(mut log: ThreadLog, id: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let head = current_head(mut log, thread_key(id)?)?
+    "${head.version}:${head.journal}"
+}
+
+pub fn ThreadLog.size(mut log: ThreadLog, id: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    current_head(mut log, thread_key(id)?)?.size
+}
+
+priv struct ReadThread {
+    head: Head,
+    data: ThreadData,
+    journal: Vec<str> = [],
+}
+
+priv fn read_thread(mut log: ThreadLog, key: str, full: bool, with_journal: bool) -> ReadThread
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let cached: u64 = 0
+    if log.cache.lookup(key) is .Some(entry) && (!full || entry.full) &&
+       log.meta.lookup(key) is .Some(head) && head.stamp == entry.stamp &&
+       (!with_journal || column_count(head, JOURNAL) == 0) {
+        if !log.shared {
+            touch(mut log, key, true)
+            return ReadThread { head, data: entry.data.clone() }
+        }
+        cached = entry.stamp
+    }
+    let columns: Vec<str> = [EVENTS.clone()]
+    if full { columns.push(MESSAGES.clone()) }
+    if with_journal { columns.push(JOURNAL.clone()) }
+    let image = load_image(mut log.store, key, Read { columns, cached_stamp: cached })?
+    if cached != 0 && image.head.stamp == cached && log.cache.lookup(key) is .Some(entry) {
+        touch(mut log, key, true)
+        return ReadThread { head: image.head.clone(), data: entry.data.clone() }
+    }
+    // Old imports can still contain streamed output. Apply the same
+    // durable event rules during hydration and normal writes.
+    let data = ThreadData { history: image_rows(image, MESSAGES), events: workspace.compact(image_rows(image, EVENTS)) }
+    cache_data(mut log, image.head, data, full)
+    ReadThread { head: image.head.clone(), data, journal: image_rows(image, JOURNAL) }
+}
+
+pub fn ThreadLog.read(mut log: ThreadLog, id: str) -> ThreadData needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    read_thread(mut log, thread_key(id)?, true, false)?.data
+}
+
+pub fn ThreadLog.read_events(mut log: ThreadLog, id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    read_thread(mut log, thread_key(id)?, false, false)?.data.events
+}
+
+pub fn ThreadLog.events_with_meta(mut log: ThreadLog, id: str) -> Events needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let row = read_thread(mut log, thread_key(id)?, false, true)?
+    Events { events: row.data.events.clone(), journal: row.journal.clone(), version: row.head.version, size: row.head.size }
+}
+
+priv fn changed_tail(name: str, before: Vec<str>, after: Vec<str>) -> Tail {
+    let prefix: u64 = 0
+    while prefix < before.len() && prefix < after.len() && before[prefix] == after[prefix] { prefix += 1 }
+    let rows: Vec<str> = []
+    for i in prefix..after.len() { rows.push(after[i].clone()) }
+    Tail { column: name.clone(), prefix, rows }
+}
+
+priv fn checked_objects(rows: Vec<str>) -> Vec<str> fails { Failure } {
+    let fixed: Vec<str> = []
+    for row in rows {
+        let doc = sanitize_json(row)?
+        if !doc.trim().starts_with("{") { fail problem("Expected a JSON object in the thread.") }
+        fixed.push(doc)
+    }
+    fixed
+}
+
+priv fn save_thread(mut log: ThreadLog, head: Head, incoming: ThreadData, now: u64) -> Head
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let data = ThreadData { history: checked_objects(incoming.history)?, events: workspace.compact(checked_objects(incoming.events)?) }
+    let before = ThreadData {}
+    if log.cache.lookup(head.id) is .Some(entry) && entry.stamp == head.stamp && entry.full &&
+       entry.data.events.len() == column_count(head, EVENTS) && entry.data.history.len() == column_count(head, MESSAGES) {
+        before = entry.data.clone()
+    }
+    let patches: Vec<Tail> = [
+        changed_tail(MESSAGES, before.history, data.history),
+        changed_tail(EVENTS, before.events, data.events),
+        Tail { column: JOURNAL.clone() }
+    ]
+    let desired = head.clone()
+    desired.version = head.stamp + 1
+    desired.journal = if column_count(head, JOURNAL) > 0 { desired.version } else { head.journal }
+    desired.size = array_length(data.history) + array_length(data.events)
+    desired.updated = now
+    let next = publish(mut log.store, desired, patches) catch {
+        err => {
+            if err.code == "RevConflict" { log.forget() }
+            fail err
+        }
+    }
+    cache_data(mut log, next, data, true)
+    next
+}
+
+pub fn ThreadLog.write(mut log: ThreadLog, id: str, data: ThreadData, now: u64 = 0, owner: str = "")
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let head = current_head(mut log, thread_key(id)?)?
+    check_lease(head, owner, now)?
+    let _ = save_thread(mut log, head, data, now)?
+}
+
+pub fn ThreadLog.remove(mut log: ThreadLog, id: str, now: u64 = 0, owner: str = "") needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let key = thread_key(id)?
+    let previous = current_head(mut log, key)?
+    check_lease(previous, owner, now)?
+    let empty = Head { id: key.clone(), stamp: previous.stamp, pieces: previous.pieces.clone() }
+    let next = publish(mut log.store, empty, [
+        Tail { column: MESSAGES.clone() }, Tail { column: EVENTS.clone() }, Tail { column: JOURNAL.clone() }
+    ])?
+    cache_data(mut log, next, ThreadData {}, true)
+}
+
+pub struct TurnWindow {
+    pub total: u64,
+    pub messages: Vec<str>,
+}
+
+pub fn ThreadLog.turn_window(mut log: ThreadLog, id: str, turn: u64) -> TurnWindow
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let data = log.read(id)?
+    let result = TurnWindow { total: 0, messages: [] }
+    for message in data.history {
+        if bw.text(message, "role") == "user" { result.total += 1 }
+        if turn > 0 && result.total == turn { result.messages.push(message.clone()) }
+    }
+    result
+}

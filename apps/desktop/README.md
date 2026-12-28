@@ -2,6 +2,8 @@
 
 The native Blood window runs the same `werk` worker as the command line. It sends request arguments over stdin and reads the worker's responses and streaming events. Keep the worker and its helpers next to the desktop executable. For development, `BLOODYWERK_CLI` can point to an absolute path to a trusted build of `werk`.
 
+BloodyWerk keeps its own profile on normal launches. To move a legacy n8n Loop or Rokura installation to the Werk folder, see [Werk data migration](USER_DATA.md).
+
 ## Start a disposable workspace
 
 On Apple Silicon, run the following from the repository root. The commands create a new project and a separate state directory. A real model turn can still use credentials inherited from the environment.
@@ -71,11 +73,15 @@ To request follow-up ideas, enable **Prompt suggestions** in Settings and approv
 
 ## Workspace images and unsaved edits
 
-Open **Workspaces**, edit a workspace and select **Workspace settings**. Choose a local PNG, JPEG, WebP or GIF, or use **Paste image** to read a PNG from the clipboard. The editor accepts one raster image up to 8 MiB and 12 megapixels, with a maximum of 16,384 pixels on either side. It creates a static PNG up to 128 pixels on its longest edge. Simple static SVG files up to 64 KiB keep their vector data. Scripts, external references, styles, transforms and unsupported shapes are refused. The local file path stays out of the workspace record.
+Open **Workspaces**, edit a workspace and select **Workspace settings**. Search icons by name or keyword. For example, “git branch” finds the branch icon and “delete” also finds the trash can. The picker starts with the original 40 workspace icons. Scroll near the bottom to reveal another 96 choices or use the arrow buttons to change pages. With an icon focused, use the arrow keys to move through the grid and press Enter or Space to choose it. Starting a search returns to the top. Older Lucide names still resolve to their current drawings.
+
+Paste an emoji into the search field to use the first emoji in the text. The shuffle button pairs an original icon with a vivid color. You can also choose any of the 16 swatches yourself.
+
+Choose a local PNG, JPEG, WebP or GIF, or use **Paste image** to read a PNG from the clipboard. The editor accepts one raster image up to 8 MiB and 12 megapixels, with a maximum of 16,384 pixels on either side. It creates a static PNG up to 128 pixels on its longest edge. Simple static SVG files up to 64 KiB keep their vector data. Scripts, external references, styles, transforms and unsupported shapes are refused. The local file path stays out of the workspace record.
 
 **Restore icon** returns to the original image or glyph. **Remove image** keeps the underlying glyph and color. **Clear** removes the icon. Choose **Done** and **Review** to inspect the draft before saving. A changed workspace is checked again before the update. If you leave the editor with unsaved changes, **Keep editing** preserves them. Undoing all edits clears the prompt.
 
-The workspace list keeps up to twelve visible icons in memory. Scrolling away, filtering a row out or changing its image releases the old texture. An unsupported or damaged image falls back to the workspace initials.
+The workspace list and sidebar share up to twelve image slots. The list gets priority when both are open. An image stays in memory while either copy is visible and has a slot. Changing an image releases its old texture. A damaged image or a tile waiting for a slot shows the workspace initials.
 
 ## Link and page previews
 

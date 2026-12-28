@@ -58,6 +58,32 @@ Start by opening a tab, then send its first resize. This allocates a real contro
 
 All four shell configuration fields are required. Use an absolute shell path or the empty string for the host's absolute `SHELL` with `/bin/sh` fallback. Empty args default to `-l`. Quoted arguments are split without expansion. Use `env: [{key,value}]` for explicit shell settings. Invalid or duplicate names, loader variables and shell startup controls such as `BASH_ENV` are rejected. Shell arguments are visible to the OS. Keep credentials out of them. Child environments are built from a restricted baseline, project metadata and explicit settings. The shell's own login files can still affect its environment.
 
+## Connected machine terminals
+
+A connected host can retain `terminalhost.HostTerminals.new()` for one authenticated account and call `host.connected_call` with that controller and the ordinary RPC arguments. The adapter supplies `MachineShell` to resolve permitted mounts and open, write, resize and release shells. Connect, output and exit callbacks go to `connected`, `output` and `exited`. Call `flush_due` on a frame timer. The `TerminalEvents` service receives `terminalData`, `terminalExit` and `tabsChanged` payloads. Route those only to authorized clients for that account. On checkout or project removal call `close_place` or `close_project`, and call `shutdown` when the account disconnects.
+
+The first resize opens the shell. The newest requested dimensions take effect on connection. Output uses the same bounded history and cumulative UTF-16 offsets as local terminals, including incremental `terminalRead` polling. Taking a snapshot or receiving an exit flushes pending data first. Restarting replaces the shell ID while retaining the tab ID and title.
+
+The adapter owns a private, session-bound Git reply channel. A matching helper request reaches `GitHelper.reply_to_github` with an ID, nonce and username. The provider must verify the pending request and its authorization, answer it privately and return whether credentials were available. The controller passes no token in the shell startup environment or ordinary input. As with any terminal, output printed by a program is visible to its viewers.
+
+The desktop sends cloud thread and worktree IDs without substituting a local checkout. The stateless RPC entry and HTTP server refuse interactive cloud terminals when there is no connected provider. Tests use an isolated service provider with recorded operations and synthetic output.
+
+### Private provider pipe
+
+An embedding provider can also start `bloodywerk-terminal --connected` once per authenticated account with private pipes for stdin and stdout. The worker rejects TTY input or output. It starts no shell or network listener and never resolves a machine folder on disk. Send one UTF-8 JSON object per line, at most 6,300,000 bytes. Each reply contains a normal RPC envelope in `reply` and an ordered `effects` array for the provider.
+
+| Input `op` | Other fields | Purpose |
+| --- | --- | --- |
+| `call` | `method`, `args` | Dispatch a machine tab or terminal operation. For open and restart, the provider adds a trusted `target` with the exact cloud `place` and a `folders` array of authorized name and path pairs. The grant applies to that call alone. |
+| `connected` | `id` | Confirm the shell and apply pending dimensions. |
+| `output` | `id`, `data`, optional `gitAvailable` | Submit up to 256 KiB of text from the shell. The helper decision defaults to unavailable. |
+| `exit` | `id`, `code` | Finish a shell and publish the final data, exit and tab list. |
+| `flush` | | Flush due output on the provider's frame timer. |
+| `closePlace` or `closeProject` | `place` or `projectId` | Release matching shells and clear their tabs. |
+| `shutdown` | | Release all remaining handles and finish the session. |
+
+The provider consumes `open`, `resize`, `write` and `release` effects privately. An `open` spec includes a nonce for the session's Git helper. A `gitReply` effect identifies the nonce and the username or null. Verify the pending helper request before answering, and keep any credential on the provider's private helper channel. Forward only authorized `event` bodies and RPC replies to viewers. Never pass a viewer's frame, target or helper decision directly to this pipe. On EOF the worker sends any final release effects. The provider must also cancel its outstanding handles if the pipe fails.
+
 ## Scripts, hooks and teardown
 
 | Method | Arguments | Value |
@@ -134,7 +160,7 @@ Tickets stay `pending` until acknowledged as `succeeded` or `failed`, or until t
 
 ## Local appearance
 
-`terminalAppearance` reads visual and terminal behavior values from supported literal settings in Ghostty, kitty, Alacritty, WezTerm, Warp, Zed, VS Code, Cursor and, on macOS, Apple Terminal and iTerm2. The recommendation uses local terminal hints, explicit preferences and modification times. The parsers support 31 named palettes plus aliases and the Apple Terminal Basic fallback. Config files are size limited. Relative includes must stay under their configuration root. The importer does not execute Lua, includes, profile commands or shell expansions. It excludes environment variables, launch settings and key bindings.
+`terminalAppearance` reads visual and terminal behavior values from supported literal settings in Ghostty, kitty, Alacritty, WezTerm, Warp, Zed, VS Code, Cursor and, on macOS, Apple Terminal and iTerm2. It also understands mounted Windows Terminal JSONC profiles when `WT_SESSION` and `LOCALAPPDATA` are supplied. The recommendation uses local terminal hints, explicit preferences and modification times. The parsers support 31 named palettes plus aliases and the Apple Terminal Basic fallback. Config files are size limited. Relative includes must stay under their configuration root. The importer does not execute Lua, includes, profile commands or shell expansions. It excludes environment variables, launch settings and key bindings.
 
 This is a subset of the native applications' settings languages. The iTerm2 importer keeps separate light and dark palettes. It converts Display P3 and calibrated Generic RGB values to sRGB, using calibrated RGB when a color has no tag. Conversion uses standard color-space matrices and can differ slightly from the operating system’s rendering. Complex expressions, full TOML and Lua semantics and opaque Apple archives can be omitted. Unsupported or absent settings may produce a partial profile or no profile. On macOS `listInstalledFonts` reads bounded SFNT metadata from standard system and user font directories. On Linux it uses `/usr/bin/fc-list`. Fixed-pitch classification falls back to name hints when metadata is absent.
 

@@ -1,0 +1,134 @@
+/// The workspace owns portable conversations. Project authorization and
+/// checkout selection are private to the server. A synced placement can
+/// describe a thread, but cannot register or start a machine.
+namespace server
+
+priv fn stored_thread(db: SyncIndex, id: str) -> Option<str> {
+    if id.is_empty() { return .None }
+    let .Some(rows) = db.collections.get_view("threads") else { return .None }
+    rows.lookup(id)
+}
+
+priv fn ready_checkout(db: SyncIndex, project: str, tree: str) -> bool {
+    if db.cloud_paused || project.is_empty() { return false }
+    let handle = project_handle(db, project)
+    let .Some(machine) = db.machines.get_view(handle) else { return false }
+    if !machine.ready || machine.lease.project != project { return false }
+    if tree == "" { return true }
+    for linked in machine.trees { if linked.id == tree { return true } }
+    false
+}
+
+priv fn cloud_thread(db: SyncIndex, id: str) -> Option<CheckoutTarget> {
+    let .Some(row) = stored_thread(db, id) else { return .None }
+    if bw.text(row, "placement") != "cloud" { return .None }
+    .Some(CheckoutTarget { project: bw.text(row, "projectId"), tree: bw.text(row, "worktreeId"), thread: id.clone() })
+}
+
+priv fn unavailable_thread() -> Problem {
+    problem(409, "This cloud checkout is unavailable. Enable cloud and prepare the project before opening its threads.")
+}
+
+priv fn writer_active(store: Store, id: str) -> bool {
+    lease_holder(store, id) != "" || store.db.journals.contains(id)
+}
+
+priv fn editable_thread(row: str) -> bool {
+    bw.raw(row, "archivedAt") == "null" && !bw.flag(row, "busy") &&
+        (bw.raw(row, "status") == "null" || bw.text(row, "status") == "idle")
+}
+
+priv fn thread_write_check(store: Store, id: str) fails { Problem } {
+    if writer_active(store, id) {
+        fail problem(409, "Another device has an active or unfinished turn in this thread.")
+    }
+}
+
+/// An existing desktop conversation changes placement only on an explicit
+/// openThread request with a fully checked cloudCheckout. Ordinary navigation
+/// and sync are passive, including days when the machine is unavailable.
+priv fn claim_thread(store: Store, raw: str, enabled: bool) -> CheckoutTarget fails { Problem } {
+    for key in bw.keys(raw) {
+        if key != "name" && key != "args" && key != "cloudCheckout" { fail bad_request() }
+    }
+    let target = parse_target(bw.raw(raw, "cloudCheckout"))?
+    let id = bw.unquote(bw.at(bw.raw(raw, "args"), 0))
+    if !enabled || !ready_checkout(store.db, target.project, target.tree) { fail unavailable_thread() }
+    let .Some(record) = stored_thread(store.db, id) else { fail unavailable_thread() }
+    if bw.text(record, "projectId") != target.project || !editable_thread(record) {
+        fail unavailable_thread()
+    }
+    thread_write_check(store, id)?
+    target.thread = id
+    target
+}
+
+priv struct ThreadRequest {
+    wire: str
+    target: Option<CheckoutTarget> = .None
+}
+
+priv fn place_request(store: Store, raw: str, enabled: bool) -> ThreadRequest fails { Problem } {
+    let request = ThreadRequest { wire: raw.clone() }
+    let method = bw.text(raw, "name")
+    let args = bw.raw(raw, "args")
+    if method == "openThread" && bw.keys(raw).contains("cloudCheckout") {
+        let .Ok(clean) = protocol.parse_args(method, args) else { fail bad_request() }
+        let target = claim_thread(store, raw, enabled)?
+        request.wire = "{\"name\":\"openThread\",\"args\":$clean}"
+        request.target = .Some(move target)
+        return request
+    }
+    if method == "openThread" || method == "forkThread" {
+        let id = bw.unquote(bw.at(args, 0))
+        if cloud_thread(store.db, id) is .Some(target) {
+            if !enabled || !ready_checkout(store.db, target.project, target.tree) { fail unavailable_thread() }
+            if method == "forkThread" { request.target = .Some(move target) }
+        }
+    }
+    if method != "newThread" { return request }
+    let .Ok(clean) = protocol.parse_args(method, args) else { return request }
+    let project = bw.unquote(bw.at(clean, 0))
+    let tree = bw.unquote(bw.at(clean, 1))
+    let placement = bw.unquote(bw.at(clean, 2))
+    let parent = bw.unquote(bw.at(clean, 3))
+    let inherited = cloud_thread(store.db, parent)
+    if inherited is .Some(previous) {
+        if previous.project != project || placement == "local" || (tree != "" && previous.tree != tree) {
+            fail problem(409, "A sub-thread inherits its parent's cloud checkout.")
+        }
+        tree = previous.tree.clone()
+    } else if parent != "" && placement == "cloud" {
+        fail problem(409, "Start the cloud conversation in a separate thread.")
+    }
+    let default_cloud = enabled && placement.is_empty() && parent.is_empty() && ready_checkout(store.db, project, tree)
+    if placement != "cloud" && inherited.is_none() && !default_cloud { return request }
+    if !enabled || !ready_checkout(store.db, project, tree) { fail unavailable_thread() }
+    if tree != "" && bw.at(clean, 4) != "null" { fail bad_request() }
+    // Keep the conversation in the private account workspace. Do not ask the
+    // desktop implementation to resolve or operate on any guest worktree.
+    let fields: Vec<str> = [bw.q(project), "null", "\"local\""]
+    if bw.items(clean).len() > 3 { fields.push(bw.at(clean, 3)) }
+    if bw.items(clean).len() > 4 { fields.push(bw.at(clean, 4)) }
+    request.wire = bw.put(raw, "args", raw_rows(fields))
+    request.target = .Some(CheckoutTarget { project, tree })
+    request
+}
+
+priv fn placed_row(raw: str, target: CheckoutTarget) -> str {
+    let tree = if target.tree == "" { "null" } else { bw.q(target.tree) }
+    bw.put(bw.put(raw, "placement", "\"cloud\""), "worktreeId", tree)
+}
+
+priv fn mark_cloud_thread(mut store: Store, request: ThreadRequest, result: str) fails { Problem } {
+    let .Some(target) = request.target else { return }
+    let id = bw.text(bw.raw(result, "value"), "threadId")
+    let .Some(row) = stored_thread(store.db, id) else { fail corrupt_store() }
+    if bw.text(row, "projectId") != target.project { fail corrupt_store() }
+    let at = bw.num(row, "updatedAt")
+    if at >= MAX_SAFE_INTEGER - 1 || store.now >= MAX_SAFE_INTEGER { fail quota_error() }
+    let placed = placed_row(row, target)
+    let changed_row = bw.put(placed, "updatedAt", "${std.num.max(store.now, at + 1)}")
+    write_collection(mut store, "threads", "{\"put\":[$changed_row],\"delete\":[]}")?
+    store.db.cloud_epoch = store.db.epoch
+}

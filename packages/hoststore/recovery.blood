@@ -1,0 +1,171 @@
+/// A journal remains durable until both history and events are committed.
+namespace hoststore
+
+pub struct Recovery {
+    pub data: ThreadData,
+    pub recovered: bool = false,
+    pub deferred: bool = false,
+}
+
+pub struct EventTail {
+    pub events: Vec<str>,
+    pub total: u64,
+    pub has_journal: bool,
+    pub omitted_finished_turns: u64 = 0,
+}
+
+pub fn ThreadLog.tail(mut log: ThreadLog, id: str, limit: u64) -> EventTail
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let row = read_thread(mut log, thread_key(id)?, false, false)?
+    let total = row.data.events.len()
+    let begin = if total > limit { total - limit } else { 0 }
+    let tail = EventTail { events: row.data.events.slice(begin, total), total, has_journal: column_count(row.head, JOURNAL) != 0 }
+    for i in 0..begin {
+        if bw.text(row.data.events[i], "type") == "turn.finished" { tail.omitted_finished_turns += 1 }
+    }
+    tail
+}
+
+priv fn waiting_calls(events: Vec<str>) -> Set<str> {
+    let resolved = Set.new<str>()
+    let ran = Set.new<str>()
+    let requested = Map.new<str,str>()
+    let pending = Set.new<str>()
+    for event in events {
+        let id = bw.text(event,"callId")
+        let req = bw.text(event,"requestId")
+        match bw.text(event,"type") {
+            "approval.request" => requested.insert(req, id)
+            "approval.resolved" => {
+                let _ = resolved.insert(req.clone())
+                if bw.flag(event,"approved") && requested.lookup(req) is .Some(call) { let _ = ran.insert(call) }
+            }
+            "tool.output" | "approval.granted" => { let _ = ran.insert(id) }
+            _ => {}
+        }
+    }
+    for event in events {
+        if bw.text(event,"type") != "approval.request" { continue }
+        let id = bw.text(event,"callId")
+        if !id.is_empty() && !resolved.contains(bw.text(event,"requestId")) && !ran.contains(id) {
+            let _ = pending.insert(id)
+        }
+    }
+    pending
+}
+
+priv fn finish_history(mut data: ThreadData, pending: Vec<str>) {
+    let answered = Set.new<str>()
+    for row in data.history {
+        if bw.text(row,"role") == "assistant" { answered = Set.new() }
+        if bw.text(row,"role") == "tool" {
+            let _ = answered.insert(bw.text(row,"tool_call_id"))
+            for part in bw.items(bw.raw(row,"content")) {
+                if bw.text(part,"type") == "tool-result" { let _ = answered.insert(bw.text(part,"toolCallId")) }
+            }
+        }
+    }
+    let additions: Vec<str> = []
+    for part in pending {
+        if bw.text(part,"role") == "tool" {
+            if answered.insert(bw.text(part,"tool_call_id")) { data.history.push(part.clone()) }
+        } else if answered.insert(bw.text(part,"toolCallId")) { additions.push(part.clone()) }
+    }
+    if !additions.is_empty() { data.history.push("{\"role\":\"tool\",\"content\":[${std.text.join(additions,",")}]}") }
+    let waiting = waiting_calls(data.events)
+    let _ = core.close_unanswered_calls(mut data.history) { id =>
+        let hash = std.enc.hex_str(std.crypto.sha256(id))
+        if waiting.contains(id) || (id.len() > 64 && waiting.contains("c_${hash[0..16]}")) { "not-run" }
+        else { "interrupted" }
+    }
+}
+
+priv fn interrupted(mut data: ThreadData) -> bool fails { Failure } {
+    let running = false
+    let input: u64 = 0
+    let output: u64 = 0
+    for row in data.events {
+        match bw.text(row,"type") {
+            "turn.started" => { running = true; input = 0; output = 0 }
+            "turn.finished" => running = false
+            "context.updated" | "agent.step" => {
+                let step = bw.raw(row, "step")
+                input = input.saturating_add(bw.num(step,"inputTokens"))
+                output = output.saturating_add(bw.num(step,"outputTokens"))
+            }
+            _ => {}
+        }
+    }
+    if !running { return false }
+    let last = data.events[data.events.len() - 1]
+    let seq = bw.num(last, "seq")
+    if seq == std.u64.MAX { fail corruption() }
+    let session = bw.raw(last,"sessionId")
+    let usage = "{\"inputTokens\":$input,\"outputTokens\":$output}"
+    data.events.push("{\"type\":\"turn.finished\",\"sessionId\":$session,\"seq\":${seq+1},\"status\":\"interrupted\",\"usage\":$usage}")
+    true
+}
+
+priv fn object_list(raw: str) -> Vec<str> fails { Failure } {
+    if raw == "null" { return [] }
+    if !raw.starts_with("[") || !bw.unique_json(raw) { fail corruption() }
+    checked_objects(bw.items(raw))?
+}
+
+priv fn replay(mut data: ThreadData, lines: Vec<str>) -> bool fails { Failure } {
+    let next: u64 = 0
+    let finished = false
+    for event in data.events {
+        let seq = bw.num(event,"seq")
+        if seq == std.u64.MAX { fail corruption() }
+        next = seq + 1
+        if bw.text(event,"type") == "turn.finished" { finished = true }
+        if bw.text(event,"type") == "turn.started" { finished = false }
+    }
+    let fresh = !finished
+    for entry in lines {
+        for event in object_list(bw.raw(entry,"events"))? {
+            if bw.num(event,"seq") >= next { fresh = true }
+        }
+    }
+    if lines.is_empty() || !fresh { return false }
+    let pending: Vec<str> = []
+    for entry in lines {
+        let saved = bw.raw(entry,"checkpoint")
+        if saved != "null" {
+            let at = std.json.decode<u64>(bw.raw(saved,"at")) catch { _ => fail corruption() }
+            let checkpoint = core.Checkpoint { at, messages: object_list(bw.raw(saved,"messages"))? }
+            if !core.apply_checkpoint(mut data.history, checkpoint) { fail problem("A checkpoint is missing from the running thread.") }
+            pending = object_list(bw.raw(saved,"pending"))?
+        }
+        for event in object_list(bw.raw(entry,"events"))? {
+            let seq = bw.num(event,"seq")
+            if seq < next { continue }
+            if seq == std.u64.MAX { fail corruption() }
+            data.events.push(event.clone())
+            next = seq + 1
+        }
+    }
+    finish_history(mut data, pending)
+    true
+}
+
+pub fn ThreadLog.recover(mut log: ThreadLog, id: str, now: u64) -> Recovery
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let key = thread_key(id)?
+    let image = load_image(mut log.store, key, Read { columns: [MESSAGES.clone(), EVENTS.clone(), JOURNAL.clone()] })?
+    let data = ThreadData { history: image_rows(image, MESSAGES), events: image_rows(image, EVENTS) }
+    let journal = image_rows(image, JOURNAL)
+    if image.head.lease != "" && image.head.expires > now {
+        return Recovery { data, deferred: !journal.is_empty() }
+    }
+    let recovered = replay(mut data, journal)?
+    let closed = interrupted(mut data)?
+    data.events = workspace.compact(data.events)
+    if closed || !journal.is_empty() {
+        let _ = save_thread(mut log, image.head, data, now)?
+    }
+    Recovery { data, recovered }
+}

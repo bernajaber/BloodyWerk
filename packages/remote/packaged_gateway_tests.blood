@@ -1,0 +1,175 @@
+/// In-process stand-in for the trusted login proxy and the desktop's vault.
+/// No operating-system credential store, browser or public hostname is used.
+/// The server listener and the desktop's PKCE callback each use a fresh,
+/// kernel-assigned IPv4 loopback port. All requests use the same login flow,
+/// account client, synchronization engine and local files as the desktop.
+namespace remote
+
+priv struct PackagedServer {
+    port: u16
+    root: str
+    operator: str
+}
+
+priv struct GatewayReply {
+    reply: Reply
+    location: str = ""
+}
+
+priv fn gateway_error() -> Error { problem("The packaged loopback exchange failed.") }
+
+priv fn gateway_read(socket: std.os.Fd, limit: u64) -> GatewayReply
+    needs { std.sys.Net, std.sys.Clock } fails { Error }
+{
+    std.sys.Net.set_nonblocking(socket, true) catch { _ => fail gateway_error() }
+    let raw = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    while raw.len() <= limit + 16384 && std.sys.Clock.now() < deadline {
+        let n = std.sys.Net.recv_upto(socket, mut raw, 65536) catch {
+            e => {
+                if !(e.kind is .WouldBlock) && !e.is_interrupted() { fail gateway_error() }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        if n > 0 { continue }
+        let end = std.bytes.find(raw.view_of(), 0, raw.len(), b"\r\n\r\n")
+        if end > 16384 || end + 4 > raw.len() || raw.len() - end - 4 > limit { fail gateway_error() }
+        let head = std.bytes.to_str(raw.view_of()[..end]) catch { _ => fail gateway_error() }
+        if !head.starts_with("HTTP/1.1 ") { fail gateway_error() }
+        let status = std.num.parse_u64(head.split(" ").get_cloned(1) ?? "") catch { _ => fail gateway_error() }
+        let location = ""
+        let length = ""
+        for line in head.split("\r\n") {
+            if line.starts_with("Location: ") { location = line["Location: ".len()..].clone() }
+            if line.starts_with("Content-Length: ") { length = line["Content-Length: ".len()..].clone() }
+        }
+        let full = std.bytes.Bytes.into_vec(move raw)
+        let bytes = full.slice(end + 4, full.len())
+        if length != "${bytes.len()}" { fail gateway_error() }
+        return GatewayReply { reply: Reply { status, body: bytes }, location }
+    }
+    fail gateway_error()
+}
+
+priv fn gateway_http(server: PackagedServer, req: Request, payload: [u8], form: bool = false) -> GatewayReply
+    needs { std.sys.Net, std.sys.Clock } fails { Error }
+{
+    if req.base != FIXTURE_BASE || !safe_text(req.path, 8192) || !req.path.starts_with("/") ||
+        req.path.contains(" ") || req.path.starts_with("//") { fail gateway_error() }
+    let auth = req.path == "/auth/token" || req.path == "/auth/local" || req.path.starts_with("/auth/start?")
+    if auth != req.token.is_empty() { fail gateway_error() }
+    let token = if auth { server.operator.clone() } else { req.token.clone() }
+    if !bearer(token) || (!auth && token == server.operator) { fail gateway_error() }
+    let header = "${req.method} ${req.path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer $token\r\n"
+    if req.path == "/api/call" { header.push("X-N8N-Loop-API: 2\r\n") }
+    if req.origin != "" && req.method != "GET" && req.path.starts_with("/api/sync/") {
+        if !valid_slot(req.origin) { fail gateway_error() }
+        header.push("X-Werk-Origin: ${req.origin}\r\n")
+    }
+    if req.gzip { header.push("Content-Encoding: gzip\r\n") }
+    let media = if form { "application/x-www-form-urlencoded" }
+        else if req.method == "PUT" { "application/octet-stream" } else { "application/json" }
+    header.push("Content-Type: $media\r\nContent-Length: ${payload.len()}\r\n\r\n")
+    let timeout = std.os.Timespec { sec: 3, nsec: 0 }
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .Some(timeout)) catch { _ => fail gateway_error() }
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.send(socket, header) catch { _ => fail gateway_error() }
+    if payload.len() != 0 { std.sys.Net.send(socket, payload) catch { _ => fail gateway_error() } }
+    gateway_read(socket, req.limit)?
+}
+
+priv fn local_browser(server: PackagedServer, url: str, user: str) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    if !url.starts_with("$FIXTURE_BASE/auth/start?") || !url_safe(user) { fail gateway_error() }
+    let uri = secure_url(url)?
+    let redirect = std.url.query_param(uri.query ?? "", "redirect") ?? ""
+    let back = std.url.parse(redirect) catch { _ => fail gateway_error() }
+    if back.scheme != "http" || back.host != "127.0.0.1" || back.path != "/callback" { fail gateway_error() }
+    let .Some(port) = back.port else { fail gateway_error() }
+    let key = std.url.query_param(back.query ?? "", "state") ?? ""
+    if !url_safe(key) || redirect != "http://127.0.0.1:$port/callback?state=$key" { fail gateway_error() }
+    let start = Request { base: FIXTURE_BASE.clone(), path: url[FIXTURE_BASE.len()..].clone() }
+    let page = gateway_http(server, start, b"")?.reply
+    let html = std.bytes.to_str(page.body) catch { _ => fail gateway_error() }
+    let parts = html.split("name=\"state\" value=\"")
+    if page.status != 200 || parts.len() != 2 { fail problem("The local sign-in page was unavailable.") }
+    let state = parts[1].split("\"")[0]
+    if !url_safe(state) { fail gateway_error() }
+    let form = "state=$state&email=$user%40example.test&name=Fixture"
+    let post = Request { base: FIXTURE_BASE.clone(), method: "POST", path: "/auth/local" }
+    let completed = gateway_http(server, post, form, true)?
+    let prefix = "$redirect&code="
+    if completed.reply.status != 302 || !completed.location.starts_with(prefix) { fail problem("The local sign-in redirect was invalid.") }
+    let code = completed.location[prefix.len()..].clone()
+    if !url_safe(code) { fail gateway_error() }
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => fail gateway_error() }
+    defer std.sys.Net.close_quiet(move client)
+    let get = "GET /callback?state=$key&code=$code HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"
+    std.sys.Net.send(client, get) catch { _ => fail gateway_error() }
+}
+
+@derive(Copy)
+priv struct GatewayCounts {
+    sent: u64 = 0
+    logs: u64 = 0
+    fetched: u64 = 0
+    blobs: u64 = 0
+    github: u64 = 0
+}
+
+priv struct GatewayState {
+    user: str = "first"
+    slots: Map<str, str> = []
+    counts: GatewayCounts = GatewayCounts {}
+    interrupt: bool = false
+}
+
+priv service GatewayTrace {
+    fn as_user(user: str)
+    fn interrupt_metadata()
+    fn counts() -> GatewayCounts
+    fn stored() -> u64
+}
+
+priv layer LoopbackGateway(server: PackagedServer): Desktop, Http, GatewayTrace needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let state: std.sync.Mutex<GatewayState> = std.sync.Mutex.new(GatewayState {})
+    fn browse(url: str) fails { Error } { local_browser(server, url, state.with { data => data.user.clone() })? }
+    fn as_user(user: str) { state.with { data => data.user = user.clone() } }
+    fn github() -> str { state.with { data => data.counts.github += 1 }; "" }
+    fn stored() -> u64 { state.with { data => data.slots.len() } }
+    fn put(slot: str, secret: str) fails { Error } { state.with { data => data.slots.insert(slot.clone(), secret.clone()) } }
+    fn get(slot: str) -> str fails { Error } {
+        let answer = state.with { data => data.slots.get_cloned(slot) }
+        answer ?? fail problem(LOCKED)
+    }
+    fn erase(slot: str) fails { Error } {
+        let removed = state.with { data => data.slots.remove(slot).is_some() }
+        if !removed { fail problem(ERASE_FAILED) }
+    }
+    fn interrupt_metadata() { state.with { data => data.interrupt = true } }
+    fn counts() -> GatewayCounts { state.with { data => data.counts } }
+    fn send(request: Request) -> Reply fails { Error } {
+        // Validate the production wire contract even though this test uses
+        // a direct socket for the private hop behind a simulated gateway.
+        let _ = curl_config(request)?
+        if request.base != FIXTURE_BASE { fail gateway_error() }
+        let interrupt = state.with { data =>
+            data.counts.sent += 1
+            if request.path == "/api/sync/threads" && request.method == "POST" { data.counts.logs += 1 }
+            if request.path == "/api/sync/threads/fetch" { data.counts.fetched += 1 }
+            if request.path.starts_with("/api/sync/blob") && request.method != "GET" { data.counts.blobs += 1 }
+            if data.interrupt && request.path == "/api/sync/meta" && request.method == "POST" {
+                data.interrupt = false
+                true
+            } else { false }
+        }
+        if interrupt { return Reply { status: 409, body: std.bytes.of_str(r#"{"error":"interrupted"}"#) } }
+        if request.upload == "" { return gateway_http(server, request, request.json)?.reply }
+        if !request.upload.starts_with("${server.root}/") || !request.upload.contains("/remote/outgoing-") ||
+            request.upload.contains("/../") || (std.sys.Fs.resolve(request.upload) ?? "") != request.upload { fail gateway_error() }
+        let st = std.sys.Fs.stat(request.upload) catch { _ => fail gateway_error() }
+        if !(st.kind is .File) || st.nlink != 1 || (st.mode & 0o077) != 0 { fail gateway_error() }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(request.upload, MAX_BLOB) catch { _ => fail gateway_error() }
+        gateway_http(server, request, data.view_of())?.reply
+    }
+}

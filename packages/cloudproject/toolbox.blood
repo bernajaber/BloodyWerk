@@ -14,6 +14,12 @@ pub enum Action {
     Decode
     Unlink
     ReadRegular
+    CheckDirectory
+    ListRegular
+    CreateRegular
+    ReplaceRegular
+    PutRegular
+    InspectPath
 }
 
 /// Closed set of operations used by the project workflows. The separate,
@@ -48,7 +54,7 @@ priv fn run_remote(guest: Guest, command: str, cwd: str, seconds: u64, limit: u6
     needs { Wire, Progress } fails { Error }
 {
     if (!cwd.is_empty() && !guest_path(cwd)) || command.contains("\0") || command.len() > 262144 ||
-        seconds < 1 || seconds > 55 || limit > 4 * 1024 * 1024 { fail invalid() }
+        seconds < 1 || seconds > 55 || limit > 6 * 1024 * 1024 { fail invalid() }
     let body = "{\"command\":${bw.q("sh -c ${quote(command)}")},\"timeout\":$seconds,\"envs\":$envs}"
     if !cwd.is_empty() { body = bw.put(body, "cwd", bw.q(cwd)) }
     let req = toolbox(guest, "/process/execute")
@@ -66,33 +72,61 @@ priv fn run_remote(guest: Guest, command: str, cwd: str, seconds: u64, limit: u6
     Output { code: exit_code, text: value }
 }
 
-priv fn render(action: Action, args: Vec<str>) -> str fails { Error } {
+priv fn render(action: Action, args: Vec<str>, root: str = "") -> str fails { Error } {
     if args.is_empty() || args.len() > 256 { fail invalid() }
     let quoted: Vec<str> = []
     for arg in args {
         if arg.len() > 16384 || arg.contains("\0") { fail invalid() }
-        if !(action is .Git) && (!guest_path(arg) || arg == WORKDIR) { fail invalid() }
+        if !(action is .Git) && (!guest_path(arg) || (arg == WORKDIR && !(action is .CheckDirectory))) { fail invalid() }
         quoted.push(quote(arg))
     }
     let words = std.text.join(quoted, " ")
     match action {
-        .Git => "git --no-pager --literal-pathspecs -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= -c submodule.recurse=false -c fetch.recurseSubmodules=false -c fetch.fsckObjects=true -c maintenance.auto=false -c gc.auto=0 -c http.followRedirects=false $words"
+        .Git => {
+            // check-ignore accepts ordinary paths but rejects pathspec magic,
+            // including the global literal mode. Its argument is a validated
+            // relative name without colons, following an explicit "--".
+            let mode = if args[0] == "check-ignore" { "" } else { " --literal-pathspecs" }
+            "git --no-pager$mode -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= -c submodule.recurse=false -c fetch.recurseSubmodules=false -c fetch.fsckObjects=true -c maintenance.auto=false -c gc.auto=0 -c http.followRedirects=false $words"
+        }
         .Unlink => "rm -f -- $words"
+        .CreateRegular | .ReplaceRegular | .PutRegular => publish_command(args, action, root)?
+        .InspectPath => {
+            if root != WORKDIR || args.len() != 1 { fail invalid() }
+            let parent = std.path.parent(args[0]) catch { _ => fail invalid() }
+            let leaf = std.path.file_name(args[0]) catch { _ => fail invalid() }
+            let file = quote("./$leaf")
+            "${physical_parent(parent)} && test ! -L $file && { test -d $file || ${regular_guard(file)}; }"
+        }
+        .CheckDirectory | .ListRegular => {
+            if args.len() != 1 { fail invalid() }
+            let command = physical_parent(args[0])
+            if action is .ListRegular {
+                command.push(" && find -P . -xdev -maxdepth 64 -type f -links 1 -printf '%P\\0'")
+            }
+            command
+        }
         .ReadRegular => {
             if args.len() != 1 { fail invalid() }
             let parent = std.path.parent(args[0]) catch { _ => fail invalid() }
             let leaf = std.path.file_name(args[0]) catch { _ => fail invalid() }
-            let dir = quote(parent)
             let file = quote("./$leaf")
             // Pin the guest parent, verify its physical location, refuse links
             // and bound the read independently of the size reported by stat.
             // The final descriptor uses O_NOFOLLOW even after the link check.
-            let command = "CDPATH= cd -P $dir && test \"\u{24}(pwd -P)\" = $dir"
-            command.push(" && test -f $file && test ! -L $file && test \"\u{24}(stat -c %h -- $file)\" = 1")
-            command.push(" && stat -c %s -- $file && dd if=$file iflag=nofollow,nonblock bs=65536 count=17 status=none | base64 -w 0")
+            let command = physical_parent(parent)
+            command.push(" && ${regular_guard(file)}")
+            let blocks: u64 = if root == WORKDIR { 65 } else { 17 }
+            command.push(" && stat -c %s -- $file && dd if=$file iflag=nofollow,nonblock bs=65536 count=$blocks status=none | base64 -w 0")
             command
         }
-        .MakeDir => "mkdir -p -- $words"
+        .MakeDir => {
+            if root == WORKDIR {
+                if args.len() != 1 { fail invalid() }
+                return create_parent(root, args[0])?
+            }
+            "mkdir -p -- $words"
+        }
         .Decode => {
             if args.len() != 2 { fail invalid() }
             "umask 077 && set -C && base64 -d < ${quoted[0]} > ${quoted[1]}"
@@ -117,11 +151,16 @@ pub layer RemoteTools: GuestOps needs { Wire, Progress, std.sys.Random } {
     fn run(guest: Guest, action: Action, cwd: str, args: Vec<str>) -> Output fails { Error } {
         let cmd = if action is .MakeDir && args == [WORKDIR.clone()] {
             "mkdir -p -- ${quote(WORKDIR)}"
-        } else { render(action, args)? }
+        } else { render(action, args, cwd)? }
         if action is .Git && !guest_path(cwd) { fail invalid() }
-        if action is .ReadRegular && (!guest_path(cwd) || !args[0].starts_with("$cwd/") || !transfer_path(args[0][cwd.len() + 1..].clone())) { fail invalid() }
+        if (action is .ReadRegular || action is .CreateRegular || action is .ReplaceRegular ||
+            action is .PutRegular || action is .InspectPath) &&
+            (!guest_path(cwd) || !args[0].starts_with("$cwd/") || !transfer_path(args[0][cwd.len() + 1..].clone())) { fail invalid() }
+        if (action is .ListRegular || action is .CheckDirectory) && args[0] != cwd { fail invalid() }
         let envs = r#"{"GIT_TERMINAL_PROMPT":"0","GIT_ALLOW_PROTOCOL":"https","GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1","GIT_NO_LAZY_FETCH":"1","LC_ALL":"C"}"#
-        run_remote(guest, cmd, cwd, 55, 2 * 1024 * 1024, envs)?
+        // Direct file reads return at most 4 MiB as base64, plus a size line.
+        let limit: u64 = if action is .ReadRegular && cwd == WORKDIR { 6 * 1024 * 1024 } else { 2 * 1024 * 1024 }
+        run_remote(guest, cmd, cwd, 55, limit, envs)?
     }
     fn exists(guest: Guest, path: str) -> bool fails { Error } {
         checkpoint()?
