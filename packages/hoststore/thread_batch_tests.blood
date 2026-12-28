@@ -1,0 +1,100 @@
+namespace hoststore
+
+priv fn check_bulk_rollback(store: Storage) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let writer = thread_log(store)
+    let old = generated_turns(2,"old")
+    writer.write("one",old)?
+    writer.write("untouched",generated_turns(2,"kept"))?
+    let journal = r#"{"seq":8,"events":[]}"#
+    writer.append_journal("one",journal)?
+    let before = writer.counts()
+    writer.write_batch([])?
+    assert writer.counts() == before
+    let first = ThreadWrite { id:"one",data:generated_turns(4) }
+    assert (try writer.write_batch([first.clone(),first.clone()])).is_err()
+    let invalid = ThreadWrite { id:"bad", data:ThreadData { history:["null"] } }
+    assert (try writer.write_batch([first.clone(),invalid])).is_err()
+    assert writer.counts() == before
+
+    let peer = thread_log(store)
+    assert peer.acquire_lease("last","peer",10000,1)?
+    let bulk: Vec<ThreadWrite> = [first]
+    // The locked row falls in the next SQL group. Failure must roll
+    // back rows already staged in the previous group too.
+    for i in 0..127 {
+        bulk.push(ThreadWrite { id:"item-$i", data:generated_turns(1,"id-$i") })
+    }
+    let merged = ThreadData { events:[
+        r#"{"type":"assistant.delta","seq":1,"text":"a"}"#,
+        r#"{"type":"assistant.delta","seq":2,"text":"b"}"#
+    ] }
+    bulk.push(ThreadWrite { id:"last",data:merged })
+    let attempt = try writer.write_batch(bulk,2,"other")
+    assert attempt is .Err(err) && err.code == "Busy"
+    let check = thread_log(store)
+    assert check.read("one")? == old && check.journal("one")? == [journal.clone()]
+    assert check.version("item-0")? == 0 && check.version("item-126")? == 0
+    assert owner(mut check,"last",3)? == "peer"
+    peer.release_lease("last","peer")?
+    writer.write_batch(bulk,4)?
+    let after = writer.counts()
+    assert after.commits == before.commits + 1
+    assert writer.read("one")? == generated_turns(4)
+    assert writer.read("item-126")? == generated_turns(1,"id-126")
+    assert writer.counts() == after
+    let reopened = thread_log(store)
+    assert reopened.read("one")? == generated_turns(4)
+    assert reopened.journal("one")? == [journal]
+    assert reopened.read("untouched")? == generated_turns(2,"kept")
+    let joined = reopened.read("last")?
+    assert joined.events.len() == 1 && bw.text(joined.events[0],"text") == "ab" && bw.num(joined.events[0],"seq") == 2
+    assert reopened.read("item-0")? == generated_turns(1,"id-0")
+    assert reopened.read("item-126")? == generated_turns(1,"id-126")
+}
+
+priv fn thread_burst(store: Storage)
+    needs { std.sys.Host, std.tasks.Tasks, std.r#test.Asserts } fails { Failure }
+{
+    let start = std.sys.Clock.now()
+    let .Some(before) = std.perf.rss_bytes() else { fail problem("Resident memory measurement is unavailable.") }
+    let jobs: Vec<ThreadWrite> = []
+    for i in 0..50 {
+        let prompt = "Prompt $i ${"x".repeat(256)}"
+        let row = "{\"role\":\"user\",\"content\":${bw.q(prompt)}}"
+        jobs.push(ThreadWrite { id:"thread-$i",data:ThreadData { history:[row] } })
+    }
+    let writer = thread_log(store)
+    writer.write_batch(jobs)?
+    assert writer.counts().commits == 1 && writer.counts().written_rows == 50
+    let replies = std.tasks.for_n_bounded<str>(50,6, |i: u64| -> str {
+        // Independent cold readers exercise the selected backend and
+        // cannot be satisfied out of the writer's cache.
+        let reader = thread_log(store,0,true)
+        let rows = reader.read("thread-$i") catch { e => return e.code.clone() }
+        if rows.history.len() != 1 || !rows.events.is_empty() { return "" }
+        rows.history[0].clone()
+    })
+    let elapsed = std.sys.Clock.now() - start
+    let .Some(after) = std.perf.rss_bytes() else { fail problem("Resident memory measurement is unavailable.") }
+    assert replies.len() == 50
+    for i in 0..50 { assert replies[i] == jobs[i].data.history[0] }
+    let growth = after.saturating_sub(before)
+    std.r#test.assert_msg(elapsed < 10_000_000_000,"Batch write and concurrent reads took ${elapsed/1_000_000} ms")
+    std.r#test.assert_msg(growth < 150*1024*1024,"Resident memory increased by $growth bytes")
+}
+
+test "Thread batches preserve independent journals and roll back when the final row has an active lease" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("host-batch")?
+        defer tmp.close_quiet()
+        check_bulk_rollback(file_store(tmp.path(),"local")?)?
+    }
+}
+
+test "Fifty threads saved in one file transaction remain readable within time and memory limits" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("host-burst")?
+        defer tmp.close_quiet()
+        thread_burst(file_store(tmp.path(),"local")?)?
+    }
+}

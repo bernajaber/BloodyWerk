@@ -86,7 +86,9 @@ Registry installation by id requires a previous search against the same configur
 
 For an existing push transport, keep one `event_streams()` value per connection. Supply `EventTransport` to `send_event(mut streams, message)` and `receive_event(streams, message)`. The observer associates each active notification with the original event name and arguments. It forwards all messages to the existing handler even if a listener fails. Call `abort_event(mut streams, id)` with the JSON request identifier when the stream is cancelled. These helpers never start a second stream.
 
-`takePendingMcpInstall` takes `[]` and claims the latest queued `{"name":"…","url":"…"}` once, returning `null` when empty. The queue accepts `werk://mcp/install` and legacy `loop://mcp/install` links with a URL parameter and optional name. Queuing never installs or connects to a server.
+`takePendingMcpInstall` takes `[]` and claims the latest queued `{"name":"…","url":"…"}` once, returning `null` when empty. Pass an install link as a quoted desktop argument, for example `BloodyWerk -- 'werk://mcp/install?name=docs&url=https%3A%2F%2Fdocs.example.invalid%2Fmcp'`. Legacy `loop://mcp/install` links also work. A missing or blank name defaults to a slug derived from the hostname.
+
+The first valid link in each launch opens a proposed HTTP server in the library. A second link-only launch can pass the proposal to an open window in the same profile. The window keeps an active manual edit or confirmation in place until the user finishes it. Review the full address and choose **Review installation** to continue. Receiving a link never installs a server, connects to it or grants tools. Enter secrets separately and keep them out of launch arguments.
 
 ## Configuration and permissions
 

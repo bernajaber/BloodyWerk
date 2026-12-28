@@ -82,31 +82,55 @@ if [ "$(uname -s)" = Darwin ]; then
     packed="$PWD/dist/BloodyWerk.app/Contents/MacOS"
     unset BLOODYWERK_TERMINAL_WORKER
     export BLOODYWERK_TEST_BIN="$packed/werk"
+    failures=
+    record_failure() {
+        printf 'macOS package check failed (%s)\n' "$1" >&2
+        failures="$failures $1"
+    }
+    # Never mix a previous run's output into a fresh report. Measure the
+    # signed files even when a later smoke test or regression check fails.
+    rm -f build/native-macos.json build/runtime-macos*.json
+    measured=no
+    if queued_blood build benchwerk.main -o build/bin/benchwerk; then
+        measured=yes
+        if build/bin/benchwerk static native > build/native-macos.json; then
+            build/bin/checkwerk budget build/native-macos.json || record_failure size-budget
+        else
+            record_failure static-inventory
+        fi
+    else
+        record_failure benchmark-build
+    fi
     BLOODYWERK_HOME="$tmp/packed" HOME="$tmp/home" CFFIXED_USER_HOME="$tmp/home" \
-        "$packed/BloodyWerk" --project "$tmp/project" --smoke
-    build/bin/verify-desktop "$packed/werk"
-    ./scripts/build-queue.sh ./scripts/test-native.sh apps/cli -k 'CLI end to end' --timeout 150
-    ./scripts/build-queue.sh ./scripts/test-native.sh packages/webpanel -k 'WebKit end to end' --timeout 150
-    queued_blood build benchwerk.main -o build/bin/benchwerk
-    build/bin/benchwerk static native > build/native-macos.json
-    build/bin/checkwerk budget build/native-macos.json
+        "$packed/BloodyWerk" --project "$tmp/project" --smoke || record_failure smoke
+    build/bin/verify-desktop "$packed/werk" || record_failure desktop
+    ./scripts/build-queue.sh ./scripts/test-native.sh apps/cli -k 'CLI end to end' --timeout 150 || record_failure cli
+    ./scripts/build-queue.sh ./scripts/test-native.sh packages/webpanel -k 'WebKit end to end' --timeout 150 || record_failure webkit
     # Keep rejected series. Restart only on incomplete observer coverage.
     attempt=1
-    while :; do
+    while [ "$measured" = yes ]; do
         if build/bin/benchwerk run native 3 > build/runtime-macos.json; then
+            build/bin/benchwerk budget build/runtime-macos.json benchmarks/macos-runtime-budget.json || record_failure runtime-budget
             break
         else
             result=$?
         fi
-        if [ "$result" != 3 ] || [ "$attempt" -ge 3 ]; then exit "$result"; fi
+        if [ "$result" != 3 ] || [ "$attempt" -ge 3 ]; then
+            record_failure runtime-observation
+            break
+        fi
         mv build/runtime-macos.json "build/runtime-macos-incomplete-$attempt.json"
         echo "Incomplete observer coverage on attempt $attempt. Restarting the full series." >&2
         attempt=$((attempt + 1))
     done
-    build/bin/benchwerk budget build/runtime-macos.json benchmarks/macos-runtime-budget.json
+    check_tree
+    if [ -n "$failures" ]; then
+        printf 'Failed macOS package checks%s\n' "$failures" >&2
+        exit 1
+    fi
 else
     ./scripts/linux/package.sh --from-build
     ./scripts/upstream.sh verify
     ./scripts/upstream.sh status
+    check_tree
 fi
-check_tree

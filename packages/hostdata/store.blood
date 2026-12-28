@@ -1,0 +1,257 @@
+/// A store owns its local edits, saved revisions and run-local change feed.
+/// The backend is explicit so independent copies can share files or memory.
+namespace hostdata
+
+@derive(Copy, Eq)
+pub enum Scope { Account, Host }
+
+pub struct Spec {
+    pub kind: str
+    pub scope: Scope
+    pub ordered: bool = false
+}
+
+priv struct Table {
+    spec: Spec
+    rows: Vec<str>
+    saved: Vec<str>
+}
+
+priv struct Pending {
+    edits: Vec<Write>
+    after: str
+}
+
+/// Keep the synchronization object with its owner. Queued writes hold
+/// only its unique key, so a different completion cannot release them.
+pub struct Completion {
+    priv key: str
+    priv latch: std.sync.Latch
+}
+
+pub fn completion() -> Completion needs { std.sys.Random } fails { Error } {
+    let key = bw.id()
+    require(!key.is_empty(), "Missing completion identity.")?
+    Completion { key, latch: std.sync.Latch.new(1) }
+}
+
+pub fn resolve(gate: Completion) { gate.latch.count_down() }
+
+pub struct Store {
+    tables: Vec<Table> = []
+    account: str
+    epoch: str
+    seq: u64 = 0
+    log: Vec<Change> = []
+    depth: u64 = 0
+    dirty: bool = false
+    pending: Vec<Pending> = []
+}
+
+pub fn open(backend: Backend, specs: [Spec], account: str = "local") -> Store
+    needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let state = read_state(backend)?
+    let store = Store { account: account.clone(), epoch: bw.id() }
+    require(store.epoch != "" && valid_id(account), "Missing account or store identity.")?
+    let kinds = Set.new<str>()
+    for spec in specs {
+        require(valid_id(spec.kind) && kinds.insert(spec.kind.clone()), "Invalid collection specification.")?
+        let rows = bw.items(rows_of(state, spec.kind).rows)
+        store.tables.push(Table { spec: spec.clone(), saved: rows.clone(), rows })
+    }
+    store
+}
+
+priv fn slot(store: Store, kind: str) -> u64 fails { Error } {
+    for i in 0..store.tables.len() { if store.tables[i].spec.kind == kind { return i } }
+    fail problem("Unknown collection: $kind")
+}
+
+pub fn records(store: Store, kind: str) -> Vec<str> fails { Error } {
+    store.tables[slot(store, kind)?].rows.clone()
+}
+
+pub fn replace(mut store: Store, kind: str, rows: Vec<str>) fails { Error } {
+    let i = slot(store, kind)?
+    let _ = index_rows(rows)?
+    store.tables[i].rows = rows.clone()
+}
+
+pub fn put(mut store: Store, kind: str, row: str) fails { Error } {
+    let i = slot(store, kind)?
+    let id = row_id(row)?
+    for j in 0..store.tables[i].rows.len() {
+        if bw.text(store.tables[i].rows[j], "id") == id {
+            store.tables[i].rows[j] = row.clone()
+            return
+        }
+    }
+    store.tables[i].rows.push(row.clone())
+}
+
+pub fn expect_rev(store: Store, kind: str, id: str, rev: u64) fails { Error } {
+    let i = slot(store, kind)?
+    compare_rev(kind, id, .Some(rev), revision(index_rows(store.tables[i].rows)?, id))?
+}
+
+/// Revision metadata is owned by the store. Keep fields in a stable order
+/// even when a caller reconstructed the record with a different key order.
+priv fn content(row: str, scope: Scope, account: str) -> str fails { Error } {
+    let fields: Vec<str> = []
+    for key in bw.keys(row) {
+        if key == "rev" || key == "savedAt" || key == "accountId" { continue }
+        let value = std.json.Value.parse(bw.raw(row, key)) catch { _ => fail problem("Invalid record value.") }
+        fields.push("${bw.q(key)}:${value.encode()}")
+    }
+    if scope == .Account { fields.push("\"accountId\":${bw.q(account)}") }
+    fields.sort()
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn changes_for(mut table: Table, account: str, now: u64, strict: bool, mut changes: Vec<Change>)
+    -> Option<Write> fails { Error } {
+    let before = index_rows(table.saved)?
+    let old_ids: Vec<str> = []
+    for row in table.saved { old_ids.push(bw.text(row, "id")) }
+    let ids: Vec<str> = []
+    let keep = Set.new<str>()
+    let spec = table.spec
+    let edit = Write { kind: spec.kind.clone() }
+    for i in 0..table.rows.len() {
+        let id = row_id(table.rows[i])?
+        require(keep.insert(id.clone()), "Duplicate record ID.")?
+        ids.push(id.clone())
+        let body = content(table.rows[i], spec.scope, account)?
+        let previous = revision(before, id)
+        if before.get_view(id) is .Some(old) && content(old, spec.scope, account)? == body {
+            table.rows[i] = old.to_owned()
+            continue
+        }
+        let rev = (previous ?? 0) + 1
+        require(rev <= MAX_REV, "Record revision exhausted.")?
+        let row = bw.put(bw.put(body, "rev", "$rev"), "savedAt", "$now")
+        if strict { edit.expected.push(Expectation { id: id.clone(), revision: previous }) }
+        table.rows[i] = row.clone()
+        edit.put.push(row)
+        changes.push(Change { kind: spec.kind.clone(), id, rev })
+    }
+    for id in old_ids {
+        if keep.contains(id) { continue }
+        edit.deleted.push(id.clone())
+        if strict { edit.expected.push(Expectation { id: id.clone(), revision: revision(before, id) }) }
+        changes.push(Change { kind: spec.kind.clone(), id: id.clone(), rev: 0, deleted: true })
+    }
+    if spec.ordered && ids != old_ids {
+        edit.order = .Some(ids)
+        if edit.put.is_empty() && edit.deleted.is_empty() {
+            changes.push(Change { kind: spec.kind.clone(), id: "*", rev: 0, reordered: true })
+        }
+    }
+    if edit.put.is_empty() && edit.deleted.is_empty() && edit.order.is_none() { return .None }
+    table.saved = table.rows.clone()
+    .Some(move edit)
+}
+
+priv fn persist(mut store: Store, mut backend: Backend, strict: bool, after: str)
+    -> Vec<Change> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let edits: Vec<Write> = []
+    let changes: Vec<Change> = []
+    let tables = store.tables.clone()
+    let now = bw.now()
+    for table in mut tables {
+        if changes_for(mut table, store.account, now, strict, mut changes)? is .Some(edit) { edits.push(move edit) }
+    }
+    if !edits.is_empty() {
+        if after != "" || !store.pending.is_empty() {
+            store.pending.push(Pending { edits, after: after.clone() })
+        } else { write_records(mut backend, edits)? }
+    }
+    store.tables = move tables
+    publish(mut store, changes)
+    changes
+}
+
+pub fn commit(mut store: Store, mut backend: Backend) -> Vec<Change> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if store.depth > 0 { store.dirty = true; return [] }
+    persist(mut store, mut backend, false, "")?
+}
+
+pub fn commit_with_listener(mut store: Store, mut backend: Backend, on_change: Vec<Change> -> ()) -> Vec<Change>
+    needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes = commit(mut store, mut backend)?
+    if !changes.is_empty() { on_change(changes) }
+    changes
+}
+
+pub fn commit_strict(mut store: Store, mut backend: Backend) -> Vec<Change> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    require(store.depth == 0, "Finish the batch before committing strictly.")?
+    flush(mut store, mut backend)?
+    persist(mut store, mut backend, true, "") catch {
+        e => {
+            if e.conflict.is_some() {
+                let state = read_state(backend)?
+                let changes: Vec<Change> = []
+                for table in mut store.tables {
+                    let rows = bw.items(rows_of(state, table.spec.kind).rows)
+                    refresh_table(mut table, rows, mut changes)?
+                }
+                publish(mut store, changes)
+            }
+            fail e
+        }
+    }
+}
+
+pub fn begin_batch(mut store: Store) { store.depth += 1 }
+
+priv fn close_batch(mut store: Store, mut backend: Backend, after: str)
+    -> Vec<Change> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    require(store.depth > 0, "No open batch.")?
+    store.depth -= 1
+    if store.depth != 0 || !store.dirty { return [] }
+    store.dirty = false
+    persist(mut store, mut backend, false, after)?
+}
+
+pub fn end_batch(mut store: Store, mut backend: Backend) -> Vec<Change> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    close_batch(mut store, mut backend, "")?
+}
+
+pub fn end_batch_after(mut store: Store, mut backend: Backend, gate: Completion)
+    -> Vec<Change> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    require(store.depth == 1, "Only the outer batch can defer persistence.")?
+    close_batch(mut store, mut backend, gate.key)?
+}
+
+/// Each deferred batch holds an immutable copy. Later edits cannot jump
+/// the gate or alter the contents of the earlier write.
+pub fn try_flush(mut store: Store, mut backend: Backend) -> bool needs { std.sys.Fs } fails { Error } {
+    require(store.depth == 0, "Finish the batch before flushing.")?
+    let done: u64 = 0
+    while done < store.pending.len() && store.pending[done].after.is_empty() {
+        write_records(mut backend, store.pending[done].edits) catch {
+            e => { store.pending.drop_front(done); fail e }
+        }
+        done += 1
+    }
+    store.pending.drop_front(done)
+    store.pending.is_empty()
+}
+
+pub fn try_flush_after(mut store: Store, mut backend: Backend, gate: Completion) -> bool needs { std.sys.Fs } fails { Error } {
+    if gate.latch.try_wait() {
+        for pending in mut store.pending {
+            if pending.after == gate.key { pending.after = "" }
+        }
+    }
+    try_flush(mut store, mut backend)?
+}
+
+pub fn flush(mut store: Store, mut backend: Backend) needs { std.sys.Fs } fails { Error } {
+    require(try_flush(mut store, mut backend)?, "Waiting on a batch completion.")?
+}
+
+pub fn flush_after(mut store: Store, mut backend: Backend, gate: Completion) needs { std.sys.Fs } fails { Error } {
+    gate.latch.wait()
+    require(try_flush_after(mut store, mut backend, gate)?, "Waiting on another batch completion.")?
+}

@@ -1,0 +1,177 @@
+/// Read-only comparison for ordinary linked worktrees. Never ask Git to
+/// execute hooks or filters in a profile. Unknown layouts are reported with
+/// a null file count. A clean comparison never grants permission to reset.
+namespace platform
+
+@derive(Copy)
+priv struct FactoryReadBudget {
+    bytes: u64 = 33_554_432
+    entries: u64 = 8192
+}
+
+priv struct FactoryBlob {
+    path: str
+    hash: [u8; 20]
+    executable: bool
+}
+
+priv fn factory_hash(kind: str, bytes: [u8]) -> [u8; 20] {
+    let object = std.bytes.Bytes.new()
+    object.push_str("$kind ${bytes.len}\0")
+    object.push_bytes(bytes)
+    std.crypto.sha1(object.view_of())
+}
+
+priv fn factory_read(path: str, limit: u64, mut budget: FactoryReadBudget) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { Error } {
+    let file = factory_regular(path, std.num.min(limit, budget.bytes))?
+    budget.bytes -= file.len()
+    file
+}
+
+/// Accept only plain stage-zero SHA-1 entries in v2/v3 indexes. A split,
+/// sparse, conflicted, linked, ignored or unrecognized layout stays unknown.
+priv fn factory_index(bytes: [u8], mut budget: FactoryReadBudget) -> Vec<FactoryBlob> fails { Error } {
+    if bytes.len < 32 || bytes[0..4] != b"DIRC" { fail corrupt() }
+    let version = std.bytes.load_u32_be(bytes, 4)
+    let count = std.bytes.load_u32_be(bytes, 8).to_u64()
+    let end = bytes.len - 20
+    if (version != 2 && version != 3) || count > budget.entries ||
+        !std.bytes.eq(std.crypto.sha1(bytes[0..end]), bytes[end..bytes.len]) { fail corrupt() }
+    budget.entries -= count
+    let at: u64 = 12
+    let entries: Vec<FactoryBlob> = []
+    for _ in 0..count {
+        if at + 62 >= end { fail corrupt() }
+        let mode = std.bytes.load_u32_be(bytes, at + 24)
+        let size = std.bytes.load_u16_be(bytes, at + 60).to_u64()
+        if (mode != 0o100644 && mode != 0o100755) || size == 0 || size >= 4095 ||
+            at + 62 + size >= end || bytes[at + 62 + size] != 0 { fail corrupt() }
+        let raw = std.bytes.Bytes.new()
+        raw.push_bytes(bytes[at + 62..at + 62 + size])
+        let path = raw.to_str() ?? fail corrupt()
+        if has_control(path) || path.starts_with("/") || path.contains("\\") || std.path.normalize(path) != path ||
+            path.starts_with("../") || path == ".." || path == "." || path.split("/").contains(".git") { fail corrupt() }
+        if !entries.is_empty() && entries[entries.len() - 1].path >= path { fail corrupt() }
+        let hash = [0u8; 20]
+        for i in 0..20 { hash[i] = bytes[at + 40 + i] }
+        entries.push(FactoryBlob { path, hash, executable: mode == 0o100755 })
+        at += ((62 + size + 8) / 8) * 8
+    }
+    while at < end {
+        if at + 8 > end || !std.text.is_ascii_upper(bytes[at]) { fail corrupt() }
+        at += 8 + std.bytes.load_u32_be(bytes, at + 4).to_u64()
+    }
+    if at != end { fail corrupt() }
+    entries
+}
+
+/// Git sorts index entries by their complete byte paths. This gives each
+/// directory one contiguous run, ordered as if its name ended with '/'.
+priv fn factory_tree(rows: Vec<FactoryBlob>, start: u64, prefix: str, depth: u64) -> (u64, [u8; 20]) fails { Error } {
+    if depth > 16 { fail corrupt() }
+    let tree = std.bytes.Bytes.new()
+    let i = start
+    while i < rows.len() && rows[i].path.starts_with(prefix) {
+        let relative = rows[i].path[prefix.len()..]
+        if (try relative.find("/")) is .Ok(slash) {
+            let name = relative[0..slash].clone()
+            let (next, hash) = factory_tree(rows, i, "$prefix$name/", depth + 1)?
+            if next == i { fail corrupt() }
+            tree.push_str("40000 $name\0")
+            tree.push_bytes(hash)
+            i = next
+        } else {
+            let mode = if rows[i].executable { "100755" } else { "100644" }
+            tree.push_str("$mode $relative\0")
+            tree.push_bytes(rows[i].hash)
+            i += 1
+        }
+    }
+    (i, factory_hash("tree", tree.view_of()))
+}
+
+/// If any staged content differs from HEAD, the working files alone cannot
+/// give a trustworthy count. Keep the checkout in the at-risk list.
+priv fn factory_head(registration: FactoryRegistration, tree: str, mut budget: FactoryReadBudget)
+    needs { std.sys.Fs } fails { Error } {
+    let common = registration.common
+    let id = factory_line("$common/refs/heads/${registration.head}")?
+    if id.len() != 40 { fail corrupt() }
+    for i in 0..id.len() {
+        let ch = id.byte(i)
+        if !std.text.is_ascii_digit(ch) && (ch < 'a' || ch > 'f') { fail corrupt() }
+    }
+    let object = "$common/objects/${id[0..2]}/${id[2..]}"
+    let file = factory_read(object, 262144, mut budget)?
+    let options = std.compress.deflate.Options { max_out: std.num.min(1_048_576u64, budget.bytes) }
+    let bytes = std.compress.deflate.inflate_zlib(file.view_of(), options) ?? fail corrupt()
+    budget.bytes -= bytes.len()
+    if std.enc.hex_str(std.crypto.sha1(bytes)) != id { fail corrupt() }
+    let text = std.text.from_utf8(bytes) ?? fail corrupt()
+    let nul = text.find("\0") ?? fail corrupt()
+    if text[0..nul] != "commit ${text.len() - nul - 1}" || !text[nul+1..].starts_with("tree $tree\n") { fail corrupt() }
+}
+
+priv fn factory_compare(dir: str, prefix: str, depth: u64, mut pending: Map<str, FactoryBlob>,
+    folders: Set<str>, mut budget: FactoryReadBudget) -> u64 needs { std.sys.Fs } fails { Error } {
+    if depth > 16 || !factory_real_dir(dir) { fail storage() }
+    let listing = std.sys.Fs.list_lossless(dir) ?? fail storage()
+    if !listing.invalid.is_empty() || listing.entries.len() > budget.entries { fail storage() }
+    budget.entries -= listing.entries.len()
+    let total: u64 = 0
+    for item in listing.entries {
+        let name = item.name
+        if depth == 0 && name == ".git" { continue }
+        if name == ".git" || name == ".gitignore" || name == ".gitattributes" || has_control(name) { fail storage() }
+        let path = "$dir/$name"
+        let key = "$prefix$name"
+        if item.kind == .Dir {
+            let count = factory_compare(path, "$key/", depth + 1, mut pending, folders, mut budget)?
+            // Porcelain groups all untracked children of a new directory.
+            total += if folders.contains(key) || count == 0 { count } else { 1 }
+            continue
+        }
+        if item.kind != .File { fail storage() }
+        let .Some(expected) = pending.remove(key) else { total += 1; continue }
+        let file = factory_read(path, 8_388_608, mut budget)?
+        let info = std.sys.Fs.lstat(path) ?? fail storage()
+        if expected.hash != factory_hash("blob", file.view_of()) || expected.executable != ((info.mode & 0o100) != 0) {
+            total += 1
+        }
+    }
+    total
+}
+
+priv fn factory_changed(checkout: str, registration: FactoryRegistration, mut budget: FactoryReadBudget) -> u64
+    needs { std.sys.Fs } fails { Error } {
+    let path = "${registration.admin}/index"
+    if exists("$path.lock")? || exists("${registration.common}/info/attributes")? { fail storage() }
+    let exclude = "${registration.common}/info/exclude"
+    if exists(exclude)? {
+        let contents = factory_read(exclude, 65536, mut budget)?.to_str() ?? fail corrupt()
+        for line in contents.split("\n") {
+            if !line.trim().is_empty() && !line.starts_with("#") { fail storage() }
+        }
+    }
+    let before = std.sys.Fs.lstat(path) ?? fail storage()
+    let index = factory_read(path, 4_194_304, mut budget)?
+    let rows = factory_index(index.view_of(), mut budget)?
+    let (_, tree) = factory_tree(rows, 0, "", 0)?
+    factory_head(registration, std.enc.hex_str(tree), mut budget)?
+    let pending = Map.new<str, FactoryBlob>()
+    let folders = Set.new<str>()
+    for row in rows {
+        pending.insert(row.path.clone(), row.clone())
+        let path = row.path.clone()
+        loop {
+            let parent = std.path.parent(path) ?? break
+            if parent.is_empty() || parent == path { break }
+            let _ = folders.insert(parent.clone())
+            path = parent.clone()
+        }
+    }
+    let count = factory_compare(checkout, "", 0, mut pending, folders, mut budget)?
+    if before != (std.sys.Fs.lstat(path) ?? fail storage()) || exists("$path.lock")? { fail storage() }
+    count + pending.len()
+}
