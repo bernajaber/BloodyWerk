@@ -19,6 +19,8 @@ Send UTF-8 JSON objects with distinct keys unless a route specifies a form or bi
 
 Times are Unix milliseconds. Last-seen updates are throttled to about once per minute. Only the pairing and sign-in responses return a new bearer. Neither device nor session listings include token digests.
 
+After an unexpected request failure, an operator's verbose health response includes `errors` with `error_source: "cloud_http"`, `handled: true` and a process-local `count`. The counter resets at restart. It never contains messages, request paths, headers or account IDs. Devices and account sessions do not see this counter. HTTP 500 responses use a fixed error message.
+
 ## Account login
 
 Use the operator bearer on the auth routes or the Google-only login bearer described in [README.md](README.md). Account sessions and paired devices cannot authorize new logins.
@@ -34,6 +36,8 @@ Use the operator bearer on the auth routes or the Google-only login bearer descr
 ```json
 {"name":"getWorkspace","args":[]}
 ```
+
+With neither `FOLDERS` nor a text model configured, a workspace has `local: false`, an empty `placements` array and the default draft target `activePlacement: "cloud"`. Full workspace updates carry the same fields. An empty list means there is no available runner. Repository metadata can be organized before configuring a provider. Always check `serverTurns` and `cloudProjects` independently before requesting either feature.
 
 For ordinary host calls the server checks `protocol.names()`, rejects `protocol.local_only(name)`, enforces the per-mode method policy, validates `protocol.parse_args` and passes the encoded argument array to `host.call(name,args,root,cwd)`. A successful call returns `{"ok":true,"value":…}`. A binary value uses `{"$bytes":"AQID"}` with standard base64. Clients cannot set `root` or `cwd`. The account or owner determines both paths. In cloud modes the same public scratchpad calls use the account storage adapter after the same method and argument checks.
 
@@ -185,7 +189,11 @@ The disabled provider route returns 503 in account mode. Cloud operation failure
 
 The MCP routes require a pairing-mode operator or device, or an account session. `GET` and `HEAD /oauth/mcp/client-metadata.json` return OAuth client metadata. `POST /oauth/mcp/<provider>/token` accepts URL-encoded `authorization_code` grants with `code`, `code_verifier` and an allowed `redirect_uri`, or `refresh_token` grants with `refresh_token` and optional `scope`. An optional `resource` is forwarded. The server supplies the configured client ID and secret. It forwards only selected fields to a fixed endpoint. `POST /oauth/mcp/github/revoke` takes `access_token` and optionally `refresh_token` and returns 204 on confirmation. Provider routes have a shared 30-request-per-minute limit and a 4 KiB form limit. The desktop callback is `http://127.0.0.1:33418/oauth/callback`. The host has no pending interactive MCP sign-in handler in this build, so `/oauth/mcp/callback` returns 404. Providers that require anonymous client metadata discovery cannot fetch the protected document directly.
 
+Token replies include an access token and available token type, scope, refresh token, identity token and lifetimes. Other fields and provider diagnostics are discarded. Treat successful replies as secrets. A failed provider grant may arrive as an OAuth error object on HTTP 200. Check for a grant before using it. Rate-limited responses include `Retry-After` in whole seconds. An explicitly trusted proxy can enable separate rate windows per final numeric address, with a maximum of 5,000 tracked windows. Forwarded addresses are never used for authentication.
+
 `GET` and `HEAD` serve files when `WEB_DIR` is set. When an HTTPS `PUBLIC_URL` is configured, web routes requested on another host redirect to that origin. API, health, preview and `/assets/` paths keep their own routing. Missing app routes fall back to `index.html` or `web.html`. Missing assets return 404. `/_preview/pending.attachments/<uuid>`, `/_preview/<thread-uuid>.attachments/<filename>` and `/_preview/<thread-uuid>.<preview-id>/<path>` serve staged files, allowed attachments and saved pages, with account-scoped blob fallback for saved content. Preview HTML has a sandbox CSP. `/_preview/kit/` maps `mermaid.js`, `elk.js` and `inter.woff2` to locally supplied `WEB_DIR/kit/mermaid.min.js`, `elk.bundled.js` and `inter-latin-wght-normal.woff2`, with the short names as fallbacks. No kit library is downloaded at runtime. Static files are limited to 50 MiB and support single byte ranges.
+
+Saved previews with a version 1 manifest resolve only files listed in it. The server checks each uncompressed SHA-256 and any declared size before serving bytes. Non-HTML assets support negotiated gzip. Ranges use uncompressed offsets. Preview responses default to `no-store`. When the operator enables private asset caching, verified non-HTML assets include a weak ETag and support `If-None-Match` with HTTP 304 after authorization and verification. Responses vary by bearer and content encoding. HTML, staged media and attachments stay uncached.
 
 The server accepts up to 64 concurrent sockets, a 16 KiB request head, a 128 MiB aggregate socket buffer budget and a 4 MiB pending queue per event stream. Ordinary requests and responses have a 30-second deadline. HTTP/1.1 requires `Host`. Repeated headers, ambiguous body lengths, chunk extensions and trailers are rejected. `Expect: 100-continue` is honored after header authorization. Request size limits also apply to chunked transfers.
 
