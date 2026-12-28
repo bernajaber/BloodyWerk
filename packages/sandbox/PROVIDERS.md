@@ -63,3 +63,54 @@ The rule is a fragment, with no execution or network grants. The production
 command and build profiles remain independent of it. The native fixtures
 inspect the folder parameters and use synthetic Git layout files inside
 disposable directories. They do not run Git, a shell or a kernel sandbox.
+
+## Typed boxes
+
+`BoxProvider` supplies creation, start, stop, deletion, directory creation,
+text writes, byte reads, stat and listing. `box_text` validates UTF-8.
+Missing files report `ENOENT` on read and an absent stat. The native
+`MemoryBoxes` layer implements this interface entirely in memory. Each
+layer owns at most eight independent volumes, each limited to 2,048
+entries, 8 MiB of text and 4 MiB per file. Modification times advance
+with successful writes. Stopping a volume retains its contents.
+Dropping the layer discards all its volumes.
+
+The host installs a provider explicitly. `ProviderRegistry` stores typed
+constructors by kind and preserves registration order. A constructor can
+build configuration data without acquiring any external capabilities.
+This library includes no provider account, transport credentials or live
+cloud connection.
+
+### Cloud sessions
+
+Install a `BoxProvider`, a `BoxCheckouts` implementation for repository
+operations and a `CloudHost` observer for progress, saved IDs and retry
+delays. Create a `CloudSession` with `cloud_session(options)`. Pass it
+by mutable borrow to `cloud_read`, `cloud_write`, `cloud_run`, `stop_cloud`
+and `destroy_cloud`. Retain the same provider across those calls.
+Resolving a guest path alone starts no machine. Guest paths are
+case-sensitive POSIX paths regardless of the host OS.
+
+The first operation creates a box or wakes its saved ID. A wake can make
+three attempts, waiting one and then two base delays. An authorization
+failure ends the wake immediately. Only a confirmed gone box permits
+replacement. A new ID is reported before checkout so failed preparation
+can resume on the same box. A repository with no origin becomes a
+persistent scratch folder. A selected view can restore a declared
+worktree on demand. Main checkouts and views share one readiness state.
+The host receives an empty progress event on completion or failure.
+
+### Foreground provider calls
+
+`BoxProcesses` and `BoxListener` are additional, explicit capabilities.
+They supply opaque provider handles, timed polling, cancellation and
+output callbacks. `local_box_run` filters a supplied environment using
+`machine_env`. `cloud_run` resolves the working directory in the selected
+view. The module has no implementation that spawns a host process.
+
+Both adapters bound a capture to 32 MiB of incoming data and 131,072
+polls. A call retains the tail of each channel and the start and end of
+the combined output, with complete UTF-8 characters at both cuts.
+Timeout reports an absent exit code. Cancellation of a direct program
+reports `ABORT_ERR`. A failed open has no handle to release. After a
+provider accepts a command, a stream failure never replays that command.
