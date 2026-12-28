@@ -1,0 +1,164 @@
+/// The host supplies only live events, its startup time and a refresh hook.
+/// Keep consumed events in Forge storage so reconnects and restarts cannot
+/// advance a ticket twice. A witnessed draft is scoped to one host run.
+namespace forge
+
+pub enum LinearEvent {
+    TurnStarted(str),
+    ThreadPr { thread: str, pr: str },
+    WorktreePr { project: str, worktree: str, pr: str },
+}
+
+pub service LinearRefresh {
+    fn refresh(project: str)
+}
+
+@derive(std.Json)
+priv struct ProgressMarkers {
+    started: bool = false,
+    review: bool = false,
+    boot: u64 = 0,
+    drafts: Vec<str> = [],
+}
+
+priv struct ProgressOwner {
+    thread: str,
+    project: str,
+    issue: str,
+    enabled: bool,
+    owner: bool,
+}
+
+priv fn progress_issue(book: LinkBook, thread: str) -> str {
+    let link = bw.raw(link_row(book, thread), "issue")
+    let id = bw.text(link, "id")
+    if !visible(thread, bw.text(thread, "projectId"), "local") || bare_issue(id) != id ||
+        first(bw.text(link, "provider"), "linear") != "linear" ||
+        !one_of(["user","start"], bw.text(link, "source")) { return "" }
+    id
+}
+
+priv fn progress_owner(ctx: Context, event: LinearEvent) -> ProgressOwner needs { Local, std.sys.Fs } fails { Problem } {
+    let ws = workspace_view(ctx)?
+    let tid = match event {
+        .TurnStarted(id) => id.clone(),
+        .ThreadPr { thread, .. } => thread.clone(),
+        .WorktreePr { .. } => "",
+    }
+    let pid = match event {
+        .WorktreePr { project, .. } => project.clone(),
+        _ => thread_project(ctx, ws, tid)?,
+    }
+    let project = find_project(ws, pid)?
+    let threads = all_threads(ctx, ws, pid)?
+    let book = read_links(links_file(ctx.root, pid))?
+    let thread = by_id(threads, tid)
+    if !tid.is_empty() && progress_issue(book, thread).is_empty() { fail problem("No explicit Linear link.") }
+    if !(event is .TurnStarted(_)) {
+        let tree = match event {
+            .WorktreePr { worktree, .. } => worktree.clone(),
+            _ => bw.text(thread, "worktreeId"),
+        }
+        // PRs belong to a checkout. Even on the main checkout do not infer
+        // which of two different explicitly linked tickets the PR concerns.
+        let linked = ""
+        thread = "null"
+        for row in threads {
+            if bw.text(row, "worktreeId") != tree { continue }
+            let issue = progress_issue(book, row)
+            if issue.is_empty() { continue }
+            if !linked.is_empty() && issue != linked { fail problem("Ambiguous Linear links.") }
+            linked = issue.clone()
+            if thread == "null" || bw.num(row, "createdAt") < bw.num(thread, "createdAt") { thread = row.clone() }
+        }
+    }
+    let issue = progress_issue(book, thread)
+    if issue.is_empty() || bw.text(thread, "id").is_empty() { fail problem("No explicit Linear link.") }
+    let groups = bw.items(bw.raw(project, "groups"))
+    let group = by_id(groups, group_for(project, thread))
+    if group == "null" { group = by_id(groups, "default") }
+    let owner = bw.raw(thread, "owner")
+    let local_owner = owner == "null" || (!bw.text(ws, "hostId").is_empty() && bw.text(owner, "hostId") == bw.text(ws, "hostId"))
+    ProgressOwner { thread, project: pid.clone(), issue, enabled: bw.raw(group, "autoLinearStatus") != "false", owner: local_owner }
+}
+
+priv fn live_first_turn(events: Vec<str>) -> bool {
+    for i in 0..events.len() {
+        if bw.text(events[i], "type") == "turn.started" { return i + 1 == events.len() }
+    }
+    false
+}
+
+priv fn record_progress(path: str, markers: ProgressMarkers) -> bool needs { std.sys.Fs } {
+    bw.save(path, std.json.encode(markers))
+}
+
+priv fn on_linear_event(ctx: Context, boot: u64, event: LinearEvent) -> bool
+    needs { Local, std.sys.Fs, std.sys.Env, LinearWorkflow, LinearRefresh } fails { Problem } {
+    let _ = require_projects(ctx)?
+    let before = progress_owner(ctx, event)?
+    if !before.owner { return false }
+    let tid = bw.text(before.thread, "id")
+    let key = digest("${before.project}\0$tid\0${bw.num(before.thread, "createdAt")}")
+    let file = std.path.join(ctx.root, "forge/progress/$key.json")
+    let guard = lock_file(file)?
+    defer std.sys.Fs.Lock.release(move guard)
+    let data = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { kind: .NotFound, .. } => std.json.encode(ProgressMarkers {}),
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    if !bw.unique_json(data) { return false }
+    let seen = std.json.decode<ProgressMarkers>(data) catch { std.json.Bad { .. } => return false }
+    let known = bw.raw(before.thread, "linearProgress")
+    let target = if event is .TurnStarted(_) {
+        if seen.started || bw.flag(known, "started") || !live_first_turn(events_for(ctx, tid)?) { return false }
+        seen.started = true
+        LinearStep.Started
+    } else {
+        if seen.review || bw.flag(known, "review") { return false }
+        let pr = match event {
+            .ThreadPr { pr, .. } => pr.clone(),
+            .WorktreePr { pr, .. } => pr.clone(),
+            _ => return false,
+        }
+        let url = bw.text(pr, "url")
+        if !bw.unique_json(pr) || bw.num(pr, "number") == 0 || (pr_from_url(url) ?? 0) != bw.num(pr, "number") { return false }
+        if seen.boot != boot { seen.boot = boot; seen.drafts = [] }
+        let draft = digest(url)
+        if bw.text(pr, "state") == "draft" {
+            if !seen.drafts.contains(draft) && seen.drafts.len() < 100 {
+                seen.drafts.push(draft)
+                let _ = record_progress(file, seen)
+            }
+            return false
+        }
+        let born = bw.num(pr, "createdAt")
+        if bw.text(pr, "state") != "open" || (!seen.drafts.contains(draft) &&
+            (born == 0 || born < std.num.max(boot, bw.num(before.thread, "createdAt")))) { return false }
+        seen.review = true
+        LinearStep.Review
+    }
+    // Consume even a rejected transition. Recheck the current owner, group
+    // and explicit link after waiting for any preceding transition.
+    if !record_progress(file, seen) || !before.enabled { return false }
+    let _ = require_projects(ctx)?
+    let current = progress_owner(ctx, event)?
+    if !current.enabled || !current.owner || current.issue != before.issue || current.project != before.project ||
+        bw.text(current.thread, "id") != tid || bw.num(current.thread, "createdAt") != bw.num(before.thread, "createdAt") {
+        return false
+    }
+    if !advance_linear_issue(current.issue, target) { return false }
+    LinearRefresh.refresh(current.project)
+    true
+}
+
+/// Called by the owning host after appending a live first turn or observing
+/// a PR. No RPC or background polling invokes a workflow write by itself.
+pub fn observe_linear_event(root: str, cwd: str, boot: u64, event: LinearEvent) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random,
+        std.sys.Net, LinearWorkflow, LinearRefresh } {
+    if !absolute(root) || !absolute(cwd) || boot == 0 { return false }
+    let ctx = Context { root: root.clone(), cwd: cwd.clone() }
+    provide { LiveLocal } { on_linear_event(ctx, boot, event) ?? false }
+}

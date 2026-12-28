@@ -1,6 +1,6 @@
 # Forge
 
-Blood 0.0.25 port of Werk's GitHub checks, repository picker, branch PRs, reviews, issue links, Linear planning, project activity and launches. The only public functions are `forge.methods()` and `forge.call(name, args, root, cwd)`.
+Blood 0.0.25 port of Werk's GitHub checks, repository picker, branch PRs, reviews, issue links, Linear planning, project activity and launches. The RPC entry points are `forge.methods()` and `forge.call(name, args, root, cwd)`.
 
 The caller supplies `std.sys.Fs`, `std.sys.Env`, `std.sys.Clock`, `std.sys.Process`, `std.sys.Random` and `std.sys.Net`. The settings RPC needs the network service. Pass the private absolute app data directory as `root` and the resolved absolute checkout as `cwd`. The host must resolve a thread or Place before dispatching a checkout operation. Project reads resolve the project's main folder through workspace for connector permissions. The input is a JSON array encoded as a string. Results are JSON strings with `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. Case-sensitive names come from the upstream IPC channels.
 
@@ -66,7 +66,13 @@ The production command adapter targets Unix systems with `/usr/bin/git` and `/us
 
 Checks cache successful repository discovery for one minute per checkout and origin. Writes verify the repository again. On a review head mismatch, Forge compares the two commits locally. If the live object is missing it attempts to fetch just the approved repository’s PR head over HTTPS, without moving a branch or replacing `FETCH_HEAD`. A failed comparison still refuses the review.
 
-For MCP, the host must have called `connectors.prepare(root, projectFolder, "", false, "auto")` for trusted read grants. Forge uses `connectors.invoke` with the same scope. Grant only the needed tools from `get_user`, `get_issue`, `get_project`, `list_issue_statuses`, `list_issues`, `list_projects` and optional Plain `get_thread`. The recent picker uses the active folder. A connector error preserves existing automatic links unless the response explicitly identifies a missing record. Forge makes no Linear writes.
+For MCP, the host must have called `connectors.prepare(root, projectFolder, "", false, "auto")` for trusted read grants. Forge uses `connectors.invoke` with the same scope. Grant only the needed tools from `get_user`, `get_issue`, `get_project`, `list_issue_statuses`, `list_issues`, `list_projects` and optional Plain `get_thread`. The recent picker uses the active folder. A connector error preserves existing automatic links unless the response explicitly identifies a missing record. Forge RPCs make no Linear writes.
+
+### Host workflow events
+
+The owning host can opt into `forge.advance_linear_issue(id, step)` using the separate `LinearWorkflow` service. `VerifiedLinear(LinearAccess { root, cwd, policy, catalog })` accepts a persistent preflight's verified descriptor array and matching host policy. The connector requires an already authorized `yolo` policy, read grants for `get_issue` and `list_issue_statuses`, and an explicit write grant for `save_issue`. Each invocation revalidates the receipt. Direct API keys disable this adapter. The host remains responsible for checking caller ownership and write permissions. Do not elevate a turn's policy to enable this workflow.
+
+`forge.observe_linear_event(root, cwd, boot, event)` takes the host startup time in milliseconds and a `LinearEvent` after a live first turn, thread PR or worktree PR. Provide `LinearRefresh.refresh(project)` to update the project view after a successful change. A transition requires an explicit issue link, a unique team workflow, verified closed blockers and an unchanged final read. Per-thread locks and durable markers serialize updates and prevent replay after restart or rejection. The host must wire those events explicitly. The standard RPC dispatcher does not initiate transitions.
 
 ## Host integration and limits
 
@@ -80,17 +86,16 @@ For MCP, the host must have called `connectors.prepare(root, projectFolder, "", 
 
 ## Verification
 
-From the repository root, use the package-scoped verifier. Its dependency copies reside in the forge scratch workspace.
+From the repository root, run the pinned compiler after bootstrapping.
 
 ```sh
-export EXTRA_PKGS="workspace gitops settings models tasks connectors knowledge"
-.local/verify forge check packages/forge
-.local/verify forge lint packages/forge
-BLOOD_NO_VERDICT_CACHE=1 .local/verify forge test packages/forge
+.local/toolchain/blood --frozen check packages/forge
+.local/toolchain/blood --frozen lint packages/forge
+BLOOD_NO_VERDICT_CACHE=1 .local/toolchain/blood --frozen test packages/forge packages/host/forge_*tests.blood
 ```
 
 Tests use recorded subprocess and service interactions, memory filesystems and isolated temporary directories. Integration fixtures disable native processes and simulate the network. They exercise real workspace, settings and task storage, including a new blank Todo thread and a Linear ticket with a scripted GraphQL response. The queue test checks that a mismatched turn cannot consume the message and that a matching turn does. No live GitHub, Linear, Plain, model or user repository access is required.
 
-Some parity fixtures run local Git with a disposable bare repository, a restricted environment and only the file transport enabled. They replace GitHub responses with a Blood service. The checks tab protocol tests live in `packages/host/forge_protocol_tests.blood`.
+Some parity fixtures run local Git with a disposable bare repository, a restricted environment and only the file transport enabled. They replace GitHub responses with a Blood service. The checks tab protocol tests live in `packages/host/forge_protocol_tests.blood`. The workflow test in `packages/host/forge_workflow_tests.blood` exercises real connector preflight, a local HTTP server and a temporary workspace.
 
 The fixtures follow Werk's `checks-gh`, `checks-handlers`, `github-repos`, `branch-pr`, PR review, `issue-link`, `issue-service`, `ticket-plan`, `linear-cache`, `project-catch-up`, `project-launch` and project task starter behavior.
