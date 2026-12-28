@@ -22,9 +22,21 @@ All public functions have no `fails` clause. Except for the raw helpers in the l
 | `take_reply(root, thread, request_id)` | Matching one-shot question response or `null` | Fs, Clock |
 | `group_impact(root, project_id, group_id)` | `{memories, revision}` across all active records, independent of the search limit | Fs, Clock |
 | `delete_group_memory(root, project_id, group_id)` | Number of entries removed, including stale or expired entries | Fs, Clock |
+| `memory_model(thread, choices)` | A one-shot model descriptor or `null` | None |
+| `memory_calls(root)` | Recent model calls in completion order | Fs |
+| `classify_candidates(root, input)` | Ordered labels and token usage | Fs, Clock, host-provided `MemoryModel` |
+| `review_project_threads(root, input)` | Suggested facts and reversals for one batch | Fs, Clock, host-provided `MemoryModel` |
 | `methods()` | Raw `Vec<str>` of registered RPC names | None |
 | `definitions(policy)` | Raw JSON array of OpenAI chat function descriptors | None |
 | `requires_approval(name, input, policy)` and `clean_text(s)` | Raw boolean and redacted plain string, respectively | None |
+
+### Host-provided memory models
+
+The optional `MemoryModel` service lets the host supply `generate(request)`, `cancelled()` and `on_call(record)`. The host owns the connection, enforces the requested timeout and stops in-flight work on cancellation. Requests include a prompt, system instructions, a schema name, output limit and no tools. Return JSON with `text`, optional `model`, `finishReason`, `usage` with `inputTokens` and `outputTokens`, or an `error`. A nonempty root enables a separate best-effort call log. It records counts, timings, model id and a bounded error, excluding prompts and responses. The host should keep sensitive content out of diagnostic messages.
+
+`memory_model` takes descriptors with `id`, `providerId` and `modelId`. Settings can supply `observerModel`, `smallModel`, `providerSmall`, `catalog` and enabled `models`. The host marks connected choices with `connected` and failed resolutions with `unavailable`. Keep credentials in the host.
+
+Classification takes `items` with scope, text and optional source in `from`, plus optional `project`, `topics` and `memory` rows with id and text. Calls run serially in batches of twelve. A malformed batch gets one retry in two halves. A failed half fails the whole operation. Review takes pre-screened `threads` with id, title and text in chronological order, `known` strings, `noted` rows with id and text, and a `max` fact count. Neither method can modify the memory store.
 
 ### IPC methods
 
