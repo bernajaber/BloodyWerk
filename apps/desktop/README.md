@@ -51,7 +51,7 @@ Use Command on macOS or Control on Linux and Windows with **T** to open **New ar
 
 From Chat, press **Command+Shift+E** on macOS or **Control+Shift+E** on Linux and Windows to show Files alongside your conversation. Press the same shortcut to close the empty explorer. Your draft and the Forward destination stay available.
 
-**Back** returns to the tab you covered, even if you picked a tab in another group. Moving focus between visible panes keeps **Forward** available. Navigation remembers up to 100 places in the current window.
+**Back** returns to the tab you covered, even if you picked a tab in another group. Moving focus between visible panes keeps **Forward** available. The toolbar skips closed tabs and deleted threads. An arrow dims when no destination remains in that direction. Navigation remembers up to 100 places in the current window.
 
 Right-click a tab to pin it or set its color. Pinned tabs appear first. Closing the selected tab returns to the previous tab in its group if it is still open. A second close chooses a neighbor. **W** with Command or Control leaves pinned tabs open. Hiding a terminal tab keeps its shell running. Use **Close terminal** in the terminal panel to end it.
 
