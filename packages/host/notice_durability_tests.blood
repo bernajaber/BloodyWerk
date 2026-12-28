@@ -1,0 +1,113 @@
+namespace host
+
+priv fn durable_notice(n: u64) -> str {
+    let key = std.enc.hex_32(std.crypto.sha256("$n"))
+    "{\"type\":\"mcp.update\",\"key\":\"$key\",\"message\":\"Source: update\"}"
+}
+
+priv layer NoticeDuringTurn(h: Home, attempts: std.sync.Mutex<Vec<bool>>): Progress needs { Services } {
+    fn cancelled() -> bool { false }
+    fn event(row: str) {
+        if bw.text(row, "type") != "turn.started" { return }
+        let delivered = mcp_append(h, bw.text(row, "sessionId"), durable_notice(3))
+        attempts.with { seen => seen.push(delivered) }
+    }
+}
+
+priv fn notice_attention(h: Home, cursor: str, id: str) -> str needs { Services, std.r#test.Asserts } fails { Problem } {
+    let deltas = bw.items(workspace_value(h, "getWorkspaceChanges", "[$cursor]")?)
+    assert deltas.len() == 1 && bw.raw(deltas[0], "base") == cursor
+    let rows = bw.items(bw.raw(bw.raw(deltas[0], "threads"), "put"))
+    assert rows.len() == 1 && bw.text(rows[0], "id") == id && bw.flag(rows[0], "unread")
+    assert bw.text(rows[0], "status") == "idle"
+    bw.raw(deltas[0], "cursor")
+}
+
+priv fn observe_notice(h: Home, listener: std.os.Fd, prompt: str, attempts: std.sync.Mutex<Vec<bool>>)
+    -> (str, Vec<str>) needs { Services } {
+    provide { NoticeDuringTurn(h, attempts) } {
+        model_fixture(h, listener, prompt, [text_reply("hello")])
+    }
+}
+
+priv fn deliver_notice(h: Home, id: str) -> bool needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns,
+    std.os.Libc, FileSystem, std.tasks.Tasks
+} {
+    provide { std.sys.Env.Empty } { mcp_append(h, id, durable_notice(1)) }
+}
+
+test "MCP updates become visible only after a durable write and never enter the provider history" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let id = new_thread(h, "{}")?
+            let tid = bw.q(id)
+            let _ = workspace_value(h, "renameThread", "[$tid,\"updates\"]")?
+            let _ = workspace_value(h, "coverThread", "[true]")?
+            let initial = bw.at(workspace_value(h, "getWorkspaceChanges", "[null]")?, 0)
+            let cursor = bw.raw(initial, "cursor")
+            let dir = "${h.root}/workspace"
+            let original = std.sys.Fs.read_text("$dir/index.json")?
+            let block = "$dir/index.json.pending"
+            std.sys.Fs.make_dir_all(block)?
+            assert !mcp_append(h, id, durable_notice(1))
+            assert std.sys.Fs.read_text("$dir/index.json")? == original
+            assert workspace_value(h, "getWorkspaceChanges", "[$cursor]")? == "[]"
+            let untouched = selected_session(h, id)?
+            assert bw.raw(untouched, "events") == "[]" && bw.raw(untouched, "nextSeq") == "0"
+            let summary = bw.at(workspace_value(h, "searchThreads", "[$tid]")?, 0)
+            assert bw.text(summary, "id") == id && !bw.flag(summary, "unread")
+            for file in std.sys.Fs.list(dir)? { assert !file.name.starts_with("events-") }
+            std.sys.Fs.remove_tree(block)?
+            let outcomes = scope {
+                let one = fork { deliver_notice(h.clone(), id.clone()) }
+                let two = fork { deliver_notice(h.clone(), id.clone()) }
+                [one.join_ok(), two.join_ok()]
+            }
+            assert outcomes == [true, true]
+            cursor = notice_attention(h, cursor, id)?
+            let after = selected_session(h, id)?
+            assert bw.raw(after, "nextSeq") == "1" && bw.text(after, "status") == "idle"
+            let reopened = at_home(h.root, h.cwd)
+            assert mcp_append(reopened, id, durable_notice(1))
+            assert workspace_value(reopened, "getWorkspaceChanges", "[$cursor]")? == "[]"
+            assert selected_session(reopened, id)? == after
+            let _ = workspace_value(h, "markThreadsRead", "[[$tid],true]")?
+            let read = bw.at(workspace_value(h, "getWorkspaceChanges", "[$cursor]")?, 0)
+            assert !bw.flag(bw.at(bw.raw(bw.raw(read, "threads"), "put"), 0), "unread")
+            cursor = bw.raw(read, "cursor")
+            assert mcp_append(reopened, id, durable_notice(2))
+            let _ = notice_attention(h, cursor, id)?
+            let session = selected_session(h, id)?
+            let events = bw.items(session_events(h, id, session)?)
+            assert events.len() == 2 && context.history(bw.raw(session, "events")) == "[]"
+            for i in 0..2 {
+                let row = events[i]
+                assert bw.text(row, "type") == "mcp.update" && bw.text(row, "sessionId") == id
+                assert bw.raw(row, "seq") == "$i" && bw.text(row, "message") == "Source: update"
+                assert bw.text(row, "key") == bw.text(durable_notice(i + 1), "key")
+                assert bw.num(row, "at") > 0 && protocol.validate_schema("CoreEvent", row).is_empty()
+            }
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let prompt = bw.put(turn_options(std.sys.Net.local_port(listener)?, "hello"), "threadId", tid)
+            let attempts = std.sync.Mutex.new<Vec<bool>>([])
+            let (reply, sent) = observe_notice(h, listener, prompt, attempts)
+            assert std.sync.Mutex.into_inner(move attempts) == [false]
+            assert bw.text(verified(reply), "status") == "completed" && sent.len() == 1
+            let body = request_body(sent[0])
+            assert body.contains("hello") && !body.contains("Source: update")
+            let complete = selected_session(h, id)?
+            let saved = bw.items(session_events(h, id, complete)?)
+            assert saved.len() > 3 && saved[0] == events[0] && saved[1] == events[1]
+            assert bw.raw(saved[2], "seq") == "2" && bw.text(saved[2], "type") == "turn.started"
+            for i in 2..saved.len() { assert bw.text(saved[i], "type") != "mcp.update" }
+            let _ = workspace_value(h, "archiveThreads", "[[$tid],true]")?
+            assert !mcp_append(h, id, durable_notice(3))
+            assert bw.raw(selected_session(h, id)?, "events") == bw.raw(complete, "events")
+        }
+    }
+}
