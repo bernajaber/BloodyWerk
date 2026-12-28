@@ -1,0 +1,124 @@
+namespace host
+
+/// Model one extra tool that blocks after its start was published. The first
+/// call still takes the production script interpreter and local file sandbox.
+priv layer HangAfterRead(entered: std.sync.Latch, release: std.sync.Latch): Foreground needs { Runtime } {
+    fn execute(home: Home, mut r: Run, call: core.Call, _scripts: scriptkit.SessionState) -> bool fails { Problem } {
+        if call.name != "hang" { return false }
+        if call.id != "c2" || call.invalid || call.input != "{}" || !core.offers(r.tools, "hang") {
+            fail problem("Unexpected hanging call.")
+        }
+        core.begin_tool(mut r.turn, bw.now())
+        publish(home, mut r)?
+        entered.count_down()
+        if !release.wait_timeout(std.time.millis(12_000)) { fail problem("No reader observed the live tool.") }
+        // Stop at this boundary without returning a result, finalizing the
+        // turn or running the normal process-exit marker cleanup.
+        fail problem("Test owner stopped in hang.")
+    }
+}
+
+priv fn run_until_hang(h: Home, mut r: Run, entered: std.sync.Latch, release: std.sync.Latch)
+    needs { Runtime } fails { Problem } {
+    provide { HangAfterRead(entered, release) } { drive(h, mut r)? }
+}
+
+priv fn live_read_probe(h: Home, id: str, entered: std.sync.Latch, release: std.sync.Latch)
+    -> str needs { Services } {
+    defer release.count_down()
+    if !entered.wait_timeout(std.time.millis(12_000)) { return "No hanging tool." }
+    let reader = at_home(h.root, h.cwd)
+    if !race_held(reader, id) || recover_profile(reader) != 0 { return "Live recovery took the turn." }
+    selected_session(reader, id) ?? "Could not reopen the live session."
+}
+
+priv fn abandon_after_first_read(h: Home, id: str, options: str, listener: std.os.Fd)
+    -> str needs { Runtime, std.r#test.Asserts } fails { Problem } {
+    let lock = lock_thread(h, id)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let token = bw.id()
+    assert bw.save(turn_path(h.root, id, "active"), token)
+    let r = prepare(h, id, normalize_options(options)?, token)?
+    assert !remember_local_run(h, r).is_empty()
+    assert core.watch_history(mut r.turn)
+    let tools = bw.items(scriptkit.definitions("read-only", false))
+    tools.push(core.describe("hang", "never finishes", "{}", "[]"))
+    r.tools = core.array(tools)
+    r.system_prompt = context.system(r.options, h.cwd, "{}", r.tools)
+    let input = r#"{"title":"Read a.txt","code":"return await fs.read('a.txt');"}"#
+    let response = batch_reply([batch_call("c1", "run_script", input), batch_call("c2", "hang", "{}")])
+    let entered = std.sync.Latch.new(1)
+    let release = std.sync.Latch.new(1)
+    let done = std.sync.Atomic.new<u32>(0)
+    let (attempt, live, requests) = scope {
+        let provider = fork { serve_steps(listener, [response.clone()], done) }
+        let reader = fork { live_read_probe(h, id, entered, release) }
+        let attempt = try run_until_hang(h, mut r, entered, release)
+        if !entered.try_wait() { entered.count_down() }
+        done.store(1, std.sync.Ordering.Release)
+        (attempt, reader.join_ok(), provider.join_ok())
+    }
+    let .Err(Problem { message }) = attempt else { fail problem("The second call unexpectedly finished.") }
+    std.r#test.assert_msg(message == "Test owner stopped in hang.", message)
+    assert requests.len() == 1 && request_body(requests[0]).contains("read a.txt, then hang")
+    std.r#test.assert_msg(bw.text(live, "status") == "running", live)
+    assert repaired_events(live, "turn.finished").is_empty() && !bw.flag(run_summary(h, id)?, "interrupted")
+    let started = repaired_events(live, "tool.started")
+    let finished = repaired_events(live, "tool.finished")
+    assert started.len() == 2 && bw.text(started[0], "tool") == "run_script" && bw.text(started[0], "callId") == "c1"
+    assert bw.text(started[1], "tool") == "hang" && bw.text(started[1], "callId") == "c2"
+    assert finished.len() == 1 && bw.text(finished[0], "callId") == "c1"
+    std.r#test.assert_msg(bw.flag(finished[0], "ok") && bw.text(finished[0], "output").contains("alpha"), finished[0])
+    assert bw.num(started[0], "seq") < bw.num(finished[0], "seq") && bw.num(finished[0], "seq") < bw.num(started[1], "seq")
+    let history: Vec<str> = []
+    let changes = core.take_checkpoints(mut r.turn)
+    for change in changes { assert core.apply_checkpoint(mut history, change) }
+    let pending = changes[changes.len()-1].pending
+    assert history.len() == 2 && bw.text(history[0], "role") == "user" && bw.text(history[1], "role") == "assistant"
+    assert bw.items(bw.raw(history[1], "tool_calls")).len() == 2 && pending.len() == 1
+    assert bw.text(pending[0], "role") == "tool" && bw.text(pending[0], "tool_call_id") == "c1"
+    assert bw.text(pending[0], "content").contains("alpha")
+    bw.raw(live, "events")
+}
+
+test "Startup preserves the live script read, interrupts only the blocked second tool and records usage once" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("workspace-read-hang")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let file = std.path.join(h.cwd, "a.txt")
+            std.sys.write_text(file, "alpha\n")?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let opts = bw.put(loop_prompt(std.sys.Net.local_port(listener)?, "read a.txt, then hang"), "policy", bw.q("read-only"))
+            let id = new_thread(h, opts)?
+            let _ = workspace_value(h, "renameThread", "[${bw.q(id)},\"read and hang\"]")?
+            let live = abandon_after_first_read(h, id, bw.put(opts, "threadId", bw.q(id)), listener)?
+            assert !race_held(h, id) && !still_pending(listener)
+            std.sys.write_text(file, "changed after the read\n")?
+            let reader = at_home(h.root, h.cwd)
+            let reopened = verified(recover_local_workspace(reader.root, reader.cwd))
+            let card = app_find(bw.raw(reopened, "threads"), id)
+            assert bw.flag(card, "interrupted") && bw.text(card, "lastTurnStatus") == "interrupted" && bw.text(card, "status") == "idle"
+            let saved = selected_session(reader, id)?
+            let events = bw.items(bw.raw(saved, "events"))
+            let before = bw.items(live)
+            assert events.len() == before.len()+1
+            for i in 0..before.len() { assert events[i] == before[i] && bw.num(events[i], "seq") == i }
+            let last = events[before.len()]
+            assert bw.text(last, "type") == "turn.finished" && bw.text(last, "status") == "interrupted"
+            assert bw.raw(last, "usage") == r#"{"inputTokens":10,"outputTokens":5}"# && bw.num(last, "seq") == before.len()
+            let history = thread_model_history(reader, id, saved, bw.raw(saved, "events"))?
+            let results: Vec<str> = []
+            for row in bw.items(history) { if bw.text(row, "role") == "tool" { results.push(row.clone()) } }
+            assert results.len() == 2 && bw.text(results[0], "tool_call_id") == "c1" && !bw.flag(results[0], "isError")
+            assert bw.text(results[0], "content").contains("alpha") && !history.contains("changed after the read")
+            assert bw.text(results[1], "tool_call_id") == "c2" && bw.flag(results[1], "isError")
+            assert bw.text(results[1], "content").starts_with("Interrupted: BloodyWerk stopped while this call was running")
+            for suffix in ["active", "recovery", "pending"] { assert !std.sys.Fs.exists(turn_path(reader.root, id, suffix))? }
+            assert recover_profile(reader) == 0 && verified(recover_local_workspace(reader.root, reader.cwd)) == reopened
+            assert selected_session(at_home(h.root, h.cwd), id)? == saved && !still_pending(listener)
+        }
+    }
+}
