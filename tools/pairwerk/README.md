@@ -1,6 +1,6 @@
 # Pairwerk reference reuse
 
-Run the parity launcher from a clean checkout. The default is a full comparison. Use fresh references for consolidated releases, shared CI and module shards. Local incremental runs may reuse successful Werk invocations. Every reported comparison still needs a new native Blood verdict.
+Run `./scripts/parity.sh` from a clean checkout for a full comparison. Use this mode for consolidated releases and shared CI. On a trusted local checkout, `./scripts/parity.sh incremental` reuses successful Werk invocations and schedules only missing reference files. Every reported comparison still needs a new native Blood verdict.
 
 ## Runner interface
 
@@ -24,7 +24,7 @@ The runtime file has one tab-separated row with a final LF. Its seven fields, in
 
 One receipt covers one reviewed source file and its exact selector. The key includes the full pin and tree, upstream file inventory and pnpm lock blob, test path, blob, case identities and literal names, exact pattern, runtime fields, runner and isolation sources, Blood workspace and dependency lock, and cache schema. The full upstream tree covers imported modules and fixture inputs. A new selection in one file leaves the keys of other unchanged files intact. A change to the runtime, verified upstream tree, dependency lock or isolation configuration invalidates the affected receipts.
 
-Only zero-exit TAP 13 runs with complete numbered records, matching titles, nested plans, metadata and a consistent final summary qualify. A skipped, todo, cancelled, failed, missing or extra test prevents reuse of that file. A failed refresh retires the old receipt. A parent that runs additional, unselected children can still be measured fresh.
+Only zero-exit TAP 13 runs with complete numbered records, matching titles, nested plans, metadata and a consistent final summary qualify. A skipped, todo, cancelled, failed, missing or extra test prevents reuse of that file. A failed refresh retires the old receipt. A parent that runs additional, unselected children stays on the list for fresh execution.
 
 Pairwerk keeps the cache at `.local/reference-cache/` (mode `0700`) and generates a separate random 32-byte authentication key at `.local/reference-cache.key` (mode `0600`). Receipt files contain the schema, key digest, test count, original TAP digest, whole milliseconds and an HMAC-SHA-256 tag. The verifier reconstructs titles from the validated selection. It never takes paths, names or status strings from a cache entry. A separate authenticated record binds the restored set to the scratch directory and native selection.
 
