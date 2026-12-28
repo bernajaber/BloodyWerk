@@ -119,6 +119,8 @@ Notion files may include `rows` and a `schema` keyed by column name. Each column
 
 The host can instead call `tasksSource` with `[{id,items,writable:true}]` to attach a writable local mirror. Mirrors take precedence over files and default to read-only. `[{id}]` reads the local mirror and its comment records. `[{id,detach:true}]` detaches it. Successful local comments carry `transport:"local-mirror"`. No comment, draft or update reaches a provider. Workflow options require `{id,label,type}`, with type backlog, unstarted, started, completed or canceled. Personal source dates use UTC today and tomorrow. Source overlays keep local plans, dismissals, checklists and task links through refreshes. Auto-run and automatic comment preferences are stored only.
 
+Plain defaults to **Assigned to me**. Include `user` with its `id` and optional `fullName`, or annotate each row with `assignedToMe` or `scopes`. Matching IDs take precedence over display names. Changing scope clears the previous selection before refreshing. If identity is unavailable, switch to **All** to see the export. When the export includes a `tools` list, the identity must come from a supported current-user lookup. A writable Plain mirror with a tool list accepts internal notes only when it lists a note tool. Customer reply tools cannot substitute for it.
+
 ## Host integration
 
 The following additional names are available directly via `tasks.call`. They are intentionally absent from `methods()` to keep runner control and context updates out of ordinary desktop RPC discovery.
@@ -128,6 +130,8 @@ The following additional names are available directly via `tasks.call`. They are
 | `tasksContext` | `[context]` | Merge selected settings and workspace metadata, returning the count of updated threads |
 | `tasksEvent` | `[event]` | Match an inbound Loop or enabled mod event and return `{matched}` |
 | `tasksSource` | `[mirror]` | Attach, read or detach a local source mirror |
+| `tasksLinkedTodo` | `[{source,id}]` | Look up an explicitly linked task in the enabled cache, including archived rows |
+| `tasksClearOverlay` | `[{source,threadId,id?,keepId?}]` | Clear stale task links for one provider after an explicit link change |
 | `tasksSnapshot` | `[]` | Read boards, cards, routines, threads, queue and history without raw runner results or event logs |
 | `tasksDue` | `[nowMs?]` | Claim work with diagnostic errors in the RPC envelope |
 | `tasksFinish` | `[dispatchId,resultObject]` | Acknowledge a claim and return the recorded entry or an error |
