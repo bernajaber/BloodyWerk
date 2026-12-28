@@ -215,6 +215,22 @@ Supply current messages as a vector of model-message JSON strings. With `thread_
 
 For a local in-memory implementation, initialize `ThreadIndex` with the calling thread id and its visibility tags, then use `index_thread(mut index, metadata, messages)` for each authorized thread. Include `id`, `title`, `updatedAt` in milliseconds, `projectId`, `projectName` and `visibility` in metadata. Provide the resulting `IndexedThreads(index)` layer. Visibility defaults to `org`. The index retains full authorized messages in memory, supports paged reads and strips context and reminders from search text. The host owns persistence and must refresh snapshots or revoke records when access changes. Local ranking prefers strict matches, then falls back to matches on at least two distinct terms. PostgreSQL stemming, ranking and database access controls are separate.
 
+### Account archives and memory queries
+
+The native archive is optional. The host chooses an `ArchiveAccount` with a private absolute `root` and an authenticated `account_id`. The local account uses the existing app directory. Each other account uses a subdirectory keyed by its digest. Use the directory returned by `archive_account_root(account)` for memory RPCs on that account.
+
+`migrate_memory_document(root, source, secrets)` upgrades the legacy document at `source/memory/memory.json`. It preserves entry and proposal ids, writer attribution and filing metadata. The records and completion marker are committed together. An error leaves the destination unchanged and permits a retry. The legacy document remains intact for rollback.
+
+Use `write_memory_archive(account, batch)` for a trusted host's thread snapshots and organization events. An `ArchiveThreadWrite` replaces the history starting at `from`, defaulting to zero. Supply `expected_version` to reject a stale edit. Events use `sourceType` and `externalId` as a stable key. Include `title`, `body` and `occurredAt` in milliseconds. Threads default to private visibility and organization events to org visibility. Removing a thread removes its session summary. For old archives, run `backfill_thread_counts(account)` per tenant to fill missing counts and versions.
+
+Build a fresh `MemoryArchive {}` with `load_memory_archive(mut archive, account, access)`. The host enforces membership through `ArchiveAccess`. An explicit empty set returns no rows. Omitted visibilities allow all tags for the selected account and are intended for trusted single-user use. A failed refresh empties the snapshot. Rebuild when access changes. Provide `IndexedThreads(archive.threads)` for matching history access. Group memories stay out of the SQL view because the query carries no named-project identity.
+
+`search_events(archive, query)` uses the message's time mark or the latest prior mark, with the thread update time as a fallback. Bounds are inclusive. If strict search yields no rows, a query without exclusions can fall back to matches on two distinct normalized terms. Broad queries try recent eligible threads first and retain older hits when that window yields none.
+
+`run_memory_sql(archive, sql)` evaluates a read-only SQL subset in Blood. The available relations are `memories`, `events` and `search_events(query, source, since, until, limit)`. Supported forms include projections, comparisons, `LIKE`, `ILIKE`, inner joins, common tables, subqueries, `COUNT(*)`, `GROUP BY`, `UNION ALL`, ordering and pagination. Results include `rows`, `truncated` and `elapsedMs`. At most 100 rows are returned. The interpreter bounds nesting, work and intermediate data, and checks elapsed time during evaluation. `run_memory_sql_with_options` accepts a timeout in milliseconds. No query text reaches a server or shell. PostgreSQL-specific syntax, catalog access, server roles and ranking functions are outside this interpreter.
+
+For a script tool, provide `MemorySqlTelemetry` or `NoMemorySqlTelemetry` and call `query_memory(archive, input)` with a JSON object containing `sql`. It returns the same tool shape as `read_history` and records query duration, count, truncation and success. Treat diagnostic messages as private.
+
 ### Events, review and recall
 
 `parse_observer_output(text)` separates observations, continuity hints, the working set and durable facts. `latest_observation(messages)` cleans leaked sections and invalidates reflection offsets if the saved text changed. To render long-term memory by scope, call `memory_index(groups, limit, now)`. The index shows topic names, bounded summaries and verification dates. `memory_catalog(mut provider)` adds guidance on search, correction and one-off exceptions when the provider has readable memory.
@@ -296,6 +312,8 @@ All persistent paths are below `root/knowledge`. Treat this directory as private
 | Path under `knowledge/` | Contents |
 | --- | --- |
 | `memory.json` | Entries, proposals, history, notes, thread mappings, dismissals, review evidence and feedback |
+| `archive.json` | Optional authorized thread histories, thread events, versions and organization events |
+| `accounts/<digest>/knowledge/` | Separate archive and memory data for a nonlocal account |
 | `watch.json` | Model-assisted watch decisions, budgets, rejections, usage and unresolved evidence |
 | `calls.jsonl` | Bounded model call records |
 | `dreaming.json` | Last daily pass timestamp and any legacy usage records |
@@ -315,6 +333,7 @@ The credential guard recognizes common key shapes, private keys, signed token sh
 | Werk area | Blood implementation |
 | --- | --- |
 | `protocol/src/long-term-memory.ts`, `host/src/stores/memory-store.ts`, `host/src/handlers/memory-handlers.ts` | `protocol.blood`, `store.blood`, `rpc.blood`, `groups.blood`, `search.blood` |
+| `host/src/data/pg` memory and event stores, `host/src/memory/memory-sql-tool.ts` | `memory_migrate.blood`, `archive_*.blood`, `memory_sql*.blood` |
 | `core/src/intelligence/memory`, `host/src/memory-watch`, `core/src/control/capabilities/app/memory-tool.ts` | `observe.blood`, `transcript.blood`, `review.blood`, `watch.blood`, `memory_tool.blood`, `render.blood`, `recall.blood`, `recall_hook.blood`, `moments.blood` |
 | `core/src/intelligence/memory/discover.ts` and `host/src/issues/project-catch-up.ts` | `discovery.blood` and `projects.blood` |
 | `protocol/src/skills.ts`, `core/src/skills`, `host/src/skills/skill-sources.ts` and `docs/cli-ci-contract.md` | `skills*.blood`, `frontmatter.blood`, `source*.blood` and `bundled.blood` |
