@@ -226,3 +226,11 @@ The standard read-only sandbox then runs Git there. The branch name in
 the result is the output of that command. The fixture frame queue records
 the requests and replays the captured bytes. Clone, commit and checkout
 restoration are still provider simulations. No network origin is involved.
+
+## Smaller review defaults
+
+When creating a read-only script selection with `review` enabled, a host
+may supply `scriptkit.ReviewPages` to start with a smaller number of text
+lines or matches. Explicit page sizes still stop at 200 lines or 30
+matches. A zero or oversized default fails selection. The default host
+behavior and write restrictions are unchanged.
