@@ -44,9 +44,10 @@ let result = sandbox.execute("read_file", r#"{"path":"src/main.blood","offset":2
 
 | Action | `read-only` | `ask` | `auto` | `yolo` |
 | --- | --- | --- | --- | --- |
-| Read, list, search, inspection command | Allow | Allow | Allow | Allow |
+| Read, list, search, inspection utility, local Git inspection | Allow | Allow | Allow | Allow |
 | Write, edit, multi-edit, `touch`, `mkdir`, `sleep` | Deny | Ask | Allow | Allow |
 | Single-file `rm`, `cp`, `mv` | Deny | Ask | Ask | Allow |
+| Project compilation, Make, Blood, Python or a freshly built test | Deny | Ask | Ask | Ask |
 | Unsupported command, outside workspace, sandbox bypass | Deny | Deny | Deny | Deny |
 
 An unknown policy advertises zero tools and denies all execution and raw reads.
@@ -60,6 +61,9 @@ requests. This helper has no workspace or review parameter. Always call
 `execute` for the final decision. Set `approved=true` only when the user has
 approved this exact name, arguments, workspace and policy. Bind consent to one
 call and discard it on changes. Approval data must come from the trusted host.
+The host must ask interactively before any project build or test, even under
+`auto` or `yolo`. A noninteractive host must decline. The package has no
+prompt UI or reusable approval tokens. The same public API covers all commands.
 
 ### Model tools
 
@@ -71,7 +75,7 @@ call and discard it on changes. Approval data must come from the trusted host.
 | `write_file` | `path` and `content` | Create missing parent directories and create or replace a regular file. `meta.bytes` counts UTF-8 bytes. |
 | `edit_file` | `path`, `old_string`, `new_string`, optional `replace_all` | Literal, non-overlapping replacements. The old string must be nonempty, different from the new string and unique unless replacing all. |
 | `multi_edit` | `path` and `edits` | Apply 1–100 edit objects to one file in order. Each sees the prior edit. Publish only after all succeed. Both edit tools report `meta.edits` and `meta.replacements`. |
-| `run_command` | `command`, optional `cwd`, `timeout_ms` and `description` | One noninteractive utility with combined stdout/stderr. `meta` includes `exitCode`, `elapsedMs`, `truncated` and `outputLimitReached`. A normal nonzero exit is a command result. |
+| `run_command` | `command`, optional `cwd`, `timeout_ms` and `description` | One sandboxed operation with combined stdout/stderr. `meta` includes `exitCode`, `elapsedMs`, `truncated` and `outputLimitReached`. A normal nonzero exit is a command result. |
 
 The root is the default directory. File reads and edit results are capped at
 4 MiB. Text must be valid UTF-8 without NULs. A full `write_file` may replace an
@@ -127,16 +131,25 @@ clips at 2,000 bytes. Use `read_text` for the exact line when `lineClipped` is s
 ### Files
 
 The host must select a stable, trusted, absolute workspace directory on a local
-macOS or Linux filesystem. A filesystem root, a symlink in the workspace path
-and an unsupported platform are refused. On macOS, the standard `/tmp/` and
+filesystem. macOS and Linux support commands and file tools. On Windows a local
+drive path supports read, list, search and policy-controlled NTFS edits. Windows
+path checks exclude junctions, unsafe leaf names, drive roots, streams and
+short-name aliases.
+A filesystem root, a symlink in the workspace path and unsupported platforms
+are refused. On macOS, the standard `/tmp/` and
 `/var/` aliases expand to their fixed `/private` locations. Model paths can be
 relative or absolute within the same root. They cannot contain parent
 components, backslashes, control or directional formatting characters, `.git`
-or private `.bw-sandbox-` staging names. The limits are 4,096 bytes, 64 path
-components and 255 bytes per component.
+or private `.bw-sandbox-` staging names. Named file and utility operands also
+exclude common credential paths such as `.env`, `.env.*`, `.ssh`, `.config`,
+`.aws`, `.git-credentials`, `credentials.json`, `secrets.yaml`, private key
+names and certificate or keystore suffixes. See `private_key` in `paths.blood`
+for the exact list. This is a filename policy. A secret placed in an ordinary
+source file is visible to a tool that can read that file. The limits are 4,096
+bytes, 64 path components and 255 bytes per component.
 
-File tools walk from directory descriptors one component at a time with
-`O_NOFOLLOW`. They reject cross-device traversal, links (including hardlinked
+On macOS and Linux, file tools walk from directory descriptors one component
+at a time with `O_NOFOLLOW`. They reject cross-device traversal, links (including hardlinked
 files), directories as file operands, FIFOs and other special files. Directory
 discovery skips links. Reads check identity and metadata before and after I/O.
 Writing locks the containing directory without waiting, stages an exclusive
@@ -178,19 +191,19 @@ must be relative to it and appear after options.
 * `sleep` takes whole seconds. `mkdir` and `touch` take one path. `cp` and `mv`
   accept two file paths. `cp` inputs are capped at 4 MiB. `rm` accepts one
   regular file and never forwards recursive flags. No recursive directory
-  deletion, command-supplied code, interpreters, Git, package managers, arbitrary
-  project executables or build tools are enabled. OS utility mutations lack the
-  atomicity of native file edits.
+  deletion, arbitrary project executables, general-purpose interpreter commands,
+  package installation or network-enabled tools are available. OS utility
+  mutations lack the atomicity of native file edits.
 
-The executable always comes from a fixed absolute path in `/bin` or `/usr/bin`.
-The host supplies null stdin and replaces the child environment with fixed
+Utilities come from fixed absolute paths in `/bin` or `/usr/bin`.
+The host supplies no interactive stdin and replaces the child environment with fixed
 path, locale, timezone and dummy home values. Never pass credentials in command
 arguments. Commands use a real operating-system sandbox with network disabled.
 
 | Platform | Enforcement |
 | --- | --- |
-| macOS | `/usr/bin/sandbox-exec` applies a deny-default Seatbelt profile. It permits the selected executable, system runtime libraries, workspace reads and required system queries. Mutations permit writes to the named target and the source for `mv`. Host paths are separate profile parameters. |
-| Linux | `/usr/bin/bwrap` needs working user namespaces and support for `--disable-userns`. Bubblewrap unshares namespaces, drops capabilities, mounts system runtime paths read-only and maps the project at `/workspace`. Only mutation commands receive a writable workspace bind. |
+| macOS | For utilities, `/usr/bin/sandbox-exec` applies a deny-default Seatbelt profile. It permits the selected executable, system runtime libraries, workspace reads and required system queries. Mutations permit writes to the named target and the source for `mv`. Host paths are separate profile parameters. |
+| Linux | `/usr/bin/bwrap` needs working user namespaces and support for `--disable-userns`. Bubblewrap unshares namespaces, drops capabilities, mounts system runtime paths read-only and maps the project at `/workspace`. Only utility mutations receive a writable checkout bind. Project workflows get a separate copy. |
 
 The host must trust the system launchers, utilities and runtime directories.
 Before launch the package validates named operands using descriptors and
@@ -207,12 +220,143 @@ when it exceeds 39,872 bytes. A missing or rejected launcher never triggers a
 direct retry. The compatibility fields `outside_sandbox=false` and
 `justification` grant no permissions. `outside_sandbox=true` always fails.
 
+### Local Git inspection
+
+Select the checkout root in `cwd`. It must have a real `.git` directory.
+Only local built-ins with specific option forms are available. Paths follow
+`--` and are literal, relative to that checkout. A review or read-only call
+can inspect Git without granting permission to run project code.
+
+```json
+{"command":"git status -sb","cwd":"service"}
+{"command":"git diff --cached HEAD -- src"}
+{"command":"git log -5 --oneline"}
+{"command":"git show --stat HEAD~1 -- src"}
+{"command":"git grep -n 'return 42' -- tests"}
+```
+
+Also supported are `git ls-files`, `git branch [--list|--show-current]`,
+`git tag [--list]` and `git rev-parse [--short|--verify|--abbrev-ref] HEAD`.
+History selectors accept `HEAD`, `HEAD^`, `HEAD~N` or a 7–40 digit hexadecimal
+object ID. Patch and history commands force commit resolution. Log defaults to
+50 entries and accepts counts through 1,000. Grep uses a fixed string.
+`git_inspect.blood` defines the exact option set. There is no command for
+staging, committing, fetching, checking out, configuring or deleting anything.
+
+Git gets disposable SHA-1 metadata, including HEAD, the ordinary index,
+supported refs, loose objects and packs. History, revision and branch queries
+can omit the entire working tree. Commands such as status and unstaged diff
+copy the visible tree. Supplying `-- src` limits that copy to the named
+subtree and its ignore context, avoiding unrelated large build products. The copy omits local configuration, hooks, alternates, attributes,
+reflogs and other helpers. Standard `.gitignore` files are copied for Git's
+own untracked-file handling. Path restrictions exclude hidden and recognized
+credential paths from listing, search and patches, including historical
+patches. Commit messages, authors, branch names and ordinary file contents
+remain visible. System and user Git config, optional index locks, replace
+objects, credential helpers, pagers, external diffs, text conversion and
+network protocols are disabled. Results can differ from a configured checkout.
+Linked worktrees, submodule inspection, partial clones requiring fetches,
+nonstandard object formats and external repositories are unsupported.
+
+### Approved project builds and tests
+
+The selected `cwd` is the whole project scope. Choose its smallest useful
+root. An approved operation can execute code from anywhere in the copied
+sources. Tests and compilers see a new snapshot on every call. They have no
+access to the original checkout through these launchers. Outputs, compiled
+programs, object files and caches are private to the call and discarded.
+
+```json
+{"command":"cc -std=c11 -Wall -Iinclude src/math.c tests/test.c --run","cwd":"calc"}
+{"command":"c++ -std=c++17 -fsyntax-only src/main.cpp"}
+{"command":"make test","timeout_ms":60000}
+{"command":"python3 -m unittest discover -v","cwd":"tests"}
+{"command":"blood test packages/core","timeout_ms":180000}
+{"command":"blood run sample.main"}
+```
+
+* `cc`, `gcc`, `clang`, `c++`, `g++` and `clang++` compile C and C++ sources.
+  On macOS these names select Apple Clang. The supported arguments include
+  scoped `-I`, `-o`, `-c`, `-fsyntax-only`, language standards and a short
+  list of optimization and warning switches in `development.blood`. Without
+  an output name the result is `a.out` or a derived object name. The sandbox
+  consumes `--run` and runs the newly linked program in a second, read-only
+  sandbox with no arguments. Existing executables, binary inputs, response
+  files, arbitrary linker options, plugins and external include roots are denied.
+* `make`, `make all`, `make build`, `make check` and `make test` use installed
+  GNU Make to expand dependencies and variables in a read-only dry run with
+  subprocesses denied. Every line of the plan must parse before any recipe
+  runs. At most 32 steps and 64 KiB of UTF-8 plan output are accepted.
+  Supported steps compile, link objects built earlier in this request or run
+  a freshly linked `./program` without arguments. Every step uses structured
+  argv and a new sandbox. Shell recipes, recursive makes, installation,
+  generated inputs, prebuilt objects and replacement of an earlier result
+  are unsupported. A plan without compiler recipes is refused.
+* `python3 -m unittest [discover] [-v]` discovers tests in the selected root
+  with `-I -S -B` and no user site, site hooks or bytecode writes. The snapshot
+  includes only visible Python source. Third-party environments, scripts
+  passed on the command line and additional discovery roots are unsupported.
+* `blood check`, `blood lint` and `blood test` accept an optional project target.
+  Tests use the VM. `blood build` and `blood run` accept an optional entry
+  name. Run builds to a private output and launches it under the smaller
+  runtime profile. Commands use `--frozen`, a private DB and cache, the
+  installed standard store and an offline, fixed local toolchain. Dependencies
+  must be present within the copied source tree or available in the system
+  toolchain. No package fetch, compiler download or home cache is available.
+
+Project calls and Git add `meta.snapshot`, `phase`, `files` and `inputBytes`.
+A successful direct compile or build with an artifact reports its size in
+`artifactBytes`. A failed build or a truncated step stops the plan. The final
+normal exit code is that of the last step. The wall deadline and 1 MiB capture
+budget cover the whole operation. Snapshot timing is cooperative during file
+I/O. A timeout, sandbox failure or unsafe plan returns a refusal.
+
+### Project isolation and prerequisites
+
+A fresh private directory under `/private/tmp` on macOS or `/tmp` on Linux
+holds `work`, `out` and `tmp`. Inputs are copied with descriptor-relative,
+no-follow checks. Selected inputs must be single-link regular files on the
+same device. Limits are 50,000 examined entries, 8 MiB of path names,
+32 MiB per selected file or final artifact and 128 MiB of copied inputs. The source snapshot omits
+dot names, protected names and standard generated directories. C and C++
+copy source and headers, Make also copies makefiles and `.mk` files, Python
+copies `.py`, and Blood copies `.blood` and `package.lock`. The complete
+extension list is in `snapshot.blood`. Git uses the separate selection above.
+Ignore rules do not protect secrets. Cleanup is best effort on errors and
+cannot run after a host crash or an external kill.
+
+* macOS uses Apple Command Line Tools or the system Xcode installation, the
+  macOS SDK and a deployment target of macOS 15. Seatbelt starts with deny
+  default. Compilers can use their installed toolchain and private scratch.
+  Only native builds can fork compiler and linker subprocesses. Blood builds
+  can invoke the system ad hoc signer. No keychain, network, shell or desktop
+  services are granted. Native tests have no write or fork grant. Python
+  requires the developer installation's Python 3 framework.
+* Linux targets ARM64 and x86-64 on the Debian/Ubuntu glibc multiarch layout,
+  with `/usr/bin/bwrap`, unprivileged user namespaces, `--disable-userns` and
+  seccomp support. The launcher drops
+  capabilities, isolates network and PID namespaces, clears the environment,
+  mounts installed runtime files and selected tools read-only and remounts
+  the root read-only. The syscall filter blocks sockets, keyring access and
+  process inspection. Tests and recipe expansion cannot fork processes.
+  Compilers need the system headers and linker. Clang can be installed under
+  `/usr/bin` or `/usr/lib/llvm-19/bin`. A no-exec temporary filesystem can
+  prevent native test execution. No fallback weakens those restrictions.
+* Blood commands require a trusted, root-owned release bundle at `/opt/blood`,
+  `/usr/local/lib/blood` or `/usr/lib/blood` with an executable named `blood`
+  and `std-store/sysroot.k2`. The path must have no symlink or group/world
+  writable ancestors. Project-local and home installations are never selected.
+  The host must trust the complete contents of installed runtime and tool
+  directories. Hosts must keep all unrelated descriptors close-on-exec.
+  A preflight refuses inheritable descriptors above stderr, but a concurrent
+  opener could still race between the check and process creation.
+
 ## Upstream mapping and verification
 
 | Werk source | Blood implementation |
 | --- | --- |
-| `packages/sandbox/src/{local-sandbox,env,seatbelt,bubblewrap,capped-buffer}.ts` | `paths.blood`, `files.blood` and `command.blood` |
-| `packages/core/src/control/policy/{approval-policy,shell-scan,approval-flow}.ts` | `policy.blood` and `execute.blood` implement decisions and enforcement. The host owns consent prompts and persistence. |
+| `packages/sandbox/src/{local-sandbox,env,seatbelt,bubblewrap,capped-buffer}.ts` | `paths.blood`, `files.blood`, `command.blood`, `snapshot.blood`, `launch.blood`, `linux_filter.blood` and `run_development.blood` |
+| `packages/core/src/control/policy/{approval-policy,shell-scan,approval-flow}.ts` | `policy.blood`, `development.blood`, `git_inspect.blood`, `recipes.blood` and `execute.blood` implement decisions and enforcement. The host owns consent prompts and persistence. |
 | `packages/core/src/control/capabilities/tools` | `tools.blood`, `files.blood`, `edits.blood`, `walk.blood`, `glob.blood`, `pattern.blood`, `match.blood`, `search.blood` and `script.blood` |
 | `packages/core/src/execution/{sandbox,tool-output,jobs}.ts` | Bounded synchronous calls, paginated reads and command previews. The package keeps no background job registry or spill directory. |
 
@@ -228,13 +372,30 @@ and the workspace checks.
 ```sh
 blood test packages/sandbox
 blood test packages/sandbox --release --guard
-blood check
-blood lint
+blood check packages/sandbox
+blood lint packages/sandbox
 ```
 
-Tests use disposable temporary directories. They exercise actual utilities
-and kernel isolation where available, including independent denial of sibling
-reads and read-only writes. If the launcher is missing or Linux disallows user
-namespaces, the command tests verify fail-closed behavior with a disposable
-target. The development environment exercised macOS Seatbelt directly.
-Linux runtime behavior still needs verification on a Bubblewrap-capable host.
+Tests use disposable temporary directories. They exercise actual utilities,
+native builds, Make, unittest and a synthetic local Git checkout under the
+available OS sandbox. The Git fixture constructs its own test objects and
+index in Blood and needs no repository configuration or Git writes. Additional
+tests check the launch profiles, Linux syscall decisions, permission policy,
+outside-path denial, ignored credentials, capture limits and deadlines.
+
+To exercise the repository's pinned Blood release in an isolated sample,
+opt in to the slower test with a trusted absolute installation path. This
+variable is read by the test alone. The public tool never consults it.
+
+```sh
+BW_TEST_BLOOD_ROOT="$PWD/.local/toolchain" BLOOD_OFFLINE=1 \
+  .local/toolchain/blood test packages/sandbox/blood_tests.blood --timeout=480
+```
+
+A missing launcher or disabled Linux user namespaces should cause a refusal
+even for an approved build. The kernel tests exercise that path and skip the
+unsupported positive launches. Set `BW_TEST_REQUIRE_SANDBOX=1` on a capable
+CI runner to require the real launcher. macOS Seatbelt was exercised with
+both Command Line Tools and Xcode. An offline Ubuntu 24.04 ARM64 container
+with Bubblewrap 0.9.0 exercised the refusal path under disabled user namespaces.
+Successful Linux launches still require a Bubblewrap-capable host.
