@@ -39,7 +39,7 @@ Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline commen
 | `projectTicketPlan` | `[projectId,groupId,mode?]` | Plan, links, fetchedAt, refreshing and optional warning. Mode can be `cached` or `refresh`. |
 | `validateProjectTicket` | `[projectId,groupId,issueId]` | Fresh, verified ready Linear issue |
 | `projectCatchUp` | `[projectId,groupId,resumeThreadId?]` | Waiting questions, approvals and outcomes |
-| `startProjectTask` | `[projectId,groupId,taskIdOrIssue,branchOrNull,reviewedTitle]` | ID of a blank, linked thread. A direct Linear ticket uses `{issueId}` and a null branch. |
+| `startProjectTask` | `[projectId,groupId,taskIdOrIssue,branchOrNull,reviewedTitle]` | ID of a blank, linked thread. A Linear ticket uses `{issueId}` with a null branch for a plain folder, or the exact reviewed plan branch for an empty worktree chat. |
 | `launchProjectTickets` | `[projectId,groupId,[{issueId,branch,revision},...]]` | Per-ticket `{issueId,threadId,queued:true}` or `{issueId,error}` |
 
 `include` accepts Linear IDs or issue URLs and explicit `thread:<id>` references for archived threads. Explicit unlinks persist. Automatic Linear matches are verified in branch, cached PR, first-message order, with at most five candidates per source. The first message is scanned for threads active within 14 days. Plain can use a trusted MCP server to resolve a thread reference. Existing tasks are read from `todosSnapshot`.
@@ -54,7 +54,7 @@ Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline commen
 | `BLOODYWERK_CLONE_PARENT` | Explicitly allows one additional absolute clone parent. |
 | `BLOODYWERK_GH_STACK=1` | Allows an installed, trusted gh stack extension. |
 | `BLOODYWERK_LINEAR_KEY` | Optional personal Linear API key for read-only GraphQL over system TLS. This takes priority over MCP. |
-| `BLOODYWERK_LINEAR_MCP` | Verified read-only Linear server name. Defaults to `linear`. |
+| `BLOODYWERK_LINEAR_MCP` | Trusted Linear server name. Defaults to `linear`. The host verifies the requested read grant, connection and tool definition without replacing an active model’s discovery receipt. |
 | `BLOODYWERK_LINEAR_ACCOUNT` | Stable, account-specific MCP identity, changed on account switches. Without it, MCP display caches are disabled. Direct API caches use a digest of the key. |
 | `BLOODYWERK_PLAIN_MCP` | Explicitly enables Plain resolution using the named server's read-only `get_thread`. |
 | `BLOODYWERK_FORGE_LAUNCH=1` | Allows local project worktree, thread and queue creation. |
