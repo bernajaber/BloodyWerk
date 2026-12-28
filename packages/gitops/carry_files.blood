@@ -1,0 +1,169 @@
+/// Approval evidence is derived from the whole checkout. A clipped list,
+/// hidden index entry or change outside the project cannot implicitly grant
+/// permission to stash extra files. Nothing here writes to the index.
+namespace gitops
+
+priv struct CarryFiles {
+    names: Vec<str>
+    entries: Vec<Entry>
+    blobs: Map<str, str>
+    staged: str
+    fingerprint: str
+}
+
+priv fn carry_status(r: Repo) -> str needs { GitIO } fails { Problem } {
+    git(r, ["status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all", "--ignore-submodules=none", "--"])?
+}
+
+priv fn carry_idle(r: Repo) needs { Disk } fails { Problem } {
+    let dir = line(git(r, ["rev-parse", "--absolute-git-dir"])?)
+    for item in ["index.lock", "HEAD.lock", "rebase-merge", "rebase-apply", "MERGE_HEAD",
+        "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START", "sequencer"] {
+        if std.sys.Fs.exists("$dir/$item") ?? true { fail problem("Finish the active Git operation before carrying edits.") }
+    }
+    // Assume-unchanged and sparse entries can hide work from status.
+    for row in records(git(r, ["ls-files", "-v", "-z", "--"])?) {
+        if !row.starts_with("H ") { fail problem("Carrying edits requires an ordinary, fully visible Git index.") }
+    }
+}
+
+// Match Git's object ID only for identifying an entry inside the saved
+// stash. The approval itself always covers SHA-256 of the actual bytes.
+priv fn carry_blob_id(bytes: [u8], wide: bool) -> str {
+    let header = "blob ${bytes.len}\0"
+    if wide {
+        let hash = std.crypto.Sha256.new()
+        hash.update(header)
+        hash.update(bytes)
+        return std.enc.hex_str(hash.finish())
+    }
+    let hash = std.crypto.Sha1.new()
+    hash.update(header)
+    hash.update(bytes)
+    std.enc.hex_str(hash.finish())
+}
+
+priv fn carry_files(r: Repo, pre: str, wide: bool) -> CarryFiles needs { Disk } fails { Problem } {
+    let raw = carry_status(r)?
+    let entries = parse_status(raw)
+    if entries.is_empty() || entries.len() > 200 || entries.len() != records(raw).len() {
+        fail problem("Review between one and 200 changed files before carrying edits.")
+    }
+    let names: Vec<str> = []
+    let blobs: Map<str, str> = Map.new()
+    let hashes: Vec<str> = []
+    let file_args: Vec<str> = ["hash-object", "--"]
+    let index = diff_output(r, "--raw", ["--cached", "--no-abbrev"])?
+    let budget: u64 = 67_108_864
+    for row in entries {
+        let rel = row.path
+        if !rel.starts_with(pre) || names.contains(rel[pre.len()..]) || rel.len() > 1024 {
+            fail problem("Carry requires a complete, unambiguous list of changes inside the project.")
+        }
+        for c in rel.chars() { if c < 32 || c == 127 { fail problem("Review special file names in Git first.") } }
+        match row.code {
+            " M" | "M " | "MM" | "A " | "AM" | "D " | " D" | "MD" | "??" => (),
+            _ => fail problem("Resolve conflicts, type changes or incomplete index entries before carrying edits."),
+        }
+        guard_path(r, rel)?
+        names.push(rel[pre.len()..].clone())
+        let path = "${r.dir}/$rel"
+        let f = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                if row.code.contains("D") { continue }
+                fail problem("A changed file disappeared during review.")
+            },
+            e => fail io_problem(e),
+        }
+        if f.kind != .File || f.nlink > 1 || f.len > budget || row.code.contains("D") {
+            fail problem("Carry supports up to 64 MiB of ordinary files without links.")
+        }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, budget) catch { e => fail io_problem(e) }
+        let bytes = std.bytes.Bytes.into_vec(move data)
+        budget -= bytes.len()
+        let executable = (f.mode & 0o100) != 0
+        hashes.push("$executable:${std.enc.hex_32(std.crypto.sha256(bytes))}")
+        blobs.insert(rel.clone(), carry_blob_id(bytes, wide))
+        file_args.push(rel.clone())
+    }
+    // A clean filter or line-ending conversion must never silently change
+    // the only copy of a working file when Git builds the stash.
+    if file_args.len() > 2 {
+        let ids = git(r, file_args)?.lines()
+        if ids.len() + 2 != file_args.len() { fail problem("Could not verify the changed files.") }
+        for i in 0..ids.len() {
+            if (blobs.get(file_args[i + 2]) ?? "") != ids[i] {
+                fail problem("A Git filter changes a reviewed file. Move that change in Git first.")
+            }
+        }
+    }
+    let fingerprint = digest(qlist([raw, index.clone(), std.json.encode(hashes)]))
+    CarryFiles { names, entries, blobs, staged: index, fingerprint }
+}
+
+priv fn carry_compatible(r: Repo, head: str, next: str, files: CarryFiles) needs { GitIO } fails { Problem } {
+    if head == next { return }
+    let paths: Set<str> = Set.new()
+    let parents: Set<str> = Set.new()
+    for row in files.entries {
+        let _ = paths.insert(row.path.clone())
+        for parent in ancestors(row.path) { let _ = parents.insert(parent.clone()) }
+    }
+    for name in records(diff_output(r, "--name-only", [head.clone(), next.clone()])?) {
+        if paths.contains(name) || parents.contains(name) {
+            fail problem("Both branches changed a file in this move. Resolve it in Git before carrying edits.")
+        }
+        for parent in ancestors(name) {
+            if paths.contains(parent) { fail problem("A destination folder conflicts with a changed file.") }
+        }
+    }
+}
+
+priv fn carry_clean(r: Repo, files: CarryFiles) needs { Disk } fails { Problem } {
+    if carry_status(r)? != "" { fail problem("The destination must be clean before carrying edits.") }
+    for row in files.entries {
+        guard_path(r, row.path)?
+        if row.code == "??" || row.code.starts_with("A") {
+            let _ = std.sys.Fs.lstat("${r.dir}/${row.path}") catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                e => fail io_problem(e),
+            }
+            fail problem("A file already exists at the destination, possibly ignored by Git.")
+        }
+    }
+}
+
+// Check all three stash trees before touching the destination. This also
+// catches a change made by an external editor while Git was saving files.
+priv fn verify_carry_stash(r: Repo, head: str, sha: str, files: CarryFiles) needs { GitIO } fails { Problem } {
+    let changed = "The saved changes differ from the reviewed edits."
+    if tip(r, "$sha^1") != head || diff_output(r, "--raw", ["--no-abbrev", head.clone(), "$sha^2"])? != files.staged {
+        fail problem(changed)
+    }
+    let args: Vec<str> = ["ls-tree", "-rz", sha.clone(), "--"]
+    let tracked: Set<str> = Set.new()
+    let untracked: Set<str> = Set.new()
+    for row in files.entries {
+        if row.code == "??" { let _ = untracked.insert(row.path.clone()) }
+        else {
+            let _ = tracked.insert(row.path.clone())
+            args.push(row.path.clone())
+        }
+    }
+    for path in records(diff_output(r, "--name-only", [head.clone(), sha.clone()])?) {
+        if !tracked.contains(path) { fail problem(changed) }
+    }
+    let located: Set<str> = Set.new()
+    for fresh in [false, true] {
+        if !fresh && tracked.is_empty() { continue }
+        let listing = if fresh { git(r, ["ls-tree", "-rz", "$sha^3", "--"])? } else { git(r, args)? }
+        for row in records(listing) {
+            let tab = row.find("\t") catch { NotFound => fail problem(changed) }
+            let name = row[tab + 1..]
+            let parts = row[..tab].clone().split(" ")
+            if parts.len() != 3 || parts[1] != "blob" || (files.blobs.get(name) ?? "") != parts[2] ||
+                untracked.contains(name) != fresh || !located.insert(name.clone()) { fail problem(changed) }
+        }
+    }
+    if located.len() != files.blobs.len() { fail problem(changed) }
+}
