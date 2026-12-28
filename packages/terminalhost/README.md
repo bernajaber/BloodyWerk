@@ -66,7 +66,7 @@ The first resize opens the shell. The newest requested dimensions take effect on
 
 The adapter owns a private, session-bound Git reply channel. A matching helper request reaches `GitHelper.reply_to_github` with an ID, nonce and username. The provider must verify the pending request and its authorization, answer it privately and return whether credentials were available. The controller passes no token in the shell startup environment or ordinary input. As with any terminal, output printed by a program is visible to its viewers.
 
-The desktop sends cloud thread and worktree IDs without substituting a local checkout. The stateless RPC entry and HTTP server refuse interactive cloud terminals when there is no connected provider. Tests use an isolated service provider with recorded operations and synthetic output.
+The desktop sends cloud thread and worktree IDs without substituting a local checkout. The stateless RPC entry and HTTP server refuse interactive cloud terminals when there is no connected provider.
 
 ### Private provider pipe
 
@@ -136,7 +136,7 @@ A terminal has a waiting deadline and gets a fresh budget on first resize. Worke
 
 A stop allows a short grace period for hangup or termination before escalating on the owned, unreaped process group. macOS also supports forced termination of a separate foreground job through the PTY. Linux has more limited PTY signals. An escaped process or a process that survives an abrupt supervisor loss may need separate attention. The host reports interrupted workers as failed and never sends a signal based on a PID saved in state.
 
-Poll `terminalRead`, `terminalSnapshot`, `getTabs` and `listScripts` for updates. This package has no push event transport, cloud worker, Windows backend or Git credential integration.
+Poll `terminalRead`, `terminalSnapshot`, `getTabs` and `listScripts` for updates to local jobs. Only a connected provider can receive machine terminal events and handle private Git replies. The local supervisor runs on macOS and Linux.
 
 ## Pane handoff
 
@@ -164,6 +164,14 @@ Tickets stay `pending` until acknowledged as `succeeded` or `failed`, or until t
 
 This is a subset of the native applications' settings languages. The iTerm2 importer keeps separate light and dark palettes. It converts Display P3 and calibrated Generic RGB values to sRGB, using calibrated RGB when a color has no tag. Conversion uses standard color-space matrices and can differ slightly from the operating system’s rendering. Complex expressions, full TOML and Lua semantics and opaque Apple archives can be omitted. Unsupported or absent settings may produce a partial profile or no profile. On macOS `listInstalledFonts` reads bounded SFNT metadata from standard system and user font directories. On Linux it uses `/usr/bin/fc-list`. Fixed-pitch classification falls back to name hints when metadata is absent.
 
+The desktop inherits type size, line height and family from the active theme when a terminal profile and the user's edits leave those fields unset. It chooses an installed fixed-width face from the selected family and the theme stack, then falls back to system mono. Symbol coverage depends on installed fonts. The **Appearance** tab lets users change the font, ligatures, cursor, scrollback and copy preferences. Ligature overrides require native OpenType feature support. A refused save keeps the edits in the current window. **Retry save** tries again and **Revert** restores the last saved preferences.
+
+## Terminal output
+
+Choose **Output** on a local terminal to open a file reference from its visible screen in the current checkout. A line number in a diagnostic such as `src/app.ts:42:10` selects that line. Hidden text, machine paths and OSC 7 directory hints cannot change the checkout used for a read.
+
+With **Show clipboard requests** enabled, an OSC 52 write changes the button to **Review copy**. Use **Copy text** to accept the latest request or **Dismiss** to discard it. A replacement snapshot or shell exit cancels pending requests. Clipboard queries receive no reply. The native VT parser requires standard padded Base64 and caps OSC payloads at 16 KiB. The window rejects embedded NUL characters.
+
 ## Upstream sources
 
 Paths below are relative to the pinned Werk source tree.
@@ -186,3 +194,5 @@ BLOOD_NO_VERDICT_CACHE=1 BLOODYWERK_TERMINAL_WORKER="$PWD/.local/terminalhost/bl
 ```
 
 The worker tests explicitly skip if the executable setting is absent. Use `--tag integration` to select native integration tests. They use temporary directories, synthetic preferences, real subprocesses and PTYs, and ephemeral loopback listener fixtures. The macOS plist fixtures use the system `plutil`. The Linux target has been checked through cross-compilation to IR only. Runtime verification was on macOS.
+
+The shell launch and connected PTY tests run without a packaged worker. They require a controlling PTY, `/bin/sh`, `stty`, Git and standard POSIX utilities. On macOS install the Command Line Tools or Xcode. The tests use an empty private home and fixed commands. The Git probes disable prompts, network protocols and external configuration. A one-use pipe supplies synthetic data after the controller acknowledges the matching request.
