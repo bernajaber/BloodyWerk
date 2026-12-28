@@ -134,3 +134,18 @@ The native tests use only temporary projects. Successful launches on
 macOS use Seatbelt. Linux runs require Bubblewrap and working user
 namespaces. A refusal where the launcher is unavailable exercises the
 failure path and gives no success evidence for that host.
+
+## Bounded foreground script syntax
+
+The foreground evaluator accepts type-only interfaces, typed bindings,
+simple assertions and immutable expression arrows over their parameters.
+It supplies local data helpers for UTF-8 bytes, Latin-1 base64, JSON cloning
+and HTTP or HTTPS URL fields and query parameters. These helpers have no
+network capability. The public syntax tree and background interpreter keep
+their existing grammar.
+
+Within a single script, file edits in a `Promise.all` array keep source
+order. Independent script sessions share the file queue installed by the
+host. An unawaited listing cannot be iterated as a completed array. Native
+file operations finish synchronously, so a JavaScript rejection observer
+is outside this interpreter's scope.
