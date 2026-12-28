@@ -154,6 +154,34 @@ Pass `{"summary":"Deployment failed","fields":{"env":"prod"},"details":[{"label"
 
 The `werk_bots` events action lists scoped mod events without contacting connected apps. Its update action takes a replacement list of mod triggers. It preserves other subscriptions, requires interactive approval and checks the bot and previous definitions again before committing. A prompt on an existing trigger can still be edited while the mod is disabled.
 
+### Conversation tools and guidance
+
+An enabled mod with `agent.tools` can declare up to 25 local tools. They appear through `find_tools` in the `mod:<id>` namespace. The host handles those requests locally. They do not create connector grants.
+
+```json
+{
+  "id": "release-helper",
+  "name": "Release Helper",
+  "description": "Inspect local releases",
+  "permissions": ["agent.tools", "threads.prompt"],
+  "threadPrompt": "Active branch: {{branch}} (project {{projectId}})",
+  "agentTools": [{
+    "name": "current_version",
+    "description": "Return the release version.",
+    "readOnly": true,
+    "inputSchema": {
+      "type": "object",
+      "properties": {"prefix": {"type": "string", "default": "v"}}
+    },
+    "result": {"version": "{{input.prefix}}2.4.0", "threadId": "{{threadId}}"}
+  }]
+}
+```
+
+Inputs accept declared string, integer, number and boolean fields, with optional defaults, choices and a required list. A whole-field substitution keeps its JSON type. A substitution within text is inserted once. A result template has access to its arguments and the host's thread, project, workspace, branch and bot context. A non-read-only tool can use `store` to write its result to one key in that workspace's mod storage. Mutating tools respect the read-only policy, require approval under ask and auto, and can run directly under yolo. Saved deny rules apply to read and write calls. The host checks access and the selected activation again on use.
+
+The `threads.prompt` permission enables `threadPrompt` guidance. With `bots.prompt`, a mod can supply a `botPrompt` string or an object with `text`, an optional exact `botName` filter and an optional `externalChannel` flag. A reviewed `tools.register` RPC can activate its `tool` declaration for the current run. A `threads.extend` RPC can similarly register a `prompt`. A reload clears these registrations.
+
 ### Host commands
 
 With Mods enabled, the local host offers `werk_mods` directly and through `call_tool` in the `werk` namespace. Bot calls are limited to `list` and `rpc`. Only declared `value`, `payload`, `published` and `session.info` operations are callable here. The host derives the workspace and thread from the active turn. A reply above 64,000 UTF-16 code units becomes a JSON preview with its original length. Never publish secrets in mod data or send them as tool inputs.
@@ -185,7 +213,7 @@ Keymaps support JSONC comments, trailing commas, strict fields, separate platfor
 
 The three appearance open calls and `modsOpenFolder` prepare paths even in headless mode and return an explicit error when desktop reveal is disabled. `BLOODYWERK_ALLOW_DESKTOP=1` enables Finder reveal on macOS or directory opening via `/usr/bin/xdg-open` on Linux, using fixed programs and structured arguments. Tests never invoke those programs. No native save or open picker is wired. Export returns its generated path. Import without base64 gives an error.
 
-Each RPC rescans current state. The call interface has no event sink, file watchers or telemetry. Refresh snapshots after changes. The host supplies a read-only inventory of configured MCP servers and public authentication status for mod review. This inventory does not contact a server or include credentials. Automatic thread creation, bot execution, agent tool registration, MCP calls, direct network calls, executable host lifecycles and script evaluation are unavailable. Unknown operations fail.
+Each RPC rescans current state. The call interface has no event sink, file watchers or telemetry. Refresh snapshots after changes. The host supplies a read-only inventory of configured MCP servers and public authentication status for mod review. This inventory does not contact a server or include credentials. Automatic thread creation, bot execution, MCP calls, direct network calls, executable host lifecycles and script evaluation are unavailable. Unknown operations fail.
 
 ## Source mapping and verification
 
