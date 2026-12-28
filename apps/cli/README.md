@@ -53,7 +53,7 @@ printf '%s\n' 'Summarize README.md' | ./werk \
 ```
 
 - Explicit `--data-dir` wins, followed by `BLOODYWERK_HOME`, `WERK_DATA_DIR`, `LOOP_DATA_DIR` and `~/.bloodywerk`. New profile directories use mode 0700 on POSIX. There is no automatic migration of earlier CLI data.
-- A pre-existing `telemetry-disabled` marker sets the preference to false when the CLI creates native settings. A later explicit preference takes precedence. The native CLI has no telemetry sender.
+- On first local use, the CLI honors a `telemetry-disabled` marker or an explicit `"telemetryEnabled": false` in the profile’s legacy `settings.json`. Neither an older opt-in nor accepting a notice enables counters. A later explicit native preference controls local counts, subject to the marker, environment opt-outs and test flags. The native CLI has no telemetry sender.
 - `--model` overrides `WERK_MODEL` and its legacy alias `LOOP_MODEL`. With no override the host can use the selected model. A custom `--base-url` requires a qualified `provider/model` name.
 - On macOS and Linux, a local print run with `--model custom/name --base-url URL` reuses the matching Werk or Loop endpoint in Settings or creates a keyless connection. It registers the model once and keeps any existing default selected. Use `--ephemeral` to leave the saved profile untouched. A supplied URL never inherits a saved API key.
 - Relative CLI paths resolve from the invoking directory. `--cwd` selects the project and leaves the destinations of `--usage-file` and `--export-session` unchanged.
