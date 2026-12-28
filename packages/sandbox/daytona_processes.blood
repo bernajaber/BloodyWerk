@@ -1,0 +1,184 @@
+/// The process layer accepts only a checked guest directory and structured
+/// invocation. Captured output uses the provider's final separator, while
+/// streaming sessions report only the unread suffix of each log snapshot.
+namespace sandbox
+
+@derive(Copy)
+pub enum DaytonaMode { Capture, Streaming }
+
+priv struct DaytonaPoll {
+    command: str = ""
+    seen: u64 = 0
+    failures: u64 = 0
+    delay: u64 = 0
+    frames: Vec<BoxFrame> = []
+}
+
+priv struct DaytonaCall {
+    session: str = ""
+    pending: Option<DaytonaPoll> = .None
+}
+
+priv fn daytona_accepted(error: BoxError) -> BoxError {
+    if error.kind is .Stopped || error.unauthorized() { return error.clone() }
+    // A missing reply to an execution request is ambiguous. The session
+    // must not replay that request on a different connection.
+    BoxError { kind: .InFlight, status: error.status, message: error.message.clone() }
+}
+
+priv fn daytona_capture(base: str, request: BoxRun) -> DaytonaCall needs { DaytonaTransport } fails { BoxError } {
+    let marker = "__loop_stderr_${std.sync.next_unique_id()}__"
+    let operation = DaytonaRequest {
+        url: "$base/process/execute", method: .Post, timeout_ms: request.timeout_ms.saturating_add(15000),
+        body: .Execute { run: request.clone(), marker: marker.clone() },
+    }
+    let reply = try { daytona_object(daytona_send(operation)?)? }
+    if reply is .Err(error) {
+        if error.status == 408 || error.status == 504 {
+            return DaytonaCall { pending: .Some(DaytonaPoll { frames: [.Timeout] }) }
+        }
+        fail daytona_accepted(error)
+    }
+    let raw = reply?
+    let output = bw.text(raw, "result")
+    let split = "\n$marker\n"
+    let cut = output.rfind(split) ?? output.len()
+    let pending = DaytonaPoll {}
+    if cut > 0 { pending.frames.push(.Out(output[0..cut].clone())) }
+    if cut < output.len() && cut + split.len() < output.len() {
+        pending.frames.push(.Err(output[cut + split.len()..].clone()))
+    }
+    pending.frames.push(.Exit(daytona_result(raw)))
+    DaytonaCall { pending: .Some(pending) }
+}
+
+priv fn daytona_finish(session: str) needs { DaytonaTransport } {
+    if session.is_empty() { return }
+    // Cleanup is best effort and must preserve the command's result.
+    let _ = daytona_send(DaytonaRequest { url: session.clone(), method: .Delete }) catch {
+        BoxError { .. } => return,
+    }
+}
+
+priv fn daytona_stream(base: str, request: BoxRun) -> DaytonaCall needs { DaytonaTransport } fails { BoxError } {
+    let session_id = "loop-job-${std.sync.next_unique_id()}"
+    let url = "$base/process/session"
+    let created = daytona_send(DaytonaRequest { url: url.clone(), method: .Post, body: .Session(session_id.clone()) })?
+    if created.status == 404 { fail daytona_failure(created) }
+    let session = "$url/$session_id"
+    let started = try {
+        let raw = daytona_post("$session/exec", .Stream(request.clone()))?
+        daytona_id(bw.text(raw, "cmdId"))?
+    }
+    if started is .Err(error) {
+        daytona_finish(session)
+        fail daytona_accepted(error)
+    }
+    let command = "$session/command/${started?}"
+    DaytonaCall { session, pending: .Some(DaytonaPoll { command }) }
+}
+
+priv fn daytona_logs(mut pending: DaytonaPoll) needs { DaytonaTransport } fails { BoxError } {
+    let logs = daytona_send(DaytonaRequest { url: "${pending.command}/logs" })?
+    if logs.status == 404 { fail daytona_failure(logs) }
+    let text = logs.body
+    if text.len() <= pending.seen { return }
+    if !text.is_char_boundary(pending.seen) { fail daytona_invalid() }
+    pending.frames.push(.Out(text[pending.seen..].clone()))
+    pending.seen = text.len()
+}
+
+priv fn daytona_status(command: str) -> Option<i32> needs { DaytonaTransport } fails { BoxError } {
+    let raw = daytona_object(daytona_send(DaytonaRequest { url: command.clone() })?)?
+    let code = bw.raw(raw, "exitCode")
+    if code == "null" { return .None }
+    .Some(std.json.decode<i32>(code) ?? fail daytona_invalid())
+}
+
+priv fn daytona_poll(mut pending: DaytonaPoll, budget_ms: u64) -> BoxFrame
+    needs { DaytonaTransport, CloudHost } fails { BoxError } {
+    if !pending.frames.is_empty() { return pending.frames.remove(0) ?? fail daytona_invalid() }
+    if pending.command.is_empty() { fail invalid_box("Daytona command has already ended") }
+    if pending.delay > 0 {
+        let ms = std.num.min(budget_ms, pending.delay)
+        CloudHost.retry_delay(ms)?
+        pending.delay -= ms
+        return .Waiting
+    }
+    let logs = try daytona_logs(mut pending)
+    let status = try daytona_status(pending.command)
+    if status is .Ok(.Some(code)) {
+        // A command can exit between the initial log read and the status
+        // reply. Read once more before delivering the exit frame.
+        // If the log service has already closed, preserve the first read
+        // and the authoritative process status.
+        let tail = try daytona_logs(mut pending)
+        pending.command = ""
+        if tail.is_err() && pending.frames.is_empty() { return .Exit(code) }
+        pending.frames.push(.Exit(code))
+    } else {
+        if logs.is_err() || status.is_err() {
+            pending.failures += 1
+            if pending.failures >= 5 {
+                if status is .Err(error) { fail error.clone() }
+                logs?
+            }
+        } else { pending.failures = 0 }
+        pending.delay = 250
+    }
+    pending.frames.remove(0) ?? .Waiting
+}
+
+priv fn retire_daytona(calls: Mutex<Map<u64, DaytonaCall>>, handle: u64) needs { DaytonaTransport } {
+    let entry = calls.with { items => items.remove(handle) }
+    if entry is .Some(call) { daytona_finish(call.session) }
+}
+
+priv fn close_daytona(move calls: Mutex<Map<u64, DaytonaCall>>) needs { DaytonaTransport } {
+    let items = std.sync.Mutex.into_inner(move calls)
+    items.for_each { _id, call => daytona_finish(call.session) }
+}
+
+pub layer DaytonaProcesses(mode: DaytonaMode): BoxProcesses needs { DaytonaGateway, DaytonaTransport, CloudHost } {
+    let calls: Mutex<Map<u64, DaytonaCall>> = Mutex.new(Map.new<u64, DaytonaCall>())
+    defer close_daytona(move calls)
+
+    fn open(id: str, request: BoxRun) -> u64 fails { BoxError } {
+        let _ = run_size(request)?
+        if !box_path(DAYTONA_WORKDIR, request.cwd) { fail invalid_box("Path is outside the box workspace") }
+        let handle = std.sync.next_unique_id()
+        calls.with { entries =>
+            if entries.len() >= 16 { fail box_limit() }
+            entries.insert(handle, DaytonaCall {})
+        }
+        let started = try {
+            let base = DaytonaGateway.endpoint(id)?
+            if mode is .Streaming || request.timeout_ms == 0 { daytona_stream(base, request)? }
+            else { daytona_capture(base, request)? }
+        }
+        if started.is_err() { retire_daytona(calls, handle) }
+        let call = started?
+        calls.with { entries => entries.insert(handle, call.clone()) }
+        handle
+    }
+
+    fn poll(handle: u64, budget_ms: u64) -> BoxFrame fails { BoxError } {
+        // Take the mutable cursor only. Another operation can still retire
+        // the session while the provider call runs outside the lock.
+        let cursor: Option<DaytonaPoll> = .None
+        calls.with { entries =>
+            let _ = entries.modify(handle) { call => cursor = call.pending.take() }
+        }
+        let .Some(pending) = cursor else { fail invalid_box("No available Daytona process") }
+        let frame = try daytona_poll(mut pending, budget_ms)
+        let present = calls.with { entries =>
+            entries.modify(handle) { call => call.pending = .Some(pending.clone()) }
+        }
+        if !present { fail aborted_run() }
+        frame?
+    }
+
+    fn now_ms() -> u64 { DaytonaTransport.now_ms() }
+    fn cancel(handle: u64) { retire_daytona(calls, handle) }
+    fn release(handle: u64) { retire_daytona(calls, handle) }
+}
