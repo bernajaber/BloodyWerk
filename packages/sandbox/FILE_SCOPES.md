@@ -210,3 +210,19 @@ loopback peer. They cover a nonzero status from `false`, cancellation on
 output, a silent sleep interrupted after 150 ms and a timeout. The exact
 upstream shell sequence and `exit 7` remain separate synthetic traces.
 No interactive terminal or shell is provisioned.
+
+## Local branch queries on managed cloud workspaces
+
+`cloud_git_branch` addresses an exact selected checkout or worktree and
+uses the provider's existing process service. The only requests are
+`git branch --show-current` and `git rev-parse --abbrev-ref HEAD`. The
+first returns an empty name when detached. The second reports `HEAD`.
+The operation uses no remote Git grant, has no user argument vector and
+rejects multiline, oversized or failed replies.
+
+The local test provider uses an offline origin in a disposable disk box.
+Blood materializes its fixture file and HEAD in a temporary repository.
+The standard read-only sandbox then runs Git there. The branch name in
+the result is the output of that command. The fixture frame queue records
+the requests and replays the captured bytes. Clone, commit and checkout
+restoration are still provider simulations. No network origin is involved.
