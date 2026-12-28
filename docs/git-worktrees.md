@@ -23,7 +23,7 @@ Creation also accepts an existing local or remote branch, an empty input for an 
 
 ## Watching a checkout
 
-Call `watchCheckout([threadId])` or `watchCheckout([place])`, then call `pollCheckout([])` from any host working directory. A true result means the checkout or its contents changed since the last successful poll. A thread watch follows its current workspace assignment, including a move back to Local. A watch on an explicit Place fails if that worktree closes. Use `unwatchCheckout([])` to stop watching, or start a new watch to replace the current one. Each local profile holds one watch.
+Call `watchCheckout([threadId])` or `watchCheckout([place])`, then call `pollCheckout([])` from any host working directory. A true result means the checkout or its contents changed since the last successful poll. Concurrent polls share one notification. While a poll is running, other polls return false immediately. A thread watch follows its current workspace assignment, including a move back to Local. A watch on an explicit Place fails if that worktree closes. Use `unwatchCheckout([])` to stop watching, or start a new watch to replace the current one. Each local profile holds one watch.
 
 ## Carrying edits with a thread
 
