@@ -117,7 +117,9 @@ Successful native workspace mutations export only changed rows and event histori
 
 When an account calls `deleteThread`, `deleteProject` or `deleteWorkspaceGroup` through `/api/call`, a live writer or unfinished journal on a thread due for removal blocks the request. The server removes logs and blob keys only for thread IDs removed by the workspace commit. Group deletion clears ordinary membership and removes unused pins. A similar prefix, an ambiguous legacy name or a missing metadata row alone cannot authorize cleanup. Other references to the same bytes remain valid.
 
-The local account backend attempts to save a pending deletion in its private sync directory before replacing the account index. If publication stops after the record is durable, the next account access verifies the record against the original or already published index and finishes cleanup. A mismatched record stops access to protect newer edits. If neither write reaches disk, the two stores may still need reconciliation. A project extension cleanup error can arrive after the project has been removed. Refresh the workspace and manifest before retrying.
+A directory sync or extension cleanup can fail after a workspace deletion takes effect. The server rechecks the requested removal, any detached children and the remaining group memberships. It retries the workspace directory sync before publishing a verified deletion and still returns the original error. If it cannot confirm the deletion, it leaves the account data intact.
+
+The local account backend attempts to save a pending deletion in its private sync directory before replacing the account index. If publication stops after the record is durable, the next account access verifies the record against the original or already published index and finishes cleanup. A mismatched record stops access to protect newer edits. If neither write reaches disk, the two stores may still need reconciliation. Refresh the workspace and manifest before retrying.
 
 ## Storage RPC
 
