@@ -53,6 +53,7 @@ Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline commen
 | `BLOODYWERK_GITHUB_CLONE=1` | Enables cloning credential-free GitHub.com HTTPS or SSH URLs. Clones default to `root/repos`. |
 | `BLOODYWERK_CLONE_PARENT` | Explicitly allows one additional absolute clone parent. |
 | `BLOODYWERK_GH_STACK=1` | Allows an installed, trusted gh stack extension. |
+| `BLOODYWERK_WERK_PR_FOOTER=1` | Adds the upstream n8n Werk attribution to new PRs. Existing Werk and Loop footers are preserved. |
 | `BLOODYWERK_LINEAR_KEY` | Optional personal Linear API key for read-only GraphQL over system TLS. This takes priority over MCP. |
 | `BLOODYWERK_LINEAR_MCP` | Verified read-only Linear server name. Defaults to `linear`. |
 | `BLOODYWERK_LINEAR_ACCOUNT` | Stable, account-specific MCP identity, changed on account switches. Without it, MCP display caches are disabled. Direct API caches use a digest of the key. |
@@ -61,7 +62,9 @@ Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline commen
 
 Use an already authenticated GitHub CLI. Only gh receives `GH_TOKEN` or `GITHUB_TOKEN` in the child environment. Commands use structured arguments, bounded capture and timeouts. Mutating request bodies and the Linear curl configuration travel on stdin. Clone URLs with embedded credentials are rejected. Command stderr is classified into fixed messages. Forge checks for configured GitHub and Linear credentials in command arguments, RPC inputs and returned text. The log viewer and PR draft input mask common credential markers and PEM blocks. Masking cannot identify every secret, so treat CI logs and committed changes as sensitive.
 
-The production command adapter targets Unix systems with `/usr/bin/git` and `/usr/bin/curl`. PR creation requires an existing remote branch and preserves the submitted body. It does not push commits. Edits and deletions require matching viewer ownership. On ambiguous write responses, inspect GitHub before retrying.
+The production command adapter targets Unix systems with `/usr/bin/git` and `/usr/bin/curl`. PR creation requires an existing remote branch and preserves the submitted body by default. It does not push commits. Edits and deletions require matching viewer ownership. On ambiguous write responses, inspect GitHub before retrying.
+
+Checks cache successful repository discovery for one minute per checkout and origin. Writes verify the repository again. On a review head mismatch, Forge compares the two commits locally. If the live object is missing it attempts to fetch just the approved repository’s PR head over HTTPS, without moving a branch or replacing `FETCH_HEAD`. A failed comparison still refuses the review.
 
 For MCP, the host must have called `connectors.prepare(root, projectFolder, "", false, "auto")` for trusted read grants. Forge uses `connectors.invoke` with the same scope. Grant only the needed tools from `get_user`, `get_issue`, `get_project`, `list_issue_statuses`, `list_issues`, `list_projects` and optional Plain `get_thread`. The recent picker uses the active folder. A connector error preserves existing automatic links unless the response explicitly identifies a missing record. Forge makes no Linear writes.
 
@@ -86,6 +89,8 @@ export EXTRA_PKGS="workspace gitops settings models tasks connectors knowledge"
 BLOOD_NO_VERDICT_CACHE=1 .local/verify forge test packages/forge
 ```
 
-Tests use recorded subprocess and service interactions, memory filesystems and isolated temporary directories. Integration fixtures disable native processes and simulate the network. They exercise real workspace, settings and task storage, including a new blank Todo thread and a Linear ticket with a scripted GraphQL response. The queue test checks that a mismatched turn cannot consume the message and that a matching turn does. No live GitHub, Linear, Plain, model, Git or user repository access is required.
+Tests use recorded subprocess and service interactions, memory filesystems and isolated temporary directories. Integration fixtures disable native processes and simulate the network. They exercise real workspace, settings and task storage, including a new blank Todo thread and a Linear ticket with a scripted GraphQL response. The queue test checks that a mismatched turn cannot consume the message and that a matching turn does. No live GitHub, Linear, Plain, model or user repository access is required.
+
+Some parity fixtures run local Git with a disposable bare repository, a restricted environment and only the file transport enabled. They replace GitHub responses with a Blood service. The checks tab protocol tests live in `packages/host/forge_protocol_tests.blood`.
 
 The fixtures follow Werk's `checks-gh`, `checks-handlers`, `github-repos`, `branch-pr`, PR review, `issue-link`, `issue-service`, `ticket-plan`, `linear-cache`, `project-catch-up`, `project-launch` and project task starter behavior.
