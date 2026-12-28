@@ -77,6 +77,12 @@ With `stream:true`, `complete_streaming` emits only visible answer text through 
 
 The cancellable entry points poll during pipe writes, reads, event processing and retry waits. Cancellation aborts and reaps curl and returns `bw.err("Cancelled")`. `complete` supplies a never-cancelled implementation. The two entry points without a callback still accept streamed responses.
 
+## Draft helpers
+
+`generate_commit_message(config, diff, recent_subjects)` returns the cleaned proposal in `value.text`. `draft_text(config, system, prompt, limit)` sends a system message and one user message, with a 60-second deadline. The Forge adapter passes a filtered comparison to this helper and validates the title from `parse_pull_request_suggestion(text)` before offering a draft.
+
+`generate_bot_draft(config, need, apps)` requests a strict JSON proposal under a 45-second deadline. `generate_bot_draft_cancellable` additionally honors the host cancellation service. The adapter validates the response, keeps only connected apps and returns up to three usable schedules under `value.draft`. All generation helpers return `value.usage` with successful proposals. They accept a private resolved connection and have no tools. They do not create a bot, publish a pull request or commit files.
+
 ## Provider connections
 
 | Provider ID | Default protocol and endpoint | Key environment variables | Endpoint environment variable |
