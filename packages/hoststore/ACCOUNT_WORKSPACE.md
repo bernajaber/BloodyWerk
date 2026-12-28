@@ -35,3 +35,13 @@ The example assumes a live stored host, a trusted checkout path and an enclosing
 Only the owner may call `append_journal(id,entry)` or `save_thread(id,data)`. A different machine receives `workspace.NotThreadOwner` and can read or fork the conversation. A legacy thread without an owner is claimed by its first successful write. A conflicting lease prevents that claim. A normal save replaces history and visible events while preserving the running journal and lease.
 
 The file backend stages both changes under the account lock before publishing a durable intent. The PostgreSQL backend uses one transaction. A rejected edit leaves the previous metadata and conversation available together. After a storage error, reread both before deciding whether an append needs another attempt.
+
+## Leases and journal completion
+
+Call `owns_thread(id)` to check whether this machine is the recorded owner or the row still has no owner. A missing, hidden or unreadable row returns false. Each write checks ownership again.
+
+- `acquire_thread_lease(id,ttl_ms)` acquires or renews the local machine's lease. A live peer lease returns false. A different recorded owner raises `workspace.NotThreadOwner`. Zero and overflowing durations are invalid.
+- `thread_lease_owner(id)` returns an optional machine ID. Expiry is measured in Unix milliseconds. The holder can renew before expiry or call `release_thread_lease(id)` after the write. Releasing an absent lease is harmless.
+- When saving history that includes the journal, keep the `journal_version` from `thread(id)`. After a successful save call `clear_journal(id,.Some(saved.journal_version))`. A newer append, recovery or clear changes the journal version and a stale clear fails. Reread and reconcile those entries before retrying. The one-argument form clears the current journal, so reserve it for an intentional discard.
+
+A journal clear leaves saved history, events, metadata and leases intact. These helpers use the identity attached by the shell. They cannot assign a different owner.
