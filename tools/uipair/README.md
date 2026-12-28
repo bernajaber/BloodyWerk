@@ -14,7 +14,7 @@ The command prints the path to a local `build/ui-pair/werk-ui.*/README.md` with 
 | 3 with a report | Both sequences completed. The report lists observed differences. |
 | Other failure | Setup, an action, a geometry or pixel assertion, a test, or cleanup failed. No paired verdict is published. |
 
-In the [recorded run](observed.md), Command+Shift+E opened Explorer beside Chat in Werk and preserved Forward. BloodyWerk replaced Chat with Files and cleared Forward. After reload, selecting the first browser and clicking Back returned to the second in Werk. BloodyWerk stayed on the first. Both retained the resized layout. The frames also show a separate native workspace toolbar above the panes, a terminal command field and a browser tab list within the browser body.
+The [recorded run](observed.md) on BloodyWerk `6122e0d` matched all 21 measured checkpoints. Command+Shift+E kept Chat alongside Explorer and preserved Forward. Cycling through the temporary picker preserved Forward too. After reload, selecting the first browser and clicking Back restored the second. Both apps retained the resized layout. The native app has a separate workspace toolbar, terminal command field and browser tab list. Those visual differences are outside the state comparison.
 
 ## What runs
 
