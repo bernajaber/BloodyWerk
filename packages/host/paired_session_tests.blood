@@ -1,0 +1,222 @@
+namespace host
+
+priv fn loop_model_reply(call: str, answer: str, input: u64, output: u64, reasoning: u64) -> str {
+    let use = "{\"prompt_tokens\":$input,\"completion_tokens\":$output,\"completion_tokens_details\":{\"reasoning_tokens\":$reasoning}}"
+    let body = if call == "" { "\"content\":${bw.q(answer)}" } else { "\"content\":null,\"tool_calls\":[$call]" }
+    let reason = if call == "" { "stop" } else { "tool_calls" }
+    fixture_reply(200,"{\"choices\":[{\"message\":{\"role\":\"assistant\",$body},\"finish_reason\":\"$reason\"}],\"usage\":$use}")
+}
+
+priv fn loop_call(name: str, args: str) -> str {
+    "{\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":${bw.q(name)},\"arguments\":${bw.q(args)}}}"
+}
+
+priv fn loop_answer(paused: str, decision: str, fields: str) -> str {
+    let request = bw.raw(bw.raw(paused,"pending"),"requestId")
+    "{\"threadId\":${bw.raw(paused,"threadId")},\"approval\":{\"requestId\":$request,\"decision\":${bw.q(decision)}$fields}}"
+}
+
+priv fn loop_prompt(port: u16, prompt: str) -> str {
+    bw.put(turn_options(port,prompt),"interactive","true")
+}
+
+priv fn loop_write() -> str {
+    loop_model_reply(loop_call("write_file",r#"{"path":"hello.txt","content":"hi\n"}"#),"",10,5,0)
+}
+
+/// The upstream Session setup supplies the sandbox tools directly. The
+/// application catalog and skills would add two more context categories.
+priv fn loop_builtins(h: Home, listener: std.os.Fd, opts: str, replies: Vec<str>)
+    -> (str,Vec<str>) needs { Runtime } fails { Problem } {
+    let id = new_thread(h,opts)?
+    let r = prepare(h,id,normalize_options(opts)?,bw.id())?
+    r.tools = sandbox.definitions(r.turn.policy,false)
+    r.system_prompt = context.system(r.options,h.cwd,"{}",r.tools)
+    scope {
+        let fixture = fork { serve(listener,replies) }
+        let attempted = try work(h,mut r)
+        let requests = fixture.join_ok()
+        if attempted is .Err(e) { fail e }
+        (finalize_run(h,mut r)?,requests)
+    }
+}
+
+test "An approved write resumes in order with measured context and billing" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-loop-approved")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = loop_prompt(std.sys.Net.local_port(listener)?,"create hello.txt")
+        let (paused,one) = loop_builtins(h,listener,opts,[loop_write()])?
+        assert bw.text(paused,"status") == "awaiting-approval"
+        let file = std.path.join(h.cwd,"hello.txt")
+        assert !std.sys.Fs.exists(file)?
+        let response = loop_answer(paused,"approve",",\"note\":\"use tabs\"")
+        let (second,two) = model_fixture(h,listener,response,[loop_model_reply("","Done.",10,5,0)])
+        let finished = verified(second)
+        assert bw.load(file,"") == "hi\n"
+        assert one.len() == 1 && two.len() == 1
+        let events = bw.items(bw.raw(finished,"events"))
+        let types: Vec<str> = ["turn.started","context.updated","tool.started","approval.request",
+            "approval.resolved","tool.finished","assistant.delta","context.updated","turn.finished"]
+        assert events.len() == types.len()
+        for i in 0..events.len() {
+            assert bw.text(events[i],"type") == types[i]
+            assert bw.raw(events[i],"seq") == "$i"
+        }
+        assert bw.num(events[2],"at") > 0
+        assert bw.flag(events[4],"approved") && bw.flag(events[5],"ok")
+        for index in [1u64,7u64] {
+            assert bw.num(events[index],"contextTokens") == 15
+            let b = bw.raw(events[index],"breakdown")
+            assert bw.num(b,"system") > 0 && bw.num(b,"tools") > 0
+            assert bw.num(b,"system")+bw.num(b,"rules")+bw.num(b,"tools")+bw.num(b,"conversation") == 15
+        }
+        assert bw.text(events[8],"status") == "completed"
+        assert bw.raw(events[8],"usage") == r#"{"inputTokens":20,"outputTokens":10}"#
+        assert bw.text(finished,"text") == "Done."
+        assert bw.raw(verified(settings.call("getSettings","[]",h.root,h.cwd)),"rules") == "[]"
+    }
+}
+
+test "A rejected write leaves no file and reports the note to the next request" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-loop-reject")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = loop_prompt(std.sys.Net.local_port(listener)?,"create hello.txt")
+        let (first,_) = model_fixture(h,listener,opts,[loop_write()])
+        let response = loop_answer(verified(first),"reject",",\"note\":\"use tabs\"")
+        let (second,requests) = model_fixture(h,listener,response,[loop_model_reply("","OK.",10,5,0)])
+        assert bw.text(verified(second),"status") == "completed"
+        assert !std.sys.Fs.exists(std.path.join(h.cwd,"hello.txt"))?
+        let messages = bw.items(bw.raw(request_body(requests[0]),"messages"))
+        let result = messages[messages.len()-1]
+        assert bw.text(result,"role") == "tool"
+        assert bw.text(result,"content").contains("rejected this action")
+        assert bw.text(result,"content").contains("use tabs")
+    }
+}
+
+test "An ambiguous edit leaves both matches intact and asks for more context" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-loop-edit")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = loop_prompt(std.sys.Net.local_port(listener)?,"edit")
+        let file = std.path.join(h.cwd,"a.txt")
+        assert bw.save(file,"x x\n")
+        let edit = loop_call("edit_file",r#"{"path":"a.txt","old_string":"x","new_string":"y"}"#)
+        let (first,_) = model_fixture(h,listener,opts,[loop_model_reply(edit,"",10,5,0)])
+        let response = loop_answer(verified(first),"approve",",\"note\":\"use tabs\"")
+        let (second,requests) = model_fixture(h,listener,response,[loop_model_reply("","OK.",10,5,0)])
+        assert bw.text(verified(second),"status") == "completed"
+        assert bw.load(file,"") == "x x\n"
+        assert bw.raw(request_body(requests[0]),"messages").contains("matches 2 times")
+    }
+}
+
+test "Read only turns refuse a model write without offering approval" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-loop-readonly")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = bw.put(loop_prompt(std.sys.Net.local_port(listener)?,"create hello.txt"),"policy",bw.q("read-only"))
+        let write = loop_call("write_file",r#"{"path":"hello.txt","content":"hi"}"#)
+        let (run,requests) = model_fixture(h,listener,opts,[loop_model_reply(write,"",10,5,0),loop_model_reply("","OK.",10,5,0)])
+        let result = verified(run)
+        assert bw.text(result,"status") == "completed"
+        assert !std.sys.Fs.exists(std.path.join(h.cwd,"hello.txt"))?
+        assert requests.len() == 2
+        for event in bw.items(bw.raw(result,"events")) { assert bw.text(event,"type") != "approval.request" }
+    }
+}
+
+test "Continuation context keeps reasoning while the final context drops only its reasoning" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-loop-thinking")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = loop_prompt(std.sys.Net.local_port(listener)?,"think hard")
+        let call = loop_model_reply(loop_call("list_files","{}"),"",1000,500,400)
+        let reply = loop_model_reply("","Done.",1600,500,400)
+        let (run,requests) = model_fixture(h,listener,opts,[call,reply])
+        let finished = verified(run)
+        assert requests.len() == 2 && bw.text(finished,"status") == "completed"
+        let contexts: Vec<str> = []
+        for event in bw.items(bw.raw(finished,"events")) {
+            if bw.text(event,"type") == "context.updated" { contexts.push(event.clone()) }
+        }
+        assert contexts.len() == 2
+        assert bw.num(contexts[0],"contextTokens") == 1500
+        assert bw.num(contexts[1],"contextTokens") == 1700
+        for event in contexts {
+            let step = bw.raw(event,"step")
+            assert bw.num(step,"outputTokens") == 500 && bw.num(step,"reasoningTokens") == 400
+        }
+        let total: u64 = 0
+        let panels = bw.raw(contexts[1],"breakdown")
+        for key in ["system","rules","tools","skills","mcp","conversation"] { total += bw.num(panels,key) }
+        assert total == 1700
+    }
+}
+
+test "Discarded malformed output cannot exhaust the next request context" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-loop-discard")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = bw.put(loop_prompt(std.sys.Net.local_port(listener)?,"short prompt"),"contextLimit","20000")
+        let bad = fixture_reply(200,r#"{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"MALFORMED_FUNCTION_CALL"}],"usage":{"prompt_tokens":15000,"completion_tokens":6000,"completion_tokens_details":{"reasoning_tokens":1000}}}"#)
+        let reply = loop_model_reply("","Recovered within budget.",10,5,0)
+        let (run,requests) = model_fixture(h,listener,opts,[bad,reply])
+        let result = verified(run)
+        assert requests.len() == 2
+        let events = bw.items(bw.raw(result,"events"))
+        assert bw.text(events[events.len()-1],"type") == "turn.finished"
+        assert bw.text(events[events.len()-1],"status") == "completed"
+        assert bw.text(result,"text") == "Recovered within budget."
+        assert bw.num(bw.raw(result,"usage"),"outputTokens") == 6005
+        assert bw.num(events[1],"contextTokens") == 15000
+    }
+}
+
+priv layer AbortedRetry: Progress {
+    fn event(_raw: str) {}
+    fn cancelled() -> bool { true }
+}
+
+test "Cancellation aborts a pending minute of model backoff immediately" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, AbortedRetry } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-loop-cancel")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let t = core.start("s","p","{}","[]",core.role_message("user","hi"),0,1)
+        t.delay_ms = 60000
+        let r = Run { turn:t, options:"{}", owner:"s", cwd:h.cwd.clone(), tools:"[]", grants:"[]", system_prompt:"", prior_events:"[]", token:"x" }
+        let start = std.sys.Clock.now()
+        assert !wait_retry(h,mut r)
+        assert std.sys.Clock.now() - start < 1_000_000_000
+        assert r.turn.status == "cancelled" && r.turn.error == "Cancelled"
+        assert r.turn.delay_ms == 0 && r.turn.rows.is_empty()
+    }
+}
+
+test "Saved write globs match nested documentation but ignore source files" {
+    let cwd = if std.os.windows() { "C:/work" } else { "/work" }
+    let rules = r#"[{"decision":"allow","match":{"kind":"write","path":"docs/**"}}]"#
+    assert sandbox.saved_rule(rules,"write_file",r#"{"path":"docs/a/b.md","content":""}"#,cwd) == "allow"
+    assert sandbox.saved_rule(rules,"write_file",r#"{"path":"src/a.ts","content":""}"#,cwd) == ""
+}
