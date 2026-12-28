@@ -7,7 +7,7 @@ This package implements the 26 Werk mod RPCs, four theme RPCs and two keymap RPC
 The host routes the names in `extensions.methods()` to this entry point. It checks the user's `featureFlags.mods` opt-in before discovering mods, including mod artifacts in pane navigation. Appearance calls remain available independently.
 
 ```blood
-pub fn call(name: str, args: str, root: str, cwd: str, servers: Map<str, str> = Map.new()) -> str
+pub fn call(name: str, args: str, root: str, cwd: str, servers: Map<str, str> = Map.new(), workspaces: WorkspaceIndex = WorkspaceIndex {}) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random }
 ```
 
@@ -74,6 +74,10 @@ A declaration's `rpc` object maps method names to one of the following operation
 | `{"op":"value","value":"pong"}` | Return static JSON |
 | `{"op":"value","file":"data/greeting.json"}` | Return a JSON value from a reviewed local data file. Up to 64 KiB per file and 256 KiB of imported declarations per mod. |
 | `{"op":"settings.get","key":"heading"}` | Resolve workspace override, global override, manifest default, then null |
+| `{"op":"settings.all"}` | Return all defined settings with the same fallback rules |
+| `{"op":"settings.changes"}` | Read this session's global and current workspace setting changes, including reset values |
+| `{"op":"workspace.list"}` or `{"op":"workspace.changes"}` | List project and bot workspace labels or this mod's recent access lists. Requires `workspace.read`. |
+| `{"op":"session.info"}` | Read the installation's activation count. Editing settings leaves it unchanged. |
 | `{"op":"storage.get","key":"body","scope":"workspace"}` | Read a private key, returning null if absent |
 | `{"op":"storage.set","key":"body"}` | Store the argument payload. A declared `value` overrides the payload |
 | `{"op":"storage.delete","key":"body"}` or `{"op":"storage.all"}` | Delete a key or return the selected bucket |
@@ -100,6 +104,10 @@ Register items in display order. An update replaces the matching id, or the matc
 For a draft, pass `{"prompt":"Review PR 1","threadId":"t1"}` as the RPC payload. Both `threadId` and `projectId` are optional. The trimmed prompt must contain 1 to 50,000 UTF-16 code units. The desktop resolves the named thread's worktree within the chosen project, or defaults to the most recently used non-bot workspace. A separate press opens an unsent draft in a local checkout. Existing drafts are preserved. Cloud destinations need a cloud client.
 
 ## Review, storage and distribution
+
+The host supplies an index of project IDs, display names and thread ownership. The current checkout comes first in the desktop list. A bot project has `isBot: true`. With no registered project the package falls back to a checkout-derived ID. When that checkout becomes a project, its earlier scope and overrides migrate to the project ID. The host calls `forget_workspace` after deleting a project to remove its access, settings, private storage and pending prompts. An empty allowlist continues to block all workspaces.
+
+Declaring a change reader opts into a private history for that installation. Each history is limited to the most recent 32 entries and 64 KiB. Larger individual changes still apply without a history entry. Disabling or reloading the mod ends that session. Secret updates never enter these histories.
 
 - Workspace approval binds to the folder and SHA-256 over sorted relative paths, byte lengths and contents. Changes to distributed files, including nested assets, require a new review. Hidden files, dependency directories, symlinks and multi-linked files are excluded. An invalid manifest or native declaration remains inactive with an explanatory error and readable review files where available.
 - The review list prioritizes `mod.json` and `ui.json` up to their 256 KiB limit. It shows up to 12 files including other text files of at most 64 KiB each. Approval rejects a change since the most recent view of that installation. The upstream approval request carries only an ID and an optional boolean, so this comparison is shared between windows. Call `modsList` before approval to establish the initial review snapshot.
