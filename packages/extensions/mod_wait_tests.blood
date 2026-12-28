@@ -1,21 +1,35 @@
 namespace extensions
 
-priv fn pending_operation(item: str, name: str, input: str) -> bw.ModOperation fails { Problem } {
-    let .Some(pending) = bw.mod_operation(item, name, input, 0) else {
+priv fn pending_operation(item: str, name: str, input: str) -> (bw.ModOperation, str)
+    needs { std.sys.Clock } fails { Problem } {
+    let .Some((pending, args)) = bw.mod_dispatch(item, name, input, bw.now()) else {
         fail Problem { message: "Mod operation was not registered." }
     }
     assert !pending.run.is_empty()
-    pending
+    assert bw.at(args, 0) == bw.put(input, "runId", bw.q(pending.run))
+    assert bw.mod_advance(mut pending, bw.now(), .Tick) is .Wait
+    (pending, args)
 }
 
-priv fn expired_operation(call: bw.ModOperation) -> bw.ModExpiry fails { Problem } {
-    assert bw.mod_expired(call, 19, 20, 20).is_none()
-    let .Some(late) = bw.mod_expired(call, 20, 20, 20) else { fail Problem { message: "Expected a deadline." } }
+/// The worker holds the submitted request without posting a response.
+priv fn unanswered_probe(item: str, method: str, input: str) -> bw.ModExpiry
+    needs { std.sys.Clock, std.sys.Clock.TestControl } fails { Problem } {
+    let (pending, args) = pending_operation(item, method, input)?
+    assert bw.items(args).len() == 1
+    std.sys.Clock.Test.advance(std.time.millis(19))
+    assert bw.mod_advance(mut pending, bw.now(), .Tick, 20, 20) is .Wait
+    std.sys.Clock.Test.advance(std.time.millis(1))
+    let .End(late) = bw.mod_advance(mut pending, bw.now(), .Tick, 20, 20) else { fail Problem { message: "Expected a deadline." } }
+    assert !late.stopped && bw.mod_advance(mut pending, bw.now(), .Tick, 20, 20) is .Ignore
+    assert bw.mod_advance(mut pending, bw.now(), .Reply, 20, 20) is .Ignore
     late
 }
 
-priv fn stopped_operation(call: bw.ModOperation, snapshot: str) -> bw.ModExpiry fails { Problem } {
-    let .Some(done) = bw.mod_stopped(call, snapshot) else { fail Problem { message: "Expected a cancelled call." } }
+priv fn stopped_operation(mut pending: bw.ModOperation, snapshot: str) -> bw.ModExpiry needs { std.sys.Clock } fails { Problem } {
+    let .End(done) = bw.mod_advance(mut pending, bw.now(), .ActiveRuns(snapshot.clone())) else {
+        fail Problem { message: "Expected a cancelled call." }
+    }
+    assert done.stopped && done.abort && done.report.is_empty()
     done
 }
 
@@ -29,19 +43,23 @@ test "Only unanswered renders count toward disabling Probe after the 20 ms actio
         let command = r#"{"modId":"probe","kind":"command","itemId":"c"}"#
         let rpc = r#"{"id":"probe","method":"r","payload":null}"#
         let render = r#"{"modId":"probe","kind":"panel","slotId":"p"}"#
-        for _ in 0..4 {
-            let action = expired_operation(pending_operation(item, "modsUiAction", command)?)?
-            assert action.message.contains("Probe didn't answer") && action.message.contains("may still be running")
-            assert !action.abort && action.report.is_empty()
-            let late = expired_operation(pending_operation(item, "modsRpc", rpc)?)?
-            assert late.message.contains("may still be running") && !late.abort && late.report.is_empty()
-        }
-        let healthy = installed_mod(root, "probe")?
-        assert bw.text(healthy, "status") == "active" && bw.raw(healthy, "errorCount") == "0"
-        for _ in 0..3 {
-            let late = expired_operation(pending_operation(item, "modsUiRender", render)?)?
-            assert late.message.contains("Probe didn't answer") && late.abort && !late.report.is_empty()
-            assert invoke("modsReportUiError", "[${late.report}]", root, root) == "null"
+        provide { std.sys.Clock.Test } {
+            let started = bw.now()
+            for _ in 0..4 {
+                let action = unanswered_probe(item, "modsUiAction", command)?
+                assert action.message.contains("Probe didn't answer") && action.message.contains("may still be running")
+                assert !action.abort && action.report.is_empty()
+                let late = unanswered_probe(item, "modsRpc", rpc)?
+                assert late.message.contains("may still be running") && !late.abort && late.report.is_empty()
+            }
+            let healthy = installed_mod(root, "probe")?
+            assert bw.text(healthy, "status") == "active" && bw.raw(healthy, "errorCount") == "0"
+            for _ in 0..3 {
+                let late = unanswered_probe(item, "modsUiRender", render)?
+                assert late.message.contains("Probe didn't answer") && late.abort && !late.report.is_empty()
+                assert invoke("modsReportUiError", "[${late.report}]", root, root) == "null"
+            }
+            assert bw.now() == started + 220
         }
         let stopped = installed_mod(root, "probe")?
         assert bw.text(stopped, "status") == "error" && bw.raw(stopped, "errorCount") == "3"
@@ -56,18 +74,41 @@ test "Three late failures from an earlier activation cannot change the reloaded 
         let item = start_ui_probe(root, "{}", r#"{"late":{"op":"value","value":null,
             "requires":{"file":"ready.json","message":"late"}}}"#)?
         let input = r#"{"id":"probe","method":"late","payload":null}"#
-        let pending: Vec<bw.ModOperation> = []
-        for _ in 1..4 { pending.push(pending_operation(item, "modsRpc", input)?) }
-        let off = r#"[{"id":"probe","enabled":false}]"#
-        let _ = invoke("modsSetEnabled", off, root, root)
-        let _ = invoke("modsSetEnabled", off.replace("false", "true"), root, root)
-        let snapshot = invoke("modsUiList", "[]", root, root)
-        for call in pending {
-            let end = stopped_operation(call, snapshot)?
-            assert end.message.contains("Probe stopped before this finished") && end.abort
-            assert bw.mod_expired(call, 30).is_none()
-            let late = bw.put(input, "runId", bw.q(call.run))
-            assert denied("modsRpc", "[$late]", root, root).contains("Probe stopped before this finished")
+        provide { std.sys.Clock.Test } {
+            let started = bw.now()
+            let pending: Vec<(bw.ModOperation, str)> = []
+            for _ in 1..4 { pending.push(pending_operation(item, "modsRpc", input)?) }
+            let earlier = load_store("$root/extensions")?
+            let catalog = scan(root, root)?
+            let probe = catalog.mods[mod_index(catalog, "probe")?]
+            let off = r#"[{"id":"probe","enabled":false}]"#
+            let _ = invoke("modsSetEnabled", off, root, root)
+            let _ = invoke("modsSetEnabled", off.replace("false", "true"), root, root)
+            let snapshot = invoke("modsUiList", "[]", root, root)
+            for i in 0..pending.len() {
+                let end = stopped_operation(mut pending[i].0, snapshot)?
+                assert end.message.contains("Probe stopped before this finished")
+            }
+            std.sys.Clock.Test.advance(std.time.millis(30))
+            let current = load_store("$root/extensions")?
+            let before = state_text(current)?
+            for i in 0..pending.len() {
+                // Release the old worker after its stop was delivered. Even
+                // a failure queued for processing cannot affect the new run.
+                let result = run_rpc(mut earlier, probe, "late", "null", RpcContext { handling: true }) catch {
+                    err => {
+                        assert err.activation == pending[i].0.run && err.message == "late"
+                        record_mod_failure(mut current, err)
+                        err.message.clone()
+                    }
+                }
+                assert result == "late"
+                assert denied("modsRpc", pending[i].1, root, root).contains("Probe stopped before this finished")
+                assert bw.mod_advance(mut pending[i].0, bw.now(), .Reply) is .Ignore
+            }
+            std.sys.Clock.Test.advance(std.time.millis(30))
+            assert bw.now() == started + 60
+            assert state_text(current)? == before
         }
         let active = installed_mod(root, "probe")?
         assert bw.text(active, "status") == "active" && bw.raw(active, "errorCount") == "0"
@@ -82,13 +123,14 @@ test "Turning off Probe ends a pending workspace menu action without recording a
         let ui = r#"{"workspaceMenus":[{"id":"hang","label":"Hang","rpcMethod":"hang"}]}"#
         let item = start_ui_probe(root, ui, r#"{"hang":{"op":"value","value":null}}"#)?
         let action = r#"{"modId":"probe","kind":"workspace-menu","itemId":"hang"}"#
-        let call = pending_operation(item, "modsUiAction", action)?
-        assert bw.mod_stopped(call, invoke("modsUiList", "[]", root, root)).is_none()
+        let (pending, args) = pending_operation(item, "modsUiAction", action)?
+        let initial = invoke("modsUiList", "[]", root, root)
+        assert bw.mod_advance(mut pending, bw.now(), .ActiveRuns(initial)) is .Wait
         let _ = invoke("modsSetEnabled", r#"[{"id":"probe","enabled":false}]"#, root, root)
-        let end = stopped_operation(call, invoke("modsUiList", "[]", root, root))?
+        let end = stopped_operation(mut pending, invoke("modsUiList", "[]", root, root))?
         assert end.message.contains("Probe stopped before this finished") && end.abort && end.report.is_empty()
-        let stale = bw.put(action, "runId", bw.q(call.run))
-        assert denied("modsUiAction", "[$stale]", root, root).contains("Probe stopped before this finished")
+        assert denied("modsUiAction", args, root, root).contains("Probe stopped before this finished")
+        assert bw.mod_advance(mut pending, bw.now(), .Reply) is .Ignore
         let off = installed_mod(root, "probe")?
         assert bw.text(off, "status") == "disabled" && bw.raw(off, "error") == "null"
     }
@@ -102,7 +144,7 @@ test "A successful render clears earlier deadlines while reports from retired ru
         let ui = r#"{"panels":[{"id":"p","title":"P","view":VIEW}]}"#
         let item = start_ui_probe(root, ui.replace("VIEW", UI_PROBE_VIEW))?
         let input = r#"{"modId":"probe","kind":"panel","slotId":"p"}"#
-        let late = expired_operation(pending_operation(item, "modsUiRender", input)?)?
+        let late = provide { std.sys.Clock.Test } { unanswered_probe(item, "modsUiRender", input)? }
         let report = "[${late.report}]"
         for _ in 0..2 { let _ = invoke("modsReportUiError", report, root, root) }
         assert bw.num(installed_mod(root, "probe")?, "errorCount") == 2
