@@ -19,6 +19,9 @@ pub fn definitions(policy: str, review: bool) -> str
 pub fn requires_approval(name: str, input: str, policy: str) -> bool
 pub fn execute(name: str, input: str, cwd: str, policy: str, approved: bool, review: bool) -> str
     needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, sandbox.FileSystem }
+pub fn execute_in_session(name: str, input: str, ctx: sandbox.FileContext) -> str
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, sandbox.FileSession }
+pub fn file_key(name: str, input: str, cwd: str) -> Option<str>
 
 pub fn match_lines(pattern: str, ignore_case: bool, lines: Vec<str>, limit: u64) -> str
 pub fn read_text(path: str, cwd: str, policy: str, review: bool, offset: u64, limit: u64) -> str
@@ -161,9 +164,25 @@ On macOS and Linux, file tools walk from directory descriptors one component
 at a time with `O_NOFOLLOW`. They reject cross-device traversal, links (including hardlinked
 files), directories as file operands, FIFOs and other special files. Directory
 discovery skips links. Reads check identity and metadata before and after I/O.
-Writing locks the containing directory without waiting, stages an exclusive
-random sibling, checks for changes and publishes via rename or a no-clobber
-link. A contended caller gets an error and can re-read before retrying. New
+For concurrent calls provide `sandbox.FileSession` once and use
+`execute_in_session` with a `FileContext` containing the same host-supplied
+`cwd`, `policy`, `approved` and `review` fields. The last two default to
+false. The single-call `execute` creates its own session.
+`file_key` returns the normalized absolute lexical key for a valid file
+tool input, folding case on macOS and Windows. A missing key means the
+host cannot assume independence. Keys neither access nor authorize files.
+
+Each `sandbox.FileSession` provider orders writes and edits to the same
+normalized file. It holds up to 256 active or waiting calls. A wait times
+out after 15 seconds. A cancelled native task leaves the queue before it
+reads. A call that has begun editing finishes its own publication or cleanup.
+Provide one instance across calls that should share this ordering.
+
+Writers in the same provider share a nonblocking lock on the containing
+directory. They can read and prepare edits to different files concurrently.
+Publication serializes staging, snapshot checks and rename or no-clobber
+link in that directory. A caller contending with another provider or process
+gets an error and can re-read before retrying. New
 files and directories start with at most `0600` and `0700` permissions.
 Replacement preserves ordinary permission bits and drops set-ID bits. Ownership,
 ACLs, extended attributes and other inode metadata can change.
