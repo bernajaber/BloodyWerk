@@ -85,7 +85,11 @@ Storage and prompt targets default to global scope. Workspace scope requires an 
 
 The view validator checks the Werk component vocabulary, properties, bounded tree structure, child references, tab counts and local `on.press` RPC links. A `Text` or `Headline` may add `bind: {"setting":"heading"}` or `bind: {"storage":"body","scope":"workspace"}`. Resolved values become display text. The original text is the fallback. Active HTML, browser links, dynamic expressions and reply actions are excluded.
 
-Supported effect kinds are `notify`, `open-panel`, `close-panel`, `open-rail`, `open-artifact` and `open-file`. Navigation names must refer to this mod's registered slots. `open-file` requires `workspace.read` and an existing regular, non-linked file under `cwd`. No editor, network connection or process is started by a mod. The caller receives JSON data. Treat arbitrary RPC values as untrusted data and never automatically dispatch a result based only on a `kind` field.
+Supported effect kinds are `notify`, `open-panel`, `close-panel`, `open-rail`, `open-artifact`, `open-file`, `open-link` and `open-browser-tab`. Navigation names must refer to this mod's registered slots. `open-file` requires `workspace.read` and an existing regular, non-linked file under `cwd`. The caller receives JSON data. Treat arbitrary RPC values as untrusted data and never automatically dispatch a result based only on a `kind` field.
+
+For a web link, declare `{"op":"effect","effect":{"kind":"open-link","url":"https://example.com/"}}`. The desktop compares the returned address with the reviewed declaration, shows the normalized URL and waits for an explicit press. Users can choose the system browser, a tab or a side-by-side view for the window. A local tool uses `open-browser-tab`, requires `browser.open` and accepts only HTTP(S) on localhost, 127.0.0.1 or [::1]. The desktop asks for the current workspace grant on each press and passes `loopbackOnly` to the browser host. Neither effect accepts credentials in the URL.
+
+The desktop shows the highest-priority eligible composer banner and the most urgent thread badge. A banner action returns to the mod review screen and checks the latest contribution before asking for consent. The slot map lists each active mod once per contribution or declared permission.
 
 ## Review, storage and distribution
 
@@ -106,7 +110,7 @@ Keymaps support JSONC comments, trailing commas, strict fields, separate platfor
 
 The three appearance open calls and `modsOpenFolder` prepare paths even in headless mode and return an explicit error when desktop reveal is disabled. `BLOODYWERK_ALLOW_DESKTOP=1` enables Finder reveal on macOS or directory opening via `/usr/bin/xdg-open` on Linux, using fixed programs and structured arguments. Tests never invoke those programs. No native save or open picker is wired. Export returns its generated path. Import without base64 gives an error.
 
-Each RPC rescans current state. The two-function interface has no event sink, file watchers, telemetry or native prompt presenter. Refresh snapshots after changes. The host must present prompts and handle any approved UI interaction itself. Browser access, thread/bot APIs, agent tool registration, MCP calls, network calls, executable host lifecycles, script evaluation and sandboxed HTML are deliberately unavailable. Capability declarations remain review metadata. MCP declarations do not establish real bindings. Unknown operations fail.
+Each RPC rescans current state. The call interface has no event sink, file watchers or telemetry. Refresh snapshots after changes. The host must present prompts and handle any approved UI interaction itself. The host supplies a read-only inventory of configured MCP servers and public authentication status for mod review. This inventory does not contact a server or include credentials. Thread and bot APIs, agent tool registration, MCP calls, direct network calls, executable host lifecycles, script evaluation and sandboxed HTML are unavailable. Unknown operations fail.
 
 ## Source mapping and verification
 
