@@ -84,6 +84,8 @@ For creation, supply a new `branch` with optional `from`, an `existing` local or
 
 `checkoutLocal` can track an origin-only branch. Passing `true` as the fifth argument cuts a new branch and rejects collisions with either local or origin branches. Reordering a subset keeps unlisted worktrees in their existing slots. After moving the main folder on the same filesystem and running Git's worktree repair, registrations follow the Git common directory's filesystem identity. Moving a repository across volumes or replacing it with another clone requires rebinding.
 
+If a managed worktree folder was deleted outside Werk, removing it also clears its verified Git registration. The operation leaves locked checkouts and unrelated missing records alone. A replacement directory without the original Git link cannot be removed through this operation.
+
 A sync input has `strategy` set to `merge` or `rebase` and a boolean `commit`. A true commit flag authorizes a preliminary work-in-progress commit. The commit stops if it would also include files outside a subfolder project. A true `switchMain` authorizes moving Local to the merge target. A successful worktree merge normally closes the source worktree. A conflict leaves the relevant checkout available for resolution. Use the opaque `checkout` ID and path from the returned conflict state. A resolution is `{"kind":"text","text":"..."}`, `{"kind":"mine"}` or `{"kind":"theirs"}`. During rebase, mine is the user's rebased branch. Either side may represent a deletion. Finish can stop again at another rebase conflict.
 
 ## Desktop branch controls
