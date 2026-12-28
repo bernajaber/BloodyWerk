@@ -1,0 +1,118 @@
+namespace knowledge
+
+// The caller binds the tenant through app.account_id in its own transaction.
+// The claim and both inserts form one atomic statement. A conflict on the marker
+// returns no claimant, so concurrent upgrades and retries leave all rows intact.
+priv fn upgrade_statement() -> str {
+    let p = r"$"
+    """
+WITH request AS (
+    SELECT ${p}1::jsonb AS payload
+), claimed AS (
+    INSERT INTO meta(account_id, key, value)
+    SELECT nullif(current_setting('app.account_id',true),''), 'memories_table_migrated', (payload->'stats')::json
+      FROM request WHERE true
+    ON CONFLICT (account_id,key) DO NOTHING
+    RETURNING account_id
+), stored AS (
+    INSERT INTO memories(account_id,id,scope_key,topic,status,pinned,expires,updated_at,data,search_text,
+                         visibility,author_id,source_url,occurred_at,superseded_by)
+    SELECT c.account_id, r->'data'->>'id', r->>'scopeKey', r->'data'->>'topic', r->'data'->>'status',
+           coalesce((r->'data'->>'pinned')::boolean,false), (r->'data'->>'expires')::bigint,
+           (r->'data'->>'updatedAt')::bigint, (r->'data')::json, r->>'searchText', r->>'visibility',
+           r->'data'->>'authorId', r->'data'->>'sourceUrl', (r->'data'->>'occurredAt')::bigint,
+           r->'data'->>'supersededBy'
+      FROM claimed c CROSS JOIN request q CROSS JOIN LATERAL jsonb_array_elements(q.payload->'entries') item(r)
+     WHERE true
+    ON CONFLICT (account_id,id) DO NOTHING
+    RETURNING id
+), cards AS (
+    INSERT INTO memory_proposals(account_id,id,scope_key,status,created_at,decided_at,data)
+    SELECT c.account_id, r->'data'->>'id', r->>'scopeKey', r->'data'->>'status',
+           (r->'data'->>'createdAt')::bigint, (r->'data'->>'decidedAt')::bigint, (r->'data')::json
+      FROM claimed c CROSS JOIN request q CROSS JOIN LATERAL jsonb_array_elements(q.payload->'proposals') item(r)
+     WHERE true
+    ON CONFLICT (account_id,id) DO NOTHING
+    RETURNING id
+)
+SELECT (SELECT count(*) FROM claimed) AS migrated, (SELECT count(*) FROM stored) AS entries,
+       (SELECT count(*) FROM cards) AS proposals
+"""
+}
+
+priv fn upgrade_search_text(entry: str) -> str {
+    let topic = bw.text(entry, "topic")
+    let parts: Vec<str> = [topic.clone(), topic.clone(), bw.text(entry, "text")]
+    let details = detail_text(entry, "\n")
+    if !details.is_empty() { parts.push(details) }
+    if has(entry, "artifact") {
+        let artifact = bw.raw(entry, "artifact")
+        parts.push("${bw.text(artifact, "name")}\n${bw.text(artifact, "body")}")
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn upgrade_row(item: str, entry: bool) -> str {
+    let key = scope_key(bw.raw(item, "scope"))
+    let row = "{\"scopeKey\":${bw.q(key)},\"data\":$item}"
+    if entry {
+        row = bw.put(row, "visibility", bw.q(memory_visibility(item)))
+        row = bw.put(row, "searchText", bw.q(upgrade_search_text(item)))
+    }
+    row
+}
+
+priv fn postgres_plan(statement: str, parameter: str) -> str {
+    bw.ok("{\"statement\":${bw.q(statement)},\"parameter\":$parameter}")
+}
+
+/// Validate a legacy document before asking a trusted host to bind the parameter as jsonb.
+/// The plan never modifies the source document or interpolates its contents into SQL.
+pub fn postgres_memory_upgrade(document: str, now: u64, secrets: Vec<str>) -> str {
+    let store = Store { secrets: secrets.clone() }
+    let data = normalized_history_json(document)
+    let rows = upgraded_rows(store, data, now) catch { err => return bw.err(err.message) }
+    let entries = rows.entries.map { row => upgrade_row(row, true) }
+    let proposals = rows.proposals.map { row => upgrade_row(row, false) }
+    let parameter = "{\"entries\":${array(entries)},\"proposals\":${array(proposals)},\"stats\":${migration_stats(rows, now)}}"
+    postgres_plan(upgrade_statement(), parameter)
+}
+
+// The key is an index hint. Confirm the complete scope as well, including on revisions
+// where a removal leaves only the before snapshot.
+priv fn group_delete_statement() -> str {
+    let p = r"$"
+    """
+WITH request AS (
+    SELECT ${p}1::jsonb AS scope, nullif(current_setting('app.account_id',true),'') AS account_id
+), target AS (
+    SELECT scope, account_id, 'group:' || (scope->>'projectId') || ':' || (scope->>'groupId') AS scope_key
+      FROM request WHERE scope->>'kind' = 'group'
+       AND length(scope->>'projectId') > 0 AND length(scope->>'groupId') > 0
+), cards AS (
+    DELETE FROM memory_proposals AS p USING target AS t
+     WHERE p.account_id = t.account_id AND p.scope_key = t.scope_key AND (p.data->'scope')::jsonb = t.scope
+    RETURNING p.id
+), removed AS (
+    DELETE FROM memories AS m USING target AS t
+     WHERE m.account_id = t.account_id AND m.scope_key = t.scope_key AND (m.data->'scope')::jsonb = t.scope
+    RETURNING m.id
+), revisions AS (
+    DELETE FROM log_entries AS l USING target AS t
+     WHERE l.account_id = t.account_id AND l.stream = 'memory/history.jsonl'
+       AND coalesce(l.entry #> '{after,scope}', l.entry #> '{before,scope}')::jsonb = t.scope
+    RETURNING l.stream
+)
+SELECT (SELECT count(*) FROM removed) AS entries, (SELECT count(*) FROM cards) AS proposals,
+       (SELECT count(*) FROM revisions) AS revisions
+"""
+}
+
+/// Only the workspace owner should run this plan, after committing a named project deletion.
+pub fn postgres_group_removal(raw: str) -> str {
+    let scope = scope_of(raw) catch { err => return bw.err(err.message) }
+    if !bw.unique_json(raw) || bw.text(scope, "kind") != "group" {
+        return bw.err("Only a named project's memory can be deleted.")
+    }
+    postgres_plan(group_delete_statement(), scope)
+}
