@@ -1,0 +1,145 @@
+/// A foreground host may suspend a single Google tools/call on a choice.
+/// The private continuation is kept apart from the transcript and the model.
+/// A ticket identifies one question for one call, checkout and account.
+namespace connectors
+
+pub struct FormTurn {
+    thread: str,
+    call: str,
+    request: str,
+    previous: str = "",
+    ticket: str = "",
+    answer: str = "null"
+}
+
+pub struct FormStep {
+    reply: str = "",
+    question: str = "null",
+    ticket: str = ""
+}
+
+@derive(std.Json)
+priv struct PendingForm {
+    scope: str,
+    request: str,
+    challenge: str,
+    round: u64
+}
+
+priv fn form_path(root: str, thread: str) -> str fails { Problem } {
+    if !bw.local_path(root) || root.contains("\0") || thread.is_empty() || thread.len() > 512 || controls(thread) {
+        fail bad_request()
+    }
+    std.path.join(root,"mcp-question-${digest(thread)}.json")
+}
+
+priv fn form_scope(turn: FormTurn, binding: str, launch: Launch, x: Exchange) -> str fails { Problem } {
+    if !journal_hash(binding) || turn.request.is_empty() || turn.request.len() > 512 || controls(turn.request) ||
+        turn.call.is_empty() || turn.call.len() > 4096 || controls(turn.call) || turn.request == turn.previous {
+        fail denied()
+    }
+    let fields: Vec<str> = [turn.thread.clone(),turn.call.clone(),binding.clone(),launch.server.name.clone(),
+        x.target.clone(),digest(stable(x.input))]
+    digest("mcp/turn-form/1\0${std.json.encode(fields)}")
+}
+
+priv fn take_form(root: str, thread: str, ticket: str, expected: str = "", request: str = "")
+    -> PendingForm needs { std.sys.Fs } fails { Problem } {
+    if !journal_hash(ticket) { fail denied() }
+    let file = form_path(root,thread)?
+    let lock = std.sys.Fs.lock_path(std.path.join(root,"mcp.lock")) catch { std.sys.IoError { .. } => fail denied() }
+    defer std.sys.Fs.Lock.release(move lock)
+    let data = document(file,MAX_SETTINGS,false) catch { Problem { .. } => fail denied() }
+    let raw = data.trim()
+    if digest(raw) != ticket { fail denied() }
+    let saved = std.json.decode<PendingForm>(raw) catch { std.json.Bad { .. } => fail denied() }
+    if !expected.is_empty() && (saved.scope != expected || saved.request != request) { fail denied() }
+    // Consume before dispatch, even if revalidation or I/O fails.
+    std.sys.Fs.remove(file) catch { std.sys.IoError { .. } => fail denied() }
+    saved
+}
+
+pub fn discard_form(root: str, thread: str, ticket: str) needs { std.sys.Fs } {
+    let _ = try take_form(root,thread,ticket)
+}
+
+priv fn restore_form(root: str, turn: FormTurn, binding: str, launch: Launch, mut x: Exchange, secrets: Vec<str>)
+    -> u64 needs { std.sys.Fs } fails { Problem } {
+    let identity = form_scope(turn,binding,launch,x)?
+    if turn.ticket.is_empty() {
+        if !turn.previous.is_empty() || turn.answer != "null" { fail denied() }
+        return 0
+    }
+    let saved = take_form(root,turn.thread,turn.ticket,identity,turn.previous)?
+    if saved.round < 1 || saved.round > 4 { fail denied() }
+    let form = google_form(saved.challenge,launch.server.name,x.target,secrets)?
+    let answers = google_response(form,turn.answer)?
+    let state = bw.raw(saved.challenge,"requestState")
+    if state == "null" || state.is_empty() { fail unsupported_form() }
+    x.continuation = bw.put(bw.put("{}","requestState",state),"inputResponses",answers)
+    // A resumed modern call must never negotiate down to a legacy request
+    // that would omit the answer and repeat the original tool invocation.
+    modern_discovery(mut x)
+    saved.round
+}
+
+priv fn hold_form(root: str, turn: FormTurn, binding: str, launch: Launch, x: Exchange, secrets: Vec<str>, round: u64)
+    -> FormStep needs { std.sys.Fs } fails { Problem } {
+    if round >= 4 { fail not_approved("Google kept asking for approval.") }
+    let file = form_path(root,turn.thread)?
+    let form = google_form(x.challenge,launch.server.name,x.target,secrets)?
+    let state = bw.raw(x.challenge,"requestState")
+    if state == "null" || state.is_empty() || x.version != MODERN || x.challenge.len() > MAX_CONFIG { fail unsupported_form() }
+    let challenge = bw.put(bw.put("{}","requestState",state),"inputRequests",bw.raw(x.challenge,"inputRequests"))
+    if stable(transform(challenge,secrets,false,0)?) != stable(challenge) { fail unsupported_form() }
+    let pending = PendingForm { scope: form_scope(turn,binding,launch,x)?, request: turn.request.clone(), challenge, round: round+1 }
+    let raw = std.json.encode(pending)
+    let lock = std.sys.Fs.lock_path(std.path.join(root,"mcp.lock")) catch { std.sys.IoError { .. } => fail denied() }
+    defer std.sys.Fs.Lock.release(move lock)
+    write_settings(file,raw)?
+    FormStep { question: form.action.clone(), ticket: digest(raw) }
+}
+
+priv fn form_exchange(root: str, turn: FormTurn, binding: str, launch: Launch, mut x: Exchange, secrets: Vec<str>)
+    -> FormStep needs { ContentServices, ToolCheck } fails { Problem } {
+    checkpoint()?
+    let round = restore_form(root,turn,binding,launch,mut x,secrets)?
+    x.question = true
+    let value = perform_checked(launch,mut x,secrets)?
+    if x.challenge.is_empty() { return FormStep { reply: bw.ok(value) } }
+    checkpoint()?
+    hold_form(root,turn,binding,launch,x,secrets,round)?
+}
+
+priv fn granted_form(root: str, cwd: str, policy: str, turn: FormTurn, server: str, tool: str, input: str,
+    binding: str, user_text: str) -> FormStep needs { FollowServices } fails { Problem } {
+    checkpoint()?
+    if reply_target(root,turn.thread,server,tool,input,user_text)?.is_some() { fail denied() }
+    let body = checked(input,false)?
+    let arguments = approval_arguments(body)?
+    let selected = active_tool(root,cwd,"",false,policy,server,tool)?
+    if preset_for(selected.launch.url) != "google" ||
+        tool_binding(root,cwd,policy,tool,selected,arguments) != binding { fail changed_account() }
+    let x = begin(selected.launch.server,tool,body,selected.entry.definition)?
+    provide { ReviewedOperation(root,cwd,"",false,policy,server,tool,arguments,binding) } {
+        form_exchange(root,turn,binding,selected.launch,mut x,selected.secrets) catch {
+            error => {
+                if error.message == auth_needed().message {
+                    reject_authorization(root,receipt_path(root,cwd,"",false),selected.issued,selected.launch.observation) ?? ()
+                }
+                fail error
+            }
+        }
+    }
+}
+
+/// Only for an interactive user call that already passed the host's regular
+/// grant check. Replies to delivered items retain their independent review.
+pub fn invoke_granted_form(root: str, cwd: str, policy: str, turn: FormTurn, server: str, tool: str, input: str,
+    binding: str, user_text: str) -> FormStep needs { ContentServices, FollowSink } {
+    provide { SystemKeyring } {
+        granted_form(root,cwd,policy,turn,server,tool,input,binding,user_text) catch {
+            Problem { message, .. } => FormStep { reply: bw.err(message) }
+        }
+    }
+}
