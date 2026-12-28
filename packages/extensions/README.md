@@ -135,11 +135,13 @@ For a web link, declare `{"op":"effect","effect":{"kind":"open-link","url":"http
 
 The desktop shows the highest-priority eligible composer banner and the most urgent thread badge. A banner action returns to the mod review screen and checks the latest contribution before asking for consent. The slot map lists each active mod once per contribution or declared permission.
 
-Register items in display order. An update replaces the matching id, or the matching thread and id for a badge. To remove a pill or banner use `{"id":"env","clear":true}`. For badges, include `threadId`, and omit the id to clear the entire thread. The desktop reloads the snapshot once per confirmed batch. Reloading a mod, changing its workspace scope, disabling it or pausing mods discards the live updates. Invalid display items and malformed page views are omitted with a warning in review. Unsupported operations and missing capabilities prevent activation. Panels default to the thread surface. Use `"surfaces":["thread","bot"]` to also show one for bot chats. A panel with `"when":"thread"` requires a thread ID to render.
+Register items in display order. An update replaces the matching id, or the matching thread and id for a badge. To remove a pill or banner use `{"id":"env","clear":true}`. For badges, include `threadId`, and omit the id to clear the entire thread. The desktop requests a snapshot immediately after a confirmed batch. During a burst it requests at most one snapshot per 100 ms, keeping later changes pending until the previous read finishes. Reloading a mod, changing its workspace scope, disabling it or pausing mods discards the live updates. Invalid display items and malformed page views are omitted with a warning in review. Unsupported operations and missing capabilities prevent activation. Panels default to the thread surface. Use `"surfaces":["thread","bot"]` to also show one for bot chats. A panel with `"when":"thread"` requires a thread ID to render.
 
 ### Static mod documents
 
-The `werk_mods` check accepts `"theme":"dark"`, `"light"` or `"both"`, with up to 20 steps such as `{"click":"#go"}`. Each selector must name an actual button in the document's `controls`. Each theme gets an independent local endpoint. Checks can run only pure `value` and `payload` operations. They return a per-theme text preview and step results. There is no embedded script, HTTP listener or screenshot capture.
+The `werk_mods` check accepts `"theme":"dark"`, `"light"` or `"both"`, with up to 20 steps such as `{"click":"#go"}`. Each selector must name an actual button in the document's `controls`. Each theme gets an independent local endpoint. Checks can run only pure `value` and `payload` operations. They return a per-theme text preview and step results without running page scripts or opening a listener.
+
+On Apple Silicon macOS, the packaged offline WebKit helper can also render a PNG for each theme. Panel captures are 420 pixels wide and other pages are 1200 pixels wide. The document includes only reviewed linked stylesheets. A check includes available PNGs in its tool message unless you pass `"capture":false`. The event log contains text only. If capture is unavailable, the text checks still work. In the desktop, **Preview page** requests an image for the current view. Its native controls remain interactive and **Hide preview** releases the image.
 
 For a formatted RPC reply, a `payload` declaration can use the same input schema and result templates as a mod tool. For example, `{"op":"payload","inputSchema":{"properties":{"name":{"type":"string","default":"world"}}},"result":{"greeting":"hello {{input.name}}"}}` returns a greeting using the supplied name or the default.
 
@@ -153,7 +155,7 @@ An installation, RPC method or page can require a reviewed file with `"requires"
 
 Each activity reader registers one listener. The latest 32 changes are kept up to 64 KiB per session. The host sends turn and bot lifecycle metadata after local commits. Message text, tool responses and bot instructions are excluded. A change of access or a restart clears the history.
 
-The desktop attaches the offered `runId` to renders, commands and RPC calls. While a request is pending it checks `activeRuns` in the UI snapshot. Changing or stopping the activation cancels the wait. A render times out after five seconds, and only a report for the same active view can count toward stopping the mod. A command or RPC releases the controls after thirty seconds and may still finish. Its late reply cannot replace a newer result.
+The desktop attaches the offered `runId` to renders, commands and RPC calls. While a request is pending it checks `activeRuns` in the UI snapshot. Changing or stopping the activation cancels the wait. A render times out after five seconds, and only a report for the same active view can count toward stopping the mod. A command or RPC releases the controls after thirty seconds and may still finish. The desktop checks the deadline again when a reply arrives. Late replies and failures from a previous activation cannot replace a newer result or count against the replacement.
 
 ### Bot triggers
 
@@ -236,7 +238,9 @@ Theme enumeration reads `theme.css`, derives names, sorts packs and inlines boun
 
 Keymaps support JSONC comments, trailing commas, strict fields, separate platform sections, removals before additions, multi-command bindings and path-specific errors. Invalid and oversized files apply zero operations. A starter keymap and its schema are created on explicit open. Custom schemas and linked schemas are preserved.
 
-The three appearance open calls and `modsOpenFolder` prepare paths even in headless mode and return an explicit error when desktop reveal is disabled. `BLOODYWERK_ALLOW_DESKTOP=1` enables Finder reveal on macOS or directory opening via `/usr/bin/xdg-open` on Linux, using fixed programs and structured arguments. Tests never invoke those programs. No native save or open picker is wired. Export returns its generated path. Import without base64 gives an error.
+The three appearance open calls and `modsOpenFolder` prepare paths even in headless mode and return an explicit error when desktop reveal is disabled. `BLOODYWERK_ALLOW_DESKTOP=1` enables Finder reveal on macOS or directory opening via `/usr/bin/xdg-open` on Linux, using fixed programs and structured arguments. Tests never invoke those programs.
+
+The desktop's **Share** tab can open a local `.werkmod` archive and sends its base64 contents for review. To export, select the mods and optionally choose **Choose where to save a copy**. The dialog opens after review. It creates a new private file outside application data and keeps the original in local exports, including if you cancel. Direct `modsExport` calls still return the generated path and count. Direct imports require base64 data.
 
 Each RPC rescans current state. Refresh snapshots after changes. The inventory for MCP review uses trusted local configuration and public authentication status. It shows configured servers as idle and includes only permitted tools. Listing it never contacts a server or returns credentials.
 
