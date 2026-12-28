@@ -1,0 +1,150 @@
+namespace knowledge
+
+priv struct ObservationRun {
+    log: str = "null"
+    count: u64 = 0
+    attempted: bool = false
+    reflected: bool = false
+    reflection_error: str = ""
+    durable: Vec<str> = []
+    usage: str = r#"{"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0}"#
+}
+
+priv fn observer_usage(before: str, result: str) -> str {
+    let usage = bw.raw(result, "usage")
+    let out = before.clone()
+    for key in ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens"] {
+        let group = match key {
+            "cacheReadTokens" | "cacheWriteTokens" => bw.raw(usage, "inputTokenDetails"),
+            "reasoningTokens" => bw.raw(usage, "outputTokenDetails"),
+            _ => "null"
+        }
+        let n = reported_tokens(if has(group, key) { bw.raw(group, key) } else { bw.raw(usage, key) })
+        if n > 0 { out = bw.put(out, key, "${std.u64.saturating_add(bw.num(before, key), n)}") }
+    }
+    let cost = bw.raw(result, "cost")
+    if object(cost) {
+        let extra = std.num.parse_f64(bw.raw(cost, "total")) ?? 0.0
+        let current = std.num.parse_f64(bw.raw(before, "cost")) ?? 0.0
+        if (current + extra).is_finite() && extra >= 0.0 { out = bw.put(out, "cost", "${current + extra}") }
+        if bw.flag(cost, "estimated") { out = bw.put(out, "costEstimated", "true") }
+    }
+    out
+}
+
+priv fn observer_budget(input: ObserverInput) -> u64 {
+    if input.context_window == 0 { std.u64.MAX } else { std.u64.saturating_mul(input.context_window, 3) / 5 }
+}
+
+priv fn observer_capacity(input: ObserverInput) -> u64 {
+    if input.max_output == 0 { std.u64.MAX } else { input.max_output }
+}
+
+priv fn ask_observer(input: ObserverInput, prompt: str, reflect: bool, max_output: u64, mut run: ObservationRun) -> str
+    needs { MemoryModel, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let thinking = std.num.min(9007199254740991, input.thinking_tokens)
+    let total: u64 = 0
+    if reflect {
+        let extra = std.u64.saturating_sub(thinking, 10000) * 10
+        total = if input.reflect_ms != 0 { input.reflect_ms } else { std.num.min(210000, 120000 + extra) }
+    }
+    let request = ModelRequest {
+        kind: if reflect { "reflector" } else { "observer" }, token: input.run_id.clone(), system: observer_instructions(input, reflect),
+        prompt: prompt.clone(), max_output: std.num.min(max_output, observer_capacity(input)), temperature: 0.3, timeout: total,
+        first_chunk: if input.first_chunk_ms != 0 { input.first_chunk_ms } else { 60000 + thinking * 10 }, chunk: input.chunk_ms
+    }
+    let result = tracked_call(input.root, request)?
+    run.usage = observer_usage(run.usage, result)
+    let text = bw.text(result, "text")
+    let parsed = parse_observer_output(text)
+    let tokens = observation_tokens(text, bw.text(parsed, "observations"), bw.raw(result, "usage"))
+    bw.put(parsed, "tokens", "$tokens")
+}
+
+priv fn observer_batch_end(messages: Vec<str>, start: u64, room: u64) -> u64 needs { std.sys.Clock } {
+    if room == std.u64.MAX { return messages.len() }
+    let size: u64 = 0
+    let boundary = start
+    for i in start..messages.len() {
+        size += estimated_tokens(format_transcript([messages[i].clone()], 0))
+        if size > room && boundary > start { return boundary }
+        if i + 1 == messages.len() || bw.text(messages[i], "role") == "tool" || bw.text(messages[i + 1], "role") == "user" {
+            boundary = i + 1
+        }
+    }
+    messages.len()
+}
+
+priv fn observe_batch(messages: Vec<str>, input: ObserverInput, offset: u64, mut run: ObservationRun)
+    needs { MemoryModel, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let budget = std.num.min(observer_budget(input), input.batch_tokens)
+    let carried = std.num.min(bw.num(run.log, "tokens"), 4000)
+    let room = if budget == std.u64.MAX { budget } else { std.u64.saturating_sub(budget, carried) }
+    let end = observer_batch_end(messages, run.count, room)
+    let cap = std.u64.saturating_add(16000, input.thinking_tokens)
+    let fresh = "null"
+    while end > run.count {
+        let prompt = observer_prompt(run.log, messages.slice(run.count, end), offset, input)
+        fresh = ask_observer(input, prompt, false, cap, mut run) catch {
+            err => {
+                if !MemoryModel.cancelled() && err.reason == "length" && end - run.count > 1 {
+                    end = run.count + (end - run.count) / 2
+                    continue
+                }
+                fail err
+            }
+        }
+        break
+    }
+    require(bw.text(fresh, "observations") != "" || run.log != "null", "The Observer wrote no observations")?
+    if !input.skip_durable && !input.compaction_only {
+        for candidate in bw.items(bw.raw(fresh, "durable")) { run.durable.push(candidate.clone()) }
+    }
+    if has(fresh, "workingSet") {
+        let content = fit_working_set(bw.text(fresh, "workingSet"), input.working_set_tokens)
+        if content == "" { fresh = without_field(fresh, "workingSet") }
+        else { fresh = bw.put(fresh, "workingSet", bw.q(content)) }
+    }
+    run.log = append_observation(run.log, fresh)
+    run.count = end
+}
+
+priv fn observe_messages(messages: Vec<str>, input: ObserverInput) -> str
+    needs { MemoryModel, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    require(input.root == "" || bw.local_path(input.root), "Expected an absolute memory state directory.")?
+    let run = ObservationRun {}
+    if input.previous != "null" {
+        require(is_string(bw.raw(input.previous, "observations")), "Invalid previous observation.")?
+        run.log = log_with_hints(clean_observation(input.previous), "null")
+        shorten_if_due(input, mut run)?
+    }
+    let offset = input.prior_turns
+    let batches: u64 = 0
+    while run.count < messages.len() && batches < input.max_batches {
+        let start = run.count
+        observe_batch(messages, input, offset, mut run) catch {
+            err => {
+                if batches > 0 { break }
+                fail err
+            }
+        }
+        offset = std.u64.saturating_add(offset, turn_starts(messages.slice(start, run.count)).len())
+        batches += 1
+    }
+    require(run.log != "null", "The Observer had nothing to observe")?
+    if !MemoryModel.cancelled() { shorten_if_due(input, mut run)? }
+    let log = run.log
+    if has(log, "reflecting") && input.reflect_to < std.u64.MAX && grounded_tokens(bw.text(log, "observations"), bw.num(log, "tokens")) <= input.reflect_to {
+        log = without_field(log, "reflecting")
+    }
+    let out = bw.put(bw.put(log, "count", "${run.count}"), "reflected", "${run.reflected}")
+    if run.reflection_error != "" { out = bw.put(out, "reflectError", bw.q(run.reflection_error)) }
+    bw.put(bw.put(out, "usage", run.usage), "durable", array(run.durable))
+}
+
+/// Observe an ordered suffix of the conversation, appending to the previous log and keeping completed batches.
+pub fn run_observer(messages: Vec<str>, input: ObserverInput) -> str
+    needs { MemoryModel, std.sys.Fs, std.sys.Clock } {
+    let result = observe_messages(messages, input) catch { err => return bw.err(err.message) }
+    bw.ok(result)
+}

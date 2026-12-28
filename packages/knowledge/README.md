@@ -25,6 +25,7 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `skill_runs(session, name)`, `skill_evals(session, name)` | Ordered usage records or evaluation cases | Fs |
 | `log_skill_run(session, name, run)`, `add_skill_eval(session, name, item)` | Saves an individual usage record or evaluation case | Fs |
 | `observe(root, cwd, thread, events)` | `{observed, saved, proposed}` | Fs, Env, Clock, Random |
+| `run_observer(messages, input)` | Observation log, covered message count, reflection status, durable candidates and usage | Fs, Clock, host-provided `MemoryModel` |
 | `recall(root, cwd, thread, request_json)` | `{text, entries, last}` | Fs, Clock |
 | `memory(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Clock, Random |
 | `memory_scanned(root, cwd, thread, input, policy, approved, secrets)` | The same tool with host-supplied protected values | Fs, Clock, Random |
@@ -161,6 +162,10 @@ For example, these are complete argument arrays for `memoryApply` and a subseque
 The store accepts user, project, named group, repo, system, team and org scopes. Tool reads and edits use the active project, its observed named group, the user's own records and shared system records. The host remains responsible for authenticated project selection and any organization-level access policy. Explicit `memoryFind` honors caller-supplied visibility filters. A named group's entries stay in a single topic. The workspace may call `delete_group_memory` **after** it has confirmed and committed the deletion. It also clears that group's revisions, proposals, dismissals and relevance feedback, detaches its thread records, and refuses the default group. Cleanup may safely be retried.
 
 ### Session history and resuming
+
+Pass the uncovered messages to `run_observer` with an `ObserverInput`. Set `previous` to the saved observation, `prior_turns` to the count before this batch and `context_window` to the Observer's capacity. `memory_limits(config)` returns raw JSON with the reasoning allowance and optional output cap. Set `reflect_above` and `reflect_to` in tokens to enable shortening. Each observation can rewrite one older portion of the log. Preserve the returned `reflecting` cursor for the next call. A failure after completed batches leaves a usable log. Advance by the returned `count` only. Use `skip_durable` to suppress long-term input and output, or `compaction_only` to also disable references to history tools.
+
+Streaming hosts can provide `StreamMemory` over a `MemoryStream` service. Return a handle from `open`, JSON events carrying a string `delta` from `next_chunk`, then an event with `finishReason` and `usage`. Honor the supplied millisecond read deadline, returning `{"timeout":true}` on expiry. The layer closes handles on success, cancellation, timeout and malformed input. The Observer allows continuous output past the initial read deadline. The Reflector also has a total time budget.
 
 Pass ordered JSON model messages to `model_view`. Use `with_observation` on the last covered message and `with_resume` with `{from, observation, changed}` on the resuming turn. Indices are zero-based. Check a proposed boundary with `resume_from`. A saved observation is valid after a tool result or before a new user turn. The resulting prompt includes later messages verbatim and can reference an earlier identical, explicitly read-only result visible in that same prompt. Keep the original messages for `read_history`. Use `without_compaction` when creating a child transcript.
 
