@@ -67,8 +67,19 @@ These functions are outside the RPC dispatch table. Keep their inputs and privat
 - `settings.credential(root, id)` returns a private connection with `usable` and compatible endpoint and auth fields, or raw `null` for a missing or unavailable connection. Subscription data stays distinct from ordinary API keys. Refresh and identity tokens are never returned.
 - `settings.discover_models(root,id)` resolves a saved credential and returns a model-list RPC envelope. Successful compatible discovery keeps checked context lengths, capabilities and base rates per connection. An unavailable listing can fall back to the provider catalog without changing the stored inventory or certifying a credential. A concurrent edit of the connection invalidates the pending result.
 - `settings.save_tested_key(root, id, original, key)` takes the raw model ID and exact private string returned by `resolve(root,id)` before the host successfully probed the candidate with `models.call("testModelKey", ...)`. It compares under lock and returns an AppSettings RPC envelope. Unknown, changed and subscription connections are rejected. A saved model with no credential gets one only on successful publication.
+- `settings.with_events(SettingsCall {root, cwd, method, args})` returns a `SettingsResult` containing the usual RPC `reply` and ephemeral `events`. It handles the settings methods above and coordinates `testModelKey` with `[modelId, candidate]`. It checks the binding, probes outside the lock and compares again on save. Provider connection and voice preference events are returned only on success. The host can count them through the local ledger after checking consent. Keep their properties out of persistent logs. The package sends no telemetry or transcript notifications.
 
-All three need `Fs`, `Env`, `Process` and `Random`. Both `resolve` and `credential` also need `Clock` for renewal. They do not declare `fails`.
+These calls need `Fs`, `Env`, `Process` and `Random`. All except `save_tested_key` need `Clock`. The combined handler also needs `Net`.
+
+## Private Werk document copies
+
+`settings.werk_documents(folder, name, args)` is an explicit offline editor for a private Unix copy of Werk's `settings.json` and `auth.json`. Use a separate, absolute, owner-only directory (0700). Keep the original copy offline until you have verified the result. The editor has no RPC registration, profile search, network or process access. It never installs an account in the live vault. It reads allowlisted provider environment variables for routing, so use an isolated `Env` when inspecting an unrelated copy.
+
+Supply `Fs`, `Random`, `Env` and a `WerkCipher` that can read the original values. The explicit `PlainWerkCipher` accepts and writes the clear-text `plain:` format only. It provides no secrecy. A read may migrate and rewrite an older document. As in Werk, migration drops undecodable legacy secrets and their credential checks. A previously migrated value in `auth.json` takes precedence. Personal subscription metadata can be removed or disconnected without opening a personal session.
+
+The default invocation is `getSettings` with `[]`. The editor also supports preference patches through `updateSettings`, ordinary credential and model add, update and removal tuples, and the nested `settings.removeCredential` request with `keepModels`. Each call returns a redacted settings envelope. The offline view uses saved models, without a live provider listing.
+
+The editor serializes operations with a sibling lock. It preserves invalid JSON under a unique `.corrupt-` name before applying defaults. Ambiguous, incompatible, linked or oversized documents are refused. Each replacement is private (0600), flushed and renamed, followed by a directory sync. Auth is published first. When both documents change, a private `.bloodywerk-settings-save` record holds the proposed metadata and old and new file fingerprints. On reopening, the editor can finish an interrupted second write. If another writer changed the files, recovery stops and leaves the evidence in place. Other readers can still observe the interval between the two renames. Close competing applications before editing.
 
 ## Storage, checks and sign-in
 
@@ -114,12 +125,15 @@ See OpenAI’s [registration and sign-in](https://developers.openai.com/siwc/tok
 
 The port follows Werk's `packages/protocol/src/settings.ts`, `host-api/inputs.ts`, `host-api/ipc.ts`, `packages/host/src/stores/settings-store.ts`, `settings-apply.ts`, `handlers/settings-handlers.ts` and the core subscription implementations. The compact offline rows derive from the pinned core `catalog-snapshot.json`.
 
-From the repository root run the isolated package suite and finish gates.
+From the repository root, queue the isolated package and focused host checks together.
 
 ```sh
-.local/verify settings test packages/settings --engine native
-.local/verify settings check
-.local/verify settings lint packages/settings
+scripts/build-queue.sh /bin/bash -eu <<'CHECKS'
+export BLOOD_NO_VERDICT_CACHE=1
+blood --frozen check host
+blood --frozen lint packages/settings packages/host/paired_settings_*_tests.blood
+scripts/test-native.sh packages/settings packages/host/paired_settings_*_tests.blood --engine native --timeout 240
+CHECKS
 ```
 
 The suite uses temporary directories, fake environment variables, simulated vault and issuer responses, synthetic signed JWTs, actual OpenSSL verification, isolated loopback HTTP fixtures, concurrent renewal and recovery after an interrupted catalog refresh. A cross-package test exercises the public models adapter with process creation disabled. Blood’s VM refuses tests that require native host effects, so use the native engine for the complete suite. No test opens a browser, calls an external service, uses a real account or accesses a live keychain. Production account eligibility, real OAuth exchanges, browser interoperability and OS vault integration remain unverified. The host and model transport have separate integration suites.
