@@ -41,13 +41,13 @@ Local state lives under `<root>/platform`. Paths supplied by RPC clients cannot 
 | `platformRunningWork` | `[{"agents":[{"threadId":"t","title":"Build","waiting":false}],"commands":0,"queued":0}]` or `[null]` | Supplies host activity. Reports expire after two minutes. Only active agent threads count for agent mode. |
 | `platformHoldAwake` | `[]` | Internal worker restricted to a matching random lease. Waits under the native inhibitor until the owner exits or the lease changes or expires. |
 | `platformReleaseAwake` | `[]` | Releases only the calling owner's lease and preserves saved preferences. |
-| `devData` | `[]` | Returns `active`, `onStable`, `stablePath`, `path`, `profiles` and `appearance`. Each profile includes an id, name, creation time and the number of entries in its Werk threads directory. |
+| `devData` | `[]` | Returns `active`, `onStable`, `stablePath`, `path`, `profiles` and `appearance`. Each profile includes an id, name, creation time, thread entry count and a `hasWorktrees` flag. A clean checkout still blocks reset. |
 | `devDataUse` | `["fresh"]`, `["clone-stable"]`, `[id]` or `[null]` | Creates or selects a managed folder or returns to the original data directory. A live takeover of another installation is unsupported. |
 | `devDataDelete` | `[id]` | Asks the user before archiving an inactive, recognized profile in `platform/discarded`. It can be recovered manually. |
 | `devDataReveal` | `[]` | Opens the selected directory in the system file manager. |
 | `devAppearance` | `["light"]`, `["dark"]` or `["system"]` | Persists the requested theme for the desktop consumer. |
-| `factoryResetWorktrees` | `[]` | Conservatively lists checkouts found under the selected folder’s upstream `worktrees` layout. File counts are `null` because no repository commands run. |
-| `factoryReset` | `[]` | Asks the user before archiving the active development profile’s data and recreating its empty data directory. A general app or user-home wipe is unavailable. |
+| `factoryResetWorktrees` | `[]` | Lists changed or unverified worktrees. For ordinary linked Git checkouts inside the same private profile, a bounded read of the index, loose HEAD commit and files supplies the branch and changed-file count. Unverified or unsupported checkouts return `files: null`. No repository commands run. |
+| `factoryReset` | `[]` | Asks the user before moving the active development profile’s data into a private recovery folder in `platform/discarded`. Locks and reset bookkeeping stay in place. The host refuses a locked profile or any remaining worktrees. A general app or user-home wipe is unavailable. |
 | `takeFactoryReset` | `[]` | Consumes the selected profile’s reset marker once. |
 | `platformConfirm` | `["replaceCli",review,true]`, `["uninstallCli",true]`, `["uninstallCli","applications",true]`, `["devDataDelete",id,true]` or `["factoryReset",activeProfileId,"RESET"]` | Explicit local confirmation after consent. For replacement, `review` supplies `shared` and exactly one nonempty value for `target` or `fileStamp`. |
 
