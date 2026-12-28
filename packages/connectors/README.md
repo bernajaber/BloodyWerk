@@ -10,6 +10,7 @@ This package ports the host-facing parts of Werk's `packages/mcp` to Blood 0.0.2
 | --- | --- |
 | `call(name, args, root, cwd)` | The RPC result. Pass `args` as a JSON array string. |
 | `prepare(root, cwd, config_path, ephemeral, policy)` | An array of verified descriptors with `namespace`, `tool`, `description`, `inputSchema` and `access`. |
+| `prepare_run(root, cwd, config_path, policy, stop)` | Ephemeral discovery with a shared `std.sync.Atomic<u32>`. Start it at zero and store one to stop all concurrent probes. The next run needs its own flag. |
 | `prepare_assigned(root, cwd, policy, servers)` | Persistent discovery for an exact `Vec<str>` of server names. An empty vector retires the old grants and returns an empty array. |
 | `document_call(store, request, saved = [])` | Account settings with a host-supplied `McpDocument`. Pass a single request object and the names of available account variables. |
 | `invoke(root, cwd, config_path, ephemeral, policy, server, tool, input)` | The successful MCP call result, including its content blocks. Pass `input` as a JSON object string. |
@@ -73,6 +74,12 @@ The `mcp` channel takes one request object and returns a server view. Add `proje
 `mcpCatalog` takes `[{}]` for the 30 curated entries, `[{"query":"jira"}]` for ranked search, `[{"id":"github"}]` for an exact entry, or `[{"url":"https://…"}]` for a bundled icon. Seven icons are bundled. `[{"discoverN8n":"localhost:5678"}]` reads protected-resource metadata from loopback only. Any suggested HTTPS base requires confirmation. The suggestion itself is never contacted. Setting `BLOODYWERK_MCP_REGISTRY_URL` to an approved base enables public registry searches at `/v0/servers` for queries of at least two characters. Registry entries are unverified suggestions. Search never executes a package or loads a remote icon.
 
 Registry installation by id requires a previous search against the same configured base. A private bounded cache stores at most 100 searches and ten entries per search, expiring after ten minutes or one minute for failures. It stores digests of queries and the registry base.
+
+`call` finishes the registry lookup before returning. To display local results immediately, create a `catalog_source(root)` and pass it to `catalog_snapshot(source, query)`. The snapshot returns the curated matches and any cached results. It queues uncached searches only when a registry is configured. A host worker can call `refresh_catalog(source)` to run one queued search and update the view when it returns true. Release the source with `close_catalog_source(move source)`. Use `document_catalog(store, query)` for an account document. It respects the document's local transport setting. `n8n_settings_url(input)` returns the instance's MCP settings link without opening it.
+
+`call_with_icons` accepts the same arguments as `call` for `mcp.list` and `mcpCatalog`. It consults the host's `CatalogIcons.lookup(url)` cache only for eligible URLs without a bundled icon. The cache must return a supported raster data URL or an empty string. `icon_site(url)` and `icon_links(html, base)` are pure helpers for deriving a site name and ranking supplied link metadata. The host controls any retrieval and must validate destinations independently.
+
+For an existing push transport, keep one `event_streams()` value per connection. Supply `EventTransport` to `send_event(mut streams, message)` and `receive_event(streams, message)`. The observer associates each active notification with the original event name and arguments. It forwards all messages to the existing handler even if a listener fails. Call `abort_event(mut streams, id)` with the JSON request identifier when the stream is cancelled. These helpers never start a second stream.
 
 `takePendingMcpInstall` takes `[]` and claims the latest queued `{"name":"…","url":"…"}` once, returning `null` when empty. The queue accepts `werk://mcp/install` and legacy `loop://mcp/install` links with a URL parameter and optional name. Queuing never installs or connects to a server.
 
@@ -244,7 +251,7 @@ The client negotiates the 2025-11-25 initialize flow with support for 2025-06-18
 | `mcp-app-tool.ts` and its tests | `app_input.blood`, `management*.blood`, `host/mcp_tools.blood`, `host/mcp_execute.blood` |
 | `skills.ts`, `skills.test.ts`, `host/src/handlers/skill-handlers.ts` | `skill_manifest.blood`, `skills.blood`, `skills_tests.blood`, `host/mcp_skills.blood` |
 | `events.ts`, `host/src/mcp-subscription.ts`, `threads/thread-follows.ts`, `threads/follow-updates.ts` and their tests | `event_schema.blood`, `number_identity.blood`, `follow_*.blood`, `host/mcp_worker.blood` and `host/mcp_*tests.blood` |
-| `catalog.ts`, `icons.ts`, `google-icons.ts` | `catalog.blood`, `catalog_data.blood`, `registry.blood` |
+| `catalog.ts`, `icons.ts`, `google-icons.ts` | `catalog.blood`, `catalog_data.blood`, `catalog_source.blood`, `icons.blood`, `registry.blood` |
 | `oauth.ts`, `clients.ts`, `test/oauth-server.ts` | `oauth.blood`, `oauth_browser.blood`, `signin.blood`, `clients.blood`, `oauth_tests.blood` |
 
 ## Verification from a clean checkout
