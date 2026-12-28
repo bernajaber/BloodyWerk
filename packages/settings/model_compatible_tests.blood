@@ -1,0 +1,188 @@
+namespace settings
+
+priv const INVENTORY_OK: str = r#"{"id":"cmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}"#
+
+priv fn inventory_body(request: str) -> str {
+    let start = request.find("\r\n\r\n") catch { NotFound { .. } => return "" }
+    request[start + 4..].clone()
+}
+
+priv fn inventory_add(root: str, credential: str, model: str, provider_id: str = "custom") -> str
+    needs { AuthIO, std.sys.Process, std.sys.Net, std.r#test.Asserts } {
+    let select = inventory_request(credential, model, provider_id)
+    let enabled = invoke(root, "addModels", "[[$select]]")
+    let result = inventory_model(enabled, credential, model)
+    assert result != "null" && bw.text(result, "providerId") == provider_id
+    result
+}
+
+priv fn inventory_config(root: str, item: str, base: str) -> str
+    needs { AuthIO, std.r#test.Asserts } fails { Error } {
+    let resolved = resolve_model(root, load_store(root)?, bw.text(item, "id"))
+    assert bw.text(resolved, "id") == bw.text(item, "id") && bw.text(resolved, "baseUrl") == base
+    assert bw.text(resolved, "modelId") == bw.text(item, "modelId") && bw.text(resolved, "adapter") == "openai-compatible"
+    resolved
+}
+
+test "Compatible inventory persists an unknown live slug and sends strict JSON object requests" {
+    provide { InventoryHost, std.tasks.Tasks = std.tasks.PoolTasks, FixturesRunner() } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-compatible")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let listener = inventory_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = "${inventory_root(listener)?}/v1"
+        let c = inventory_credential(root, "custom", "Mock OAI", base, "sk-live-ok")
+        let id = bw.text(c, "id")
+        let replies: Vec<(u64, str)> = [
+            (200, r#"{"object":"list","data":[{"id":"live-model-v2","context_length":8192},{"id":"text-embedding-3-small"}]}"#),
+            (404, "{}"),
+        ]
+        let (listing, calls) = scope {
+            let server = fork { serve_inventory(listener, replies) }
+            let result = try discover_saved(root, id)
+            (result, server.join_ok())
+        }
+        assert calls.len() == 2 && calls[0].starts_with("GET /v1/models ") && calls[0].contains("Authorization: Bearer sk-live-ok")
+        let items = bw.items(listing?)
+        assert items.len() == 1 && bw.text(items[0], "id") == "live-model-v2" && bw.num(items[0], "contextWindow") == 8192
+        let index = build_index(root, load_store(root)?)
+        let indexed = by_id(index.models, "custom/$id/custom/live-model-v2")
+        assert indexed != "null" && bw.num(indexed, "contextWindow") == 8192
+        let enabled = inventory_add(root, c, "live-model-v2")
+        assert bw.num(enabled, "contextWindow") == 8192
+        let config = inventory_config(root, enabled, base)?
+        let prompt = r#"{"messages":[{"role":"system","content":"Return a short title."},{"role":"user","content":"Fix the login screen"}],"responseFormat":{"type":"json_object"}}"#
+        let response = INVENTORY_OK.replace("\"ok\"", bw.q(r#"{"title":"Dialect Works"}"#))
+        let (turn, seen) = scope {
+            let server = fork { serve_inventory(listener, [(200, response.clone())]) }
+            let result = models.complete(merge(config, prompt))
+            (result, server.join_ok())
+        }
+        assert seen.len() == 1 && seen[0].starts_with("POST /v1/chat/completions ")
+        let body = inventory_body(seen[0])
+        assert bw.text(body, "model") == "live-model-v2" && bw.text(bw.raw(body, "response_format"), "type") == "json_object"
+        let messages = bw.raw(body, "messages")
+        assert messages.contains("Return a short title.") && messages.contains("Fix the login screen") && messages.contains(" JSON.")
+        assert bw.flag(turn, "ok") && bw.text(bw.text(bw.raw(turn, "value"), "text"), "title") == "Dialect Works"
+        assert !bw.load(store_path(root), "").contains("sk-live-ok") && !FixtureControl.snapshot().unexpected
+    }
+}
+
+test "Compatible inventory distinguishes missing model lists from rejected credentials" {
+    provide { InventoryHost, std.tasks.Tasks = std.tasks.PoolTasks, FixturesRunner() } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-compatible")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let listener = inventory_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = "${inventory_root(listener)?}/v1"
+        let absent = inventory_credential(root, "custom", "No Models Endpoint", base, "sk-ok")
+        let rejected = inventory_credential(root, "custom", "Bad Key", base, "bad-key")
+        let replies: Vec<(u64, str)> = [(404, r#"{"error":{"message":"Not Found"}}"#), (401, r#"{"error":{"message":"Invalid API key bad-key"}}"#)]
+        let (fallback, denial, seen) = scope {
+            let server = fork { serve_inventory(listener, replies) }
+            let a = try discover_saved(root, bw.text(absent, "id"))
+            let b = discover_saved(root, bw.text(rejected, "id")) catch { Error { message } => message }
+            (a, b, server.join_ok())
+        }
+        assert seen.len() == 2 && seen[0].contains("Authorization: Bearer sk-ok") && seen[1].contains("Authorization: Bearer bad-key")
+        for call in seen { assert call.starts_with("GET /v1/models ") }
+        assert fallback? == "[]" && denial.contains("rejected the API key (HTTP 401)") && !denial.contains("bad-key")
+        assert !FixtureControl.snapshot().unexpected
+    }
+}
+
+priv fn inventory_probe(root: str, credential: str, listing: str, status: u64) -> str
+    needs { AuthIO, std.sys.Process, std.sys.Net, FixtureControl, std.r#test.Asserts } {
+    let fixture = FixtureControl.snapshot()
+    fixture.probe_response = "$listing\n$status"
+    let before = fixture.http.len()
+    FixtureControl.replies(move fixture)
+    let settings = invoke(root, "testCredential", "[${bw.raw(credential, "id")}]")
+    let calls = FixtureControl.snapshot().http
+    assert calls.len() == before + 1 && calls[before].contains("${bw.text(credential, "baseURL")}/models\"")
+    assert !calls[before].contains("chat/completions") && !calls[before].contains("data-raw")
+    settings
+}
+
+test "Compatible inventory lists an unselected custom endpoint before probing its selected model" {
+    provide { InventoryHost, std.tasks.Tasks = std.tasks.PoolTasks, FixturesRunner() } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-compatible")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let listener = inventory_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = "${inventory_root(listener)?}/v1"
+        let c = inventory_credential(root, "custom", "Local Server", base, "sk-custom-ok")
+        let id = bw.text(c, "id")
+        assert bw.text(c, "status") == "untested" && FixtureControl.snapshot().http.is_empty()
+        let listed = inventory_probe(root, c, r#"{"data":[{"id":"qwen-3-coder","context_length":65536}]}"#, 200)
+        let settled = first_credential(listed)
+        assert bw.text(settled, "status") == "connected" && bw.num(settled, "modelCount") == 1
+        assert FixtureControl.snapshot().last_http.contains("Authorization: Bearer sk-custom-ok")
+        let indexed = by_id(bw.items(bw.raw(listed, "models")), "custom/$id/custom/qwen-3-coder")
+        assert indexed != "null" && bw.num(indexed, "contextWindow") == 65536
+        let _ = inventory_add(root, c, "qwen-3-coder")
+        let (probed, seen) = scope {
+            let server = fork { serve_inventory(listener, [(200, INVENTORY_OK)]) }
+            let result = invoke(root, "testCredential", "[${bw.q(id)}]")
+            (result, server.join_ok())
+        }
+        assert bw.text(first_credential(probed), "status") == "connected"
+        assert seen.len() == 1 && seen[0].starts_with("POST /v1/chat/completions ")
+        assert bw.text(inventory_body(seen[0]), "model") == "qwen-3-coder" && !FixtureControl.snapshot().unexpected
+    }
+}
+
+test "Compatible inventory resolves keyless custom and catalog models without authorization" {
+    provide { InventoryHost, std.tasks.Tasks = std.tasks.PoolTasks, FixturesRunner() } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-compatible")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let listener = inventory_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = "${inventory_root(listener)?}/v1"
+        let c = inventory_credential(root, "custom", "Ollama", base)
+        assert bw.raw(c, "hasKey") == "false" && bw.text(c, "status") == "untested"
+        let listed = inventory_probe(root, c, r#"{"data":[{"id":"llama-3.3-local","context_length":32768}]}"#, 200)
+        assert bw.text(first_credential(listed), "status") == "connected" && bw.num(first_credential(listed), "modelCount") == 1
+        assert !FixtureControl.snapshot().last_http.contains("Authorization:")
+        let custom = inventory_add(root, c, "llama-3.3-local")
+        let standard = bw.unquote(bw.at(bw.at(snapshot("openrouter"), 0), 0))
+        assert standard != "" && provider("openrouter")?.adapter == "openai-compatible"
+        let catalog = inventory_add(root, c, standard, "openrouter")
+        let ping = r#"{"messages":[{"role":"user","content":"ping"}]}"#
+        for entry in [custom, catalog] {
+            assert bw.text(entry, "keySource") == "credential"
+            let config = inventory_config(root, entry, base)?
+            assert bw.flag(config, "keyless") && bw.text(config, "apiKey").is_empty()
+            let (response, seen) = scope {
+                let server = fork { serve_inventory(listener, [(200, INVENTORY_OK)]) }
+                let result = models.complete(merge(config, ping))
+                (result, server.join_ok())
+            }
+            assert bw.text(bw.raw(response, "value"), "text") == "ok" && seen.len() == 1
+            assert seen[0].starts_with("POST /v1/chat/completions ") && !seen[0].contains("Authorization:")
+            assert bw.text(inventory_body(seen[0]), "model") == bw.text(entry, "modelId")
+        }
+        assert !FixtureControl.snapshot().unexpected
+    }
+}
+
+test "Compatible inventory leaves unsupported listings untested and rejects a bad key" {
+    provide { TestHost, FixturesRunner() } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-compatible")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let base = "http://127.0.0.1:8011/v1"
+        let c = inventory_credential(root, "custom", "No Models List", base)
+        let absent = inventory_probe(root, c, r#"{"error":{"message":"Not Found"}}"#, 404)
+        assert bw.text(first_credential(absent), "status") == "untested"
+        let bad = inventory_credential(root, "custom", "Rejected Key", base, "bad-key")
+        let error = inventory_probe(root, bad, r#"{"error":{"message":"Invalid API key"}}"#, 401)
+        let rejected = by_id(bw.items(bw.raw(error, "credentials")), bw.text(bad, "id"))
+        assert bw.text(rejected, "status") == "error" && bw.text(rejected, "statusMessage").contains("rejected the API key")
+        assert !error.contains("bad-key") && !FixtureControl.snapshot().unexpected
+    }
+}

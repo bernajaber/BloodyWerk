@@ -2,6 +2,18 @@
 /// deployment descriptions and unrelated proxy fields never enter a summary.
 namespace models
 
+/// Catalog discovery can issue several requests per server. Keep its
+/// transport separate from generation and from the signed-in plan API.
+priv service RegistryHttp {
+    fn fetch(url: str, headers: Vec<str>, body: str, seconds: u64) -> HttpResponse fails { Error }
+}
+
+priv layer LiveRegistryHttp: RegistryHttp needs { std.sys.Process, std.sys.Clock } {
+    fn fetch(url: str, headers: Vec<str>, body: str, seconds: u64) -> HttpResponse fails { Error } {
+        send_http(url, headers, body, seconds)?
+    }
+}
+
 priv fn context(value: u64, fallback: u64) -> u64 {
     if value >= 1024 && value <= MAX_TOKENS { value } else { fallback }
 }
@@ -116,8 +128,8 @@ priv fn compatible_models(catalog: Catalog, t: Target, records: Vec<str>, info: 
     items
 }
 
-priv fn optional_json(url: str, headers: Vec<str>, body: str, seconds: u64) -> str needs { std.sys.Process, std.sys.Clock } {
-    let response = send_http(url, headers, body, seconds) catch { Error { .. } => return "null" }
+priv fn optional_json(url: str, headers: Vec<str>, body: str, seconds: u64) -> str needs { RegistryHttp, std.sys.Clock } {
+    let response = RegistryHttp.fetch(url, headers, body, seconds) catch { Error { .. } => return "null" }
     if success(response) && bw.valid(response.body) { response.body } else { "null" }
 }
 
@@ -143,7 +155,7 @@ priv fn next_page(protocol: Protocol, payload: str) -> str fails { Error } {
 }
 
 priv fn paged_records(t: Target, first_page: str, started: u64, seconds: u64) -> Vec<str>
-    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    needs { RegistryHttp, std.sys.Clock } fails { Error } {
     let field = if t.protocol != .Gemini { "data" }
         else if t.provider == "google-vertex" && bw.raw(first_page, "publisherModels") != "null" { "publisherModels" }
         else { "models" }
@@ -158,7 +170,7 @@ priv fn paged_records(t: Target, first_page: str, started: u64, seconds: u64) ->
         let url = t.base.clone()
         url.push("/models")
         url.push(query)
-        let page = send_http(url, auth_headers(t), "", seconds - elapsed)?
+        let page = RegistryHttp.fetch(url, auth_headers(t), "", seconds - elapsed)?
         if !success(page) { fail failure_for(page) }
         bytes += page.body.len()
         if bytes > MAX_RESPONSE { fail problem("Provider model list exceeded the size limit.") }
@@ -170,30 +182,34 @@ priv fn paged_records(t: Target, first_page: str, started: u64, seconds: u64) ->
     result
 }
 
-priv fn discover_list(catalog: Catalog, t: Target, timeout: u64) -> Vec<Model>
-    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+priv fn discover_list(catalog: Catalog, t: Target, timeout: u64, name: str) -> Option<Vec<Model>>
+    needs { RegistryHttp, std.sys.Clock } fails { Error } {
     let headers = auth_headers(t)
     let root = t.base.clone()
     if local_provider(t.provider) {
         let api = strip_suffix(strip_suffix(root, "/v1"), "/api")
         let native = if t.provider == "lmstudio" { "$api/api/v0/models" } else { "$api/api/tags" }
-        let response = send_http(native, headers, "", timeout)?
+        let response = RegistryHttp.fetch(native, headers, "", timeout)?
         if response.status == 401 { fail failure_for(response) }
         if success(response) {
             let key = if t.provider == "lmstudio" { "data" } else { "models" }
             if (try item_list(response.body, key)) is .Ok(records) {
-                if t.provider == "lmstudio" { return studio_models(catalog, records) }
-                return ollama_models(catalog, records, api, headers, timeout)
+                if t.provider == "lmstudio" { return .Some(studio_models(catalog, records)) }
+                return .Some(ollama_models(catalog, records, api, headers, timeout))
             }
         }
         if t.protocol == .Ollama { root = "$api/v1" }
     }
     let started = std.sys.Clock.now()
-    let response = send_http("$root/models", headers, "", timeout)?
+    let response = RegistryHttp.fetch("$root/models", headers, "", timeout)?
     if !success(response) {
         if t.provider != "bifrost" && !local_provider(t.provider) &&
             (response.status == 403 || response.status == 404 || response.status == 405 || response.status == 501) {
-            if fallback_catalog(catalog, t.provider) is .Some(models) { return models }
+            return .None
+        }
+        if response.status == 401 && t.protocol == .Chat && t.provider != "bifrost" {
+            let label = if display_name(name) && (t.key.is_empty() || !name.contains(t.key)) { name.clone() } else { t.provider.clone() }
+            fail problem("$label rejected the API key (HTTP 401).")
         }
         fail failure_for(response)
     }
@@ -201,7 +217,7 @@ priv fn discover_list(catalog: Catalog, t: Target, timeout: u64) -> Vec<Model>
     let proxy = if t.protocol == .Chat && t.provider != "bifrost" && !local_provider(t.provider) && !records.is_empty() {
         optional_json("$root/model/info", headers, "", std.num.min<u64>(timeout, 3))
     } else { "null" }
-    compatible_models(catalog, t, records, proxy)
+    .Some(compatible_models(catalog, t, records, proxy))
 }
 
 priv fn discover_credential(config: str, catalog: Catalog) -> str
@@ -219,7 +235,16 @@ priv fn discover_credential(config: str, catalog: Catalog) -> str
         t.base = default_base("google-vertex")
     }
     t.stream = false
-    let models = discover_list(catalog, t, 8)?
+    provide { LiveRegistryHttp } {
+        listed_summaries(catalog, t, bw.text(config, "providerName"), bw.flag(config, "liveOnly"))?
+    }
+}
+
+priv fn listed_summaries(catalog: Catalog, t: Target, name: str, live_only: bool) -> str
+    needs { RegistryHttp, std.sys.Clock } fails { Error } {
+    let listing = discover_list(catalog, t, 8, name)?
+    if live_only && listing.is_none() { return "null" }
+    let models = listing ?? (fallback_catalog(catalog, t.provider) ?? [])
     // Some proxy diagnostics echo authorization data in a successful JSON
     // response. Never put that data in a public model ID or display label.
     if !t.key.is_empty() {
@@ -230,5 +255,9 @@ priv fn discover_credential(config: str, catalog: Catalog) -> str
             }
         }
     }
-    summaries(models)
+    let rows: Vec<str> = []
+    for model in models {
+        rows.push(bw.put(model_summary(model), "providerId", bw.q(t.provider)))
+    }
+    array(rows)
 }

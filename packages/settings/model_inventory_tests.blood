@@ -1,0 +1,145 @@
+namespace settings
+
+/// Saved credentials use an in-memory fixture vault. The model adapter talks
+/// only to a loopback server with ephemeral ports and scripted responses.
+priv layer InventoryHost = { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live,
+    std.sys.Net.Live, std.sys.Random.Live }
+
+priv fn inventory_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    move listener
+}
+
+priv fn inventory_root(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+}
+
+priv fn serve_inventory(listener: std.os.Fd, replies: Vec<(u64, str)>) -> Vec<str> needs { std.sys.Clock, std.sys.Net } {
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    let seen: Vec<str> = []
+    while seen.len() < replies.len() && std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            },
+            std.sys.IoError { .. } => break,
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let request = read_probe_request(fd, deadline)
+        if request.is_empty() { break }
+        let (status, body) = replies[seen.len()].clone()
+        let response = "HTTP/1.1 $status Fixture\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        std.sys.Net.set_nonblocking(fd, false) catch { std.sys.IoError { .. } => break }
+        std.sys.Net.send(fd, response) catch { std.sys.IoError { .. } => break }
+        seen.push(request)
+    }
+    seen
+}
+
+priv fn inventory_credential(root: str, provider_id: str, name: str, base: str, key: str = "") -> str
+    needs { AuthIO, std.sys.Process, std.sys.Net, std.r#test.Asserts } {
+    let entry = "{\"providerId\":${bw.q(provider_id)},\"name\":${bw.q(name)},\"baseURL\":${bw.q(base)},\"adapter\":\"openai-compatible\"}"
+    if key != "" { entry = bw.put(entry, "apiKey", bw.q(key)) }
+    let added = invoke(root, "addCredential", "[$entry]")
+    let credentials = bw.items(bw.raw(added, "credentials"))
+    let pos = index_by(credentials, "name", name)
+    assert pos < credentials.len() && !bw.text(credentials[pos], "id").is_empty()
+    credentials[pos].clone()
+}
+
+priv fn inventory_request(credential: str, model: str, provider_id: str = "ollama") -> str {
+    "{\"kind\":\"catalog\",\"providerId\":${bw.q(provider_id)},\"modelId\":${bw.q(model)},\"credentialId\":${bw.raw(credential, "id")}}"
+}
+
+priv fn inventory_model(settings_value: str, credential: str, model: str) -> str {
+    for item in bw.items(bw.raw(settings_value, "models")) {
+        if bw.text(item, "credentialId") == bw.text(credential, "id") && bw.text(item, "modelId") == model { return item.clone() }
+    }
+    "null"
+}
+
+priv fn ollama_inventory(root: str, c: str, listener: std.os.Fd, replies: Vec<(u64, str)>) -> Vec<str>
+    needs { AuthIO, std.sys.Process, std.sys.Net, std.tasks.Tasks, std.r#test.Asserts } fails { Error } {
+    let (outcome, seen) = scope {
+        let server = fork { serve_inventory(listener, replies) }
+        let result = try discover_saved(root, bw.text(c, "id"))
+        (result, server.join_ok())
+    }
+    let value = outcome?
+    assert seen.len() == replies.len() && seen[0].starts_with("GET /api/tags ")
+    assert seen[1].starts_with("GET /api/ps ")
+    for request in seen { assert !request.contains("Authorization:") }
+    for i in 2..seen.len() { assert seen[i].starts_with("POST /api/show ") }
+    bw.items(value)
+}
+
+test "Model inventory enables distinct Ollama endpoints and retains per-model overrides" {
+    provide { InventoryHost, std.tasks.Tasks = std.tasks.PoolTasks, FixturesRunner() } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-local-models")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let one = inventory_listener()?
+        defer std.sys.Net.close_quiet(move one)
+        let two = inventory_listener()?
+        defer std.sys.Net.close_quiet(move two)
+        let base = inventory_root(one)?
+        let a = inventory_credential(root, "ollama", "Ollama Local", base)
+        assert bw.text(a, "baseURL") == "$base/v1" && bw.flag(a, "isLocal") && bw.raw(a, "hasKey") == "false"
+        let b = inventory_credential(root, "ollama", "Ollama Studio", inventory_root(two)?)
+        assert bw.text(a, "id") != bw.text(b, "id")
+        let first = ollama_inventory(root, a, one, [
+            (200, r#"{"models":[{"name":"qwen3:8b"},{"name":"llama3.2:1b"}]}"#), (404, "{}"),
+            (200, r#"{"capabilities":["completion","tools","vision","thinking"],"model_info":{"qwen3.context_length":131072}}"#),
+            (200, r#"{"capabilities":["completion"],"model_info":{"qwen3.context_length":32768}}"#),
+        ])?
+        let second = ollama_inventory(root, b, two, [
+            (200, r#"{"models":[{"name":"qwen3:8b"}]}"#), (404, "{}"),
+            (200, r#"{"capabilities":["completion","tools"],"model_info":{"qwen3.context_length":65536}}"#),
+        ])?
+        assert first.len() == 2 && second.len() == 1
+        let caps = bw.raw(by_id(first, "qwen3:8b"), "capabilities")
+        assert bw.flag(caps, "tools") && bw.flag(caps, "vision") && bw.flag(caps, "reasoning")
+        assert bw.raw(bw.raw(by_id(first, "llama3.2:1b"), "capabilities"), "tools") == "false"
+        let batch = array([inventory_request(a, "qwen3:8b"), inventory_request(b, "qwen3:8b"), inventory_request(a, "llama3.2:1b")])
+        let enabled = invoke(root, "addModels", "[$batch]")
+        let m1 = inventory_model(enabled, a, "qwen3:8b")
+        let m2 = inventory_model(enabled, b, "qwen3:8b")
+        let llama = inventory_model(enabled, a, "llama3.2:1b")
+        assert m1 != "null" && m2 != "null" && llama != "null" && bw.text(m1, "id") != bw.text(m2, "id")
+        assert bw.flag(m1, "isLocal") && bw.num(m1, "contextWindow") == 131072 && bw.flag(bw.raw(m1, "capabilities"), "vision")
+        assert bw.num(m2, "contextWindow") == 65536 && bw.raw(bw.raw(m2, "capabilities"), "vision") == "false"
+        assert bw.raw(bw.raw(llama, "capabilities"), "tools") == "false"
+        let patch = r#"{"capabilities":{"tools":true,"vision":false,"structuredOutput":true,"reasoning":false,"streaming":true}}"#
+        let changed = invoke(root, "updateModel", "[${bw.raw(llama, "id")},$patch]")
+        let updated = by_id(bw.items(bw.raw(changed, "models")), bw.text(llama, "id"))
+        assert bw.flag(bw.raw(updated, "capabilities"), "tools") && !FixtureControl.snapshot().unexpected
+    }
+}
+
+test "Model inventory marks only local Ollama and reopens discovered capabilities from disk" {
+    provide { InventoryHost, std.tasks.Tasks = std.tasks.PoolTasks, FixturesRunner() } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-local-models")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let remote = inventory_credential(root, "ollama", "Remote Ollama", "https://ollama.example.com/v1")
+        assert !has(remote, "isLocal")
+        let listener = inventory_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let local = inventory_credential(root, "ollama", "Local Ollama", inventory_root(listener)?)
+        assert bw.flag(local, "isLocal")
+        let listed = ollama_inventory(root, local, listener, [
+            (200, r#"{"models":[{"name":"tiny-chat:1b"}]}"#), (404, "{}"),
+            (200, r#"{"capabilities":["completion"],"model_info":{"qwen3.context_length":8192}}"#),
+        ])?
+        assert listed.len() == 1
+        // No addModels call and no second discovery. This index is rebuilt
+        // from the saved credential and its metadata after reopening the store.
+        let restored = inventory_model(public_settings(root, load_store(root)?), local, "tiny-chat:1b")
+        assert restored != "null" && bw.num(restored, "contextWindow") == 8192
+        assert bw.raw(bw.raw(restored, "capabilities"), "tools") == "false"
+        assert bw.raw(bw.raw(restored, "capabilities"), "vision") == "false" && !FixtureControl.snapshot().unexpected
+    }
+}
