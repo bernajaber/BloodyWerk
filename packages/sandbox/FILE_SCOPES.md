@@ -106,8 +106,10 @@ workspace and folder selection.
 Cancellation is checked before and after a search, including an empty
 file or a glob that matches nothing. The host checks a stop again before
 delivering a search of a previous spill. A cancelled turn cannot publish
-even a short private match. Command capture never changes the search
-budget on the same file context.
+even a short private match. A user stop reports `Search cancelled`.
+Losing the registry denies access to the results and allows the turn to
+continue. Command capture never changes the search budget on the same
+file context.
 
 A host can use `save_job_log` to register a completed, sanitized job log.
 It can use `restore_outputs` to open a specific set of ordinary .txt files
@@ -189,6 +191,12 @@ Outside grants apply only to text. Listing, search and image reads stay
 inside the original project. The entry point provides no writes, commands,
 catalog, history, background job or cross-invocation state. The normal
 application host does not register additional folders implicitly.
+
+If the task stops during a grouped read, a late approval resolves the
+card as rejected. A fresh invocation asks again. The original
+`packages/core/test/tools/run-script.test.ts` registration at line 3401
+requires a separate outside write grant, a background stop and a failed
+parallel branch. The read-only fixtures give no credit for that case.
 
 ## Private provider utilities
 
