@@ -1,0 +1,202 @@
+/// The release provider supplies metadata. Only an explicitly selected
+/// package provider may stage anything. The shipping GitHub adapter below
+/// is metadata-only and never accepts a feed override or an executable.
+namespace platform
+
+priv struct UpdateIssue {
+    message: str
+    name: str = ""
+    status: u64 = 0
+    code: str = ""
+    cause: str = ""
+}
+
+priv fn transient_update(issue: UpdateIssue, stage: str) -> bool {
+    if stage != "check" && stage != "download" { return false }
+    if issue.name == "HttpError" || issue.name == "AbortError" || issue.name == "TimeoutError" || issue.status >= 400 {
+        return true
+    }
+    let code = if issue.code.is_empty() { issue.cause.clone() } else { issue.code.clone() }
+    let message = std.text.ascii_lower_str(issue.message)
+    let codes: Vec<str> = ["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "EPIPE"]
+    if codes.contains(code) || code.starts_with("UND_ERR_") { return true }
+    for text in ["net::err_", "unable to find latest version on github", "cannot find latest", "github answered",
+        "fetch failed", "socket hang up", "network timeout", "timed out"] {
+        if message.contains(text) { return true }
+    }
+    // A code inside an unrelated word is not a network diagnosis.
+    for i in 0..message.len() {
+        if i > 0 && (std.text.is_ascii_alnum(message.byte(i-1)) || message.byte(i-1) == '_') { continue }
+        if !std.text.is_ascii_alpha(message.byte(i)) { continue }
+        let tail = message[i..message.len()]
+        if tail.starts_with("httperror") && (tail.len() == 9 || (!std.text.is_ascii_alnum(tail.byte(9)) && tail.byte(9) != '_')) { return true }
+        if tail.starts_with("und_err_") { return true }
+        for item in codes { if tail.starts_with(std.text.ascii_lower_str(item)) { return true } }
+    }
+    false
+}
+
+priv struct UpdateReport {
+    event: str
+    properties: str
+    // The caller controls diagnostics. Never serialize diagnostics into the
+    // user-visible release cache or send them over the network.
+    capture: Option<UpdateIssue> = .None
+    context: str = ""
+}
+
+priv fn failure_report(issue: UpdateIssue, stage: str) -> UpdateReport {
+    let report = UpdateReport { event: "update_failed", properties: "{\"stage\":${bw.q(stage)}}" }
+    if !transient_update(issue, stage) {
+        report.capture = .Some(issue.clone())
+        report.context = r#"{"error_source":"updater","handled":true}"#
+    }
+    report
+}
+
+@derive(Copy, Eq)
+priv enum UpdateChannel { Manual, Bundle, AppImage }
+
+priv struct UpdatePolicy {
+    channel: UpdateChannel = .Manual
+    os: std.os.Os = std.os.target()
+    packaged: bool = false
+    applications: bool = false
+    // Only an injected test provider can select this field. Never sourced
+    // from environment variables or the arguments of a local RPC.
+    feed: str = ""
+}
+
+priv fn update_disabled(policy: UpdatePolicy) -> str {
+    if policy.channel == .Manual { return "" }
+    if !policy.packaged { return "dev" }
+    if !policy.feed.is_empty() {
+        let prefix = "http://127.0.0.1:"
+        if !policy.feed.starts_with(prefix) { return "unsupported-feed" }
+        let port = policy.feed[prefix.len()..policy.feed.len()]
+        let n = std.num.parse_u64(port) ?? return "unsupported-feed"
+        if n > 65535 || "$n" != port { return "unsupported-feed" }
+    }
+    if policy.os == .MacOs && policy.feed.is_empty() && !policy.applications { return "not-in-applications" }
+    if policy.channel == .AppImage && policy.os != .Linux { return "unsupported-package" }
+    ""
+}
+
+priv struct UpdatePayload {
+    version: str
+    image: str = ""
+    downloaded: str = ""
+    sha512: str = ""
+}
+
+@derive(Eq)
+priv struct UpdateProgress {
+    status: str = "idle"
+    next: str = ""
+    percent: u64 = 0
+    error: str = ""
+}
+
+priv struct UpdateFlow {
+    policy: UpdatePolicy
+    cache: ReleaseCache = ReleaseCache { checkedAt: 0, failed: false, releases: [] }
+    current: str = VERSION
+    progress: UpdateProgress = UpdateProgress {}
+    ready: Option<UpdatePayload> = .None
+    checking: bool = false
+}
+
+/// No automatic downloads or installation-on-exit callbacks. Staging is
+/// deliberately absent from the production metadata provider.
+priv service ReleaseProvider {
+    fn list(feed: str) -> Vec<Release> fails { UpdateIssue }
+    fn stage(_version: str) -> UpdatePayload fails { UpdateIssue } {
+        fail UpdateIssue { message: "No trusted package provider." }
+    }
+    fn changed(_state: UpdateProgress) {}
+    fn report(_report: UpdateReport) {}
+}
+
+priv layer GithubReleases: ReleaseProvider needs { Http } {
+    fn list(feed: str) -> Vec<Release> fails { UpdateIssue } {
+        if !feed.is_empty() { fail UpdateIssue { message: "Unsupported feed." } }
+        let response = Http.send(Request { url: RELEASES, headers: ["Accept: application/vnd.github+json"] }) catch {
+            Error { .. } => fail UpdateIssue { message: "Release fetch failed." }
+        }
+        if response.status != 200 { fail UpdateIssue { message: "GitHub answered ${response.status}", status: response.status } }
+        parse_releases(response.body) catch { Error { .. } => fail UpdateIssue { message: "Invalid release listing." } }
+    }
+}
+
+priv fn update_progress(mut flow: UpdateFlow, next: UpdateProgress) needs { ReleaseProvider } {
+    if flow.progress == next { return }
+    flow.progress = next.clone()
+    ReleaseProvider.changed(next)
+}
+
+priv fn update_failed(mut flow: UpdateFlow, issue: UpdateIssue, stage: str) needs { ReleaseProvider } {
+    let report = failure_report(issue, stage)
+    ReleaseProvider.report(report)
+    if stage == "check" {
+        flow.cache.failed = true
+        flow.cache.transient = report.capture.is_none()
+    }
+    if flow.ready is .Some(staged) {
+        update_progress(mut flow, UpdateProgress { status: "ready", next: staged.version.clone(), percent: 100 })
+        return
+    }
+    update_progress(mut flow, UpdateProgress { status: "error", error: issue.message.clone() })
+}
+
+priv fn check_releases(mut flow: UpdateFlow, now: u64) needs { ReleaseProvider } {
+    let disabled = update_disabled(flow.policy)
+    if !disabled.is_empty() {
+        update_progress(mut flow, UpdateProgress { status: "disabled", error: disabled })
+        return
+    }
+    if flow.checking || flow.progress.status == "downloading" || flow.progress.status == "installing" { return }
+    flow.checking = true
+    defer { flow.checking = false }
+    if flow.ready.is_none() { update_progress(mut flow, UpdateProgress { status: "checking" }) }
+    flow.cache.checkedAt = now
+    let items = ReleaseProvider.list(flow.policy.feed) catch { issue => {
+        update_failed(mut flow, issue, "check")
+        return
+    } }
+    flow.cache.releases = items
+    flow.cache.failed = false
+    flow.cache.transient = false
+    if flow.policy.channel == .Manual {
+        update_progress(mut flow, UpdateProgress { status: "idle" })
+        return
+    }
+    if flow.cache.releases.is_empty() || !newer(flow.cache.releases[0].version, flow.current) {
+        if flow.ready.is_none() { update_progress(mut flow, UpdateProgress { status: "latest" }) }
+        return
+    }
+    let offer = flow.cache.releases[0].clone()
+    if flow.ready is .Some(old) && !newer(offer.version, old.version) { return }
+    let image = flow.policy.channel == .AppImage
+    if offer.unconfirmed || offer.artifact.is_empty() || (image && offer.artifact != "BloodyWerk.AppImage") ||
+        (!image && offer.artifact != "BloodyWerk.zip") {
+        update_failed(mut flow, UpdateIssue { message: "Missing published package and checksum." }, "download")
+        return
+    }
+    let version = offer.version
+    update_progress(mut flow, UpdateProgress { status: "downloading", next: version.clone() })
+    let payload = ReleaseProvider.stage(version) catch { issue => {
+        update_failed(mut flow, issue, "download")
+        return
+    } }
+    if payload.version != version {
+        update_failed(mut flow, UpdateIssue { message: "Unexpected staged version." }, "download")
+        return
+    }
+    if image && (payload.image.is_empty() || payload.downloaded.is_empty() ||
+        (std.enc.base64_decode_vec(payload.sha512, .Standard) ?? []).len() != 64) {
+        update_failed(mut flow, UpdateIssue { message: "Missing AppImage checksum or path." }, "download")
+        return
+    }
+    flow.ready = .Some(payload)
+    update_progress(mut flow, UpdateProgress { status: "ready", next: version.clone(), percent: 100 })
+}

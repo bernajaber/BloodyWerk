@@ -5,25 +5,33 @@ namespace platform
 
 priv const MANUAL_LIFETIME: u64 = 3_600_000
 priv const IDLE_GRACE: u64 = 10_000
+// The desktop gives local RPCs up to two minutes. A crash after committing
+// the intent cannot leave the review disabled forever or replay the side effect.
+priv const OPEN_TIMEOUT: u64 = 120_000
 
 @derive(std.Json)
-priv struct ManualUpdate {
+priv struct UpdateRequest {
     version: str
     status: str
     requestedAt: u64
     source: str = ""
+    mode: str = "idle"
     idleSince: u64 = 0
+    generation: u64 = 0
+    @std.Json(omit_empty)
+    openingAt: Option<u64> = .None
 }
 
 priv fn manual_source(s: str) -> bool {
     s == "navbar" || s == "notice" || s == "settings"
 }
 
-priv fn saved_manual(path: str, now: u64) -> Option<ManualUpdate> needs { std.sys.Fs } fails { Error } {
+priv fn saved_manual(path: str, now: u64) -> Option<UpdateRequest> needs { std.sys.Fs } fails { Error } {
     let raw = load_json(path, "", 4096)?
     if raw.is_empty() { return .None }
-    let item = std.json.decode<ManualUpdate>(raw) catch { std.json.Bad { .. } => fail corrupt() }
-    if version_parts(item.version).is_none() || (!item.source.is_empty() && !manual_source(item.source)) {
+    let item = std.json.decode<UpdateRequest>(raw) catch { std.json.Bad { .. } => fail corrupt() }
+    if version_parts(item.version).is_none() || (!item.source.is_empty() && !manual_source(item.source)) ||
+        (item.mode != "idle" && item.mode != "now") {
         fail corrupt()
     }
     match item.status {
@@ -32,7 +40,11 @@ priv fn saved_manual(path: str, now: u64) -> Option<ManualUpdate> needs { std.sy
                 item.status = "expired"
             }
         }
-        "opening" | "opened" | "canceled" | "error" => {}
+        "opening" => {
+            let since = item.openingAt ?? item.requestedAt
+            if since == 0 || now < since || now - since >= OPEN_TIMEOUT { item.status = "error" }
+        }
+        "opened" | "canceled" | "error" => {}
         _ => fail corrupt()
     }
     .Some(item)
@@ -58,48 +70,88 @@ priv fn request_options(args: Vec<str>) -> (bool, u64, str) fails { Error } {
 
 priv fn update_version(dir: str) -> str needs { std.sys.Fs } fails { Error } {
     let cache = release_cache("$dir/releases.json")
-    if cache.checkedAt == 0 || cache.failed || cache.releases.is_empty() || !newer(cache.releases[0].version, VERSION) {
+    if cache.checkedAt == 0 || cache.failed || cache.releases.is_empty() || cache.releases[0].unconfirmed ||
+        !newer(cache.releases[0].version, VERSION) {
         fail problem("Check for a newer stable BloodyWerk release before requesting a manual update.")
     }
     cache.releases[0].version.clone()
 }
 
-priv fn idle_report(dir: str, now: u64) -> Option<Work> needs { std.sys.Fs } {
+priv fn idle_report(dir: str, now: u64, immediate: bool = false) -> Option<Work> needs { std.sys.Fs } {
     let state = power_state("$dir/awake.json")
-    if work_current(state, now) { state.work } else { .None }
+    update_activity(dir, state, now, immediate)
 }
 
 priv fn no_work(work: Option<Work>) -> bool {
     let .Some(snapshot) = work else { return false }
-    snapshot.agents.is_empty() && snapshot.commands == 0 && snapshot.queued == 0
+    // A development server may never finish. Only turns and messages block.
+    snapshot.agents.is_empty() && snapshot.queued == 0
 }
 
-priv fn open_release(path: str, mut request: ManualUpdate) needs { std.sys.Fs, Desktop } fails { Error } {
+priv fn update_request(version: str, idle: bool, source: str, now: u64, previous: Option<UpdateRequest>) -> UpdateRequest {
+    let generation = if previous is .Some(old) && old.generation < std.u64.MAX { old.generation + 1 } else { 1u64 }
+    UpdateRequest {
+        version: version.clone(), status: "waiting", requestedAt: now, source: source.clone(),
+        mode: if idle { "idle" } else { "now" }, generation
+    }
+}
+
+priv fn cancel_update(mut item: UpdateRequest) {
+    if item.status != "waiting" { return }
+    item.status = "canceled"
+    item.idleSince = 0
+    item.generation = item.generation.saturating_add(1)
+}
+
+/// A first idle answer can proceed immediately. Once waiting, require a
+/// continuous grace interval and forget it on any unknown or busy report.
+/// A read in another window never acknowledges a newly queued message.
+priv fn handoff_due(mut item: UpdateRequest, generation: u64, work: Option<Work>, now: u64,
+    first: bool, told: u64 = 0) -> bool {
+    if item.status != "waiting" || item.generation != generation || now < item.requestedAt { return false }
+    if first && item.mode == "now" {
+        return work.is_none() || (work is .Some(snapshot) && snapshot.queued <= told)
+    }
+    if !no_work(work) { item.idleSince = 0; return false }
+    if first { return true }
+    if item.idleSince == 0 || item.idleSince > now || now - item.idleSince > 120_000 { item.idleSince = now }
+    now - item.idleSince >= IDLE_GRACE
+}
+
+priv fn open_release(path: str, mut request: UpdateRequest, now: u64) needs { std.sys.Fs, std.sys.Random, Desktop } fails { Error } {
     // Persist before opening so that a host crash cannot replay a side effect.
     request.status = "opening"
+    request.openingAt = .Some(now)
     save_json(path, std.json.encode(request))?
-    let version = request.version.clone()
-    Desktop.launch("$RELEASE_PAGE/tag/v$version") catch { Error { .. } => {
+    request.openingAt = .None
+    let flow = UpdateFlow { policy: UpdatePolicy {} }
+    let opened = provide { BrowseOnly } { try apply_update(mut flow, mut request) }
+    if opened.is_err() {
         request.status = "error"
         save_json(path, std.json.encode(request))?
         fail problem("Could not open the manual update page. See releaseUrl in updateState.")
-    } }
+    }
     request.status = "opened"
     save_json(path, std.json.encode(request))?
 }
 
-priv fn manual_update(name: str, args: Vec<str>, root: str) -> str
-    needs { std.sys.Fs, std.sys.Clock, Desktop } fails { Error } {
+priv fn manual_update(name: str, args: Vec<str>, root: str, review: Option<ReleaseReview> = .None) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Desktop } fails { Error } {
     let dir = platform_dir(root)?
     let path = "$dir/manual-update.json"
     let guard = lock(path)?
     defer std.sys.Fs.Lock.release(move guard)
     let now = bw.now()
+    let pending = saved_manual(path, now)?
+    if review is .Some(expected) && !review_current(expected, pending) { fail review_changed() }
     if name == "updateCancelRestart" {
         if !args.is_empty() { fail invalid() }
-        if saved_manual(path, now)? is .Some(item) {
+        if review is .Some(expected) && (expected.status != "waiting" ||
+            !(pending is .Some(current) && current.version == expected.version)) { fail review_changed() }
+        if pending is .Some(previous) {
+            let item = previous.clone()
             if item.status == "waiting" {
-                item.status = "canceled"
+                cancel_update(mut item)
                 save_json(path, std.json.encode(item))?
             }
         }
@@ -107,36 +159,45 @@ priv fn manual_update(name: str, args: Vec<str>, root: str) -> str
     }
     if name != "updateInstall" { fail invalid() }
     let (idle, told, source) = request_options(args)?
+    let release = lock("$dir/releases.json")?
+    defer std.sys.Fs.Lock.release(move release)
     let version = update_version(dir)?
-    let work = idle_report(dir, now)
-    let queued = if work is .Some(snapshot) { snapshot.queued } else { 0u64 }
-    let request = ManualUpdate { version, status: "waiting", requestedAt: now, source }
-    if idle || queued > told {
-        if no_work(work) { request.idleSince = now }
-        save_json(path, std.json.encode(request))?
-    } else { open_release(path, mut request)? }
+    if review is .Some(expected) && (version != expected.version ||
+        release_cache("$dir/releases.json").checkedAt != expected.checkedAt) { fail review_changed() }
+    if idle && pending is .Some(old) && old.status == "waiting" && old.version == version { return "null" }
+    let starting = idle && (review is .Some(snapshot) && snapshot.running)
+    let work: Option<Work> = if starting { .None } else { idle_report(dir, now, idle) }
+    let request = update_request(version, idle, source, now, pending)
+    let generation = request.generation
+    if handoff_due(mut request, generation, work, now, true, told) { open_release(path, mut request, now)? }
+    else { save_json(path, std.json.encode(request))? }
     "null"
 }
 
-priv fn advance_manual(root: str, now: u64) needs { std.sys.Fs, std.sys.Clock, Desktop } fails { Error } {
+/// Return exactly the snapshot used for a waiting request. No snapshot is
+/// needed after completion, even if a saved receipt remains on disk.
+priv fn advance_manual(root: str, now: u64) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Desktop } fails { Error } {
     let dir = platform_dir(root)?
     let path = "$dir/manual-update.json"
-    if !exists(path)? { return }
+    if !exists(path)? { return .None }
     let guard = lock(path)?
     defer std.sys.Fs.Lock.release(move guard)
-    let .Some(request) = saved_manual(path, now)? else { return }
-    if request.status != "waiting" { return }
-    let idle = no_work(idle_report(dir, now))
-    if !idle || request.idleSince == 0 || request.idleSince > now || now - request.idleSince > 120_000 {
-        request.idleSince = if idle { now } else { 0 }
-        save_json(path, std.json.encode(request))?
-        return
+    let .Some(request) = saved_manual(path, now)? else { return .None }
+    if request.status != "waiting" { return .None }
+    let generation = request.generation
+    let since = request.idleSince
+    let work = idle_report(dir, now)
+    if !handoff_due(mut request, generation, work, now, false) {
+        if since != request.idleSince { save_json(path, std.json.encode(request))? }
+        return .Some(std.json.encode(work))
     }
-    if now - request.idleSince < IDLE_GRACE { return }
+    let release = lock("$dir/releases.json")?
+    defer std.sys.Fs.Lock.release(move release)
     if (update_version(dir) ?? "") != request.version {
         request.status = "error"
         save_json(path, std.json.encode(request))?
         fail problem("The checked release changed. Review the new release before updating.")
     }
-    open_release(path, mut request)?
+    open_release(path, mut request, now)?
+    .Some(std.json.encode(work))
 }
