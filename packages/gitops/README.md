@@ -86,6 +86,15 @@ For creation, supply a new `branch` with optional `from`, an `existing` local or
 
 A sync input has `strategy` set to `merge` or `rebase` and a boolean `commit`. A true commit flag authorizes a preliminary work-in-progress commit. The commit stops if it would also include files outside a subfolder project. A true `switchMain` authorizes moving Local to the merge target. A successful worktree merge normally closes the source worktree. A conflict leaves the relevant checkout available for resolution. Use the opaque `checkout` ID and path from the returned conflict state. A resolution is `{"kind":"text","text":"..."}`, `{"kind":"mine"}` or `{"kind":"theirs"}`. During rebase, mine is the user's rebased branch. Either side may represent a deletion. Finish can stop again at another rebase conflict.
 
+## Desktop branch controls
+
+These functions take the caller's current data and return display decisions. The caller owns selection, rendering, prompts and dispatch.
+
+- Pass a branch log to `source_state`, then set the staged, unstaged, committable and request flags. `source_control_action` and `source_control_menu` use tracking counts independently of the selected comparison base.
+- `stale_branch` reads worktree status, the auto-pull preference, an optional integration kind (empty when unknown) and the current time in milliseconds. `show_stale_branch`, `active_pull_error` and `pull_action_label` take the resulting view.
+- `parse_conflicts` keeps raw text, labels and an optional common ancestor for each merge or diff3 block. `choose_conflict` replaces one block by zero-based index. Its choices refer to file order. Use the returned text in a reviewed text resolution.
+- `summarize_git_error` and `fix_git_error_prompt` only format caller-supplied text. Review diagnostics for private information before sharing. `parse_git_error_fix_prompt` recovers the supported action and message.
+
 ## Host integration and limits
 
 Six additional RPCs connect the synchronous package to its host. The [host integration guide](../../docs/git-worktrees.md) covers lifecycle hooks, queue controls and recovery.
@@ -133,3 +142,4 @@ The protocol reference is Werk's `packages/protocol/src/host-api/{ipc-channels,i
 | `index_tests`, `shared_tests`, `thread_commit_tests` | `src/git/thread-commit.ts`, `test/thread-commit.test.ts` |
 | `worktrees_tests`, `integrate_tests`, `conflicts_tests` | `src/worktrees/worktrees.ts`, `src/worktrees/worktree-service.ts`, `src/git/conflicts.ts`, `test/worktrees.test.ts`, `test/worktree-service.test.ts`, and the stale-ID guard in `build/upstream/werk.patch` |
 | `jobs_tests` | `src/git/git-queue.ts`, `test/git-queue.test.ts` |
+| `branch_controls_tests`, `error_summary_tests`, `marker_tests` | Desktop tests under `apps/desktop/test` for source-control-action, stale-branch, git-error and conflicts |
