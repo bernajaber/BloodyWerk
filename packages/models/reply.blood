@@ -16,24 +16,53 @@ priv struct Reply {
     tools: Vec<ToolCall> = [],
     usage: Usage = Usage {},
     reason: str = "",
+    raw_reason: str = "",
+    session_turn: bool = false,
+    had_reasoning: bool = false,
+    served_model: str = "",
     terminal: bool = false,
     attested: bool = false,
     plan_tools: Option<Map<str, str>> = .None,
     replay: Replay = Replay {},
 }
 
+/// Session turns let core decide whether to retry, surface a safety notice,
+/// or fail a partial answer. Only known finish tags may reach the event log.
 priv fn stop_reason(mut reply: Reply, reason: str) fails { Error } {
-    if reason.is_empty() { return }
-    reply.reason = match std.text.ascii_lower_str(reason) {
+    let raw = reason.trim()
+    if raw.is_empty() { return }
+    let normalized = match std.text.ascii_lower_str(raw) {
         "stop" | "completed" | "end_turn" | "stop_sequence" => "stop",
         "tool_calls" | "tool_use" | "function_call" => "tool_calls",
         "length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded" => "length",
-        "refusal" | "safety" | "content_filter" | "blocklist" | "prohibited_content" | "recitation" | "spii" =>
-            fail problem("The provider declined this request."),
-        "malformed_function_call" | "unexpected_tool_call" => fail problem("The provider returned a malformed tool call."),
-        "failed" | "error" | "cancelled" => fail problem("The provider could not complete the request."),
+        "refusal" | "safety" | "content-filter" | "content_filter" | "blocklist" | "prohibited_content" | "recitation" | "spii" => "safety",
+        "malformed_function_call" | "unexpected_tool_call" => "malformed",
+        "failed" | "error" | "cancelled" => "error",
         _ => "other",
     }
+    if !reply.session_turn {
+        match normalized {
+            "safety" => fail problem("The provider declined this request."),
+            "malformed" => fail problem("The provider returned a malformed tool call."),
+            "error" => fail problem("The provider could not complete the request."),
+            _ => (),
+        }
+    }
+    // A refusal part may be followed by an ordinary stop in the same
+    // completion. A later event cannot turn a blocked call into a valid tool.
+    if reply.reason == "safety" || (normalized != "safety" && abnormal(reply.reason)) { return }
+    reply.raw_reason = match normalized {
+        "other" => "other",
+        "malformed" => "MALFORMED_FUNCTION_CALL",
+        "error" => "error",
+        "length" if std.text.eq_ignore_ascii_case(raw, "model_context_window_exceeded") => "length",
+        _ => raw.clone(),
+    }
+    reply.reason = normalized
+}
+
+priv fn abnormal(reason: str) -> bool {
+    reason == "safety" || reason == "error" || reason == "malformed" || reason == "length"
 }
 
 priv fn tool_slot(mut r: Reply, slot: u64) -> u64 fails { Error } {
@@ -63,12 +92,21 @@ priv fn add_call(mut r: Reply, slot: u64, id: str, name: str, args: str, fragmen
     }
 }
 
-priv fn tool_output(calls: Vec<ToolCall>) -> str fails { Error } {
+priv fn repairable_args(args: str) -> bool {
+    if args.len() > MAX_ARGS || bw.valid(args) { return false }
+    let raw = args.trim()
+    (raw.starts_with("{") && raw.ends_with("}")) ||
+        (raw.starts_with("\u{60}\u{60}\u{60}") && raw.ends_with("\u{60}\u{60}\u{60}"))
+}
+
+priv fn tool_output(calls: Vec<ToolCall>, allow_repair: bool) -> str fails { Error } {
     let items: Vec<str> = []
     let seen: Vec<str> = []
     for c in calls {
         let args = if c.empty_input && c.arguments.is_empty() { "{}" } else { c.arguments.clone() }
-        if !object_args(args) || !valid_function(c.name) { fail problem("Provider returned an invalid tool name or argument object.") }
+        if !valid_function(c.name) || (!object_args(args) && !(allow_repair && repairable_args(args))) {
+            fail problem("Provider returned an invalid tool name or argument object.")
+        }
         let id = first(c.id, "call_${c.slot}")
         if seen.contains(id) { fail problem("Provider returned duplicate tool call identifiers.") }
         seen.push(id.clone())
@@ -80,21 +118,32 @@ priv fn tool_output(calls: Vec<ToolCall>) -> str fails { Error } {
 }
 
 priv fn reply_json(mut r: Reply, model: str, streamed: bool) -> str fails { Error } {
-    if streamed && !r.terminal { fail problem("The provider stream ended before completion.") }
-    if !r.attested || (r.text.is_empty() && r.tools.is_empty() && r.reason != "length") {
+    if streamed && !r.terminal {
+        fail stream_interrupted(problem("The provider stream ended before completion."), r)
+    }
+    let empty = r.text.is_empty() && r.tools.is_empty()
+    if !r.attested || (empty && r.reason != "length" && (!r.session_turn || r.reason.is_empty())) {
         fail problem("Provider returned no completion.")
     }
-    if r.reason == "tool_calls" && r.tools.is_empty() { fail problem("Provider omitted the requested tool calls.") }
-    if r.reason == "length" && !r.tools.is_empty() { fail problem("Token limit interrupted a tool call.") }
+    if r.reason == "tool_calls" && r.tools.is_empty() {
+        if !r.session_turn { fail problem("Provider omitted the requested tool calls.") }
+        stop_reason(mut r, "MALFORMED_FUNCTION_CALL")?
+    }
+    if r.reason == "length" && !r.tools.is_empty() && !r.session_turn { fail problem("Token limit interrupted a tool call.") }
+    if r.session_turn && (abnormal(r.reason) || r.reason == "other") { r.tools.clear() }
     if r.plan_tools.is_some() {
         for call in r.tools {
             if !call.declared { fail problem("ChatGPT omitted the function declaration.") }
         }
     }
     r.tools.sort_by { a, b => a.slot.cmp(b.slot) }
-    let reason = if r.tools.is_empty() { first(r.reason, "stop") } else { "tool_calls" }
-    let calls = tool_output(r.tools)?
-    "{\"text\":${bw.q(r.text)},\"toolCalls\":$calls,\"usage\":${usage_json(r.usage)},\"finishReason\":${bw.q(reason)},\"model\":${bw.q(model)}}"
+    let reason = if !r.tools.is_empty() { "tool_calls" }
+        else if r.session_turn { first(r.raw_reason, "stop") } else { first(r.reason, "stop") }
+    let calls = tool_output(r.tools, r.session_turn && r.plan_tools.is_none())?
+    let usage = if r.usage.reported { usage_json(r.usage) } else { "null" }
+    let result = "{\"text\":${bw.q(r.text)},\"toolCalls\":$calls,\"usage\":$usage,\"finishReason\":${bw.q(reason)},\"model\":${bw.q(model)}}"
+    if r.session_turn && (r.had_reasoning || r.usage.reasoning > 0) { result = bw.put(result, "hadReasoning", "true") }
+    result
 }
 
 priv fn text_content(mut r: Reply, content: str) fails { Error } {
@@ -103,7 +152,7 @@ priv fn text_content(mut r: Reply, content: str) fails { Error } {
         for part in bounded_items(content, MAX_PARTS)? {
             match bw.text(part, "type") {
                 "text" | "output_text" => r.text.push(bw.text(part, "text")),
-                "refusal" => fail problem("The provider declined this request."),
+                "refusal" => stop_reason(mut r, "refusal")?,
                 _ => (),
             }
         }
@@ -116,7 +165,9 @@ priv fn argument_text(raw: str) -> str {
 
 priv fn chat_message(mut r: Reply, message: str, fragment: bool) fails { Error } {
     if !message.starts_with("{") { return }
-    if !bw.text(message, "refusal").is_empty() { fail problem("The provider declined this request.") }
+    if !bw.text(message, "refusal").is_empty() { stop_reason(mut r, "refusal")? }
+    if !bw.text(message, "reasoning_content").is_empty() || !bw.text(message, "reasoning").is_empty() ||
+        bw.at(bw.raw(message, "reasoning_details"), 0) != "null" { r.had_reasoning = true }
     r.attested = true
     text_content(mut r, bw.raw(message, "content"))?
     let list = bounded_items(bw.raw(message, "tool_calls"), MAX_TOOLS)?
@@ -133,13 +184,16 @@ priv fn chat_message(mut r: Reply, message: str, fragment: bool) fails { Error }
 
 priv fn chat_event(mut r: Reply, raw: str) fails { Error } {
     let choice = bw.at(bw.raw(raw, "choices"), 0)
-    if bw.raw(choice, "error") != "null" { fail problem("The provider reported an error.") }
+    if bw.raw(choice, "error") != "null" { fail event_failure(choice, "The provider reported an error.") }
     let delta = bw.raw(choice, "delta")
     if delta.starts_with("{") { chat_message(mut r, delta, true)? }
     else { chat_message(mut r, bw.raw(choice, "message"), false)? }
     let reason = bw.text(choice, "finish_reason")
     stop_reason(mut r, reason)?
-    if !reason.is_empty() { r.terminal = true }
+    if !reason.is_empty() {
+        r.terminal = true
+        if r.session_turn && bw.raw(choice, "message") == "null" && delta == "null" { r.attested = true }
+    }
     let usage = bw.raw(raw, "usage")
     if usage != "null" { chat_usage(mut r.usage, usage) }
 }
@@ -149,6 +203,7 @@ priv fn ollama_event(mut r: Reply, raw: str) fails { Error } {
     if msg.starts_with("{") {
         r.attested = true
         r.text.push(bw.text(msg, "content"))
+        if !bw.text(msg, "thinking").is_empty() { r.had_reasoning = true }
         for tool in bounded_items(bw.raw(msg, "tool_calls"), MAX_TOOLS)? {
             let f = bw.raw(tool, "function")
             let index = r.tools.len()
@@ -157,20 +212,29 @@ priv fn ollama_event(mut r: Reply, raw: str) fails { Error } {
     }
     if bw.flag(raw, "done") {
         r.terminal = true
-        stop_reason(mut r, bw.text(raw, "done_reason"))?
+        stop_reason(mut r, first(bw.text(raw, "done_reason"), "stop"))?
     }
+    r.usage.reported = r.usage.reported || has_count(raw, ["prompt_eval_count", "eval_count"])
     r.usage.input = count(raw, "prompt_eval_count", r.usage.input)
     r.usage.output = count(raw, "eval_count", r.usage.output)
 }
 
 priv fn gemini_event(mut r: Reply, raw: str) fails { Error } {
     let feedback = bw.raw(raw, "promptFeedback")
-    if !bw.text(feedback, "blockReason").is_empty() { fail problem("Google blocked the prompt.") }
+    if !bw.text(feedback, "blockReason").is_empty() {
+        if !r.session_turn { fail problem("Google blocked the prompt.") }
+        stop_reason(mut r, "SAFETY")?
+        r.attested = true
+        r.terminal = true
+    }
     let candidate = bw.at(bw.raw(raw, "candidates"), 0)
     if candidate.starts_with("{") { r.attested = true }
     let parts = bw.raw(bw.raw(candidate, "content"), "parts")
     for part in bounded_items(parts, MAX_PARTS)? {
-        if bw.flag(part, "thought") { continue }
+        if bw.flag(part, "thought") {
+            r.had_reasoning = true
+            continue
+        }
         r.text.push(bw.text(part, "text"))
         let f = bw.raw(part, "functionCall")
         if f == "null" { continue }
@@ -191,6 +255,7 @@ priv fn gemini_event(mut r: Reply, raw: str) fails { Error } {
 priv fn anthropic_block(mut r: Reply, block: str, slot: u64, start: bool) fails { Error } {
     match bw.text(block, "type") {
         "text" | "text_delta" => r.text.push(bw.text(block, "text")),
+        "thinking" | "thinking_delta" | "redacted_thinking" => r.had_reasoning = true,
         "tool_use" => {
             let input = bw.raw(block, "input")
             let empty = start && (input == "{}" || input == "null")
