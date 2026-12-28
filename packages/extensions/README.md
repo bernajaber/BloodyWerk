@@ -81,6 +81,8 @@ A declaration's `rpc` object maps method names to one of the following operation
 | `{"op":"settings.changes"}` | Read this session's global and current workspace setting changes, including reset values |
 | `{"op":"workspace.list"}` or `{"op":"workspace.changes"}` | List project and bot workspace labels or this mod's recent access lists. Requires `workspace.read`. |
 | `{"op":"session.info"}` | Read the installation's activation count. Editing settings leaves it unchanged. |
+| `{"op":"threads.events"}` | Read recent turn start and finish thread IDs in this workspace. Requires `threads.events`. |
+| `{"op":"bots.events"}` | Read recent bot change types and IDs in this workspace. Requires `bots.events`. |
 | `{"op":"storage.get","key":"body","scope":"workspace"}` | Read a private key, returning null if absent |
 | `{"op":"storage.set","key":"body"}` | Store the argument payload. A declared `value` overrides the payload |
 | `{"op":"storage.delete","key":"body"}` or `{"op":"storage.all"}` | Delete a key or return the selected bucket |
@@ -103,6 +105,12 @@ For a web link, declare `{"op":"effect","effect":{"kind":"open-link","url":"http
 The desktop shows the highest-priority eligible composer banner and the most urgent thread badge. A banner action returns to the mod review screen and checks the latest contribution before asking for consent. The slot map lists each active mod once per contribution or declared permission.
 
 Register items in display order. An update replaces the matching id, or the matching thread and id for a badge. To remove a pill or banner use `{"id":"env","clear":true}`. For badges, include `threadId`, and omit the id to clear the entire thread. The desktop reloads the snapshot once per confirmed batch. Reloading a mod, changing its workspace scope, disabling it or pausing mods discards the live updates. Invalid display items and malformed page views are omitted with a warning in review. Unsupported operations and missing capabilities prevent activation. Panels default to the thread surface. Use `"surfaces":["thread","bot"]` to also show one for bot chats. A panel with `"when":"thread"` requires a thread ID to render.
+
+### Runtime health
+
+An installation, RPC method or page can require a reviewed file with `"requires":{"file":"data/ready.json","message":"Data unavailable"}`. A method or page can also depend on a boolean storage flag with `"requires":{"storage":"down","equals":false,"message":"Offline"}`. A failed startup stops the installation immediately. Three consecutive failures of the same method, event handler or view do so as well. A success clears that operation's count. Caller mistakes and diagnostic checks leave it unchanged. Retry starts once and checks approval again. Explicitly disabled mods stay off.
+
+Each activity reader registers one listener. The latest 32 changes are kept up to 64 KiB per session. The host sends turn and bot lifecycle metadata after local commits. Message text, tool responses and bot instructions are excluded. A change of access or a restart clears the history.
 
 ### Host commands
 
