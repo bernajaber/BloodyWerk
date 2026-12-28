@@ -184,6 +184,8 @@ Call `run_memory_turn` with a `MemoryTurn`. Provide a trusted `SessionDriver` wi
 
 Use `InlineObserver` to run inference synchronously. For background observations provide one `QueuedObserver` per session and fork `serve_observations()` in the same scope. Both use the `MemoryModel` service. Call `poll_observations(mut session, false)` on worker completion and when the host clock reaches `session.retry_at`. Pass true to wait for a pending observation. The retry deadline is zero when no retry is scheduled. `retry_observation` retries on demand when idle. Call `take_back` when truncating a turn to invalidate in-flight results. Close the session with `dispose_session`, then signal `ObserverQueue.stop()` before joining the worker. The host should signal cancellation to any outstanding model request on shutdown.
 
+Session observation batches and reflection share a five-minute deadline. The model adapter must honor the remaining `timeoutMs` on each request and stop promptly on cancellation. A late reply cannot advance coverage. A timeout in a later observation batch preserves the earlier completed batches.
+
 The default scheduler starts observing at 20 percent of the window and waits for another 10 percent before the next observation. It prepares summaries at 60 percent during a turn and waits at 80 percent. A fitting tail of recent tool results stays visible across compaction. A full window forces coverage through the last tool result. `session_history` returns the persistable transcript. Use `session_prompt` for the provider-facing view and `next_request_tokens` for the estimated size including tool definitions.
 
 ### Memory and skill tools
