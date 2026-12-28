@@ -57,3 +57,21 @@ The service wrapper tries at most one write per load. Its returned `repair_pendi
 `workspace.merge_project_record(incoming, existing)?` adds missing sources, repository metadata, local paths, worktrees, bot IDs and cloud configuration to an existing record with the same ID. It returns `.None` when nothing changes.
 
 `workspace.preserve_project_paths(incoming, existing)?` keeps the incoming membership and ordering while restoring missing local paths by ID or, for a remapped folder, by name. Omitting `existing` only folds duplicate folders. Neither operation changes storage. Split a joined result before committing it.
+
+## Joining an existing repository
+
+After the user selects one local folder, call `workspace.plan_host_checkout(host_id, data_dir, snapshot, workspace.HostCheckout { name, folder })?`. Supply a fresh `HostBindingSnapshot` from the same account snapshot as the selection. This operation checks only the chosen folder. On macOS and Linux it reads the repository's local origin and default branch without network access, global Git configuration or credential helpers. Git origins with local paths, unsupported spellings or nonstandard ports provide no cross-host identity. Windows currently creates the local folder project without Git discovery.
+
+A single unbound, non-bot source with the same network identity retains its project ID, source ID and project name. A second matching unbound source makes the choice ambiguous and fails the operation. A different repository produces a new project.
+
+Commit the returned `projects` and `bindings` vectors as upserts together with the single prefixed `selection` row, guarding the snapshot. The vectors include any necessary repairs. Discard the result and reread after a conflict. The singular `project` is the local view to present after commit. Never publish that field in the account's project collection.
+
+## Single writer for a shared conversation
+
+Provide a `workspace.HostThreadStore` tied to one authenticated account. Its `host_id()` is the current computer's trusted ID. Its `metadata(id)` returns the current thread row. Its `commit(change)` must reject a foreign host, an absent parent project, a duplicate insert, a conflicting lease or a changed source row. Recheck these conditions in the transaction that writes the conversation.
+
+* `workspace.create_host_thread(project_id, first_message, model_id)?` stamps the new owner. Its `HostThreadWrite.expected` is the JSON string `null`.
+* `workspace.host_thread(id)?` reads metadata on either computer. `workspace.append_host_journal(id, entry)?` and `workspace.save_host_thread(id, data)?` require the owner and pass the complete previously read metadata in `expected`. The first guarded write to a legacy row without an owner records one.
+* `workspace.fork_host_thread(id)?` creates a blank thread owned by the calling computer. To carry over completed turns, supply the count and a previously cut `workspace.HostThreadData { history, events }` containing those turns. The source is the expected row. Keep it intact when inserting the new metadata and conversation.
+
+`HostThreadWrite.metadata` identifies the destination. The `action` is `.Insert(data)`, `.Save(data)` or `.Append(entry)`. Data holds vectors of JSON objects. A journal entry must have an `events` array. An owner mismatch raises `workspace.NotThreadOwner { thread_id, owner }` before commit. Invalid rows and unsuccessful commits raise `workspace.BindingError`. The adapter supplies the checks and shapes. A storage layer still has to implement the transactions, leases and account isolation.
