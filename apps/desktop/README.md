@@ -59,6 +59,12 @@ When voice input is enabled, the waveform in the toolbar opens a local review pa
 
 To request follow-up ideas, enable **Prompt suggestions** in Settings and approve the displayed model. After an answer, the app can share recent conversation text with that provider. Usage may cost extra. Press **Tab** or **Right Arrow** in an empty composer to accept a suggestion as an editable draft. Choose **Stop automatic suggestions** to revoke access.
 
+## Workspace images and unsaved edits
+
+Open **Workspaces**, edit a workspace and select **Workspace settings**. Choose a local PNG, JPEG, WebP or GIF, or use **Paste image** to read a PNG from the clipboard. The editor accepts one raster image up to 8 MiB and 12 megapixels, with a maximum of 16,384 pixels on either side. It creates a static PNG up to 128 pixels on its longest edge. Simple static SVG files up to 64 KiB keep their vector data. Scripts, external references, styles, transforms and unsupported shapes are refused. The local file path stays out of the workspace record.
+
+**Restore icon** returns to the original image or glyph. **Remove image** keeps the underlying glyph and color. **Clear** removes the icon. Choose **Done** and **Review** to inspect the draft before saving. A changed workspace is checked again before the update. If you leave the editor with unsaved changes, **Keep editing** preserves them. Undoing all edits clears the prompt.
+
 ## Link and page previews
 
 Right-click a supported GitHub, Linear or Plain link in chat and choose **Preview Link** to request a card. **Copy Link** copies the original destination. A preview can contact a [configured provider](../../packages/platform/README.md) or an authorized read-only connector. Closing the menu detaches that viewer from any in-flight request. Switching workspaces cancels obsolete lookups. An observed change to the signed-in account clears displayed saved pages, pending renders, link cards and their in-memory cache. Windows supports HTTPS and authorized HTTP connectors. Local command connectors require macOS or Linux.
