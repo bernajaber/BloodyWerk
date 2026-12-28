@@ -65,6 +65,8 @@ Open **Workspaces**, edit a workspace and select **Workspace settings**. Choose 
 
 **Restore icon** returns to the original image or glyph. **Remove image** keeps the underlying glyph and color. **Clear** removes the icon. Choose **Done** and **Review** to inspect the draft before saving. A changed workspace is checked again before the update. If you leave the editor with unsaved changes, **Keep editing** preserves them. Undoing all edits clears the prompt.
 
+The workspace list keeps up to twelve visible icons in memory. Scrolling away, filtering a row out or changing its image releases the old texture. An unsupported or damaged image falls back to the workspace initials.
+
 ## Link and page previews
 
 Right-click a supported GitHub, Linear or Plain link in chat and choose **Preview Link** to request a card. **Copy Link** copies the original destination. A preview can contact a [configured provider](../../packages/platform/README.md) or an authorized read-only connector. Closing the menu detaches that viewer from any in-flight request. Switching workspaces cancels obsolete lookups. An observed change to the signed-in account clears displayed saved pages, pending renders, link cards and their in-memory cache. Windows supports HTTPS and authorized HTTP connectors. Local command connectors require macOS or Linux.
