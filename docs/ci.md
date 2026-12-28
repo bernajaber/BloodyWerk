@@ -35,4 +35,6 @@ Most packages depend on `bw`, so changing it selects every shard. `scripts/ci-sh
 
 The cache holds compiled objects and fetched packages. Its key contains the system, architecture, shard and the hashes of the compiler bootstrap, Linux setup scripts and `package.lock`. Linked test programs and verdicts are removed before saving, and the tests run with `BLOOD_NO_VERDICT_CACHE=1`.
 
-Only daily and manual runs save it. Pushes and pull requests only restore it. GitHub also limits a manual run on a branch to that branch's cache. Without a cache the same checks run and take longer.
+A second cache holds the Ubuntu packages, because the mirror sometimes takes ten minutes. Its key contains the runner image version and the hash of `scripts/linux/install-deps.sh`. `apt` still checks each archive against the signed package lists.
+
+Only daily and manual runs save these caches. Pushes and pull requests only restore them. GitHub also limits a manual run on a branch to that branch's cache. Without a cache the same checks run and take longer.
