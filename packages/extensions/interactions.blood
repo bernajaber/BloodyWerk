@@ -1,0 +1,119 @@
+/// A navigation result is an ordered set of requests for the renderer. It
+/// cannot send input, resolve an arbitrary file or launch an external URL.
+namespace extensions
+
+priv fn navigation_requests(manifest: Manifest, def: str) -> Vec<str> fails { Problem } {
+    let requests: Vec<str> = []
+    require(bw.raw(def, "value").len() <= 16000, "Navigation result exceeds 16,000 bytes.")?
+    let kinds: Vec<str> = ["open-panel", "open-rail", "open-thread", "open-file", "open-artifact", "close-panel"]
+    for entry in entries(def, "effects", 12)? {
+        require(kinds.contains(bw.text(entry, "kind")), "Expected a navigation request.")?
+        requests.push(ui_effect(manifest, entry, true)?)
+    }
+    require(!requests.is_empty(), "Expected at least one navigation request.")?
+    requests
+}
+
+priv fn check_navigation(intent: str, ctx: RpcContext, index: WorkspaceIndex) fails { Problem } {
+    require(ctx.handling, "Navigation requires a command, menu item or RPC call.")?
+    if bw.text(intent, "kind") != "open-thread" { return }
+    let thread = bw.text(intent, "threadId")
+    let workspace = index.threads.get(thread) ?? ""
+    require(!workspace.is_empty() && workspace == index.current && (ctx.workspace.is_empty() || workspace == ctx.workspace),
+        "There is no thread with id \"$thread\" in this workspace.")?
+}
+
+priv fn prompt_sequence(manifest: Manifest, def: str) -> Vec<str> fails { Problem } {
+    let steps = entries(def, "steps", 12)?
+    require(!steps.is_empty(), "Expected a sequence of prompts.")?
+    let keys: Vec<str> = []
+    for step in steps {
+        let key = bw.text(step, "key")
+        require(setting_key(key, false) && !keys.contains(key), "Prompt keys must be unique names.")?
+        keys.push(move key)
+        let _ = prompt_spec(manifest, step)?
+    }
+    steps
+}
+
+/// The user decides when to continue. Each step gets its own expiry and
+/// single-use request ID, independent of the RPC's short processing budget.
+priv fn queue_prompt(mut store: Store, item: Mod, question: str, move pending: Pending) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    let prompt = prompt_spec(item.manifest, question)?
+    pending.request_id = new_id()?
+    pending.expires = bw.now() + 300000
+    pending.kind = bw.text(prompt, "kind")
+    pending.options.clear()
+    for option in bw.items(bw.raw(prompt, "options")) { pending.options.push(bw.text(option, "value")) }
+    prompt = bw.put(prompt, "requestId", bw.q(pending.request_id))
+    store.prompts.push(move pending)
+    prompt
+}
+
+priv fn begin_prompt(mut store: Store, item: Mod, rec: Record, method: str, def: str, ctx: RpcContext) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    require(store.prompts.len() < 32, "Too many pending mod prompts.")?
+    require(ctx.handling && std.path.is_abs(ctx.project), "Mod prompts require an active project.")?
+    let sequence = bw.text(def, "op") == "prompts"
+    let initial = if sequence { bw.at(bw.raw(def, "steps"), 0) } else { bw.raw(def, "prompt") }
+    let pending = Pending {
+        request_id: "", identity: item.identity.clone(), fingerprint: item.hash.clone(), run_id: mod_run_id(item, rec),
+        project_id: project_id(ctx.project), workspace: ctx.workspace.clone(), expires: 0,
+        scoped: bw.text(def, "scope") == "workspace", method: if sequence { method.clone() } else { "" },
+        key: if sequence { bw.text(initial, "key") } else { bw.text(def, "key") }, kind: "", options: []
+    }
+    queue_prompt(mut store, item, initial, move pending)?
+}
+
+priv fn continue_prompts(mut store: Store, item: Mod, move pending: Pending, value: str) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    let def = bw.raw(item.manifest.rpc, pending.method)
+    require(bw.text(def, "op") == "prompts", "This prompt sequence changed.")?
+    let steps = prompt_sequence(item.manifest, def)?
+    require(pending.step < steps.len() && pending.key == bw.text(steps[pending.step], "key"), "This prompt step is stale.")?
+    pending.answers = bw.put(pending.answers, pending.key, value)
+    require(pending.answers.len() <= 65536, "Prompt answers exceed 64 KiB.")?
+    pending.step += 1
+    if pending.step == steps.len() { return pending.answers.clone() }
+    let next = steps[pending.step]
+    pending.key = bw.text(next, "key")
+    queue_prompt(mut store, item, next, move pending)?
+}
+
+priv fn answer_prompt(mut store: Store, catalog: Catalog, input: str) -> str
+    needs { std.sys.Env, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let request_id = bw.text(input, "requestId")
+    require(clean_id(request_id, 120) && is_bool(bw.raw(input, "cancelled")), "Invalid mod prompt response.")?
+    for i in 0..store.prompts.len() {
+        if store.prompts[i].request_id != request_id { continue }
+        let pending = store.prompts[i].clone()
+        require(pending.expires > bw.now(), "The mod prompt expired.")?
+        require(pending.project_id == catalog.checkout_id, "This prompt belongs to another project.")?
+        let value = bw.raw(input, "value")
+        if has(input, "value") { require(is_bool(value) || is_text(value, 0, 10000), "Invalid prompt response value.")? }
+        let response = "null"
+        if !bw.flag(input, "cancelled") {
+            let resolved = for item in catalog.mods {
+                if item.identity != pending.identity || item.hash != pending.fingerprint { continue }
+                let rec = require_active(store, item, pending.workspace)?
+                require(pending.run_id.is_empty() || pending.run_id == mod_run_id(item, rec), "The mod restarted since the prompt was opened.")?
+                if pending.kind == "confirm" { require(is_bool(value), "Expected a confirmation.")? }
+                else if pending.kind == "pick" { require(pending.options.contains(bw.unquote(value)), "Unknown prompt option.")? }
+                else { require(is_text(value, 0, 10000), "Expected a text response.")? }
+                if !pending.method.is_empty() {
+                    response = continue_prompts(mut store, item, pending.clone(), value)?
+                } else {
+                    let target = if pending.scoped { pending.workspace.clone() } else { "" }
+                    write_value(mut rec, target, pending.key, value)?
+                    store.mods.insert(item.identity.clone(), move rec)
+                }
+                break true
+            } else { false }
+            require(resolved, "The mod changed since the prompt was opened.")?
+        }
+        let _ = store.prompts.remove(i) catch { _ => fail Problem { message: "Prompt is no longer active." } }
+        return response
+    }
+    fail Problem { message: "Unknown or expired mod prompt." }
+}

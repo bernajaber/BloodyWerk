@@ -87,14 +87,20 @@ A declaration's `rpc` object maps method names to one of the following operation
 | `{"op":"storage.set","key":"body"}` | Store the argument payload. A declared `value` overrides the payload |
 | `{"op":"storage.delete","key":"body"}` or `{"op":"storage.all"}` | Delete a key or return the selected bucket |
 | `{"op":"effect","effect":{"kind":"open-panel","panelId":"note"}}` | Return a checked renderer request |
+| `{"op":"navigate","effects":[{"kind":"open-thread","threadId":"t1"},{"kind":"open-file","path":"src/index.ts","line":42}],"value":"ready"}` | Offer up to 12 destinations for the user to choose from and return the declared value with the offers. |
 | `{"op":"threads.draft"}` | Review a prompt for a new thread. Requires the `threads.draft` permission |
 | `{"op":"ui.context"}` | Return the invoking control's context, normalizing both workspace and project ids. A declared `value` returns `[value, context]`. |
 | `{"op":"ui.update","ui":{"statusPills":[{"id":"env","slot":"windowbar","label":"Ready"}]}}` | Update the mod's status pills, composer banners or thread badges. Return a single `modsUiChanged` notification to the caller. |
 | `{"op":"ui.toggle","key":"running","on":{"statusPills":[{"id":"run","slot":"windowbar","label":"Running"}]},"off":{"statusPills":[]},"event":"state"}` | Flip a display flag and apply the selected set of UI updates. The optional event carries the new value. |
 | `{"op":"ui.emit","events":[{"event":"updated","data":{"n":1}}]}` | Publish local JSON display events. Invalid entries produce a warning and leave the other entries available. |
 | `{"op":"prompt","key":"body","scope":"workspace","prompt":{"kind":"prompt","title":"Edit"}}` | Return a one-shot request. A successful answer writes to the given key |
+| `{"op":"prompts","steps":[{"key":"ok","kind":"confirm","title":"Continue?"},{"key":"note","kind":"prompt","title":"Release note"}]}` | Ask up to 12 questions in order. Each `modsPromptRespond` returns the next question or the completed answer object. Cancelling discards all answers. |
 
 Storage and prompt targets default to global scope. Workspace scope requires an explicit allowed ID. Keys are fixed by the declaration. Storage is bounded to 64 KiB per value, 256 keys and 512 KiB per bucket, 200 workspace buckets, and 16 MiB for the entire state document. Prompts expire after five minutes and are tied to the installation, content hash, active project and workspace. Switching projects leaves the prompt open. Respond from its original project. Plain prompt answers are ordinary data and must never be used for secrets.
+
+Each question in a sequence has a fresh request ID and its own five-minute window to answer. The mod stores partial answers only until completion, cancellation or expiry. Responding from another project or after a change of installation is rejected. This flow never writes answers to the mod's storage keys.
+
+A top-level `startNotification` takes the fields of a `notify` effect. The desktop presents it as a dismissible banner once per activation. It can include an action that opens the usual RPC review. A navigation list checks that each thread belongs to the current workspace. Relative file offers do no filesystem lookups. The user must select the offer and approve the file read in Files. Standalone `open-file` effects resolve the file on the host and require `workspace.read`.
 
 Use `bind: {"state":"running","on":"Stop","off":"Start"}` on a button element to follow a display flag. The desktop refreshes the current card after a reviewed toggle. It can display the latest matching event from `modsUiList.windowEvents`, a local journal limited to 32 entries and 64 KiB per mod. Events cannot open links or run commands. A panel can show the current branch with `metaField: "branch"` when its mod has `workspace.read`.
 
