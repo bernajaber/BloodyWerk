@@ -1,0 +1,181 @@
+namespace web
+
+priv fn pending_turn(current: u64) -> State fails { Error } {
+    let session = Session { digest: "fixture",csrf: "form",expires: current+LIFETIME,last: current }
+    State { session,number: 2,turn: make_turn("Initial","","p",current)? }
+}
+
+priv fn queue_request(state: State, path: str, payload: str) -> Request fails { Error } {
+    let req = submitted("snapshot=${state.session.outbox.revision}&$payload")?
+    req.path = path.clone()
+    req
+}
+
+test "Local drafts are escaped, reorderable, version checked, bounded and erased with the browser session" {
+    provide { std.sys.Host } {
+        let cfg = fixture()
+        let state = pending_turn(100)?
+        let previous = queue_request(state,"/queue/add","run=2&thread=t&project=p&prompt=First")?
+        let _ = queue_post(cfg,mut state,previous,101)?
+        assert (try queue_post(cfg,mut state,previous,102)).is_err()
+        let second = queue_request(state,"/queue/add","run=2&prompt=Next&thread=t")?
+        let _ = queue_post(cfg,mut state,second,103)?
+        let up = queue_request(state,"/queue/top","id=2")?
+        let _ = queue_post(cfg,mut state,up,104)?
+        assert state.session.outbox.items[0].prompt == "Next"
+        let edit = queue_request(state,"/queue/edit","id=2&prompt=%3C%2Ftextarea%3E%3Cform%3E")?
+        let _ = queue_post(cfg,mut state,edit,105)?
+        let view = draft_editor(workspace(WS,"{}")?,state,Request { fields: fields("edit=2")? })?
+        assert view.contains("&lt;/textarea&gt;&lt;form&gt;") && !view.contains("</textarea><form>") && !view.contains("action=\"/queue/send\"")
+        let discard = queue_request(state,"/queue/discard","id=2")?
+        assert (try queue_post(cfg,mut state,discard,106)).is_err()
+        discard.fields.insert("confirm","yes")
+        let _ = queue_post(cfg,mut state,discard,106)?
+        for text in [TEST_TOKEN,TEST_ACCESS] {
+            let bad = queue_request(state,"/queue/add","run=2&prompt=$text")?
+            assert (try queue_post(cfg,mut state,bad,107)).is_err()
+        }
+        for _ in 1..MAX_DRAFTS {
+            let req = queue_request(state,"/queue/add","run=2&prompt=Note")?
+            let _ = queue_append(cfg,mut state,req,109)?
+        }
+        let overflow = queue_request(state,"/queue/add","run=2&prompt=More")?
+        assert (try queue_append(cfg,mut state,overflow,110)).is_err()
+        let _ = sign_out(cfg,mut state)
+        assert state.session.outbox.items.is_empty()
+    }
+}
+
+test "Follow-ups require positive consent and a current run, never trust an SSE target or send on error, pause or expiry" {
+    provide { std.sys.Host } {
+        let cfg = fixture()
+        for reason in ["paused","cancelled","failed","lost","expired"] {
+            let state = pending_turn(100)?
+            for data in ["run=2&prompt=Next","run=1&prompt=Next&confirm=yes","run=2&prompt=Next&confirm=yes&thread=other","run=2&prompt=Next&confirm=yes&policy=auto"] {
+                let bad = queue_request(state,"/queue/after",data)?
+                assert (try queue_append(cfg,mut state,bad,101)).is_err()
+            }
+            let req = queue_request(state,"/queue/after","run=2&prompt=Next&confirm=yes")?
+            let _ = queue_append(cfg,mut state,req,101)?
+            assert automatic_count(state.session.outbox) == 1
+            if reason == "paused" { pause_queue(mut state.session.outbox) }
+            if reason == "lost" {
+                state.turn.thread = "sse-copy"
+                fail_turn(mut state.turn,offline())
+            } else {
+                let status = if reason == "paused" || reason == "expired" { "completed" } else { reason.clone() }
+                complete(mut state.turn,bw.ok("{\"threadId\":\"real\",\"status\":${bw.q(status)},\"text\":\"ok\"}"))?
+            }
+            finish_queue(cfg,mut state,if reason == "expired" { IDLE+101 } else { 150 })
+            assert !state.turn.active && automatic_count(state.session.outbox) == 0
+            if reason == "expired" { assert state.session.digest.is_empty() && state.session.outbox.items.is_empty() }
+            else {
+                assert state.session.outbox.items.len() == 1
+                let item = state.session.outbox.items[0]
+                if reason == "lost" { assert item.thread.is_empty() && item.unresolved }
+                else { assert item.thread == "real" && !item.unresolved }
+            }
+        }
+    }
+}
+
+test "Desktop queue view accepts only the selected session and omits host prompts, bot inputs and attachments" {
+    let info = workspace(WS,"{}")?
+    let session = r#"{"threadId":"t","projectId":"p","events":[{"text":"private history"}],"botQueuePaused":true,"queued":[
+        {"text":"private task","steering":true,"attachments":[{"path":"/private"}]},{"botQueue":true,"prompt":"private bot"}]}"#
+    let html = host_queue(info,session,100)?
+    assert html.contains("Desktop queue · 2") && html.contains("Bot delivery is paused") && html.contains("Steering message") && !html.contains("private")
+    assert (try host_queue(info,session.replace("\"t\"","\"other\""),100)).is_err()
+}
+
+priv fn automatic_fixture(listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now()+10_000_000_000
+    for expected in ["First","Second"] {
+        let caps = answer_once(listener,deadline,r#"{"serverTurns":true}"#)?
+        if !test_headers(caps,"GET","/api/capabilities") { return false }
+        let listing = r#"{"projects":[{"id":"p","name":"Test"}],"threads":[{"id":"saved","projectId":"p","status":"idle"}]}"#
+        let check = answer_once(listener,deadline,bw.ok(listing))?
+        if !test_headers(check,"POST","/api/call") || wire_body(check) != r#"{"name":"getWorkspace","args":[]}"# { return false }
+        let stream = wait_for_client(listener,deadline)?
+        defer std.sys.Net.close_quiet(move stream)
+        let subscription = fixture_read(stream,deadline)?
+        if !test_headers(subscription,"GET","/api/events") { return false }
+        std.sys.Net.send(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: connected\n\n")?
+        let result = if expected == "First" { "completed" } else { "failed" }
+        let data = bw.ok("{\"threadId\":\"saved\",\"status\":${bw.q(result)},\"text\":\"ok\"}")
+        let request = answer_once(listener,deadline,data)?
+        if !test_headers(request,"POST","/api/turn") { return false }
+        let body = wire_body(request)
+        if bw.keys(body).len() != 3 || bw.text(body,"prompt") != expected || bw.text(body,"projectId") != "p" || bw.text(body,"threadId") != "saved" { return false }
+    }
+    true
+}
+
+priv fn automatic_client(cfg: Config) -> bool needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let state = pending_turn(bw.now())?
+    let pump = fresh_pump()
+    defer close_pump(move pump)
+    for text in ["First","Second","Held"] {
+        let req = queue_request(state,"/queue/after","run=2&confirm=yes&prompt=$text")?
+        let _ = queue_append(cfg,mut state,req,bw.now())?
+    }
+    complete(mut state.turn,bw.ok(r#"{"threadId":"saved","status":"completed","text":"initial answer"}"#))?
+    finish_queue(cfg,mut state,bw.now())
+    let deadline = std.sys.Clock.now()+9_000_000_000
+    while state.turn.active && std.sys.Clock.now() < deadline {
+        advance(cfg,mut pump,mut state)
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    !state.turn.active && state.number == 4 && state.turn.status == "failed" && state.session.outbox.items.len() == 1
+        && state.session.outbox.items[0].prompt == "Held" && automatic_count(state.session.outbox) == 0
+}
+
+test "Loopback queue follows the authoritative new thread in order and pauses the rest on the first failure" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = fixture(std.sys.Net.local_port(listener)?)
+        let (client,server) = scope {
+            let worker = fork { try automatic_fixture(listener) }
+            let result = try automatic_client(cfg)
+            (result,worker.join_ok())
+        }
+        assert client? && server?
+    }
+}
+
+test "Every delivery rechecks the project and blocks unavailable, waiting, running, archived, private and conflicted destinations" {
+    provide { std.sys.Host } {
+        let cfg = fixture(0)
+        let info = workspace(GROUP_WS,"{}")?
+        for id in ["needs","older","active","old","bot","unknown"] {
+            let turn = make_turn("local only",id,"p",0)?
+            assert (try check_destination(cfg,info,turn)).is_err()
+        }
+        let turn = make_turn("local only","pinned","p",0)?
+        check_destination(cfg,info,turn)?
+        assert (try check_destination(cfg,info,make_turn("local only","","missing",0)?)).is_err()
+        info.conflict = true
+        assert (try check_destination(cfg,info,turn)).is_err()
+    }
+}
+
+test "A held draft can change to a new project conversation only after a fresh, explicit local decision" {
+    let info = workspace(WS,"{}")?
+    let item = Draft { id: 4,project: "gone",thread: "old",prompt: "Keep me",at: 10,unresolved: true }
+    let version = destinations_revision(info)
+    let form = "id=4&snapshot=4&destinations=$version&project=p"
+    let req = submitted("$form&confirm=yes")?
+    let html = destination_editor(info,Session {},item)
+    assert html.contains("/queue/move") && !html.contains("/send") && !html.contains("Keep me")
+    assert (try move_draft(info,mut item,submitted(form)?)).is_err()
+    assert (try move_draft(info,mut item,submitted("$form&confirm=yes&thread=t")?)).is_err()
+    let newer = workspace(WS.replace("Compiler","Updated"),"{}")?
+    assert (try move_draft(newer,mut item,req)).is_err()
+    item.automatic = true
+    assert (try move_draft(info,mut item,req)).is_err()
+    item.automatic = false
+    assert item.project == "gone" && item.thread == "old" && item.unresolved
+    move_draft(info,mut item,req)?
+    assert item.project == "p" && item.thread.is_empty() && !item.unresolved && item.prompt == "Keep me"
+}
