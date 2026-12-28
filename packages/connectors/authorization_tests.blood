@@ -1,0 +1,273 @@
+namespace connectors
+
+priv fn sign_in_status(view: str, name: str = "api") -> str {
+    view_server(view,name)
+}
+
+priv fn connected_login(result: str) -> bool {
+    let item = sign_in_status(bw.raw(result,"value"))
+    bw.flag(result,"ok") && bw.text(item,"state") == "connected" && bw.flag(item,"signedIn")
+}
+
+priv fn rejected_login(result: str) -> bool {
+    !bw.flag(result,"ok") && bw.text(result,"error").contains("cancelled")
+}
+
+priv fn login_config(root: str, listener: std.os.Fd) -> str needs { std.sys.Net, std.sys.Fs } fails { Problem } {
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail bad_request() }
+    let url = "http://127.0.0.1:$port/auth/mcp"
+    if !bw.save(global_path(root),manifest(local_login_config(url))) { fail settings_error() }
+    url
+}
+
+test "MCP n8n setup requires an explicit OAuth grant until removal and supports the separate token config" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, MemoryKeys() } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-n8n-oauth")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let issuer = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let resource = "$issuer/mcp-server/http"
+        let settings = bw.put(r#"{"N8N_MCP_TOKEN":"explicit-fixture-token"}"#,"N8N_INSTANCE_URL",bw.q(issuer))
+        credential_change(root,settings)?
+        let entry = installation_entry(root,"n8n")?
+        let oauth = bw.put(bw.raw(entry,"config"),"tools",bw.raw(example_config(),"tools"))
+        let token = bw.put(bw.raw(bw.raw(entry,"tokenAuth"),"config"),"tools",bw.raw(example_config(),"tools"))
+        assert bw.text(oauth,"url") == N8N_TEMPLATE && !has(oauth,"headers")
+        assert bw.text(token,"url") == N8N_TEMPLATE && has(token,"headers")
+        let stop = std.sync.Atomic.new<u32>(0)
+        let requests: Vec<str> = []
+        scope {
+            let server = fork { serve_fixture(listener,stop) }
+            defer { stop.store(1,std.sync.Ordering.Release); requests = std.tasks.Task.join_ok(move server) }
+            let view = manage(root,root,save_request("api",oauth))?
+            assert server_state(view,"api") == "needs-auth"
+            assert preflight(root,root,"",false,"read-only")? == "[]"
+            let (accepted,_) = login_with_reply(root,resource,"accept")
+            assert connected_login(accepted) && has(credential_index(root)?,oauth_key(resource))
+            let _ = manage(root,root,r#"{"type":"mcp.remove","name":"api"}"#)?
+            assert !has(credential_index(root)?,oauth_key(resource))
+            credential_change(root,settings)?
+            let _ = manage(root,root,save_request("api",token))?
+            let tools = preflight(root,root,"",false,"read-only")?
+            assert bw.items(tools).len() == 1 && bw.text(bw.at(tools,0),"tool") == "lookup"
+        }
+        assert count_requests(requests,"POST /register ") == 1 && KeyStats.stats().opens == 1
+        let direct = false
+        for request in requests {
+            if request.starts_with("POST /mcp-server/http ") {
+                if request.contains("Authorization: Bearer explicit-fixture-token") { direct = true }
+                else { assert !direct && request.contains("Authorization: Bearer fixture-secret") }
+            }
+        }
+        assert direct
+    }
+}
+
+priv fn during_request(attempt: Attempt, req: HttpRequest) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Cancellation } {
+    provide { CaptureCaller } {
+        provide { ActiveSignIn(attempt) } {
+            let response = request_with_cancel(req,deadline(5000)) catch {
+                Problem { message, .. } => return bw.err(message)
+            }
+            bw.ok(response.body)
+        }
+    }
+}
+
+test "MCP authorization requests observe both caller cancellation and attempt cancellation" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, MemoryKeys(), Uninterrupted } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-request-cancel")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let resource = login_config(root,listener)?
+        let attempt = new_attempt(root,oauth_key(resource))?
+        let request = HttpRequest { url: resource.replace("/auth/mcp","/register"), verb: "POST", headers: [],
+            session: "", version: "", body: "{}", expect_reply: true }
+        let stop = std.sync.Atomic.new<u32>(0)
+        let requests: Vec<str> = []
+        scope {
+            let server = fork { serve_fixture(listener,stop) }
+            defer { stop.store(1,std.sync.Ordering.Release); requests = std.tasks.Task.join_ok(move server) }
+            let plain = during_request(attempt,request)
+            assert bw.text(bw.raw(plain,"value"),"client_id") == "fixture-client"
+            provide { CancelMcpAt(0) } { assert rejected_login(during_request(attempt,request)) }
+            assert bw.flag(during_request(attempt,request),"ok")
+            let _ = cancel_login(root)
+            assert rejected_login(during_request(attempt,request))
+        }
+        assert count_requests(requests,"POST /register ") == 2
+    }
+}
+
+test "MCP loopback callbacks ignore unrelated states and complete a matching acceptance or denial" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, MemoryKeys() } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-callback-state")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let resource = login_config(root,listener)?
+        let stop = std.sync.Atomic.new<u32>(0)
+        let requests: Vec<str> = []
+        scope {
+            let server = fork { serve_fixture(listener,stop) }
+            defer { stop.store(1,std.sync.Ordering.Release); requests = std.tasks.Task.join_ok(move server) }
+            let (accepted,page) = login_with_reply(root,resource,"mismatch")
+            assert connected_login(accepted)
+            assert page.starts_with("HTTP/1.1 200") && page.contains("Signed in to api")
+            assert !page.contains("sample") && !page.contains("state=")
+            let _ = manage(root,root,r#"{"type":"mcp.signOut","name":"api"}"#)?
+            let (denied,error) = login_with_reply(root,resource,"denied")
+            assert !bw.flag(denied,"ok") && bw.text(denied,"error").contains("access_denied")
+            assert error.starts_with("HTTP/1.1 200") && error.contains("didn't finish")
+            assert KeyStats.stats().slots.is_empty()
+        }
+        assert count_requests(requests,"POST /token ") == 1
+        for r in requests {
+            if r.starts_with("POST /token ") { assert r.contains("code=sample%2Bvalue") }
+        }
+    }
+}
+
+test "MCP cancellation while waiting for the browser returns to needs auth and a retry connects" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, MemoryKeys() } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-wait-cancel")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let resource = login_config(root,listener)?
+        let stop = std.sync.Atomic.new<u32>(0)
+        scope {
+            let server = fork { serve_fixture(listener,stop) }
+            defer { stop.store(1,std.sync.Ordering.Release); let _ = std.tasks.Task.join_ok(move server) }
+            let pending = fork { sign_in_request(root) }
+            let port = await_port(root,resource)
+            let opening = fixture_authorization(port)
+            let before = manage(root,root,r#"{"type":"mcp.list"}"#) ?? "{}"
+            let after = cancel_login(root)
+            let rejected = std.tasks.Task.join_ok(move pending)
+            assert opening.contains("/authorize?") && KeyStats.stats().opens == 1
+            assert bw.text(sign_in_status(before),"state") == "authorizing"
+            assert rejected_login(rejected)
+            let status = sign_in_status(after)
+            assert bw.text(status,"state") == "needs-auth" && !has(status,"error") && !bw.flag(status,"signedIn")
+            assert !has(credential_index(root)?,oauth_key(resource))
+            let (retry,_) = login_with_reply(root,resource,"accept")
+            assert connected_login(retry) && KeyStats.stats().opens == 2
+            assert has(credential_index(root)?,oauth_key(resource))
+        }
+    }
+}
+
+test "MCP cancelling an idle sign in leaves the configuration and existing grant untouched" {
+    provide { std.sys.Host, MemoryKeys() } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-idle-cancel")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let url = "http://127.0.0.1:23456/auth/mcp"
+        let config = manifest(local_login_config(url))
+        assert bw.save(global_path(root),config)
+        let key = oauth_key(url)
+        let grant = r#"{"access":"local-value"}"#
+        credential_change(root,bw.put("{}",key,bw.q(grant)))?
+        let before = credential_index(root)?
+        let view = cancel_login(root)
+        assert bw.flag(sign_in_status(view),"signedIn")
+        assert credential_index(root)? == before && saved_grant(root,before,key)? == grant
+        assert bw.load(global_path(root),"") == config && bw.load(auth_file(root,key),"") == ""
+        assert KeyStats.stats().opens == 0
+    }
+}
+
+test "MCP cancellation during client registration writes no grant and permits a fresh sign in" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, MemoryKeys() } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-register-cancel")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let resource = login_config(root,listener)?
+        let stop = std.sync.Atomic.new<u32>(0)
+        let reached = std.sync.Atomic.new<u32>(0)
+        let requests: Vec<str> = []
+        scope {
+            let server = fork { hold_oauth(listener,stop,"POST /register ",reached) }
+            defer { stop.store(1,std.sync.Ordering.Release); requests = std.tasks.Task.join_ok(move server) }
+            let pending = fork { sign_in_request(root) }
+            let started = await_request(reached)
+            let after = cancel_login(root)
+            let rejected = std.tasks.Task.join_ok(move pending)
+            assert started && rejected_login(rejected)
+            assert KeyStats.stats().opens == 0 && KeyStats.stats().slots.is_empty()
+            assert auth_status(auth_file(root,oauth_key(resource))) == r#"{"needsAuth":true}"#
+            assert bw.text(sign_in_status(after),"state") == "needs-auth"
+            let (retry,_) = login_with_reply(root,resource,"accept")
+            assert connected_login(retry) && KeyStats.stats().opens == 1
+        }
+        assert count_requests(requests,"POST /register ") == 2
+        assert count_requests(requests,"POST /token ") == 1
+    }
+}
+
+test "MCP cancellation at browser launch terminates before waiting for a callback" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, MemoryKeys() } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-open-cancel")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = login_config(root,listener)?
+        let stop = std.sync.Atomic.new<u32>(0)
+        scope {
+            let server = fork { serve_fixture(listener,stop) }
+            defer { stop.store(1,std.sync.Ordering.Release); let _ = std.tasks.Task.join_ok(move server) }
+            let until = deadline(3000)
+            let result = provide { CancelAtOpen(root) } { sign_in_request(root) }
+            assert rejected_login(result) && std.sys.Clock.now() < until
+            let after = manage(root,root,r#"{"type":"mcp.list"}"#)?
+            assert bw.text(sign_in_status(after),"state") == "needs-auth"
+            assert KeyStats.stats().slots.is_empty()
+        }
+    }
+}
+
+test "MCP authorization requires the advertised response issuer and accepts a matching issuer" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, MemoryKeys() } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-callback-issuer")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let resource = login_config(root,listener)?
+        let stop = std.sync.Atomic.new<u32>(0)
+        let requests: Vec<str> = []
+        scope {
+            let server = fork { serve_fixture(listener,stop) }
+            defer { stop.store(1,std.sync.Ordering.Release); requests = std.tasks.Task.join_ok(move server) }
+            for mode in ["missing","wrong"] {
+                let (failed,page) = login_with_reply(root,resource,mode)
+                assert page.starts_with("HTTP/1.1 200") && page.contains("didn't finish")
+                assert !bw.flag(failed,"ok") && bw.text(failed,"error").contains("issuer")
+                let view = manage(root,root,r#"{"type":"mcp.list"}"#)?
+                assert bw.text(sign_in_status(view),"state") == "needs-auth"
+                assert KeyStats.stats().slots.is_empty()
+            }
+            let (accepted,_) = login_with_reply(root,resource,"accept")
+            assert connected_login(accepted)
+        }
+        assert count_requests(requests,"POST /token ") == 1
+    }
+}

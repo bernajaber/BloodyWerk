@@ -34,11 +34,25 @@ priv fn verify_attempt(attempt: Attempt) needs { std.sys.Fs, std.sys.Clock } fai
     }
 }
 
-priv fn set_attempt(attempt: Attempt, port: u16) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+/// Capture the caller's cancellation separately before installing the
+/// per-attempt signal. Either source stops pending network I/O.
+priv service SignInCaller {
+    fn stopped() -> bool
+}
+
+priv layer CaptureCaller: SignInCaller needs { Cancellation } {
+    fn stopped() -> bool { Cancellation.cancelled() }
+}
+
+priv layer ActiveSignIn(attempt: Attempt): Cancellation needs { std.sys.Fs, std.sys.Clock, SignInCaller } {
+    fn cancelled() -> bool { SignInCaller.stopped() || bw.text(auth_status(attempt.path),"id") != attempt.id }
+}
+
+priv fn set_attempt(attempt: Attempt, port: u16, supersede: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
     let lock = std.path.join(attempt.root, "mcp.lock")
     std.sys.Fs.with_lock(lock, .Exclusive, || -> () {
         if port == 0 {
-            if has(auth_status(attempt.path), "id") { fail Problem { message: "MCP sign-in already in progress." } }
+            if !supersede && has(auth_status(attempt.path), "id") { fail Problem { message: "MCP sign-in already in progress." } }
         } else { verify_attempt(attempt)? }
         let marker = "{\"id\":${bw.q(attempt.id)},\"port\":$port,\"expires\":${bw.now() + 240_000}}"
         write_settings(attempt.path, marker)?
@@ -83,7 +97,15 @@ priv fn sign_in_target(root: str, dirs: Vec<str>, name: str, starting: bool) -> 
             if !launch.missing.is_empty() { fail Problem { message: "Set the missing MCP environment variables." } }
             let key = oauth_key(launch.url)
             if key.is_empty() { fail invalid() }
-            let fingerprint = digest("${bw.q(file.path)}:${file.hash}:$key:${digest(index)}")
+            let provider = preset_for(launch.url)
+            let relevant: Vec<str> = [file.path.clone(),file.hash.clone(),key.clone(),launch.url.clone(),
+                std.json.encode(launch.headers),bw.raw(index,key),bw.raw(index,"client:$provider")]
+            for name in variable_refs(entry.config)? { relevant.push(bw.raw(index,name)) }
+            if !provider.is_empty() && !has(index,"client:$provider") {
+                relevant.push(oauth_broker())
+                relevant.push(public_client(provider))
+            }
+            let fingerprint = digest(std.json.encode(relevant))
             return SignInTarget { launch, key, index, fingerprint }
         }
     }
@@ -163,7 +185,7 @@ priv fn attach_grant(mut launch: Launch, root: str, index: str) -> bool
     true
 }
 
-priv fn renewed(authority: Authority, client: str, previous: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+priv fn renewed(authority: Authority, client: str, previous: str) -> str needs { std.sys.Process, std.sys.Clock, Cancellation } fails { Problem } {
     let existing = if authority.provider.is_empty() {
         client_data(bw.put("{}", "client_id", bw.raw(previous, "client_id")))?
     } else { client.clone() }
@@ -179,12 +201,12 @@ priv fn renewed(authority: Authority, client: str, previous: str) -> str needs {
     request_token(login, "", refresh)?
 }
 
-priv fn new_attempt(root: str, key: str) -> Attempt
+priv fn new_attempt(root: str, key: str, supersede: bool = false) -> Attempt
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Keyring } fails { Problem } {
     if !Keyring.available() { fail keyring_error() }
     let attempt = Attempt { root: root.clone(), path: auth_file(root, key), id: bw.id() }
     if attempt.id.len() != 36 { fail oauth_failure() }
-    set_attempt(attempt, 0)?
+    set_attempt(attempt,0,supersede)?
     attempt
 }
 
@@ -205,10 +227,14 @@ priv fn renew_expired(root: str, dirs: Vec<str>, name: str, writes: bool)
     check_target(target, root, dirs)?
     let provider = preset_for(target.launch.url)
     let client = preset_registration(root,target.index,provider)?
-    let authority = discover_authority(target.launch, deadline(target.launch.server.timeout_ms))?
-    verify_attempt(attempt)?
-    check_target(target, root, dirs)?
-    let grant = renewed(authority, client, previous)?
+    let grant = provide { Uninterrupted, CaptureCaller } {
+        provide { ActiveSignIn(attempt) } {
+            let authority = discover_authority(target.launch, deadline(target.launch.server.timeout_ms))?
+            verify_attempt(attempt)?
+            check_target(target, root, dirs)?
+            renewed(authority, client, previous)?
+        }
+    }
     commit_grant(target, attempt, dirs, rotated_grant(target, previous, grant))?
     success = true
 }
@@ -240,9 +266,18 @@ priv fn renew_for_start(root: str, cwd: str, writes: bool, assigned: Option<Vec<
 
 priv fn sign_in(root: str, dirs: Vec<str>, target: SignInTarget)
     needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process, Keyring, Browser } fails { Problem } {
-    let attempt = new_attempt(root, target.key)?
+    let attempt = new_attempt(root,target.key,true)?
     let success = false
     defer finish_attempt(attempt, success)
+    provide { Uninterrupted, CaptureCaller } {
+        provide { ActiveSignIn(attempt) } { authorize_target(root,dirs,target,attempt)? }
+    }
+    success = true
+}
+
+priv fn authorize_target(root: str, dirs: Vec<str>, target: SignInTarget, attempt: Attempt)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process, Keyring, Browser, Cancellation }
+    fails { Problem } {
     let provider = preset_for(target.launch.url)
     let client = preset_registration(root,target.index,provider)?
     let previous = saved_grant(root, target.index, target.key)?
@@ -253,7 +288,6 @@ priv fn sign_in(root: str, dirs: Vec<str>, target: SignInTarget)
         let grant = renewed(authority, client, previous) ?? ""
         if !grant.is_empty() {
             commit_grant(target, attempt, dirs, rotated_grant(target, previous, grant))?
-            success = true
             return
         }
     }
@@ -269,11 +303,7 @@ priv fn sign_in(root: str, dirs: Vec<str>, target: SignInTarget)
     client = selected_client(authority,redirect,client,previous)?
     let login = Login { authority, client, redirect, state: nonce()?, verifier: nonce()? }
     set_attempt(attempt, port)?
-    if !Browser.open(port) { fail Problem { message: "Could not open the MCP sign-in page." } }
-    let code = wait_for_code(listener, port, login, attempt, deadline(180_000))?
     verify_attempt(attempt)?
-    check_target(target, root, dirs)?
-    let grant = request_token(login, code, "")?
-    commit_grant(target, attempt, dirs, grant)?
-    success = true
+    if !Browser.open(port) { fail Problem { message: "Could not open the MCP sign-in page." } }
+    wait_for_login(listener,port,login,attempt,deadline(180_000),target,dirs)?
 }
