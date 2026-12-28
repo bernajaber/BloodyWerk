@@ -62,11 +62,12 @@ verify() {
   test "$("$1/Contents/MacOS/werk" --version | awk '{print $NF}')" = "$(plutil -extract CFBundleShortVersionString raw -o - "$1/Contents/Info.plist")"
 }
 verify "$app"
-ditto -c -k --norsrc --keepParent "$app" "$tmp/BloodyWerk.zip"
+ditto -c -k --norsrc --keepParent --zlibCompressionLevel 9 "$app" "$tmp/BloodyWerk.zip"
 ditto -x -k "$tmp/BloodyWerk.zip" "$tmp/extracted"
 verify "$tmp/extracted/BloodyWerk.app"
 ln -s /Applications "$image/Applications"
-hdiutil create -quiet -volname BloodyWerk -srcfolder "$image" -format UDZO -imagekey zlib-level=9 -fs HFS+ "$tmp/BloodyWerk.dmg"
+# ULMO (LZMA) requires macOS 10.15 or later. The app requires macOS 15.
+hdiutil create -quiet -volname BloodyWerk -srcfolder "$image" -format ULMO -fs HFS+ "$tmp/BloodyWerk.dmg"
 hdiutil verify -quiet "$tmp/BloodyWerk.dmg"
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$tmp/mount" "$tmp/BloodyWerk.dmg"
 mounted=true
