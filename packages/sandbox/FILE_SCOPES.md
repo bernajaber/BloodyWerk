@@ -104,7 +104,9 @@ can use `search_with_spill` with an existing registry and the same
 workspace and folder selection.
 
 Cancellation is checked before and after a search, including an empty
-file or a glob that matches nothing. The host checks a stop again before
+file or a glob that matches nothing. Directory searches check at each
+directory and every 64 entries while collecting names. A stop during
+collection takes precedence over a later timeout. The host checks again before
 delivering a search of a previous spill. A cancelled turn cannot publish
 even a short private match. A user stop reports `Search cancelled`.
 Losing the registry denies access to the results and allows the turn to
