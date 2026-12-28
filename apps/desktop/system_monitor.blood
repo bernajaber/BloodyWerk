@@ -1,0 +1,168 @@
+/// A keep-awake lease and an explicitly deferred browser handoff outlive their
+/// settings page. They never depend on the selected thread or a visible panel.
+namespace desktop
+
+priv struct SystemMonitor {
+    serial: u64 = 0
+    pending: Map<str, str> = Map.new()
+    mode: str = "off"
+    waiting: bool = false
+    reported: str = ""
+    next_report: u64 = 0
+    power_error: str = ""
+    update_error: str = ""
+    activity_failed: bool = false
+}
+
+priv fn system_watch(mut s: State, method: str, args: str = "[]") {
+    if s.system_monitor.pending.contains(method) { return }
+    s.system_monitor.serial += 1
+    let key = "watch/${s.system_monitor.serial}"
+    s.system_monitor.pending.insert(method.clone(), key.clone())
+    system_queue(mut s, method, args, key)
+}
+
+priv fn system_unwatch(mut s: State, method: str) {
+    let key = s.system_monitor.pending.remove(method) ?? ""
+    system_forget(mut s, key)
+}
+
+/// Avoid spawning helpers in a new profile. File existence is only a hint.
+/// The host validates the saved mode and the lifetime of any manual request.
+priv fn system_start(mut s: State) needs { std.sys.Fs } {
+    if std.os.windows() || s.startup.smoke || !bw.local_path(s.data_root) { return }
+    let dir = std.path.join(s.data_root, "platform")
+    if std.sys.Fs.exists("$dir/awake.json") ?? false { system_watch(mut s, "keepAwake") }
+    if std.sys.Fs.exists("$dir/manual-update.json") ?? false { system_watch(mut s, "updateState") }
+}
+
+priv fn system_track_power(mut s: State, power: SystemPower) {
+    if power.mode != s.system_monitor.mode {
+        s.system_monitor.mode = power.mode.clone()
+        // Opening Power in an idle window must not send an idle snapshot
+        // that releases a lease owned by another window.
+        s.system_monitor.reported = if !s.running && !s.system_monitor.waiting { system_activity(s) } else { "" }
+    }
+}
+
+priv fn system_track_updates(mut s: State, updates: SystemUpdates) {
+    let waiting = system_waiting(updates)
+    if waiting != s.system_monitor.waiting { s.system_monitor.reported = "" }
+    s.system_monitor.waiting = waiting
+    if !waiting { s.system_monitor.activity_failed = false }
+    s.system_monitor.update_error = ""
+}
+
+/// The null response to a manual request doesn't distinguish an immediate
+/// handoff from one deferred by the host. This read must survive navigation.
+priv fn system_resync_updates(mut s: State) {
+    s.system_panel.updates = .None
+    s.system_panel.work = .None
+    s.system_monitor.waiting = false
+    if !s.running { system_unwatch(mut s, "platformRunningWork") }
+    system_unwatch(mut s, "updateState")
+    system_watch(mut s, "updateState")
+}
+
+/// The native window runs one agent turn at a time. An approval has stopped
+/// the worker and does not inhibit sleep. Never persist prompt text or titles.
+priv fn system_activity(s: State) -> str {
+    if !s.running { return r#"[{"agents":[],"commands":0,"queued":0}]"# }
+    let id = if system_plain(s.run_thread, 200) { s.run_thread.clone() } else { "desktop-${s.run_number}" }
+    let agent = "{\"threadId\":${bw.q(id)},\"title\":\"Desktop turn\",\"waiting\":false}"
+    "[{\"agents\":[$agent],\"commands\":0,\"queued\":0}]"
+}
+
+priv fn system_tick(mut s: State) -> bool {
+    if s.startup.smoke || std.os.windows() || s.loading { return false }
+    let monitor = s.system_monitor
+    if monitor.mode != "agents" && !monitor.waiting { return false }
+    let action = s.system_panel.action
+    let pause_idle = !s.running && (action == .CancelUpdate || action == .OpenNow ||
+        action == .OpenIdle || monitor.pending.contains("updateState"))
+    if monitor.pending.lookup("platformRunningWork") is .Some(key) {
+        // A report can wait behind a normal RPC. Replace a queued idle report
+        // if a new turn began before it reached the worker.
+        for i in 0..s.queue.len() {
+            if s.queue[i].purpose == .SystemPanel && s.queue[i].context == key {
+                if pause_idle {
+                    system_unwatch(mut s, "platformRunningWork")
+                    s.system_monitor.reported = ""
+                    return true
+                }
+                let args = system_activity(s)
+                if s.queue[i].args != args {
+                    s.queue[i].args = args.clone()
+                    s.system_monitor.reported = args
+                }
+                break
+            }
+        }
+        return false
+    }
+    if pause_idle || (system_method(action) == "setKeepAwake" && !s.system_panel.writing.is_empty()) { return false }
+    let args = system_activity(s)
+    let refresh = (monitor.waiting || s.running) && s.now >= monitor.next_report
+    if args == monitor.reported && !refresh { return false }
+    let interval: u64 = if monitor.waiting { 2000 } else { 50000 }
+    s.system_monitor.reported = args.clone()
+    s.system_monitor.next_report = s.now.saturating_add(interval)
+    system_watch(mut s, "platformRunningWork", args)
+    true
+}
+
+priv fn system_watch_reply(mut s: State, req: Request, body: str) {
+    if s.system_monitor.pending.lookup(req.method) != .Some(req.context.clone()) { return }
+    let _ = s.system_monitor.pending.remove(req.method)
+    let good = system_error(body, req.method).is_empty()
+    let raw = if good { bw.raw(body, "value") } else { "null" }
+    if req.method == "updateState" {
+        if good && system_updates(raw) is .Some(state) {
+            let current = s.page == .System && s.system_panel.tab == .Updates &&
+                !s.system_panel.reads.contains("updateState") && s.system_panel.writing.is_empty()
+            if current && s.system_panel.action != .Idle && s.system_panel.updates is .Some(old) &&
+                !system_same_release(old, state) {
+                system_end(mut s.system_panel)
+                s.error = SYSTEM_CHANGED
+            }
+            let visible = current && s.system_panel.action == .Idle
+            if visible && s.system_panel.updates.is_none() {
+                system_update_read(mut s, move state)
+                return
+            }
+            system_track_updates(mut s, state)
+            if visible {
+                s.system_panel.updates = .Some(move state)
+            }
+        } else {
+            s.system_monitor.waiting = false
+            s.system_monitor.update_error = "Could not confirm the release request. Refresh Updates to check its status."
+        }
+        return
+    }
+    let result = system_power(raw)
+    if result is .Some(power) {
+        system_track_power(mut s, power)
+        s.system_monitor.power_error = ""
+        if s.page == .System && s.system_panel.tab == .Power &&
+            s.system_panel.action == .Idle && !s.system_panel.reads.contains("keepAwake") {
+            s.system_panel.power = .Some(power.clone())
+        }
+        if req.method == "keepAwake" && power.mode == "always" && !power.active {
+            // Reapply only a previously saved, enabled preference.
+            system_watch(mut s, "setKeepAwake", "[{}]")
+        }
+    } else if req.method != "platformRunningWork" || s.system_monitor.mode != "off" {
+        s.system_monitor.power_error = "The host could not confirm sleep prevention. Check the current status in System."
+        if s.page == .System && s.system_panel.tab == .Power && s.system_panel.action == .Idle {
+            system_read(mut s, "keepAwake")
+        }
+    }
+    if req.method == "platformRunningWork" && s.system_monitor.waiting {
+        s.system_monitor.activity_failed = result.is_none()
+        if s.page == .System && s.system_panel.tab == .Updates && s.system_panel.action == .Idle {
+            s.system_panel.work = if result.is_some() { system_work(bw.at(req.args, 0)) } else { .None }
+        }
+        system_watch(mut s, "updateState")
+    }
+}
