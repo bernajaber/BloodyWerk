@@ -8,6 +8,7 @@ priv struct SqlOrder {
 priv struct SqlGroup {
     row: Vec<str>
     count: u64
+    keys: Vec<str> = []
 }
 
 priv fn sql_selectors(mut reader: SqlReader) -> Vec<SqlExpression> fails { Problem } {
@@ -46,7 +47,7 @@ priv fn sql_expand(columns: Vec<SqlColumn>, selectors: Vec<SqlExpression>) -> Ve
     expressions
 }
 
-priv fn sql_groups(mut reader: SqlReader, source: SqlTable, aggregate: bool) -> Vec<SqlGroup>
+priv fn sql_groups(mut reader: SqlReader, source: SqlTable, aggregate: bool, mut grouping: Vec<u64>) -> Vec<SqlGroup>
     needs { std.sys.Clock } fails { Problem } {
     let filter = SqlExpression {}
     if sql_take(mut reader, "where") {
@@ -54,7 +55,6 @@ priv fn sql_groups(mut reader: SqlReader, source: SqlTable, aggregate: bool) -> 
         require(!filter.aggregate, "Aggregate in memory filter.")?
         sql_bind(mut filter, source.columns)?
     }
-    let grouping: Vec<u64> = []
     if sql_take(mut reader, "group") {
         sql_expect(mut reader, "by")?
         loop {
@@ -109,8 +109,17 @@ priv fn sql_order(mut reader: SqlReader, mut expressions: Vec<SqlExpression>, co
             }
             if pos == projected {
                 let index = sql_column(columns, key)?
-                pos = expressions.len()
-                expressions.push(sql_field(index, columns[index]))
+                for i in 0..projected {
+                    let expr = expressions[i]
+                    if expr.program.len() == 1 && expr.program[0].op == "column" && expr.program[0].position == index {
+                        pos = i
+                        break
+                    }
+                }
+                if pos == projected {
+                    pos = expressions.len()
+                    expressions.push(sql_field(index, columns[index]))
+                }
             }
         }
         let descending = sql_take(mut reader, "desc")
@@ -130,18 +139,65 @@ priv fn sql_order_rows(a: Vec<str>, b: Vec<str>, order: Vec<SqlOrder>) -> Orderi
     .Equal
 }
 
+priv fn sql_window(mut reader: SqlReader, count: u64, max_rows: u64) -> (u64, u64) fails { Problem } {
+    let first_offset = sql_take(mut reader, "offset")
+    let offset = if first_offset { std.num.min(count, sql_integer(mut reader)?) } else { 0 }
+    let limit = if sql_take(mut reader, "limit") { std.num.min(max_rows, sql_integer(mut reader)?) } else { max_rows }
+    if !first_offset && sql_take(mut reader, "offset") { offset = std.num.min(count, sql_integer(mut reader)?) }
+    (offset, offset + std.num.min(count - offset, limit))
+}
+
+// DISTINCT and UNION ALL already have output rows when we sort and page them.
 priv fn sql_page(mut reader: SqlReader, mut table: SqlTable, order: Vec<SqlOrder>, max_rows: u64)
     needs { std.sys.Clock } fails { Problem } {
-    let limit = if sql_take(mut reader, "limit") { std.num.min(max_rows, sql_integer(mut reader)?) } else { max_rows }
-    let offset = if sql_take(mut reader, "offset") { std.num.min(table.rows.len(), sql_integer(mut reader)?) } else { 0 }
-    if !order.is_empty() {
+    let (start, end) = sql_window(mut reader, table.rows.len(), max_rows)?
+    if !order.is_empty() && start < end {
         sql_budget(mut reader, order.len() * table.rows.len())?
         table.rows.sort_by { a, b => sql_order_rows(a, b, order) }
     }
-    let end = offset + std.num.min(table.rows.len() - offset, limit)
-    table.rows = table.rows.slice(offset, end)
-    for row in mut table.rows { row.truncate(table.columns.len()) }
+    table.rows = table.rows.slice(start, end)
     sql_budget(mut reader, 0)?
+}
+
+// Evaluate only sort keys before LIMIT. Unselected rows may have expensive or invalid output expressions.
+priv fn sql_page_groups(mut reader: SqlReader, mut groups: Vec<SqlGroup>, expressions: Vec<SqlExpression>, order: Vec<SqlOrder>, max_rows: u64)
+    needs { std.sys.Clock } fails { Problem } {
+    let (start, end) = sql_window(mut reader, groups.len(), max_rows)?
+    if !order.is_empty() && start < end {
+        let keys: Vec<SqlOrder> = []
+        let cost: u64 = 0
+        for item in order {
+            keys.push(SqlOrder { position: keys.len(), descending: item.descending })
+            cost += expressions[item.position].program.len()
+        }
+        sql_budget(mut reader, groups.len() * cost)?
+        let bytes: u64 = 0
+        let visited: u64 = 0
+        for group in mut groups {
+            if visited % 32 == 0 { sql_budget(mut reader, 0)? }
+            visited += 1
+            for item in order {
+                let value = sql_evaluate(expressions[item.position], group.row, group.count)?
+                bytes += value.len()
+                require(bytes <= 33554432, "Memory query ordering keys are too large.")?
+                group.keys.push(value)
+            }
+        }
+        groups.sort_by { a, b => sql_order_rows(a.keys, b.keys, keys) }
+    }
+    groups = groups.slice(start, end)
+    sql_budget(mut reader, 0)?
+}
+
+priv fn sql_check_grouping(expressions: Vec<SqlExpression>, grouping: Vec<u64>, aggregate: bool) fails { Problem } {
+    if !aggregate && grouping.is_empty() { return }
+    for expr in expressions {
+        for item in expr.program {
+            if item.op == "column" {
+                require(grouping.contains(item.position), "Column ${item.value} must appear in GROUP BY.")?
+            }
+        }
+    }
 }
 
 priv fn sql_select(mut reader: SqlReader, archive: MemoryArchive, depth: u64, after_union: bool) -> SqlTable
@@ -154,9 +210,18 @@ priv fn sql_select(mut reader: SqlReader, archive: MemoryArchive, depth: u64, af
     let result = SqlTable {}
     for expr in expressions { result.columns.push(SqlColumn { name: expr.name.clone() }) }
     let aggregate = expressions.any { expr => expr.aggregate }
-    let groups = sql_groups(mut reader, source, aggregate)?
+    let grouping: Vec<u64> = []
+    let groups = sql_groups(mut reader, source, aggregate, mut grouping)?
     let paged = !after_union && sql_peek(reader) != "union"
     let order: Vec<SqlOrder> = if paged { sql_order(mut reader, mut expressions, source.columns)? } else { [] }
+    sql_check_grouping(expressions, grouping, aggregate)?
+    let max_rows = if depth == 0 { 101u64 } else { std.u64.MAX }
+    if distinct {
+        require(expressions.len() == result.columns.len(), "SELECT DISTINCT requires ORDER BY keys in the output.")?
+    } else if paged {
+        sql_page_groups(mut reader, mut groups, expressions, order, max_rows)?
+    }
+    expressions.truncate(result.columns.len())
     let cost: u64 = 0
     for expr in expressions { cost += expr.program.len() }
     sql_budget(mut reader, cost * groups.len())?
@@ -173,9 +238,12 @@ priv fn sql_select(mut reader: SqlReader, archive: MemoryArchive, depth: u64, af
             require(bytes <= 33554432, "Memory query result is too large.")?
             row.push(value)
         }
-        if distinct && !seen.insert(array(row.slice(0, result.columns.len()))) { continue }
+        if distinct && !seen.insert(array(row)) { continue }
         result.rows.push(row)
     }
-    if paged { sql_page(mut reader, mut result, order, if depth == 0 { 101 } else { std.u64.MAX })? }
+    // Common tables and UNION branches share one statement budget.
+    reader.projected_bytes += bytes
+    require(reader.projected_bytes <= 67108864, "Memory query intermediate results are too large.")?
+    if paged && distinct { sql_page(mut reader, mut result, order, max_rows)? }
     result
 }
