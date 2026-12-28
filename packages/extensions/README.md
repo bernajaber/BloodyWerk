@@ -13,7 +13,7 @@ pub fn call(name: str, args: str, root: str, cwd: str, servers: Map<str, str> = 
 
 The host supplies a trusted absolute private app-state directory as `root` and an absolute active project directory as `cwd`. The RPC arguments are a JSON array. Responses are `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. Void responses have `value:null`. Unknown names produce `Unknown method`. Duplicate keys, non-finite numbers, invalid tuples, excessive nesting and oversized documents are refused.
 
-The package uses these files relative to the two supplied directories. It never searches a personal home directory.
+Mods and themes stay under the two supplied directories. The keymap has a separate configuration location described below.
 
 | Location | Purpose |
 | --- | --- |
@@ -23,7 +23,7 @@ The package uses these files relative to the two supplied directories. It never 
 | `root/extensions/mods.json` | Versioned atomic state under a sibling advisory lock. It holds groups, installation records, settings, storage, encrypted secrets, UI diagnostics and pending sessions. A corrupt file produces an error without being overwritten. |
 | `root/extensions/exports/` and `root/extensions/imports/` | Uniquely named outgoing bundles and private, short-lived held archives. |
 | `root/themes/` and `root/icon-themes/` | Theme CSS and file-icon packs. |
-| `root/keymap.json` and `root/keymap.schema.json` | User keymap and completion schema. |
+| `keymap.json` and `keymap.schema.json` | User keymap and completion schema in the selected config directory. |
 
 The desktop host supplies a `WorkspaceIndex` built from project and bot records. The current project ID is used for the active checkout. Each bot appears as a workspace with its project ID and `isBot:true`. The standalone API falls back to `project-` followed by the first 20 hex digits of SHA-256 over the normalized `cwd`. The caller must authorize the active project and any supplied ID. The host calls `forget_workspace` after deleting a project to remove its overrides, stored values and grants.
 
@@ -59,7 +59,7 @@ Each example shows the entire `args` value. IDs, tokens and workspace names are 
 | `modsPromptRespond` | `[{"requestId":"…","cancelled":false,"value":"note"}]` | Complete a pending text, pick or confirmation request |
 | `modsReportUiError` | `[{"id":"sample","message":"Cannot show panel"}]` | Retain up to 100 diagnostic messages per installation |
 | `themes`, `iconThemes`, `keymap` | `[]` | `UserTheme[]`, `UserIconTheme[]` or `{path,ops,error?}` |
-| `openThemes`, `openIconThemes`, `openKeymap` | `[]` | Prepare missing starter content and request guarded desktop reveal |
+| `openThemes`, `openIconThemes`, `openKeymap` | `[]` | Prepare missing starter content and request guarded folder reveal or keymap editing |
 
 ## A working declarative mod
 
@@ -240,7 +240,9 @@ Theme enumeration reads `theme.css`, derives names, sorts packs and inlines boun
 
 Keymaps support JSONC comments, trailing commas, strict fields, separate platform sections, removals before additions, multi-command bindings and path-specific errors. Invalid and oversized files apply zero operations. A starter keymap and its schema are created on explicit open. Custom schemas and linked schemas are preserved.
 
-The three appearance open calls and `modsOpenFolder` prepare paths even in headless mode and return an explicit error when desktop reveal is disabled. `BLOODYWERK_ALLOW_DESKTOP=1` enables Finder reveal on macOS or directory opening via `/usr/bin/xdg-open` on Linux, using fixed programs and structured arguments. Tests never invoke those programs.
+Explicit native data directories keep their own keymap. For a default profile, `N8N_LOOP_CONFIG_HOME` takes precedence over `N8N_WERK_HOME`, `N8N_LOOP_HOME` and `ROKURA_HOME`. Otherwise an existing native keymap stays in place, and new profiles use `$XDG_CONFIG_HOME/loop` or `~/.config/loop`. A cloud-only host returns no path and refuses editing. In Vim mode or on the Keys tab, each window watches the selected file and its parent. After a stable save, replacement or deletion it requests the new mapping through the same host reader.
+
+The three appearance open calls and `modsOpenFolder` prepare paths even in headless mode and return an explicit error when desktop reveal is disabled. `BLOODYWERK_ALLOW_DESKTOP=1` enables Finder reveal on macOS or directory opening via `/usr/bin/xdg-open` on Linux, using fixed programs and structured arguments. For a keymap, the desktop first tries the text editor on macOS or the file association on Linux, then reveals the file if opening fails. Tests use a recording desktop service. No native save or open picker is wired. Export returns its generated path. Import without base64 gives an error.
 
 The desktop's **Share** tab can open a local `.werkmod` archive and sends its base64 contents for review. To export, select the mods and optionally choose **Choose where to save a copy**. The dialog opens after review. It creates a new private file outside application data and keeps the original in local exports, including if you cancel. Direct `modsExport` calls still return the generated path and count. Direct imports require base64 data.
 
@@ -259,7 +261,7 @@ The source counterparts are in the pinned Werk `packages/host/src` and `packages
 | `mods/mod-ui-input.ts`, `mods/mod-icon.ts`, `views.ts` | `ui.blood`, `actions.blood`, `images.blood`, `views.blood` |
 | `mods/mod-bundle.ts` | `archive.blood`, `bundle.blood`, `install.blood` |
 | `handlers/theme-handlers.ts`, `handlers/icon-theme-handlers.ts` | `themes.blood`, `images.blood`, `starters.blood` |
-| `handlers/keymap-handlers.ts`, `jsonc.ts`, `vim-keymap.ts` | `keymap.blood`, `starters.blood` |
+| `handlers/keymap-handlers.ts`, `jsonc.ts`, `vim-keymap.ts` | `keymap.blood`, `keymap_handler.blood`, `starters.blood`, `../bw/keymap_watch.blood` |
 
 From the repository root, run the following commands.
 
