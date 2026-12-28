@@ -233,9 +233,11 @@ Supply current messages as a vector of model-message JSON strings. With `thread_
 
 For a local in-memory implementation, initialize `ThreadIndex` with the calling thread id and its visibility tags, then use `index_thread(mut index, metadata, messages)` for each authorized thread. Include `id`, `title`, `updatedAt` in milliseconds, `projectId`, `projectName` and `visibility` in metadata. Provide the resulting `IndexedThreads(index)` layer. When that layer shares its backing memory with the local store, drain `ArchiveReads.read_ids()` after a query and pass those ids to `note_memory_reads(root, ids)`. Visibility defaults to `org`. The index retains full authorized messages in memory, supports paged reads and strips context and reminders from search text. The host owns persistence and must refresh snapshots or revoke records when access changes.
 
-The stored log numbers every user message, including steering messages, and includes any leading messages in turn one. Search, event rows and windowed reads use the same numbering. The Observer separately groups steering messages with the ongoing turn. Archive search supports quoted phrases, exclusions and `OR`. When no visible messages match strictly, the index can fall back to two distinct normalized terms. Title matches remain available in either case.
+The stored log numbers every user message, including steering messages, and includes any leading messages in turn one. Search, event rows and windowed reads use the same numbering. The Observer separately groups steering messages with the ongoing turn. Archive search supports quoted phrases, exclusions and `OR`. When no visible messages match strictly, the index can fall back to two distinct normalized terms. Long plain queries also need evidence beyond the pieces of one hyphenated name. Title matches remain available in either case.
 
-Local search ranks threads by the number of distinct matching terms, then by recency. Within each thread it prefers a dense passage and picks the newest message on a tie. An unquoted search can also match all its terms in a short title in a different order. PostgreSQL has its own stemming, ranking and database access controls.
+Local search compares distinct terms per message. At equal coverage it uses the latest turn and chooses a dense snippet within that turn. For strict ties, terms found in replies and supporting messages count before recency. Counts stop at three messages per term. Loose matches consider the whole turn and favor dialogue and literal code identifiers over noisy logs.
+
+For plain queries with at least three terms, the index looks for the same five-word sequence repeated in both a question and its immediate reply. If at least three visible threads in the same project repeat the sequence, its matching terms count as one clue. When all strict results share such boilerplate, loose results can compete with them. Quoted searches, exclusions and alternatives retain the ordinary strict ordering. An unquoted search can also match all its terms in a short title in a different order. PostgreSQL has its own stemming, ranking and database access controls.
 
 ### Account archives and memory queries
 
@@ -346,6 +348,8 @@ All persistent paths are below `root/knowledge`. Treat this directory as private
 | Path under `knowledge/` | Contents |
 | --- | --- |
 | `memory.json` | Entries, proposals, history, notes, thread mappings, dismissals, review evidence and feedback |
+| `memory-reads.json` | Read counts and most recent read times by memory id |
+| `moment-words.json` | Aggregated word counts and a bounded list of processed threads |
 | `archive.json` | Optional authorized thread histories, thread events, versions and organization events |
 | `accounts/<digest>/knowledge/` | Separate archive and memory data for a nonlocal account |
 | `watch.json` | Model-assisted watch decisions, budgets, rejections, usage and unresolved evidence |
@@ -366,15 +370,15 @@ The credential guard recognizes common key shapes, private keys, signed token sh
 
 | Werk area | Blood implementation |
 | --- | --- |
-| `protocol/src/long-term-memory.ts`, `host/src/stores/memory-store.ts`, `host/src/handlers/memory-handlers.ts` | `protocol.blood`, `store.blood`, `rpc.blood`, `groups.blood`, `search.blood` |
-| `host/src/data/pg` memory and event stores, `host/src/memory/memory-sql-tool.ts` | `memory_migrate.blood`, `archive_*.blood`, `memory_sql*.blood` |
+| `protocol/src/long-term-memory.ts`, `host/src/stores/memory-store.ts`, `host/src/handlers/memory-handlers.ts` | `protocol.blood`, `store.blood`, `rpc.blood`, `groups.blood`, `search.blood`, `memory_reads.blood` |
+| `host/src/data/pg` memory and event stores, `host/src/memory/memory-sql-tool.ts` | `memory_migrate.blood`, `archive_*.blood`, `postgres_*.blood`, `memory_sql*.blood` |
 | `core/src/intelligence/memory`, `host/src/memory-watch`, `core/src/control/capabilities/app/memory-tool.ts` | `observe.blood`, `transcript.blood`, `review.blood`, `watch.blood`, `memory_tool.blood`, `render.blood`, `recall.blood`, `recall_hook.blood`, `moments.blood` |
 | `core/src/control/loop/memory-scheduler.ts`, `core/src/intelligence/memory/observer.ts` and `prompts.ts` | `session_*.blood`, `memory_session.blood`, `observation_worker.blood`, `observer*.blood` and `reflection.blood` |
 | `host/scripts/memory-replay.ts`, `host/scripts/memory-reflect-replay.ts` | `recall_replay.blood` and `observer_replay.blood` |
-| `host/evals/memory/fixtures/core-experience.ts`, `cases/core-experience-cases.ts`, `run-retrieval.ts` | The baseline fixtures, generator and checks in `retrieval_*_tests.blood` |
-| `core/src/intelligence/memory/discover.ts` and `host/src/issues/project-catch-up.ts` | `discovery.blood` and `projects.blood` |
+| `host/evals/memory/fixtures/core-experience.ts`, `cases/core-experience*.ts`, `run-retrieval.ts` | Synthetic conversations, deterministic generators and scoring in `retrieval_*_tests.blood` |
+| `core/src/intelligence/memory/discover.ts` and `host/src/issues/project-memory-discovery.ts` | `discovery.blood`, `project_review.blood` and `projects.blood` |
 | `protocol/src/skills.ts`, `core/src/skills`, `host/src/skills/skill-sources.ts` and `docs/cli-ci-contract.md` | `skills*.blood`, `frontmatter.blood`, `source*.blood` and `bundled.blood` |
-| `host/src/memory/skill-watch.ts`, `core/src/intelligence/skills/pass.ts` and agent tool implementations | `learned*.blood`, `skill_watch.blood`, `skill_pass.blood` and `tools.blood` |
+| `host/src/memory/skill-watch.ts`, `core/src/intelligence/skills/pass.ts` and agent tool implementations | `learned*.blood`, `skill_watch.blood`, `skill_events.blood`, `skill_pass.blood` and `tools.blood` |
 
 This is a local Blood port of the above interfaces. It uses a new on-disk layout and does not directly open Werk databases or histories. The host provides checkout and group metadata. The default memory tool searches retained notes and turn excerpts. The archive API additionally reads authorized history supplied by its host. Named-group context requires a thread-aware tool or recall request. The generic `context` function has no thread identity. The separate context package handles request compaction and repeated-read reduction.
 
@@ -382,9 +386,15 @@ Review, discovery and filing use local rules plus optional host-provided inferen
 
 ## Verification
 
+The [knowledge parity table](../../parity/pairs/knowledge.tsv) pairs individual upstream declarations with native tests. The partial rows identify remaining differences in database execution, desktop session creation, workspace deletion and the script runtime. The generated one-shot outcome cases run together in the native session suite and have no static mapping.
+
 The three optional PostgreSQL tests require the [marked disposable Linux fixture](POSTGRES.md). With no fixture configured, they report a skip. The archive tests that exercise local persistence, queries and access controls run independently.
 
 The native Core Experience baseline uses the pinned 24 labeled queries, 15 memories and 358 synthetic conversations. It checks expected memories, top-five thread recall, decision order, visibility, and the original messages at turns 187 and 164. The test generates the noisy tool output locally and never executes a command from the corpus. It exercises the local index with visibility filtering enabled.
+
+The hard split uses 630 threads and 4,680 messages. The extreme split uses 4,617 threads and 29,640 messages, including the 350-turn webhook trace, four revisions of the production limit and 80 repeated updates. Each test evaluates every label and enforces all 22 lexical cases. The pinned concept-only cases count toward the score. The local index currently misses four of those queries in the hard split and six in the extreme split. The measured results are 24/24 for the baseline, 22/26 for hard and 22/28 for extreme.
+
+Set `BLOODYWERK_RETRIEVAL_REPORT=1` and add `-k "Core Experience" --show-output` to the native test command to see all three scores, mean recall and reciprocal rank in the first five results, and each missed check. These are local retrieval measurements. PostgreSQL rank and provider behavior require separate runs.
 
 Run from the repository root with the pinned compiler after bootstrap. On a shared machine, prefix each compiler command with the build queue launcher.
 
