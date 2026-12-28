@@ -75,6 +75,8 @@ Check the per-trial one-minute host load average (`host_load_1m`) alongside `log
 
 The observer uses Darwin `proc_listpids` scoped to the new process group and recursively to the observed parents, then `proc_pidinfo(PROC_PIDTASKALLINFO)` for numeric counters. It follows observed children changing groups by PID and start time. It does not enumerate the global process table. External system services such as WindowServer are excluded. Processes created and exited between polls, final CPU increments before exit, and brief memory spikes can be missed. Snapshots across processes are sequential. CoreGraphics returns window dictionaries, of which the observer reads only the owner PID and, for the target, numeric layer, alpha and bounds. It neither requests images nor uses window names or accessibility APIs.
 
+Darwin's process lists include exited children awaiting collection by their parents. Those children have no resident task. When a helper lookup fails, the observer checks the kernel's zombie-inclusive BSD record for the exact PID, parent or group, and exited status. A confirmed zombie contributes no live resources. An unavailable or mismatched record still invalidates the sample. The launcher must always be live.
+
 The series stops on the first error. Each trial needs a live launcher through the final sample, window detection by 8 seconds, successful idle visibility checks including the end, a final valid sample at 10–10.2 seconds, at least 90% of the expected total and idle samples, and no gap over 200 ms. The sampler rejects incomplete trials instead of averaging partial results. The report retains null samples and actual gaps for inspection.
 
 ## Workload and isolation
