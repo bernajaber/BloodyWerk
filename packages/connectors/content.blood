@@ -1,0 +1,267 @@
+/// One bounded exchange per read, using only persistent, explicitly granted
+/// capabilities. URI strings are MCP identifiers, never local files or URLs to fetch.
+namespace connectors
+
+priv bundle ContentServices = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Cancellation }
+priv bundle BoundServices = { ContentServices, Keyring }
+
+priv struct Binding {
+    launch: Launch,
+    account: str,
+    source: str
+}
+
+priv fn inaccessible() -> Problem {
+    Problem { message: "MCP capability unavailable, untrusted or not granted.", stop_stream: true }
+}
+
+priv fn changed_account() -> Problem {
+    Problem { message: "MCP account or permissions changed. Review the connection and try again.", stop_stream: true }
+}
+
+priv fn folders(cwd: str) -> Vec<str> fails { Problem } {
+    if cwd.is_empty() { return [] }
+    if !bw.local_path(cwd) || cwd.contains("\0") { fail bad_request() }
+    [std.path.normalize(cwd)]
+}
+
+priv fn bound(root: str, cwd: str, name: str) -> Binding needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Keyring } fails { Problem } {
+    if !bw.local_path(root) || root.contains("\0") || !valid_name(name, false) || reserved_server(name) { fail inaccessible() }
+    for file in files_for(root, folders(cwd)?) {
+        for entry in file.entries {
+            if entry.server.name != name { continue }
+            if !file.trusted || entry.disabled { fail inaccessible() }
+            let index = credential_index(root)?
+            let dir = std.path.parent(file.path) ?? cwd
+            let launch = resolve_saved(entry.server, dir, root, index)?
+            locate(mut launch)?
+            let secrets = all_secrets([launch.clone()])
+            if !launch_ready(launch, secrets) { fail inaccessible() }
+            // Hash the selected launch and the stable grant, excluding rotated
+            // bearer tokens. No token or resolved template leaves the adapter.
+            let identity: Vec<str> = [file.path.clone(), entry.config.clone(), launch.server.command.clone(), launch.url.clone(),
+                std.json.encode(launch.headers), std.json.encode(launch.env)]
+            let base = digest(std.json.encode(identity))
+            let grant = ""
+            if !launch.url.is_empty() && !has_auth(entry.server) {
+                let key = oauth_key(launch.url)
+                let marker = auth_status(auth_file(root, key))
+                if has(marker, "id") || bw.flag(marker, "needsAuth") { fail auth_needed() }
+                if has(index, key) {
+                    let saved = saved_grant(root, index, key)?
+                    if expired(saved) { fail auth_needed() }
+                    grant = account_grant(saved, index, key)
+                    let token = bw.text(saved, "access")
+                    launch.headers.push("Authorization: Bearer $token")
+                    remember(mut launch.secrets, token)
+                }
+            }
+            let account = digest("$base:$name:$grant")
+            return Binding { launch, account, source: file.hash.clone() }
+        }
+    }
+    fail inaccessible()
+}
+
+priv fn verify_bound(root: str, cwd: str, pin: Binding) needs { BoundServices } fails { Problem } {
+    checkpoint()?
+    let current = bound(root, cwd, pin.launch.server.name)?
+    if current.account != pin.account || current.source != pin.source { fail changed_account() }
+}
+
+priv fn begin_content(pin: Binding, operation: Operation, target: str, input: str) -> Exchange
+    needs { std.sys.Clock } fails { Problem } {
+    let server = pin.launch.server
+    let access = server.access
+    let allowed = match operation {
+        .Resources => !access.resources.is_empty(),
+        .Templates => !access.templates.is_empty(),
+        .Resource => access.resources.contains(target),
+        .Prompts => !access.prompts.is_empty(),
+        .Prompt => access.prompts.contains(target),
+        .Skills | .SkillFile => !access.skills.is_empty(),
+        .Manifest => !access.skills.is_empty() && !target.is_empty(),
+        .Events => !access.events.is_empty() && !pin.launch.url.is_empty(),
+        .Tools | .Probe => false
+    }
+    if !allowed || target != scrub(target, pin.launch.secrets) { fail inaccessible() }
+    let x = begin(server, "", input)?
+    x.operation = operation
+    x.target = target.clone()
+    // Push subscriptions use the 2026 protocol. A dual-era endpoint may
+    // accept initialize but legitimately omit all extensions in its legacy
+    // response, so negotiate the required era directly for event requests.
+    if operation == .Events {
+        x.phase = .Discover
+        x.version = MODERN
+    }
+    x
+}
+
+priv fn read_content(root: str, cwd: str, pin: Binding, operation: Operation, target: str, input: str) -> (str, Option<u64>)
+    needs { BoundServices } fails { Problem } {
+    checkpoint()?
+    let x = begin_content(pin, operation, target, input)?
+    let result = perform(pin.launch, mut x, pin.launch.secrets)?
+    verify_bound(root, cwd, pin)?
+    (result, x.ttl_ms)
+}
+
+priv fn fetch(root: str, cwd: str, server: str, request: str) -> str needs { BoundServices } fails { Problem } {
+    let data = checked(request, true)?
+    let action = bw.text(data, "action")
+    let op: Operation = match action {
+        "list_resources" => .Resources,
+        "list_resource_templates" => .Templates,
+        "read_resource" => .Resource,
+        "list_prompts" => .Prompts,
+        "get_prompt" => .Prompt,
+        "events" => .Events,
+        _ => fail bad_request()
+    }
+    let target = ""
+    let input = "{}"
+    if op == .Resource {
+        if !only_keys(data, ["action", "uri"]) { fail bad_request() }
+        target = bw.text(data, "uri")
+    } else if op == .Prompt {
+        if !only_keys(data, ["action", "prompt", "arguments"]) { fail bad_request() }
+        target = bw.text(data, "prompt")
+        if has(data, "arguments") {
+            input = bw.raw(data, "arguments")
+            if !is_object(input) { fail bad_request() }
+            for key in bw.keys(input) {
+                if !is_string(bw.raw(input, key)) { fail bad_request() }
+            }
+        }
+    } else if !only_keys(data, ["action"]) { fail bad_request() }
+    let dir = if op == .Events { "" } else { cwd.clone() }
+    let pin = bound(root, dir, server)?
+    let (value, _) = read_content(root, dir, pin, op, target, input)?
+    value
+}
+
+/// Native host read API. The request is an action object, never a raw JSON-RPC
+/// method. An empty checkout selects global configuration only.
+pub fn content(root: str, cwd: str, server: str, request: str) -> str needs { ContentServices } {
+    provide { SystemKeyring } {
+        let value = fetch(root, cwd, server, request) catch { Problem { message, .. } => return bw.err(message) }
+        bw.ok(value)
+    }
+}
+
+priv fn text_field(data: str, key: str, max_len: u64) -> str fails { Problem } {
+    let value = bw.text(data, key)
+    if value.is_empty() || value.len() > max_len || controls(value) { fail malformed() }
+    value
+}
+
+priv fn filtered(raw: str, fields: Vec<str>) -> str fails { Problem } {
+    let out = "{}"
+    for field in fields {
+        if !has(raw, field) { continue }
+        let value = bw.raw(raw, field)
+        if !is_string(value) { fail malformed() }
+        out = bw.put(out, field, value)
+    }
+    out
+}
+
+priv fn binary_safe(blob: str, secrets: Vec<str>) -> bool {
+    let bytes = std.enc.base64_decode_vec(blob, .Standard) catch { std.Malformed { .. } => return false }
+    for secret in secrets {
+        if !secret.is_empty() && std.bytes.find(bytes, 0, bytes.len(), secret) < bytes.len() { return false }
+    }
+    true
+}
+
+priv fn resource_data(item: str, secrets: Vec<str>) -> str fails { Problem } {
+    let _ = text_field(item, "uri", 8192)?
+    let value = filtered(item, ["uri", "mimeType", "text", "blob"])?
+    if has(value, "text") == has(value, "blob") { fail malformed() }
+    if has(value, "blob") && !binary_safe(bw.text(value, "blob"), secrets) { fail malformed() }
+    value
+}
+
+priv fn resource_result(x: Exchange, result: str, secrets: Vec<str>) -> str fails { Problem } {
+    let contents = bw.raw(result, "contents")
+    if !contents.starts_with("[") { fail malformed() }
+    let selected = ""
+    for item in bw.items(contents) {
+        if bw.text(item, "uri") != x.target { continue }
+        if !selected.is_empty() { fail malformed() }
+        selected = resource_data(item, secrets)?
+    }
+    if selected.is_empty() {
+        if contents == "[]" && x.operation == .Resource { return "{\"uri\":${bw.q(x.target)},\"text\":\"\"}" }
+        fail Problem { message: "MCP server returned no matching resource." }
+    }
+    // Verify exact wire bytes for skills before any text redaction.
+    if x.operation == .SkillFile { return selected }
+    transform(selected, secrets, false, 0)?
+}
+
+priv fn prompt_descriptor(item: str) -> str fails { Problem } {
+    let out = filtered(item, ["name", "title", "description"])?
+    if !has(item, "arguments") { return out }
+    let args = bw.raw(item, "arguments")
+    if !args.starts_with("[") { fail malformed() }
+    let fields: Vec<str> = []
+    let seen = Set.new<str>()
+    for row in bw.items(args) {
+        let key = text_field(row, "name", 256)?
+        if !safe_key(key) || !seen.insert(key) || fields.len() >= 128 { fail malformed() }
+        let arg = filtered(row, ["name", "title", "description"])?
+        if has(row, "required") {
+            let required = bw.raw(row, "required")
+            if !is_bool(required) { fail malformed() }
+            arg = bw.put(arg, "required", required)
+        }
+        fields.push(move arg)
+    }
+    bw.put(out, "arguments", "[${std.text.join(fields, ",")}]")
+}
+
+priv fn prompt_arguments(desc: str, input: str) fails { Problem } {
+    let allowed: Vec<str> = []
+    for arg in bw.items(bw.raw(desc, "arguments")) {
+        let name = bw.text(arg, "name")
+        if bw.flag(arg, "required") && !has(input, name) { fail Problem { message: "Missing required MCP prompt argument." } }
+        allowed.push(name.clone())
+    }
+    if !only_keys(input, allowed) { fail Problem { message: "Unknown MCP prompt argument." } }
+}
+
+priv fn prompt_block(raw: str, secrets: Vec<str>) -> str fails { Problem } {
+    match bw.text(raw, "type") {
+        "text" => {
+            if !has(raw, "text") { fail malformed() }
+            filtered(raw, ["type", "text"])?
+        }
+        "audio" | "image" => {
+            let _ = text_field(raw, "mimeType", 256)?
+            if !is_string(bw.raw(raw, "data")) || !binary_safe(bw.text(raw, "data"), secrets) { fail malformed() }
+            filtered(raw, ["type", "data", "mimeType"])?
+        }
+        "resource_link" => {
+            let _ = text_field(raw, "uri", 8192)?
+            filtered(raw, ["type", "uri", "mimeType", "name", "title", "description"])?
+        }
+        "resource" => bw.put(r#"{"type":"resource"}"#, "resource", resource_data(bw.raw(raw, "resource"), secrets)?),
+        _ => fail malformed()
+    }
+}
+
+priv fn prompt_result(result: str, secrets: Vec<str>) -> str fails { Problem } {
+    let rows = bw.raw(result, "messages")
+    if !rows.starts_with("[") { fail malformed() }
+    let messages: Vec<str> = []
+    for row in bw.items(rows) {
+        let role = bw.text(row, "role")
+        if role != "user" && role != "assistant" { fail malformed() }
+        let content = prompt_block(bw.raw(row, "content"), secrets)?
+        messages.push("{\"role\":\"$role\",\"content\":$content}")
+    }
+    let value = bw.put(filtered(result, ["description"])?, "messages", "[${std.text.join(messages, ",")}]")
+    transform(value, secrets, false, 0)?
+}

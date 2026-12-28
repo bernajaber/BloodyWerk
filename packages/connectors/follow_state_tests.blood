@@ -1,0 +1,195 @@
+namespace connectors
+
+priv fn test_journal(thread: str) -> Follow {
+    Follow { thread: thread.clone(), input: follow_example(), generation: "00000000-0000-0000-0000-000000000001",
+        account: digest("synthetic"), eventDigest: digest("descriptor"), definitions: "{}" }
+}
+
+test "MCP checkpoint refuses overflowing a live inbox without consuming the cursor and bounds the history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-backpressure")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let f = test_journal("thread")
+        f.input = without(f.input,"notices")
+        let start: Option<str> = .Some("before")
+        for i in 0..INBOX_LIMIT {
+            enqueue(mut f,Notice { id: digest("$i") },true)?
+            checkpoint_event(mut f,start,digest("$i"))
+        }
+        write_follow(root,mut f)?
+        let extra = Notice { id: digest("full") }
+        enqueue(mut f,extra,false)?
+        assert (try enqueue(mut f,extra,true)).is_err()
+        let id = follow_id(f.thread,f.input)
+        let .Some(saved) = load_follow(root,f.thread,id)? else { assert false; return }
+        assert saved.cursor == start && saved.seen.len() == 500 && saved.pending.len() == 500
+        for _ in 0..INBOX_LIMIT { delivered(mut f,true) }
+        assert f.delivered.len() == 200 && f.delivered[0].id == digest("300")
+        enqueue(mut f,extra,true)?
+        checkpoint_event(mut f,.Some("after"),digest("full"))
+        commit_follow(root,mut f)?
+        assert !f.seen.contains(digest("0")) && f.seen.contains(digest("full"))
+        let stale = saved.clone()
+        assert (try commit_follow(root,mut stale)).is_err()
+        assert remove_follows(root,f.thread)
+        assert (try commit_follow(root,mut f)).is_err()
+    }
+}
+
+test "MCP journals reject corrupted references, mismatched projections and unsafe saved links before delivering" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-journal-check")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let f = test_journal("journal")
+        let raw = r#"{"eventId":"evt","timestamp":"today","name":"conveyor.run","data":{"kind":"completed","runId":123,"outcome":"passed","url":"https://example.invalid"}} "#
+        let .Some(item) = project_push(f.input,raw) else { assert false; return }
+        enqueue(mut f,item,true)?
+        write_follow(root,mut f)?
+        let id = follow_id(f.thread,f.input)
+        let path = journal_path(root,f)?
+        let saved = bw.load(path,"")
+        assert load_follow(root,f.thread,id)?.is_some()
+        for bad in ["{}","[]",saved.replace("https://example.invalid\"","file:///tmp/test\""),
+            saved.replace("\"value\":123","\"value\":124"),saved.replace("starting","invalid"),
+            saved.replace("\"rule\":1","\"rule\":99"),saved.replace("\"message\":\"Complete\"","\"message\":\"Other\"")] {
+            assert bad != saved && bw.save(path,bad)
+            assert (try load_follow(root,f.thread,id)).is_err() && follow_workers(root,f.thread).is_empty()
+        }
+    }
+}
+
+test "MCP frames require an active correlated subscription and keep a durable queue while the thread is busy" {
+    provide { std.sys.Host, SystemKeyring, Uninterrupted } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-frames")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        assert bw.save(global_path(root),follow_config(1,"follow"))
+        let f = test_journal("t")
+        f.input = without(f.input,"notices")
+        let pin = follow_binding(root,f.input,"")?
+        f.account = pin.account.clone()
+        write_follow(root,mut f)?
+        assert bw.save(dir.join("busy")?,"true")
+        let stream = Stream { id: 3, expires: deadline(3000), secrets: pin.launch.secrets.clone() }
+        let push = r#"{"eventId":"id","name":"conveyor.run","timestamp":"today","cursor":"new","data":{"status":"fixture-secret"}}"#
+        let event = fixture_notification(3,"event",push)
+        provide { FollowFixture(root) } {
+            assert (try stream_frame(root,mut f,mut stream,event)).is_err()
+            assert (try stream_frame(root,mut f,mut stream,fixture_notification(2,"active",r#"{"heartbeatMs":50}"#))).is_err()
+            assert (try stream_frame(root,mut f,mut stream,fixture_notification(3,"active",r#"{"heartbeatMs":0}"#))).is_err()
+            stream_frame(root,mut f,mut stream,fixture_notification(3,"active",r#"{"heartbeatMs":50,"cursor":"start"}"#))?
+            stream_frame(root,mut f,mut stream,fixture_notification(3,"error",r#"{"error":{"code":-32025,"message":"temporary"}}"#))?
+            assert f.cursor == .Some("start") && f.pending.is_empty()
+            for field in ["timestamp","eventId","cursor"] {
+                let unsafe = fixture_notification(3,"event",bw.put(push,field,bw.q("fixture-secret")))
+                assert (try stream_frame(root,mut f,mut stream,unsafe)).is_err()
+                assert f.cursor == .Some("start") && f.pending.is_empty()
+            }
+            stream_frame(root,mut f,mut stream,event)?
+            stream_frame(root,mut f,mut stream,event)?
+            assert f.pending.len() == 1 && f.cursor == .Some("new") && f.delivered.is_empty()
+            assert !bw.load(journal_path(root,f)?,"").contains("fixture-secret")
+            std.sys.Fs.remove(dir.join("busy")?)?
+            let saved = f.clone()
+            drain(root,mut f)?
+            assert f.pending.is_empty() && f.delivered.len() == 1
+            let updates = bw.load(dir.join("updates.json")?,"[]")
+            assert updates.contains("[redacted]") && !updates.contains("fixture-secret")
+            // Simulate a crash after transcript append but before the dequeue.
+            let before = saved
+            write_follow(root,mut before)?
+            drain(root,mut before)?
+            assert updates == bw.load(dir.join("updates.json")?,"[]")
+            assert bw.save(dir.join("revoked")?,"true")
+            assert (try stream_frame(root,mut f,mut stream,event)).is_err()
+        }
+    }
+}
+
+priv fn exercise_reply(root: str) -> str
+    needs { ContentServices, FollowSink, Keyring, std.os.Libc, std.tasks.Tasks, std.sys.Random } fails { Problem } {
+    let thread = "reply"
+    let preflight = prepare(root,root,"",false,"yolo")
+    if !bw.flag(preflight,"ok") { return preflight }
+    let draft = review_follow(root,thread,follow_example(),false,true)?
+    let ticket = save_follow(root,draft,false,approval_key(draft,false))?
+    let id = bw.text(bw.raw(ticket,"worker"),"id")
+    let .Some(saved) = load_follow(root,thread,id)? else { return "missing" }
+    let f = saved.clone()
+    let lease = lease_path(root,f)?
+    let lock = std.sys.Fs.lock_path(lease) catch { _ => fail follow_io() }
+    defer std.sys.Fs.Lock.release(move lock)
+    refresh_snapshot(root,mut f,.Some("s"))?
+    let notes = follow_notes(root,thread)
+    assert !notes.contains("42") || !notes.contains("\"askId\":42")
+    let reference = bw.raw(bw.at(notes,0),"item")
+    let handle = bw.text(reference,"askId")
+    assert is_handle(handle)
+    let args = bw.put(reference,"reply",bw.q("use main"))
+    let actual = r#"{"askId":42,"reply":"use main"}"#
+    let text = "Please use main for this one"
+    let a = follow_reply_review(root,thread,"api","answer",args,text)
+    let b = follow_reply_review(root,thread,"api","answer",actual,text)
+    if !bw.flag(a,"ok") { return a }
+    let card = bw.raw(a,"value")
+    assert stable(card) == stable(bw.raw(b,"value"))
+    for alias in ["42.0","4.2e1"] {
+        let input = bw.put(actual,"askId",alias)
+        let review = follow_reply_review(root,thread,"api","answer",input,text)
+        assert bw.flag(review,"ok") && stable(card) == stable(bw.raw(review,"value"))
+        assert !bw.flag(follow_reply_review(root,thread,"api","answer",input,""),"ok")
+        assert !bw.flag(invoke_in_thread(root,root,"yolo",thread,"api","answer",input,text,"null"),"ok")
+    }
+    let rounded = bw.put(actual,"askId","42.0000000000000001")
+    assert !bw.flag(follow_reply_review(root,thread,"api","answer",rounded,text),"ok")
+    assert bw.num(bw.raw(card,"input"),"askId") == 42 && !card.contains("fixture-secret")
+    assert bw.text(bw.raw(card,"followReply"),"prompt") == "Which branch? [redacted]"
+    assert bw.text(card,"summary").contains("Which branch?") && bw.text(card,"reason") == "Starts a new job."
+    assert approval_line("A\u{1b}[31m\nB\u{202e}") == "A [31m B"
+    assert !bw.flag(follow_reply_review(root,thread,"api","answer",args,"invented"),"ok")
+    assert !bw.flag(follow_reply_review(root,thread,"api","answer",actual,""),"ok")
+    assert !bw.flag(follow_reply_review(root,thread,"api","answer",bw.put(args,"extra","true"),text),"ok")
+    assert !bw.flag(follow_reply_review(root,"other","api","answer",args,text),"ok")
+    assert !bw.flag(invoke_in_thread(root,root,"yolo",thread,"api","answer",actual,text,"null"),"ok")
+    assert !bw.flag(invoke_in_thread(root,root,"ask",thread,"api","answer",args,text,card),"ok")
+    assert !bw.flag(invoke_in_thread(root,root,"yolo",thread,"api","answer",args,text,card.replace("branch","changed")),"ok")
+    let sent = invoke_in_thread(root,root,"yolo",thread,"api","answer",args,text,card)
+    if !bw.flag(sent,"ok") { return sent }
+    assert sent.contains("recorded")
+    assert remove_follows(root,thread)
+    assert !bw.flag(invoke_in_thread(root,root,"yolo",thread,"api","answer",actual,text,card),"ok")
+    "ok"
+}
+
+test "Werk follow replies require explicit text, live handles, fresh prompts, exact approval and an ordinary write receipt" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, SystemKeyring, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-reply")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert bw.save(global_path(root),follow_config(port,"follow"))
+        let stop = std.sync.Atomic.new<u32>(0)
+        let (value,wires) = scope {
+            let task = fork { serve_fixture(listener,stop) }
+            let result = provide { FollowFixture(root), CancelMcpAt(deadline(15_000)) } {
+                exercise_reply(root) catch { Problem { message, .. } => message }
+            }
+            stop.store(1,std.sync.Ordering.Release)
+            let seen = std.tasks.Task.join<Vec<str>,std.tasks.NoError>(move task)
+            (result,seen.ok() ?? [])
+        }
+        assert value == "ok"
+        let writes: u64 = 0
+        for wire in wires {
+            if !wire.contains("Mcp-Name: answer") { continue }
+            writes += 1
+            assert !wire.contains("loop-follow:") && wire.contains("\"askId\":42") && wire.contains("\"reply\":\"use main\"")
+        }
+        assert writes == 1
+    }
+}

@@ -10,12 +10,29 @@ This package ports the host-facing parts of Werk's `packages/mcp` to Blood 0.0.2
 | --- | --- |
 | `call(name, args, root, cwd)` | The RPC result. Pass `args` as a JSON array string. |
 | `prepare(root, cwd, config_path, ephemeral, policy)` | An array of verified descriptors with `namespace`, `tool`, `description`, `inputSchema` and `access`. |
+| `prepare_assigned(root, cwd, policy, servers)` | Persistent discovery for an exact `Vec<str>` of server names. An empty vector retires the old grants and returns an empty array. |
 | `invoke(root, cwd, config_path, ephemeral, policy, server, tool, input)` | The successful MCP call result, including its content blocks. Pass `input` as a JSON object string. |
+| `invoke_cancellable(root, cwd, config_path, ephemeral, policy, server, tool, input)` | The same checks with a live host cancellation signal. |
+| `content(root, cwd, server, request)` | One granted content operation. The JSON action object omits `name`. |
+| `remote_skills(root, cwd, only, excluded = [])` | Static skill summaries. `only` is JSON `null` for all or an array of server names encoded as JSON. An empty array selects none. `excluded` is a `Vec<str>` of denied servers. |
+| `skill_review(root, cwd, name, file, approvals, cache)` | A version-bound review card or null when already approved. |
+| `remote_skill(root, cwd, name, file, approvals, mut cache)` | Verified UTF-8 instructions or a declared supporting file. Use an empty `file` for the main document. |
+| `management_review(root, cwd, project, input)` | A review card for a change or repair, or null. `project` is the project ID. |
+| `management(root, cwd, project, input, approved)` | A sanitized inspection result or the outcome of a reviewed change. Pass the host's original card or JSON null. |
+| `follow_review(root, thread, input, stop, writes)` | Review a follow or unfollow. `input` omits `action`. `stop` and `writes` are Booleans. |
+| `change_follow(root, thread, input, stop, writes, approved)` | Recheck and apply the proposal with its opaque `approvalKey`. The returned `worker` ticket is host-only. |
+| `follow_list(root, thread)` | Approved projections and their active or paused state. |
+| `follow_reply_review(root, thread, server, tool, args, user_text)` | A current-item review card or null for an unrelated tool call. |
+| `invoke_in_thread(root, cwd, policy, thread, server, tool, args, user_text, approved)` | Invoke a discovered persistent tool, enforcing reply checks again. Pass the complete accepted reply card or JSON null. |
 | `queue_install(root, link)` | A validated desktop install proposal. This internal adapter has no RPC channel. |
 
-All arguments are strings except the Boolean `ephemeral`. Supply absolute paths for the private application state directory `root` and active checkout `cwd`. The host resolves project and worktree IDs, checks caller permissions, filters subagent writes, and supplies the same policy it used for discovery. For an ephemeral turn, give that run its own private state directory. Resolve a CLI manifest relative to the invoking directory before changing directories. A relative path passed directly to the adapter resolves under `cwd`.
+Arguments are strings unless specified. `ephemeral` is a Boolean. Create a `SkillCache` with `skill_cache()` and pass verified version IDs as `approvals: Vec<str>`. Supply absolute paths for the private application state directory `root` and active checkout `cwd`. The host resolves project and worktree IDs, checks caller permissions, filters subagent writes, and supplies the same policy it used for discovery. For an ephemeral turn, give that run its own private state directory. Resolve a CLI manifest relative to the invoking directory before changing directories. A relative path passed directly to the adapter resolves under `cwd`.
 
 The host supplies `std.sys.Fs`, `std.sys.Env`, `std.sys.Clock` and `std.sys.Process`. The RPC wrapper also needs `std.sys.Net` and `std.sys.Random`. Discovery needs `std.sys.Random`, `std.os.Libc` and `std.tasks.Tasks`. Use `std.tasks.Tasks = std.tasks.PoolTasks` for concurrent startup. The manifest opts into FFI for the standard library's stderr diagnostic. A dependent executable must allow this dependency with `allow_ffi: true`. The desktop queue needs only `std.sys.Fs`.
+
+`ContentServices` is internal shorthand for the four base services plus `connectors.Cancellation`. Supply a `cancelled() -> bool` implementation for interruptible calls or `connectors.Uninterrupted` for a bounded call without a host signal. Transport reads check the signal at intervals of at most 100 ms. `management` also needs `std.sys.Net` and `std.sys.Random`. `change_follow` needs `std.sys.Random`. `valid_app_input(input) -> bool` is a pure shape check used before recording an application call. It grants no access.
+
+The worker and both reply APIs use `connectors.FollowSink`. Its `allowed(thread, input)`, `idle(thread)` and `deliver(thread, update)` callbacks return Booleans. Delivery must hold the thread lease and return true for an already appended key. `follow_notes(root, thread)` uses the same services and returns a JSON array string without an envelope. The filesystem helpers `follow_workers(root, thread) -> Vec<str>`, `follow_removed(root, thread, id) -> bool` and `remove_follows(root, thread) -> bool` support recovery, cancellation and deletion. `follow_worker(root, thread, id, generation) -> bool` runs one saved ticket with the sink and cancellation signal. These internal functions add no RPC channels.
 
 ### RPC tuples
 
@@ -80,6 +97,90 @@ A stdio server replaces `url` and `headers` with `command`, optional literal `ar
 - **Policy.** Only `yolo` permits explicitly granted writes. Other policies omit them. Required writes under those policies, required tools on optional servers, or a required server with no usable grants fail preflight. Optional startup failures produce a scrubbed stderr warning. The host must restrict subagents to read access. A grant covers the entire tool, so verify the provider and its read/write classification before trusting it.
 - **Transport.** Use HTTPS or HTTP on `localhost`, `127.0.0.1` or `[::1]`, without userinfo, query or fragment. The client sends curl configuration over a private pipe to `/usr/bin/curl`. It disables curlrc, redirects, globbing, proxies and retries. It uses system TLS verification. Stdio uses newline-delimited JSON, and Streamable HTTP accepts JSON or SSE responses. One deadline covers startup and pagination, followed by a separate call deadline. Messages and the aggregate tool catalog are limited to 4 MiB.
 
+### Persistent content permissions
+
+`werkAccess` is a BloodyWerk extension to persistent server entries. Each list grants only its exact, case-sensitive members. A tool grant implies no content access. Omitting a list grants nothing. Each list accepts up to 128 distinct values. A standalone wildcard and variable expansion are rejected. Keep `--ephemeral` manifests tools-only.
+
+This example configures a global server. It uses an illustrative host and a reference to a saved credential.
+
+```json
+{
+  "mcpServers": {
+    "issues": {
+      "url": "https://issues.example.invalid/mcp",
+      "headers": {"Authorization": "Bearer ${ISSUE_TOKEN}"},
+      "werkAccess": {
+        "resources": ["docs://guide"],
+        "templates": ["docs://{id}"],
+        "prompts": ["report"],
+        "skills": ["triage", "skill://issues/audit/SKILL.md"],
+        "events": ["issue.changed"]
+      },
+      "tools": {
+        "open_questions": {"access": "read"},
+        "answer": {"access": "write"}
+      }
+    }
+  }
+}
+```
+
+In a local saved conversation, use `werk_mcp` directly or through `call_tool` with namespace `werk`. The legacy `loop_mcp` and `loop` aliases also work. The host excludes ephemeral runs, subagents, review profiles, cloud and unattended turns from this application tool. Read-only runs receive inspection actions only. Saved denials and thread assignments are checked again at execution.
+
+| Action | Additional fields | Behavior |
+| --- | --- | --- |
+| `list`, `status` | Optional `name` for list, required for status | Redacted connection state. Status can probe a trusted server with grants. |
+| `search_catalog` | Optional `query` | Catalog suggestions without install arguments or icons. |
+| `add`, `update` | `name` and transport fields. Add also accepts `from_catalog` with optional `name`. | Propose a transport change. Use variable references for headers and environment values. Add grants separately in settings. |
+| `remove`, `enable`, `disable`, `sign_in` | `name` | Request explicit approval for the selected server. |
+| `trust` | None | Review current project file paths and hashes. Review the actual file before trusting hidden transport details. |
+| `list_resources`, `list_resource_templates` | `name` | Granted descriptors only, up to 20 pages. Templates grant metadata only. |
+| `read_resource` | `name`, `uri` | Read the exact allowed URI. Ignore other URIs returned by the peer. Never fetch a linked URL or open a local path. |
+| `list_prompts`, `get_prompt` | `name`, plus `prompt` and optional string-valued `arguments` for get | Check required and unknown arguments against the current listing. Return user or assistant content blocks as tool data. |
+| `events`, `follows` | `name` for events, none for follows | Inspect granted push schemas or the current thread's subscriptions. |
+| `follow`, `unfollow` | `name`, `event`, optional `arguments` and projection | Review a thread subscription or stop it by its exact server, event and arguments. |
+
+For example, the model can request `{"action":"get_prompt","name":"issues","prompt":"report","arguments":{"topic":"triage"}}`. A direct `connectors.content` call supplies `"issues"` separately. Resource, prompt and skill operations support stdio and Streamable HTTP. Prompts, skills and events allow up to 50 listing pages. Repeated cursors, duplicate granted identities, mismatched attachments and unsupported response roles fail closed. A raw resource or template grant cannot target `skill:`.
+
+Management proposals are human-reviewed even under `yolo`. The host reconstructs the request from the original call and compares the current source and proposal with the accepted card. An edited destination cannot inherit grants or credentials through this tool. Use the settings replacement flow to review such a change. A named lookup can offer repository trust, a missing-variable prompt for a global connection, or a new login for a static endpoint marked as needing authorization. Broad lists return immediately. Credential entry is a separate `mcp.setSecret` operation. Repair never writes the masked preview back to the configuration.
+
+### Remote skills
+
+The host merges verified static manifests into `skills` and the model's skill list. Exact local names take precedence. Use `load_skill` with `{"name":"issues:triage"}`, then `{"name":"issues:triage","file":"refs/guide.md"}` for a declared file. Bare names must resolve uniquely. For an explicitly granted unlisted URI, use `{"name":"issues:skill://issues/audit/SKILL.md"}`. The client attempts `skills/get` only for an exact URI grant. Remote skills have no local preview or file-open operation.
+
+The server must advertise resources and the skills extension. A SEP-2640 manifest must include the exact main URI. At most 512 files can appear under its folder, each at most 100 KiB. Decoded paths must be unique and cannot contain traversal or encoded separators. Every load checks the URI, byte count, SHA-256 digest and UTF-8. The main document needs top-level name and description fields. The review card shows the source and related paths without putting instructions in the transcript. Approval binds the account and the complete static version, including supporting files. The host keeps approved version IDs for the current turn only.
+
+The private in-memory cache holds at most 200 entries and 4 MiB, respects the smallest advertised TTL, defaults to 60 seconds and caps at ten minutes. A zero TTL disables reuse. Every access rechecks the connection. Suspended turns serialize the cache as null.
+
+### Push subscriptions and replies
+
+Only explicitly granted global Streamable HTTP servers can deliver events. For the example above, the following `werk_mcp` request watches one issue and permits an approved read to check the current question.
+
+```json
+{
+  "action": "follow",
+  "name": "issues",
+  "event": "issue.changed",
+  "arguments": {"issue": 7},
+  "subject": "Issue 7",
+  "notices": [{
+    "when": {"kind": "question"},
+    "label": "Question",
+    "category": "attention",
+    "key": "questionId",
+    "detail": "question",
+    "snapshot": {"tool": "open_questions", "rows": "items", "where": {"issue": 7}},
+    "response": {"tool": "answer", "text": "reply", "effect": "Sends an answer to the issue."}
+  }]
+}
+```
+
+- The first matching notice wins. Up to 24 rules can project flat scalar fields and safe HTTP or HTTPS links. Omitting `notices` accepts raw push data, clipped to 4,000 UTF-8 bytes, without catch-up. Use a projection to limit what reaches the transcript.
+- Each snapshot needs an explicit read grant, `readOnlyHint: true` and no destructive hint. It reads structured content. Optional `page.next` and `page.before` describe pagination, with a 50-page bound and cycle checks. `onMissingDetail` can enrich a push only from a matching item. On a gap or reconnect the client refreshes approved snapshots.
+- A response also needs a granted write under `yolo`, the same lookup key on the snapshot and a separate interactive approval for every reply. The server receives only the resolved item key and exact user-written text. Opaque `loop-follow:` references and literal IDs pass through the same gate. The client verifies that the item is still open and the prompt unchanged before sending. It never retries a write.
+- The host passes a private ticket to `--host-worker`. It resumes interrupted subscriptions on thread open or a later eligible turn. A lease limits each generation to one worker. The worker checks the selected thread, account, permissions and definitions, observes heartbeats and retries transient failures with bounded backoff. Forbidden streams pause. A changed account or projection requires reviewing the subscription again. Unfollow before changing the approved definition.
+- Journals in `root/mcp-follows/<thread digest>` checkpoint cursors and pending items atomically. Each thread permits 64 subscriptions. Each journal keeps at most 500 pending items, 500 recent event IDs and 200 delivered references. A full live inbox stops cursor advancement. The host appends keyed `mcp.update` events while the thread is idle and deduplicates a replay after a crash. Delivery starts no model turn. Removing the thread retires the journals.
+
 ## Authorization and lifecycle
 
 Persistent secrets use macOS Keychain through `/usr/bin/security` or Linux Secret Service through `/usr/bin/secret-tool`. `mcp-credentials.json` stores names and opaque slot references. Credential values travel through private pipes. There is no plaintext fallback. An unavailable saved slot blocks substitution of a different ambient account. Replacing a client ID deletes its locally bound grants.
@@ -90,14 +191,18 @@ Sign-in is synchronous and waits up to three minutes for a browser response. A c
 
 The host API carries no connection handle. Discovery records a random preflight ID and digests of the verified grants in `mcp-verified-*.json`. Invocation rechecks the approved files, policy, resolved transport and credentials, then reopens the server, verifies the selected tool definition and makes one call. A changed definition or failed transport invalidates that ephemeral server's receipt. An application error is returned without replaying the call. The API supports independent tools that work in a fresh session. A workflow that requires several calls in one live session needs a host with a longer-lived connection handle. When several prepares share a state directory, checkout and manifest path, the latest one replaces the previous receipt.
 
-The client negotiates the 2025-11-25 initialize flow with support for 2025-06-18, 2025-03-26 and 2024-11-05 responses. It also handles 2026-07-28 `server/discover` when initialization is explicitly unsupported or receives HTTP 400. It terminates negotiated HTTP sessions with a bounded DELETE and closes child processes. A restart or sign-in reports a connection snapshot. A later list shows idle once the probe has closed.
+Scoped discovery filters exact names before credential resolution, OAuth renewal, process launch or HTTP discovery. It binds a sorted digest of each assigned name into the receipt. The scheduler must still enforce the bot's live per-tool permissions. A follow account binding survives OAuth token renewal. A new login, changed destination, new credential binding or altered server entry invalidates it.
+
+The client negotiates the 2025-11-25 initialize flow with support for 2025-06-18, 2025-03-26 and 2024-11-05 responses. It also handles 2026-07-28 `server/discover` when initialization is explicitly unsupported or receives HTTP 400. Push events negotiate the 2026 protocol directly. Streamable HTTP generates `Mcp-Method`, `Mcp-Name` and eligible `Mcp-Param-*` headers from the actual modern request and static SEP-2243 declarations. It terminates negotiated HTTP sessions with a bounded DELETE and closes child processes. Restart and sign-in report connection snapshots. A later list shows idle once the probe has closed.
 
 ### Limits
 
 - The host owns project/worktree resolution, CLI error and exit mapping, dedicated environment cleanup, session export redaction, model dispatch and subagent authorization. Keep state directories private. Keep trusted manifests, executable paths and credentials outside untrusted checkouts.
 - The package scrubs exact resolved values from descriptors, result keys and values, and checks decoded MCP binary attachments. Arbitrarily transformed output, process inspection, external files, and downstream side effects require separate isolation.
-- This interface covers MCP tool discovery and calls. It does not implement remote skills, prompts, follow subscriptions, legacy separate SSE endpoints, unsolicited browser authorization, server-initiated sampling or interactive tool elicitation. Unsupported requests fail closed. No external OAuth broker, client metadata document service or provider-specific approval UI is included.
-- The implementation targets macOS and Linux. Verification here used macOS, isolated loopback HTTP and a real Blood stdio child. Tests substitute only the OS credential store and browser launcher during OAuth. They use no live accounts, public endpoints or external MCP packages. Vendor metadata, real keyring access, live HTTPS and Linux desktop integration remain unverified.
+- The event and snapshot argument validator implements a bounded local JSON Schema subset for objects, arrays, primitive types, unions, equality and bounds. Unsupported assertion keywords and external references fail closed. The advertised payload schema is metadata. A notice selects fields independently. A live stream uses the SEP-3415 push transport only. There is no separate SSE endpoint, polling or webhook fallback.
+- Dynamic skills, full YAML interpretation, editable MCP approval cards, server-initiated sampling, interactive tool elicitation and unsolicited browser authorization are outside this adapter. There is no external OAuth broker, client metadata document service or provider-specific approval UI. Explicit `sign_in`, `trust` and `update` remain available when a targeted repair cannot be inferred safely.
+- Keep credentials out of prompts, arguments and model output. Before an approval can suspend a batch, the host strips malformed MCP application arguments from queued calls and their private assistant message. It omits rejected arguments from the tool event as well. Arbitrary text supplied elsewhere can still enter transcripts.
+- Verification used macOS, isolated loopback HTTP, a real Blood stdio child and the compiled CLI worker. OAuth fixtures substitute the OS credential store and browser launcher. They use no live accounts, public endpoints or external MCP packages. Real keyring access, vendor metadata, live HTTPS, Linux desktop integration and Windows execution remain unverified. The native keyring adapter supports macOS and Linux.
 
 ## Upstream mapping
 
@@ -107,12 +212,18 @@ The client negotiates the 2025-11-25 initialize flow with support for 2025-06-18
 | `config.ts`, `config-store.ts`, `trust.ts`, `secrets.ts` | `store.blood`, `config.blood`, `environment.blood`, `keyring.blood` |
 | `run-config.ts`, `run.ts`, `docs/cli-ci-contract.md` | `config.blood`, `provider.blood`, `json.blood` |
 | `manager.ts`, `tool-client.ts` and MCP SDK wire operations | `protocol.blood`, `stdio.blood`, `http.blood` |
+| `service.ts`, `manager.ts`, resources and prompts | `content.blood`, `pages.blood`, `content_tests.blood` |
+| `mcp-app-tool.ts` and its tests | `app_input.blood`, `management*.blood`, `host/mcp_tools.blood`, `host/mcp_execute.blood` |
+| `skills.ts`, `skills.test.ts`, `host/src/handlers/skill-handlers.ts` | `skill_manifest.blood`, `skills.blood`, `skills_tests.blood`, `host/mcp_skills.blood` |
+| `events.ts`, `host/src/mcp-subscription.ts`, `threads/thread-follows.ts`, `threads/follow-updates.ts` and their tests | `event_schema.blood`, `number_identity.blood`, `follow_*.blood`, `host/mcp_worker.blood` and `host/mcp_*tests.blood` |
 | `catalog.ts`, `icons.ts`, `google-icons.ts` | `catalog.blood`, `catalog_data.blood`, `registry.blood` |
 | `oauth.ts`, `clients.ts`, `test/oauth-server.ts` | `oauth.blood`, `oauth_browser.blood`, `signin.blood`, `clients.blood`, `oauth_tests.blood` |
 
 ## Verification from a clean checkout
 
-Run `blood test -k 'MCP'` at the workspace root with Blood 0.0.25. The normal tests need no prebuilt fixture or extra harness. The standalone [stdio smoke target](tests/stdio/main.blood) is a separate executable package. It launches its own compiled binary as the child, checks the exact environment, handles pagination and notifications, and verifies a UTF-8 call and credential redaction.
+Run `blood test packages/connectors/*.blood` and `blood test -k 'host.MCP'` at the workspace root with Blood 0.0.25. The regular host tests use the private worker entry inline. To verify the separate process, pass an absolute path to a freshly built CLI using `BLOODYWERK_TEST_BIN=/absolute/path/to/werk blood test -k 'host.MCP'`. The fixture launches `--host-worker` with a synthetic profile and a numeric loopback endpoint, then waits for it to exit.
+
+The standalone [stdio smoke target](tests/stdio/main.blood) is a separate executable package. It launches its own compiled binary as the child, checks the exact environment, handles pagination and notifications, and verifies resources, prompts, skill review and loading, a UTF-8 call and credential redaction.
 
 The following commands run isolated checks, all connector and shared helper tests, and that standalone executable. Set `BLOOD` to the absolute compiler path if it is outside `PATH`.
 

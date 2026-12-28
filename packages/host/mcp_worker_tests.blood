@@ -1,0 +1,118 @@
+namespace host
+
+priv fn mcp_event_session() -> Vec<str> {
+    let discovery = r#"{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"extensions":{"io.modelcontextprotocol/events":{}}}}"#
+    let events = r#"{"resultType":"complete","events":[{"name":"library.returns","delivery":["push"],"inputSchema":{"type":"object","required":["branch"],"properties":{"branch":{"type":"string"}}},"payloadSchema":{"type":"object"}}]}"#
+    [mcp_response(1,discovery),mcp_response(2,events)]
+}
+
+priv fn mcp_event_stream() -> str {
+    let data = ""
+    for pair in [
+        ("active",r#"{"heartbeatMs":5000,"cursor":"start"}"#),
+        ("event",r#"{"name":"library.returns","eventId":"one","cursor":"after","timestamp":"today","data":{"branch":"north","title":"Synthetic book","extra":"hidden"}}"#),
+        ("terminated",r#"{"error":{"code":-32024,"message":"forbidden"}}"#)
+    ] {
+        let (name,fields) = pair
+        let params = bw.put(fields,"_meta",r#"{"io.modelcontextprotocol/subscriptionId":3}"#)
+        data.push("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/$name\",\"params\":$params}\n\n")
+    }
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${data.len()}\r\nConnection: close\r\n\r\n$data"
+}
+
+/// Use the same explicit packaged-binary opt-in as the CLI fixture suite.
+/// Otherwise run the private entry inline. Neither path detaches a process.
+priv fn mcp_test_worker(binary: str, ticket: str, h: Home) -> u8 needs { Services } {
+    if binary.is_empty() { return worker(ticket) }
+    if !std.path.is_abs(binary) { return 255 }
+    let cmd = std.sys.command(binary)
+    cmd.args = ["--host-worker"]
+    cmd.env = .Some(["HOME=${h.root}","BLOODYWERK_HOME=${h.root}","TMPDIR=${h.root}","PATH=/usr/bin:/bin","LC_ALL=C"])
+    cmd.cwd = h.cwd.clone()
+    cmd.timeout_ns = 15_000_000_000
+    let child = std.sys.spawn_stdin(cmd) catch { std.sys.IoError { .. } => return 255 }
+    child.write_all(ticket) catch { std.sys.IoError { .. } => { child.abort(); return 255 } }
+    child.close_stdin()
+    let result = child.close() catch { std.sys.IoError { .. } => return 255 }
+    if !result.stdout.is_empty() || !result.stderr.is_empty() || result.timed_out { return 255 }
+    match result.status { .Code(c) => c, _ => 255u8 }
+}
+
+test "MCP follow worker appends only projected updates, starts no turn and rejects an unbound ticket" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, connectors.Uninterrupted } {
+        let binary = std.sys.Env.var_non_empty("BLOODYWERK_TEST_BIN") ?? ""
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-mcp-worker")?
+            defer tmp.close_quiet()
+            std.sys.Env.Test.set("HOME",tmp.path())
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let thread = new_thread(h,"{}")?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let config = mcp_test_config(port,r#"{"events":["library.returns"]}"#)
+            assert bw.save(std.path.join(h.root,"mcp.json"),config)
+            let input = r#"{"name":"demo","event":"library.returns","arguments":{"branch":"north"},"notices":[{"when":{"branch":"north"},"label":"Returned","detail":"title"}]}"#
+            assert mcp_thread_permission(h,thread,input)
+            let replies: Vec<str> = []
+            for _ in 0..3 { for response in mcp_event_session() { replies.push(response.clone()) } }
+            replies.push(mcp_event_stream())
+            let (status,wires) = scope {
+                let server = fork { serve(listener,replies) }
+                let card = verified(connectors.follow_review(h.root,thread,input,false,false))
+                assert protocol.validate_schema("PendingAction",card).is_empty()
+                let request = bw.raw(bw.raw(card,"proposal"),"request")
+                assert bw.text(request,"type") == "mcp.follow" && bw.text(request,"account").len() == 64
+                let saved = verified(connectors.change_follow(h.root,thread,input,false,false,bw.text(card,"approvalKey")))
+                let ticket = bw.put(bw.put(bw.raw(saved,"worker"),"root",bw.q(h.root)),"cwd",bw.q(h.cwd))
+                assert worker(bw.put(ticket,"name",bw.q("unbound"))) == 2
+                assert worker(bw.put(ticket,"generation",bw.q("00000000-0000-0000-0000-000000000000"))) == 1
+                let code = mcp_test_worker(binary,ticket,h)
+                (code,server.join_ok())
+            }
+            assert status == 0 && wires.len() == 7
+            assert wires[0].contains("server/discover") && wires[6].contains("events/stream")
+            let info = selected_session(h,thread)?
+            let events = bw.items(session_events(h,thread,info)?)
+            assert bw.text(info,"status") == "idle" && events.len() == 1
+            let event = events[0]
+            assert protocol.validate_schema("CoreEvent",event).is_empty()
+            assert bw.text(event,"type") == "mcp.update" && bw.text(event,"message").contains("Synthetic book")
+            assert !event.contains("hidden") && bw.text(bw.raw(event,"card"),"label") == "Returned"
+            assert mcp_append(h,thread,event)
+            assert bw.num(selected_session(h,thread)?,"nextSeq") == 1
+            assert connectors.follow_workers(h.root,thread).is_empty()
+            let stop = verified(connectors.follow_review(h.root,thread,input,true,false))
+            assert protocol.validate_schema("PendingAction",stop).is_empty() && !stop.contains("account")
+            let project = bw.text(info,"projectId")
+            assert mcp_project_threads(h,project).contains(thread)
+            let deny = r#"[{"type":"settings.addRule","rule":{"decision":"deny","match":{"kind":"mcp","server":"demo","tool":"follow"}}}]"#
+            let _ = verified(settings.call("settings",deny,h.root,h.cwd))
+            assert !mcp_thread_permission(h,thread,input)
+            let _ = verified(call("deleteThread","[${bw.q(thread)}]",h.root,h.cwd))
+            assert verified(connectors.follow_list(h.root,thread)) == "[]"
+        }
+    }
+}
+
+test "MCP passive delivery respects the exact checkout, the turn lease and archive state" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-mcp-delivery")?
+            defer tmp.close_quiet()
+            std.sys.Env.Test.set("HOME",tmp.path())
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let thread = new_thread(h,"{}")?
+            let key = std.enc.hex_32(std.crypto.sha256("unit"))
+            let event = "{\"type\":\"mcp.update\",\"key\":\"$key\",\"message\":\"A passive update\"}"
+            let lock = lock_thread(h,thread)?
+            assert !mcp_append(h,thread,event)
+            std.sys.Fs.Lock.release(move lock)
+            assert !mcp_append(at_home(h.root,h.root),thread,event)
+            assert mcp_append(h,thread,event) && mcp_append(h,thread,event)
+            let _ = workspace_value(h,"archiveThreads","[[${bw.q(thread)}],true]")?
+            assert !mcp_append(h,thread,event) && !mcp_thread_permission(h,thread,"{}")
+        }
+    }
+}

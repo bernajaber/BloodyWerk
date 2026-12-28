@@ -1,0 +1,206 @@
+/// Remote skill discovery, review and file reads. The host retains approvals
+/// for the current conversation scope. A cache entry never conveys authority.
+namespace connectors
+
+priv struct CachedSkill {
+    key: str,
+    expires: u64,
+    data: str
+}
+
+pub struct SkillCache {
+    priv entries: Vec<CachedSkill> = []
+}
+
+pub fn skill_cache() -> SkillCache { SkillCache {} }
+
+/// A suspended turn is serializable. Only the approved version IDs may survive
+/// that boundary. The in-memory cache must not leak unapproved remote contents.
+impl std.Json for SkillCache {
+    fn to_json(_x: SkillCache, mut out: [u8], mut at: u64) { std.json.put(mut out, mut at, "null") }
+    fn from_json(bytes: [u8], mut at: u64) -> SkillCache fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SkillCache fails { std.json.Bad } {
+        let start = at
+        let token = std.json.lex(bytes, mut at)
+        if !(token is .Null) { fail std.json.Bad { at: start, expected: "null", found: token } }
+        skill_cache()
+    }
+    fn absent() -> SkillCache fails { std.json.Bad } { skill_cache() }
+}
+
+priv fn cached(cache: SkillCache, key: str, now: u64) -> Option<CachedSkill> {
+    for entry in cache.entries {
+        if entry.expires > now && entry.key == key { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn remember_skill(mut cache: SkillCache, key: str, data: str, until: u64) needs { std.sys.Clock } {
+    let now = bw.now()
+    if until <= now || data.len() > MAX_MESSAGE { return }
+    let next: Vec<CachedSkill> = []
+    let size = data.len()
+    // Bound entry count and aggregate bytes even when every URI has a large manifest.
+    for row in cache.entries {
+        if row.expires <= now || row.key == key || next.len() >= 199 || size + row.data.len() > MAX_MESSAGE { continue }
+        size += row.data.len()
+        next.push(row.clone())
+    }
+    let entries: Vec<CachedSkill> = [CachedSkill { key: key.clone(), data: data.clone(), expires: until }]
+    for row in next { entries.push(row.clone()) }
+    cache.entries = entries
+}
+
+priv fn skill_summary(pin: Binding, row: str) -> str fails { Problem } {
+    let m = skill_manifest(pin, row)?
+    let description = bw.text(bw.raw(row,"frontmatter"), "description")
+    let label = " (from ${m.server})"
+    let summary = "{\"name\":${bw.q(m.name)},\"description\":${bw.q(description)},\"server\":${bw.q(m.server)},\"uri\":${bw.q(m.uri)},\"label\":${bw.q(label)}}"
+    transform(summary, pin.launch.secrets, false, 0)?
+}
+
+priv fn skill_list(root: str, cwd: str, only: str, excluded: Vec<str>) -> str needs { BoundServices } fails { Problem } {
+    if !bw.local_path(root) { fail bad_request() }
+    let servers: Vec<str> = if only == "null" { [] } else {
+        std.json.decode<Vec<str>>(only) catch { std.json.Bad { .. } => fail bad_request() }
+    }
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    let size: u64 = 2
+    for file in files_for(root, folders(cwd)?) {
+        for entry in file.entries {
+            let name = entry.server.name
+            if !seen.insert(name.clone()) || !file.trusted || entry.disabled || entry.server.access.skills.is_empty() ||
+                excluded.contains("*") || excluded.contains(name) || (only != "null" && !servers.contains(name)) { continue }
+            checkpoint()?
+            let pin = bound(root, cwd, name) catch { Problem { .. } => continue }
+            let (rows, _) = read_content(root, cwd, pin, .Skills, "", "{}") catch { Problem { .. } => continue }
+            for row in bw.items(rows) {
+                let summary = skill_summary(pin, row) catch { Problem { .. } => continue }
+                size += summary.len() + 1
+                if size > MAX_MESSAGE || out.len() >= 1024 { fail Problem { message: "MCP skills catalog too large." } }
+                out.push(move summary)
+            }
+        }
+    }
+    checkpoint()?
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Only a null filter means unrestricted. The empty array grants no servers.
+pub fn remote_skills(root: str, cwd: str, only: str, excluded: Vec<str> = []) -> str needs { ContentServices } {
+    provide { SystemKeyring } {
+        let result = skill_list(root, cwd, only, excluded) catch { Problem { message, .. } => return bw.err(message) }
+        bw.ok(result)
+    }
+}
+
+priv struct Selection {
+    pin: Binding,
+    manifest: Manifest,
+    file: RemoteFile,
+    expires: u64
+}
+
+priv fn resolve_skill(root: str, cwd: str, name: str, file: str, mut cache: SkillCache) -> Selection
+    needs { BoundServices } fails { Problem } {
+    checkpoint()?
+    let pos = name.find(":") catch { NotFound { .. } => fail skill_invalid() }
+    let server = name[0..pos].clone()
+    let target = name[pos + 1..name.len()].clone()
+    if target.starts_with("skill://") { let _ = skill_root(target)? }
+    if target.is_empty() || target.len() > 4096 || controls(target) { fail skill_invalid() }
+    let pin = bound(root, cwd, server)?
+    let key = digest("entry\0${pin.account}\0${pin.source}\0$target")
+    let row = ""
+    let until: u64 = 0
+    if cached(cache, key, bw.now()) is .Some(hit) {
+        row = hit.data
+        until = hit.expires
+    } else {
+        let (data, ttl) = read_content(root, cwd, pin, .Manifest, target, "{}")?
+        row = data
+        until = std.u64.saturating_add(bw.now(), ttl ?? 60_000)
+    }
+    let manifest = skill_manifest(pin, row)?
+    let selected = skill_file(manifest, file)?
+    remember_skill(mut cache, key, row, until)
+    Selection { pin, manifest, file: selected, expires: until }
+}
+
+priv fn load_verified(root: str, cwd: str, selected: Selection, mut cache: SkillCache) -> str
+    needs { BoundServices } fails { Problem } {
+    let file = selected.file
+    let pin = selected.pin
+    let key = digest("file\0${selected.manifest.approval}\0${file.uri}\0${file.hash}")
+    if cached(cache, key, bw.now()) is .Some(hit) { return hit.data.clone() }
+    let (item, _) = read_content(root, cwd, pin, .SkillFile, file.uri, "{}")?
+    let text = verified_text(file, item, pin.launch.secrets)?
+    remember_skill(mut cache, key, text, selected.expires)
+    text
+}
+
+/// Terminal approval summaries are printed as plain text. Keep untrusted
+/// line breaks, terminal controls and bidi overrides out of that surface.
+priv fn approval_line(raw: str) -> str {
+    let out = std.text.Builder.with_capacity(300)
+    let end = raw.floor_char_boundary(std.num.min(297,raw.len()))
+    for c in raw[0..end].chars() {
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 0x2028 && c <= 0x202e) ||
+            (c >= 0x2066 && c <= 0x2069) || c == 0x061c || c == 0x200e || c == 0x200f { out.push_char(std.text.Char(32)) }
+        else { out.push_char(std.text.Char(c)) }
+    }
+    if end < raw.len() { out.push_char(std.text.Char(0x2026)) }
+    out.finish().trim()
+}
+
+priv fn review_skill(root: str, cwd: str, name: str, file: str, approvals: Vec<str>, cache: SkillCache) -> str
+    needs { BoundServices } fails { Problem } {
+    let temporary = cache.clone()
+    let selected = resolve_skill(root, cwd, name, file, mut temporary)?
+    let m = selected.manifest
+    if approvals.contains(m.approval) { return "null" }
+    if !file.is_empty() { fail approval_needed() }
+    let raw = load_verified(root, cwd, selected, mut temporary)?
+    let _ = skill_body(m, raw)?
+    let input = "{\"skill\":${bw.q(m.name)},\"uri\":${bw.q(m.uri)},\"files\":${std.json.encode(m.paths)}}"
+    let reason = "Instructions from ${m.server} may tell the agent to run commands or edit files."
+    let summary = approval_line("Load MCP skill ${m.name}")
+    "{\"kind\":\"mcp\",\"server\":${bw.q(m.server)},\"tool\":\"load_skill\",\"input\":$input,\"summary\":${bw.q(summary)},\"reason\":${bw.q(reason)},\"approvalKey\":${bw.q(m.approval)}}"
+}
+
+/// Returns a verified, content-bound approval card without the instructions.
+/// Supporting files cannot create a new approval and are not read at this step.
+pub fn skill_review(root: str, cwd: str, name: str, file: str, approvals: Vec<str>, cache: SkillCache) -> str
+    needs { ContentServices } {
+    provide { SystemKeyring } {
+        let card = review_skill(root, cwd, name, file, approvals, cache) catch { Problem { message, .. } => return bw.err(message) }
+        bw.ok(card)
+    }
+}
+
+priv fn skill_output(root: str, cwd: str, name: str, file: str, approvals: Vec<str>, mut cache: SkillCache) -> str
+    needs { BoundServices } fails { Problem } {
+    let selected = resolve_skill(root, cwd, name, file, mut cache)?
+    let m = selected.manifest
+    if !approvals.contains(m.approval) { fail approval_needed() }
+    let raw = load_verified(root, cwd, selected, mut cache)?
+    checkpoint()?
+    if !file.is_empty() { return raw }
+    let body = skill_body(m, raw)?
+    let out = "Skill: ${m.name}\n\nSource: MCP server \"${m.server}\" (${m.uri})\n\n$body"
+    if !m.paths.is_empty() { out.push("\n\nOther files, read with load_skill's file:\n- ${std.text.join(m.paths, "\n- ")}") }
+    out
+}
+
+/// The host supplies opaque version IDs only from actual approved actions.
+/// A model argument or a write policy is never accepted as approval.
+pub fn remote_skill(root: str, cwd: str, name: str, file: str, approvals: Vec<str>, mut cache: SkillCache) -> str
+    needs { ContentServices } {
+    provide { SystemKeyring } {
+        let value = skill_output(root, cwd, name, file, approvals, mut cache) catch { Problem { message, .. } => return bw.err(message) }
+        bw.ok(bw.q(value))
+    }
+}

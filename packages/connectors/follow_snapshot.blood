@@ -1,0 +1,184 @@
+/// The host owns thread eligibility, its turn lease and the transcript.
+/// Incoming events have no access to the model, tool runner or settings.
+namespace connectors
+
+pub service FollowSink {
+    fn allowed(thread: str, input: str) -> bool
+    fn idle(thread: str) -> bool
+    fn deliver(thread: str, update: str) -> bool
+}
+
+priv bundle FollowServices = { BoundServices, FollowSink }
+
+priv struct SnapshotPage {
+    key: str,
+    data: str
+}
+
+priv struct SnapshotCache {
+    pages: Vec<SnapshotPage> = [],
+    bytes: u64 = 0
+}
+
+priv fn live_binding(root: str, f: Follow) -> Binding needs { FollowServices } fails { Problem } {
+    // Heartbeats can advance the revision while a user reviews an item.
+    // Only commits require an exact revision, reads require the same generation.
+    let .Some(saved) = load_follow(root,f.thread,follow_id(f.thread,f.input))? else { fail stopped() }
+    if saved.generation != f.generation || saved.phase == "paused" || saved.account != f.account ||
+        saved.input != f.input || saved.eventDigest != f.eventDigest || saved.definitions != f.definitions { fail stopped() }
+    if !FollowSink.allowed(f.thread,f.input) { fail stopped() }
+    follow_binding(root,f.input,f.account)?
+}
+
+priv fn snapshot_page(root: str, f: Follow, tool: str, args: str, mut cache: SnapshotCache) -> str
+    needs { FollowServices } fails { Problem } {
+    let key = digest("$tool:${stable(args)}")
+    for page in cache.pages { if page.key == key { return page.data.clone() } }
+    if cache.pages.len() >= 256 { fail follow_problem("Too many snapshot reads.") }
+    let expected = bw.text(f.definitions,tool)
+    if expected.len() != 64 || !std.enc.is_lower_hex(expected) { fail inaccessible() }
+    let pin = live_binding(root,f)?
+    if access_for(pin.launch.server,tool) != "read" { fail inaccessible() }
+    let x = begin(pin.launch.server,tool,args,expected)?
+    x.snapshot = true
+    let reply = perform(pin.launch,mut x,pin.launch.secrets)?
+    let _ = live_binding(root,f)?
+    let result = bw.raw(reply,"structuredContent")
+    if !is_object(result) { fail malformed() }
+    cache.bytes += result.len()
+    if cache.bytes > MAX_MESSAGE * 4 { fail follow_problem("Snapshot results exceed the size limit.") }
+    cache.pages.push(SnapshotPage { key, data: result.clone() })
+    result
+}
+
+priv fn snapshot_rows(root: str, f: Follow, snap: str, lookup: str, mut cache: SnapshotCache) -> Vec<str>
+    needs { FollowServices } fails { Problem } {
+    let page = bw.raw(snap,"page")
+    let base = if has(snap,"arguments") { bw.raw(snap,"arguments") } else { "{}" }
+    for key in bw.keys(lookup) { base = bw.put(base,key,bw.raw(lookup,key)) }
+    let args = base.clone()
+    let seen = Set.new<str>()
+    let rows: Vec<str> = []
+    loop {
+        if seen.len() >= 50 { fail follow_problem("Too many snapshot pages.") }
+        let result = snapshot_page(root,f,bw.text(snap,"tool"),args,mut cache)?
+        let data = bw.raw(result,bw.text(snap,"rows"))
+        if !data.starts_with("[") { fail malformed() }
+        for row in bw.items(data) {
+            if !is_object(row) { fail malformed() }
+            if !matches_filter(row,bw.raw(snap,"where")) || !matches_filter(row,lookup) { continue }
+            if rows.len() >= 16_384 { fail follow_problem("Too many snapshot rows.") }
+            rows.push(row.clone())
+        }
+        if !is_object(page) || is_object(lookup) { break }
+        let cursor = bw.raw(result,bw.text(page,"next"))
+        if cursor == "null" { break }
+        if !scalar(cursor) || cursor.len() > 8192 { fail malformed() }
+        if !seen.insert(number_key(cursor)) { fail follow_problem("Repeated snapshot page cursor.") }
+        args = bw.put(base,bw.text(page,"before"),cursor)
+    }
+    rows
+}
+
+priv fn rule_for(f: Follow, item: Notice) -> str {
+    let .Some(index) = item.rule else { return "null" }
+    if index >= 24 { return "null" }
+    bw.at(bw.raw(f.input,"notices"),index)
+}
+
+/// Replies never reuse the push body or an earlier snapshot. Only a fresh
+/// lookup returning the exact key and passing the approved filter is eligible.
+priv fn current_fields(root: str, f: Follow, item: Notice) -> Option<str>
+    needs { FollowServices } fails { Problem } {
+    let rule = rule_for(f,item)
+    if !has(rule,"response") || !scalar(item.value) { return .None }
+    let lookup = bw.put("{}",bw.text(rule,"key"),item.value)
+    let cache = SnapshotCache {}
+    let rows = snapshot_rows(root,f,bw.raw(rule,"snapshot"),lookup,mut cache)?
+    if rows.len() != 1 { return .None }
+    .Some(display_fields(rule,rows[0]))
+}
+
+priv fn fill_detail(root: str, f: Follow, mut item: Notice) needs { FollowServices } fails { Problem } {
+    let rule = rule_for(f,item)
+    let snap = bw.raw(rule,"snapshot")
+    if !bw.flag(snap,"onMissingDetail") || !has(rule,"detail") || has(rule,"response") ||
+        has(item.display,"detail") || !scalar(item.value) { return }
+    let key = if has(snap,"key") { bw.text(snap,"key") } else { bw.text(rule,"key") }
+    let cache = SnapshotCache {}
+    let rows = snapshot_rows(root,f,snap,"null",mut cache) catch {
+        error => {
+            // Enrichment is optional. A revoked grant is never optional.
+            if error.stop_stream { fail error }
+            return
+        }
+    }
+    for row in rows {
+        if number_key(bw.raw(row,key)) != number_key(item.value) { continue }
+        let fields = display_fields(rule,row)
+        for name in ["detail","link"] {
+            if !has(item.display,name) && has(fields,name) { item.display = bw.put(item.display,name,bw.raw(fields,name)) }
+        }
+        break
+    }
+}
+
+priv fn update_event(f: Follow, item: Notice, fields: str) -> str {
+    let rule = rule_for(f,item)
+    let heading = subject(f.input)
+    let name = bw.text(f.input,"name")
+    let label = if is_object(rule) { bw.text(rule,"label") } else { "Update" }
+    let detail = if is_object(rule) { bw.text(fields,"detail") } else { item.message.clone() }
+    let url = bw.text(bw.raw(fields,"link"),"url")
+    let body = if is_object(rule) { label.clone() } else { item.message.clone() }
+    if is_object(rule) && !detail.is_empty() { body.push(": $detail") }
+    if !url.is_empty() { body.push(": $url") }
+    let message = "$name · $heading - $body"
+    let event = "{\"type\":\"mcp.update\",\"key\":\"${notice_key(f,item)}\",\"message\":${bw.q(message)}}"
+    if is_object(rule) || has(f.input,"subjectUrl") {
+        let card = "{\"server\":${bw.q(name)},\"subject\":${bw.q(heading)},\"label\":${bw.q(label)}}"
+        if has(f.input,"subjectUrl") { card = bw.put(card,"subjectUrl",bw.raw(f.input,"subjectUrl")) }
+        if has(rule,"category") { card = bw.put(card,"category",bw.raw(rule,"category")) }
+        if !detail.is_empty() { card = bw.put(card,"detail",bw.q(detail)) }
+        if !url.is_empty() { card = bw.put(card,"link",bw.raw(fields,"link")) }
+        event = bw.put(event,"card",card)
+    }
+    event
+}
+
+priv fn drain(root: str, mut f: Follow) needs { FollowServices } fails { Problem } {
+    while !f.pending.is_empty() && FollowSink.idle(f.thread) {
+        let item = f.pending[0].clone()
+        let fields: Option<str> = if has(rule_for(f,item),"response") { current_fields(root,f,item)? } else { .Some(item.display.clone()) }
+        let _ = live_binding(root,f)?
+        // Serialize against unfollow through append. The host takes its turn
+        // lock without waiting, rechecks eligibility and deduplicates the key.
+        let lock = journal_lock(root,f.thread)?
+        defer std.sys.Fs.Lock.release(move lock)
+        assert_current(root,f)?
+        if fields is .Some(data) {
+            if !FollowSink.deliver(f.thread,update_event(f,item,data)) { return }
+        }
+        delivered(mut f,fields.is_some())
+        write_follow(root,mut f)?
+    }
+}
+
+priv fn refresh_snapshot(root: str, mut f: Follow, cursor: Option<str>) needs { FollowServices } fails { Problem } {
+    drain(root,mut f)?
+    let rules = bw.items(bw.raw(f.input,"notices"))
+    let cache = SnapshotCache {}
+    for i in 0..rules.len() {
+        let rule = rules[i]
+        if !has(rule,"snapshot") || f.pending.len() >= INBOX_LIMIT { continue }
+        for row in snapshot_rows(root,f,bw.raw(rule,"snapshot"),"null",mut cache)? {
+            if projected(rule,i,row,"null") is .Some(item) { enqueue(mut f,item,false)? }
+            if f.pending.len() >= INBOX_LIMIT { break }
+        }
+    }
+    let _ = live_binding(root,f)?
+    checkpoint_event(mut f,cursor,"")
+    f.phase = "active"
+    commit_follow(root,mut f)?
+    drain(root,mut f)?
+}

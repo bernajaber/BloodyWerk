@@ -27,6 +27,16 @@ priv fn curl_value(value: str) -> str fails { Problem } {
     "\"$quoted\""
 }
 
+/// SEP-2243 routing headers are generated solely from the actual request.
+/// Wrapping the sentinel itself avoids ambiguity for a literal base64 name.
+priv fn routing_value(value: str) -> str {
+    let wrap = value.is_empty() || value.trim() != value || (value.starts_with("=?base64?") && value.ends_with("?="))
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) > 126 { wrap = true; break }
+    }
+    if wrap { "=?base64?${std.enc.base64_str(value, .Standard)}?=" } else { value.clone() }
+}
+
 priv fn curl_config(req: HttpRequest) -> str fails { Problem } {
     if !endpoint(req.url, req.verb == "GET") { fail invalid() }
     if req.verb != "POST" && req.verb != "GET" && req.verb != "DELETE" { fail invalid() }
@@ -39,6 +49,19 @@ priv fn curl_config(req: HttpRequest) -> str fails { Problem } {
         } else {
             if !is_object(req.body) || !bw.valid(req.body) { fail malformed() }
             config.push("header = \"Content-Type: application/json\"\n")
+            if req.version == MODERN {
+                let method = bw.text(req.body, "method")
+                config.push("header = ${curl_value("Mcp-Method: $method")?}\n")
+                let field = match method {
+                    "resources/read" => "uri",
+                    "tools/call" | "prompts/get" | "events/stream" => "name",
+                    _ => ""
+                }
+                if !field.is_empty() {
+                    let value = routing_value(bw.text(bw.raw(req.body, "params"), field))
+                    config.push("header = ${curl_value("Mcp-Name: $value")?}\n")
+                }
+            }
         }
         config.push("header = \"Expect:\"\n")
         config.push("data-binary = ${curl_value(req.body)?}\n")
@@ -65,7 +88,7 @@ priv fn session_ok(value: str) -> bool {
 }
 
 priv fn read_head(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, limit: u64) -> HttpResponse
-    needs { std.sys.Clock } fails { Problem } {
+    needs { std.sys.Clock, Cancellation } fails { Problem } {
     let size: u64 = 0
     loop {
         let line = next_line(mut child, mut pending, limit)?
@@ -96,19 +119,18 @@ priv fn read_head(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, limi
     }
 }
 
-/// HTTP event streams need not close after the response. Stop at the first
-/// complete JSON-RPC reply and ignore comments and out-of-band notifications.
-priv fn sse_reply(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, limit: u64) -> str
-    needs { std.sys.Clock } fails { Problem } {
-    let data = ""
+/// An SSE stream can remain open after a complete JSON-RPC reply. Notifications
+/// are consumed by subscriptions only. Other operations wait for the reply.
+priv fn sse_frame(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut data: str, limit: u64, notifications: bool) -> str
+    needs { std.sys.Clock, Cancellation } fails { Problem } {
     loop {
         let _ = remaining(limit)?
         let line = next_line(mut child, mut pending, limit)?
         if line.is_empty() {
             if data.is_empty() { continue }
             let message = checked(data, false)?
-            if has(message, "method") && !has(message, "id") {
-                data = ""
+            data = ""
+            if !notifications && has(message, "method") && !has(message, "id") {
                 continue
             }
             return message
@@ -123,15 +145,26 @@ priv fn sse_reply(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, limi
 
 priv fn http_request(req: HttpRequest, limit: u64) -> HttpResponse
     needs { std.sys.Process, std.sys.Clock } fails { Problem } {
-    let config = curl_config(req)?
+    provide { Uninterrupted } { request_with_cancel(req, limit)? }
+}
+
+priv fn curl_child(limit: u64) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Clock, Cancellation } fails { Problem } {
+    checkpoint()?
     let cmd = std.sys.command("/usr/bin/curl")
     cmd.args = ["--disable", "--silent", "--no-buffer", "--globoff", "--noproxy", "*",
         "--proto", "=http,https", "--max-redirs", "0", "--dump-header", "-", "--config", "-"]
     cmd.cwd = "/"
     cmd.env = .Some([])
     bw.system_curl(mut cmd)
-    cmd.timeout_ns = remaining(limit)?
-    let child = spawn(cmd)?
+    if limit > 0 { cmd.timeout_ns = remaining(limit)? }
+    spawn(cmd)?
+}
+
+priv fn request_with_cancel(req: HttpRequest, limit: u64) -> HttpResponse
+    needs { std.sys.Process, std.sys.Clock, Cancellation } fails { Problem } {
+    let config = curl_config(req)?
+    let child = curl_child(limit)?
     defer child.abort()
     send(mut child, config, limit)?
     child.close_stdin()
@@ -139,10 +172,17 @@ priv fn http_request(req: HttpRequest, limit: u64) -> HttpResponse
     let res = read_head(mut child, mut pending, limit)?
     if res.status < 200 || res.status >= 300 || !req.expect_reply { return res }
     if res.media == "text/event-stream" {
-        res.body = sse_reply(mut child, mut pending, limit)?
+        let data = ""
+        res.body = sse_frame(mut child, mut pending, mut data, limit, false)?
         return res
     }
     if res.media != "application/json" && res.media != "application/json-rpc" { fail malformed() }
+    res.body = json_response(mut child, mut pending, limit)?
+    res
+}
+
+priv fn json_response(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, limit: u64) -> str
+    needs { std.sys.Clock, Cancellation } fails { Problem } {
     while receive(mut child, mut pending, limit)? > 0 {
         if pending.len() > MAX_MESSAGE { fail malformed() }
     }
@@ -151,16 +191,18 @@ priv fn http_request(req: HttpRequest, limit: u64) -> HttpResponse
     let .Some(status) = exited else { fail timeout() }
     if !(status is .Code { code: 0 }) { fail transport_error() }
     let text = pending.to_str() catch { std.Malformed { .. } => fail malformed() }
-    res.body = checked(text, false)?
-    res
+    checked(text, false)?
 }
 
-priv fn close_http(launch: Launch, session: str, version: str) needs { std.sys.Process, std.sys.Clock } {
+priv fn close_http(launch: Launch, session: str, version: str, finished: bool = false) needs { std.sys.Process, std.sys.Clock } {
     if session.is_empty() { return }
     let request = HttpRequest { url: launch.url.clone(), headers: launch.headers.clone(),
         verb: "DELETE", body: "", session: session.clone(), version: version.clone(), expect_reply: false }
     // Failure to close a remote session must not replay a completed operation.
-    let _ = http_request(request, deadline(500)) catch { Problem { .. } => return }
+    // A separate curl process needs time to start even on a busy host. Keep
+    // the shorter cancellation/error cleanup bound for interrupted operations.
+    let budget: u64 = if finished { std.num.min(1500,std.num.max(500,launch.server.timeout_ms)) } else { 500 }
+    let _ = http_request(request, deadline(budget)) catch { Problem { .. } => return }
 }
 
 priv fn exchange_http(launch: Launch, target: str, input: str, secrets: Vec<str>, expected: str = "") -> str
@@ -171,12 +213,22 @@ priv fn exchange_http(launch: Launch, target: str, input: str, secrets: Vec<str>
 priv fn http_session(launch: Launch, target: str, input: str, secrets: Vec<str>, probe: bool, expected: str = "") -> str
     needs { std.sys.Process, std.sys.Clock } fails { Problem } {
     let x = begin(launch.server, target, input, expected)?
+    if probe { x.operation = .Probe }
     let session = ""
-    defer close_http(launch, session, x.version)
+    provide { Uninterrupted } {
+        defer close_http(launch, session, x.version, x.phase == .Done)
+        http_exchange(launch, mut x, secrets, mut session)?
+    }
+}
+
+priv fn http_exchange(launch: Launch, mut x: Exchange, secrets: Vec<str>, mut session: str) -> str
+    needs { std.sys.Process, std.sys.Clock, Cancellation } fails { Problem } {
     while x.phase != .Done {
-        let request = HttpRequest { url: launch.url.clone(), headers: launch.headers.clone(),
+        let headers = launch.headers.clone()
+        if x.phase == .Call { for header in x.parameters { headers.push(header.clone()) } }
+        let request = HttpRequest { url: launch.url.clone(), headers,
             verb: "POST", body: outbound(x), session: session.clone(), version: x.version.clone(), expect_reply: x.phase != .Notify }
-        let response = http_request(request, x.limit)?
+        let response = request_with_cancel(request, x.limit)?
         // A handshake-free server may reject initialize at the HTTP layer.
         // Only protocol negotiation can change methods. Never retry a call.
         if x.phase == .Initialize && response.status == 400 {
@@ -184,7 +236,7 @@ priv fn http_session(launch: Launch, target: str, input: str, secrets: Vec<str>,
             continue
         }
         if response.status == 401 || response.status == 403 {
-            fail Problem { message: "MCP authorization required." }
+            fail Problem { message: "MCP authorization required.", stop_stream: true }
         }
         if response.status < 200 || response.status >= 300 { fail transport_error() }
         if !response.session.is_empty() {
@@ -193,7 +245,15 @@ priv fn http_session(launch: Launch, target: str, input: str, secrets: Vec<str>,
         }
         if x.phase == .Notify { x.phase = .List }
         else { accept(mut x, launch.server, response.body, secrets)? }
-        if probe && x.phase == .List { return "[]" }
+        if x.operation == .Probe && x.phase == .List { return "[]" }
     }
-    x.output
+    x.output.clone()
+}
+
+priv fn perform(launch: Launch, mut x: Exchange, secrets: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Clock, Cancellation } fails { Problem } {
+    if launch.url.is_empty() { return stdio_exchange(launch, mut x, secrets)? }
+    let session = ""
+    defer close_http(launch, session, x.version, x.phase == .Done)
+    http_exchange(launch, mut x, secrets, mut session)?
 }

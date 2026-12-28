@@ -1,0 +1,178 @@
+/// Discovery, human review and execution are distinct. Re-read the selected
+/// connection and tool definitions at each boundary. A follow is never a
+/// tool grant and can only narrow the existing configuration.
+namespace connectors
+
+priv fn find_event(entries: str, input: str) -> str fails { Problem } {
+    for entry in bw.items(entries) {
+        if bw.text(entry,"name") != bw.text(input,"event") { continue }
+        let schema = bw.raw(entry,"inputSchema")
+        let args = bw.raw(input,"arguments")
+        validate_input(schema,args)?
+        let _ = parameter_headers(schema,args)?
+        return entry.clone()
+    }
+    fail follow_problem("Push delivery is not supported for this event.")
+}
+
+priv fn follow_binding(root: str, input: str, expected: str) -> Binding needs { BoundServices } fails { Problem } {
+    checkpoint()?
+    let pin = bound(root,"",bw.text(input,"name"))?
+    if !expected.is_empty() && expected != pin.account { fail changed_account() }
+    if !pin.launch.server.access.events.contains(bw.text(input,"event")) || pin.launch.url.is_empty() ||
+        transform(input,pin.launch.secrets,false,0)? != input { fail inaccessible() }
+    pin
+}
+
+priv fn lookup_descriptor(x: Exchange, name: str, read: bool) -> str fails { Problem } {
+    for desc in x.tools {
+        if bw.text(desc,"tool") != name { continue }
+        if read && !x.readable.contains(name) {
+            fail follow_problem("Follow snapshots require a granted, non-destructive read.")
+        }
+        if !read && bw.text(desc,"access") != "write" { fail inaccessible() }
+        return desc.clone()
+    }
+    fail inaccessible()
+}
+
+priv fn follow_definitions(root: str, pin: Binding, input: str, writes: bool) -> str
+    needs { BoundServices } fails { Problem } {
+    let rules = bw.items(bw.raw(input,"notices"))
+    let reads = false
+    for rule in rules {
+        if has(rule,"response") && !writes { fail inaccessible() }
+        if has(rule,"snapshot") { reads = true }
+    }
+    if !reads { return "{}" }
+    let x = begin(pin.launch.server,"","{}")?
+    let _ = perform(pin.launch,mut x,pin.launch.secrets)?
+    verify_bound(root,"",pin)?
+    let out = "{}"
+    for rule in rules {
+        let snap = bw.raw(rule,"snapshot")
+        if !is_object(snap) { continue }
+        let tool = bw.text(snap,"tool")
+        let desc = lookup_descriptor(x,tool,true)?
+        let schema = bw.raw(desc,"inputSchema")
+        let args = if has(snap,"arguments") { bw.raw(snap,"arguments") } else { "{}" }
+        validate_input(schema,args)?
+        let _ = parameter_headers(schema,args)?
+        out = bw.put(out,tool,bw.q(digest(desc)))
+        let response = bw.raw(rule,"response")
+        if is_object(response) {
+            let name = bw.text(response,"tool")
+            let write_desc = lookup_descriptor(x,name,false)?
+            let key = bw.text(rule,"key")
+            let fields = bw.raw(bw.raw(write_desc,"inputSchema"),"properties")
+            if !has(bw.raw(schema,"properties"),key) || !has(fields,key) || !has(fields,bw.text(response,"text")) {
+                fail follow_problem("The response and snapshot tools must accept the approved item key.")
+            }
+            out = bw.put(out,name,bw.q(digest(write_desc)))
+        }
+    }
+    out
+}
+
+priv fn review_follow(root: str, thread: str, input: str, stop: bool, writes: bool) -> Follow
+    needs { BoundServices } fails { Problem } {
+    checkpoint()?
+    let data = follow_input(input)?
+    let old = load_follow(root,thread,follow_id(thread,data))?
+    if stop {
+        let .Some(saved) = old else { fail follow_problem("No matching follow in this thread.") }
+        return saved.clone()
+    }
+    let pin = follow_binding(root,data,"")?
+    let (entries,_) = read_content(root,"",pin,.Events,"","{}")?
+    let event = find_event(entries,data)?
+    let definitions = follow_definitions(root,pin,data,writes)?
+    let event_digest = digest(stable(event))
+    if old is .Some(saved) {
+        if pin.account != saved.account { fail follow_problem("Unfollow the previous account first.") }
+        if stable(data) != stable(saved.input) || saved.eventDigest != event_digest || saved.definitions != definitions {
+            fail follow_problem("Unfollow first to change approved notices or tool definitions.")
+        }
+        return saved.clone()
+    }
+    Follow { thread: thread.clone(), generation: "", account: pin.account.clone(), input: data,
+        eventDigest: event_digest, definitions }
+}
+
+priv fn approval_key(f: Follow, stop: bool) -> str {
+    let items: Vec<str> = [f.thread.clone(),f.account.clone(),f.generation.clone(),stable(f.input),
+        f.eventDigest.clone(),f.definitions.clone()]
+    digest("$stop:${std.json.encode(items)}")
+}
+
+priv fn follow_card(f: Follow, stop: bool) -> str {
+    let kind = if stop { "mcp.unfollow" } else { "mcp.follow" }
+    let request = bw.put(f.input,"type",bw.q(kind))
+    if !stop { request = bw.put(request,"account",bw.q(f.account)) }
+    let message = if stop { "Stop these updates and remove their pending queue from this thread." }
+        else { "Receive updates here and run only the listed current-state reads. Every written reply needs separate approval." }
+    app_card("{\"domain\":\"mcp\",\"request\":$request}",approval_key(f,stop),message)
+}
+
+pub fn follow_review(root: str, thread: str, input: str, stop: bool, writes: bool) -> str needs { ContentServices } {
+    provide { SystemKeyring } {
+        let f = review_follow(root,thread,input,stop,writes) catch { Problem { message, .. } => return bw.err(message) }
+        bw.ok(follow_card(f,stop))
+    }
+}
+
+priv fn save_follow(root: str, f: Follow, stop: bool, approved: str) -> str
+    needs { BoundServices, std.sys.Random } fails { Problem } {
+    if approved != approval_key(f,stop) { fail follow_problem("Review the current follow before changing it.") }
+    checkpoint()?
+    let lock = journal_lock(root,f.thread)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let id = follow_id(f.thread,f.input)
+    let saved = load_follow(root,f.thread,id)?
+    let next = f.clone()
+    if saved is .Some(old) {
+        // A stream may have advanced while approval was on screen. Preserve
+        // the latest queue, cursor and history for the same generation.
+        if approval_key(old,stop) != approved { fail stopped() }
+        if stop {
+            let path = journal_path(root,old)?
+            std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail follow_io() }
+            return r#"{"message":"Stopped following in this thread."}"#
+        }
+        if worker_running(root,old)? && old.phase != "paused" { return r#"{"message":"Already following."}"# }
+        next = old.clone()
+    } else {
+        if stop || !f.generation.is_empty() { fail stopped() }
+        if follow_ids(root,f.thread)?.len() >= FOLLOW_LIMIT { fail follow_problem("Too many follows in this thread.") }
+    }
+    let _ = follow_binding(root,next.input,next.account)?
+    next.generation = bw.id()
+    if next.generation.len() != 36 { fail follow_io() }
+    next.phase = "starting"
+    write_follow(root,mut next)?
+    "{\"message\":\"Follow saved. Updates will appear here without starting a turn.\",\"worker\":${worker_request(next)}}"
+}
+
+/// The host supplies the opaque key from the accepted card. The worker ticket
+/// is host-only and never contains server arguments or credential material.
+pub fn change_follow(root: str, thread: str, input: str, stop: bool, writes: bool, approved: str) -> str
+    needs { ContentServices, std.sys.Random } {
+    provide { SystemKeyring } {
+        let f = review_follow(root,thread,input,stop,writes) catch { Problem { message, .. } => return bw.err(message) }
+        let outcome = save_follow(root,f,stop,approved) catch { Problem { message, .. } => return bw.err(message) }
+        bw.ok(outcome)
+    }
+}
+
+/// Deletion of the host thread must also retire workers and private references.
+pub fn remove_follows(root: str, thread: str) -> bool needs { std.sys.Fs } {
+    let ids = follow_ids(root,thread) catch { Problem { .. } => return false }
+    if ids.is_empty() { return true }
+    let lock = journal_lock(root,thread) catch { Problem { .. } => return false }
+    defer std.sys.Fs.Lock.release(move lock)
+    for id in ids {
+        let file = journal(root,thread,id) catch { Problem { .. } => return false }
+        std.sys.Fs.remove(file) catch { std.sys.IoError { kind, .. } => { if !(kind is .NotFound) { return false } } }
+    }
+    true
+}

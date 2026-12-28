@@ -1,0 +1,219 @@
+/// SEP-3415 push via a single Streamable HTTP response. A quiet connection
+/// still drains an idle thread, observes revocation and checks its heartbeat.
+/// No polling fallback, callback URL, automatic writes or model invocation.
+namespace connectors
+
+priv const SUBSCRIPTION_KEY: str = "io.modelcontextprotocol/subscriptionId"
+
+priv struct Stream {
+    id: u64,
+    heartbeat: u64 = 0,
+    expires: u64,
+    secrets: Vec<str>
+}
+
+priv fn stream_failure(error: str) -> Problem {
+    match bw.raw(error,"code") {
+        "-32024" => follow_problem("MCP event access denied. Review the follow to resume."),
+        "-32023" | "-32026" | "-32601" | "-32602" => follow_problem("The MCP event or its arguments are no longer available."),
+        _ => transport_error()
+    }
+}
+
+priv fn stream_cursor(params: str, secrets: Vec<str>) -> Option<str> fails { Problem } {
+    let raw = bw.raw(params,"cursor")
+    if raw == "null" { return .None }
+    let text = bw.unquote(raw)
+    if !is_string(raw) || text.len() > 8192 || scrub(text,secrets) != text { fail malformed() }
+    .Some(text)
+}
+
+priv fn accept_event(root: str, mut f: Follow, params: str, cursor: Option<str>, secrets: Vec<str>)
+    needs { FollowServices } fails { Problem } {
+    let event_id = text_field(params,"eventId",8192)?
+    let timestamp = text_field(params,"timestamp",256)?
+    // Either value can participate in a projected item key, including the
+    // special $timestamp field. Do not persist a credential as a reference.
+    if event_id != scrub(event_id,secrets) || timestamp != scrub(timestamp,secrets) { fail malformed() }
+    let id = digest(event_id)
+    let data = bw.raw(params,"data")
+    if !is_object(data) || bw.text(params,"name") != bw.text(f.input,"event") { fail malformed() }
+    if !f.seen.contains(id) {
+        let safe = bw.put(params,"data",transform(data,secrets,false,0)?)
+        if project_push(f.input,safe) is .Some(projected_item) {
+            let item = projected_item.clone()
+            if !queued(f,item) {
+                if f.pending.len() >= INBOX_LIMIT { drain(root,mut f)? }
+                fill_detail(root,f,mut item)?
+                enqueue(mut f,item,true)?
+            }
+        }
+    }
+    let _ = live_binding(root,f)?
+    checkpoint_event(mut f,cursor,id)
+    commit_follow(root,mut f)?
+    drain(root,mut f)?
+}
+
+priv fn stream_frame(root: str, mut f: Follow, mut stream: Stream, message: str)
+    needs { FollowServices } fails { Problem } {
+    if bw.text(message,"jsonrpc") != "2.0" { fail malformed() }
+    if has(message,"id") {
+        if bw.raw(message,"id") != "${stream.id}" || has(message,"method") { fail malformed() }
+        if has(message,"error") { fail stream_failure(bw.raw(message,"error")) }
+        // A completed response closes the stream. Resume from the last
+        // committed cursor even when the server closed cleanly.
+        fail transport_error()
+    }
+    let method = bw.text(message,"method")
+    if !method.starts_with("notifications/events/") { return }
+    let params = bw.raw(message,"params")
+    if bw.raw(bw.raw(params,"_meta"),SUBSCRIPTION_KEY) != "${stream.id}" { fail malformed() }
+    let cursor = stream_cursor(params,stream.secrets)?
+    match method {
+        "notifications/events/terminated" => fail stream_failure(bw.raw(params,"error")),
+        "notifications/events/error" => {
+            // An error notification can describe a transient upstream retry.
+            // Keep the same stream and cursor unless access was withdrawn.
+            let problem = stream_failure(bw.raw(params,"error"))
+            if stream.heartbeat == 0 || problem.stop_stream { fail problem }
+        }
+        "notifications/events/active" => {
+            let period = bw.num(params,"heartbeatMs")
+            if period == 0 || period > 86_400_000 || (has(params,"truncated") && !is_bool(bw.raw(params,"truncated"))) {
+                fail malformed()
+            }
+            stream.heartbeat = period
+            // Persist the safe starting position before the first lookup.
+            // An interrupted catch-up then reopens from this exact cursor.
+            if f.cursor.is_none() && cursor.is_some() {
+                f.cursor = cursor.clone()
+                commit_follow(root,mut f)?
+            }
+            refresh_snapshot(root,mut f,cursor)?
+        }
+        "notifications/events/heartbeat" => {
+            if stream.heartbeat == 0 { fail malformed() }
+            if cursor.is_some() && cursor != f.cursor {
+                let _ = live_binding(root,f)?
+                checkpoint_event(mut f,cursor,"")
+                commit_follow(root,mut f)?
+            }
+        }
+        "notifications/events/event" => {
+            if stream.heartbeat == 0 { fail malformed() }
+            accept_event(root,mut f,params,cursor,stream.secrets)?
+        }
+        _ => return
+    }
+    stream.expires = deadline(stream.heartbeat * 3)
+}
+
+priv fn stream_request(f: Follow, pin: Binding, x: Exchange, event: str, session: str) -> HttpRequest fails { Problem } {
+    let name = bw.raw(f.input,"event")
+    let args = bw.raw(f.input,"arguments")
+    let params = "{\"name\":$name,\"arguments\":$args,\"cursor\":${std.json.encode(f.cursor)}}"
+    let headers = pin.launch.headers.clone()
+    for header in parameter_headers(bw.raw(event,"inputSchema"),args)? { headers.push(header.clone()) }
+    HttpRequest { url: pin.launch.url.clone(), headers, verb: "POST", body: packet(x,"events/stream",params),
+        session: session.clone(), version: x.version.clone(), expect_reply: true }
+}
+
+priv fn listen_stream(root: str, mut f: Follow, pin: Binding, x: Exchange, request: HttpRequest)
+    needs { FollowServices } fails { Problem } {
+    let config = curl_config(request)?
+    let child = curl_child(0)?
+    defer child.abort()
+    let limit = deadline(pin.launch.server.timeout_ms)
+    send(mut child,config,limit)?
+    child.close_stdin()
+    let pending = std.bytes.Bytes.new()
+    let response = read_head(mut child,mut pending,limit)?
+    if response.status == 401 || response.status == 403 { fail follow_problem("MCP event authorization required.") }
+    if !response.session.is_empty() && response.session != request.session { fail malformed() }
+    let stream = Stream { id: x.id, expires: limit, secrets: pin.launch.secrets.clone() }
+    if response.media == "application/json" || response.media == "application/json-rpc" {
+        let message = json_response(mut child,mut pending,limit)?
+        if !has(message,"id") { fail malformed() }
+        stream_frame(root,mut f,mut stream,message)?
+        fail transport_error()
+    }
+    if response.status < 200 || response.status >= 300 || response.media != "text/event-stream" { fail transport_error() }
+    let tick = deadline(1000)
+    let data = ""
+    loop {
+        checkpoint()?
+        if std.sys.Clock.now() >= tick {
+            let _ = live_binding(root,f)?
+            if stream.heartbeat > 0 { drain(root,mut f)? }
+            tick = deadline(1000)
+        }
+        let end = std.num.min(tick,stream.expires)
+        // Both the partial line and multi-line SSE data survive an idle tick.
+        let message = sse_frame(mut child,mut pending,mut data,end,true) catch {
+            error => {
+                if error.timed_out && std.sys.Clock.now() < stream.expires { continue }
+                fail error
+            }
+        }
+        stream_frame(root,mut f,mut stream,message)?
+    }
+}
+
+priv fn stream_once(root: str, mut f: Follow) needs { FollowServices } fails { Problem } {
+    let pin = live_binding(root,f)?
+    let x = begin_content(pin,.Events,"","{}")?
+    let session = ""
+    defer close_http(pin.launch,session,x.version)
+    let entries = http_exchange(pin.launch,mut x,pin.launch.secrets,mut session)?
+    let event = find_event(entries,f.input)?
+    if digest(stable(event)) != f.eventDigest || follow_definitions(root,pin,f.input,true)? != f.definitions {
+        fail follow_problem("MCP event or tool definition changed. Request a new follow.")
+    }
+    let _ = live_binding(root,f)?
+    let request = stream_request(f,pin,x,event,session)?
+    listen_stream(root,mut f,pin,x,request)?
+}
+
+priv fn run_stream(root: str, thread: str, id: str, generation: str) needs { FollowServices } fails { Problem } {
+    let .Some(start) = load_follow(root,thread,id)? else { fail stopped() }
+    if start.generation != generation || start.phase == "paused" { fail stopped() }
+    let path = lease_path(root,start)?
+    let .Some(lock) = std.sys.Fs.try_lock_path(path) catch { std.sys.IoError { .. } => fail follow_io() } else { return }
+    defer std.sys.Fs.Lock.release(move lock)
+    let delay: u64 = 1000
+    loop {
+        let .Some(row) = load_follow(root,thread,id)? else { return }
+        if row.generation != generation || row.phase == "paused" { return }
+        let f = row.clone()
+        if f.phase != "starting" {
+            f.phase = "starting"
+            commit_follow(root,mut f)?
+        }
+        let began = std.sys.Clock.now()
+        let problem = try stream_once(root,mut f)
+        let .Err(error) = problem else { return }
+        // Never persist a partially assembled queue if the read, commit,
+        // enrichment or delivery failed. Resume from the last durable version.
+        let .Some(saved) = load_follow(root,thread,id)? else { return }
+        if saved.generation != generation { return }
+        let next = saved.clone()
+        next.phase = if error.stop_stream { "paused" } else { "retrying" }
+        commit_follow(root,mut next)?
+        if error.stop_stream { return }
+        if std.sys.Clock.now() - began > 30_000_000_000 { delay = 1000 }
+        let until = deadline(delay)
+        while std.sys.Clock.now() < until {
+            checkpoint()?
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        delay = std.num.min(60_000,delay * 2)
+    }
+}
+
+pub fn follow_worker(root: str, thread: str, id: str, generation: str) -> bool
+    needs { ContentServices, FollowSink } {
+    provide { SystemKeyring } {
+        (try run_stream(root,thread,id,generation)).is_ok()
+    }
+}

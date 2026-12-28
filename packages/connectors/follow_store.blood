@@ -1,0 +1,227 @@
+/// Each subscription has its own journal. A worker leases one generation,
+/// and each checkpoint checks that the generation and revision still match.
+/// A stale worker can never recreate a removed subscription.
+namespace connectors
+
+priv const FOLLOW_LIMIT: u64 = 64
+priv const JOURNAL_LIMIT: u64 = 24 * 1024 * 1024
+
+@derive(std.Json)
+priv struct Follow {
+    thread: str,
+    generation: str,
+    revision: u64 = 0,
+    phase: str = "starting",
+    account: str,
+    @std.Json(raw: true) input: str,
+    eventDigest: str,
+    @std.Json(raw: true) definitions: str,
+    cursor: Option<str> = .None,
+    seen: Vec<str> = [],
+    pending: Vec<Notice> = [],
+    delivered: Vec<Notice> = []
+}
+
+priv fn follow_io() -> Problem { Problem { message: "Could not read or save the MCP follow." } }
+priv fn stopped() -> Problem { follow_problem("Follow stopped or changed.") }
+
+priv fn follow_dir(root: str, thread: str) -> str fails { Problem } {
+    if !bw.local_path(root) || root.contains("\0") || thread.is_empty() || thread.len() > 512 || controls(thread) {
+        fail bad_request()
+    }
+    std.path.join(std.path.join(root,"mcp-follows"),digest(thread))
+}
+
+priv fn journal(root: str, thread: str, id: str) -> str fails { Problem } {
+    if id.len() != 64 || !std.enc.is_lower_hex(id) { fail bad_request() }
+    std.path.join(follow_dir(root,thread)?,"$id.json")
+}
+
+priv fn journal_path(root: str, f: Follow) -> str fails { Problem } {
+    journal(root,f.thread,follow_id(f.thread,f.input))?
+}
+
+priv fn journal_lock(root: str, thread: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Problem } {
+    let dir = follow_dir(root,thread)?
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail follow_io() }
+    std.sys.Fs.lock_path(std.path.join(dir,"state")) catch { std.sys.IoError { .. } => fail follow_io() }
+}
+
+priv fn lease_path(root: str, f: Follow) -> str fails { Problem } {
+    std.path.join(follow_dir(root,f.thread)?,"worker-${digest(f.generation)}")
+}
+
+priv fn worker_running(root: str, f: Follow) -> bool needs { std.sys.Fs } fails { Problem } {
+    let path = lease_path(root,f)?
+    let .Some(lock) = std.sys.Fs.try_lock_path(path) catch { std.sys.IoError { .. } => fail follow_io() }
+        else { return true }
+    std.sys.Fs.Lock.release(move lock)
+    false
+}
+
+priv fn journal_hash(value: str) -> bool { value.len() == 64 && std.enc.is_lower_hex(value) }
+
+priv fn stored_notice(item: Notice, rules: Vec<str>, sent: bool) -> bool {
+    if !journal_hash(item.id) || item.message.len() > 4000 || item.value.len() > 4096 ||
+        (sent && (!item.message.is_empty() || item.display != "{}")) { return false }
+    let .Some(index) = item.rule else {
+        return rules.is_empty() && item.value == "null" && item.display == "{}"
+    }
+    if index >= rules.len() { return false }
+    let rule = rules[index]
+    if has(rule,"key") {
+        if !scalar(item.value) || digest("[$index,${number_key(item.value)}]") != item.id { return false }
+    } else if item.value != "null" { return false }
+    if !sent && item.message != bw.text(rule,"label") { return false }
+    if has(rule,"response") { return item.display == "{}" }
+    if !only_keys(item.display,["detail","link"]) { return false }
+    if has(item.display,"detail") && (!has(rule,"detail") || !is_string(bw.raw(item.display,"detail")) ||
+        bw.text(item.display,"detail").len() > 4000) { return false }
+    if has(item.display,"link") {
+        let link = bw.raw(item.display,"link")
+        if !has(rule,"link") || !only_keys(link,["url","label"]) || !web_link(bw.text(link,"url")) ||
+            bw.text(link,"label") != bw.text(bw.raw(rule,"link"),"label") { return false }
+    }
+    true
+}
+
+priv fn load_follow(root: str, thread: str, id: str) -> Option<Follow> needs { std.sys.Fs } fails { Problem } {
+    let path = journal(root,thread,id)?
+    let raw = document(path,JOURNAL_LIMIT,true)?
+    if raw == "{}" {
+        if std.sys.Fs.exists(path) ?? true { fail follow_io() }
+        return .None
+    }
+    if !bw.unique_json(raw) { fail follow_io() }
+    let row = std.json.decode<Follow>(raw) catch { std.json.Bad { .. } => fail follow_io() }
+    if row.thread != thread || row.generation.len() != 36 || !journal_hash(row.account) ||
+        !journal_hash(row.eventDigest) || !is_object(row.definitions) || row.revision == 0 ||
+        (row.phase != "starting" && row.phase != "active" && row.phase != "retrying" && row.phase != "paused") ||
+        row.pending.len() > INBOX_LIMIT || row.seen.len() > INBOX_LIMIT || row.delivered.len() > DELIVERED_LIMIT ||
+        follow_id(thread,follow_input(row.input)?) != id { fail follow_io() }
+    if row.cursor is .Some(cursor) && cursor.len() > 8192 { fail follow_io() }
+    for key in bw.keys(row.definitions) {
+        if !valid_name(key,true) || !journal_hash(bw.text(row.definitions,key)) { fail follow_io() }
+    }
+    for event in row.seen { if !journal_hash(event) { fail follow_io() } }
+    let rules = bw.items(bw.raw(row.input,"notices"))
+    for item in row.pending { if !stored_notice(item,rules,false) { fail follow_io() } }
+    for item in row.delivered { if !stored_notice(item,rules,true) { fail follow_io() } }
+    .Some(move row)
+}
+
+priv fn follow_ids(root: str, thread: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let folder = follow_dir(root,thread)?
+    let entries = std.sys.Fs.list(folder) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return [] }
+            fail follow_io()
+        }
+    }
+    let out: Vec<str> = []
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        if entry.name.len() != 69 || out.len() >= FOLLOW_LIMIT { fail follow_io() }
+        let id = entry.name[0..64].clone()
+        if !std.enc.is_lower_hex(id) { fail follow_io() }
+        out.push(move id)
+    }
+    out.sort()
+    out
+}
+
+priv fn assert_current(root: str, f: Follow) needs { std.sys.Fs } fails { Problem } {
+    let .Some(saved) = load_follow(root,f.thread,follow_id(f.thread,f.input))? else { fail stopped() }
+    if saved.generation != f.generation || saved.revision != f.revision { fail stopped() }
+}
+
+priv fn write_follow(root: str, mut f: Follow) needs { std.sys.Fs } fails { Problem } {
+    if f.revision == std.u64.MAX || f.pending.len() > INBOX_LIMIT || f.delivered.len() > DELIVERED_LIMIT ||
+        f.seen.len() > INBOX_LIMIT { fail follow_io() }
+    f.revision += 1
+    let raw = std.json.encode(f)
+    if raw.len() > JOURNAL_LIMIT || !bw.save(journal_path(root,f)?,raw) {
+        f.revision -= 1
+        fail follow_io()
+    }
+}
+
+priv fn commit_follow(root: str, mut f: Follow) needs { std.sys.Fs } fails { Problem } {
+    let lock = journal_lock(root,f.thread)?
+    defer std.sys.Fs.Lock.release(move lock)
+    assert_current(root,f)?
+    write_follow(root,mut f)?
+}
+
+priv fn worker_request(f: Follow) -> str {
+    let id = follow_id(f.thread,f.input)
+    "{\"kind\":\"mcp-follow\",\"threadId\":${bw.q(f.thread)},\"id\":\"$id\",\"generation\":${bw.q(f.generation)}}"
+}
+
+priv fn list_saved(root: str, thread: str, workers: bool) -> str needs { std.sys.Fs } fails { Problem } {
+    let entries: Vec<str> = []
+    for id in follow_ids(root,thread)? {
+        let .Some(f) = load_follow(root,thread,id)? else { continue }
+        let running = worker_running(root,f)?
+        if workers {
+            if !running && f.phase != "paused" { entries.push(worker_request(f)) }
+        } else {
+            let row = bw.put(f.input,"active",if running && f.phase == "active" { "true" } else { "false" })
+            if f.phase == "paused" { row = bw.put(row,"paused","true") }
+            entries.push(move row)
+        }
+    }
+    "[${std.text.join(entries,",")}]"
+}
+
+/// The model sees the reviewed projection and live status, never the journal,
+/// event cursor, opaque account, delivery references or worker tickets.
+pub fn follow_list(root: str, thread: str) -> str needs { std.sys.Fs } {
+    let rows = list_saved(root,thread,false) catch { Problem { message, .. } => return bw.err(message) }
+    bw.ok(rows)
+}
+
+/// For the host to resume an interrupted worker on a later thread open.
+pub fn follow_workers(root: str, thread: str) -> Vec<str> needs { std.sys.Fs } {
+    bw.items(list_saved(root,thread,true) ?? "[]")
+}
+
+/// Cheap cancellation check while a background HTTP read is blocked.
+pub fn follow_removed(root: str, thread: str, id: str) -> bool needs { std.sys.Fs } {
+    let path = journal(root,thread,id) catch { Problem { .. } => return true }
+    !(std.sys.Fs.exists(path) ?? false)
+}
+
+priv fn notice_key(f: Follow, item: Notice) -> str {
+    digest("${f.account}:${follow_id(f.thread,f.input)}:${item.id}")
+}
+
+priv fn queued(f: Follow, item: Notice) -> bool {
+    for ref in f.delivered { if ref.id == item.id { return true } }
+    for ref in f.pending { if ref.id == item.id { return true } }
+    false
+}
+
+priv fn enqueue(mut f: Follow, item: Notice, live: bool) fails { Problem } {
+    if queued(f,item) { return }
+    if f.pending.len() >= INBOX_LIMIT {
+        if live { fail Problem { message: "MCP event inbox full." } }
+        return
+    }
+    f.pending.push(item.clone())
+}
+
+priv fn checkpoint_event(mut f: Follow, cursor: Option<str>, event_id: str) {
+    if cursor.is_some() { f.cursor = cursor.clone() }
+    if !event_id.is_empty() && !f.seen.contains(event_id) {
+        if f.seen.len() >= INBOX_LIMIT { let _ = f.seen.remove(0) catch { std.NotFound { .. } => return } }
+        f.seen.push(event_id.clone())
+    }
+}
+
+priv fn delivered(mut f: Follow, sent: bool) {
+    let item = f.pending.remove(0) catch { std.NotFound { .. } => return }
+    if !sent { return }
+    if f.delivered.len() >= DELIVERED_LIMIT { let _ = f.delivered.remove(0) catch { std.NotFound { .. } => return } }
+    f.delivered.push(Notice { id: item.id.clone(), value: item.value.clone(), rule: item.rule })
+}

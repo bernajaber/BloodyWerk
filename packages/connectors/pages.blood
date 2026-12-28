@@ -1,0 +1,144 @@
+/// Paginated metadata and selection for non-tool MCP operations.
+namespace connectors
+
+priv fn skill_ttl(mut x: Exchange, result: str) fails { Problem } {
+    let scope_name = bw.text(result, "cacheScope")
+    if has(result, "cacheScope") && scope_name != "private" && scope_name != "public" { fail malformed() }
+    if !has(result, "ttlMs") { return }
+    let ms = std.num.parse_u64(bw.raw(result, "ttlMs")) catch { _ => fail malformed() }
+    x.ttl_ms = .Some(std.num.min(x.ttl_ms ?? 600_000, ms))
+}
+
+priv fn skill_entry(item: str, secrets: Vec<str>) -> str fails { Problem } {
+    let uri = text_field(item, "uri", 4096)?
+    let fm = bw.raw(item, "frontmatter")
+    let name = text_field(fm, "name", 256)?
+    if name != scrub(name, secrets) || uri != scrub(uri, secrets) || !is_string(bw.raw(fm, "description")) {
+        fail malformed()
+    }
+    let desc = bw.q(scrub(bw.text(fm, "description"), secrets))
+    let files = bw.raw(item, "resources")
+    if !files.starts_with("[") && bw.unquote(files) != "dynamic" { fail malformed() }
+    // Preserve exact digests internally. Manifest entries are never returned
+    // unfiltered to a user, approval card or model.
+    "{\"uri\":${bw.q(uri)},\"frontmatter\":{\"name\":${bw.q(name)},\"description\":$desc},\"resources\":$files}"
+}
+
+priv fn unlisted_manifest(mut x: Exchange, result: str, secrets: Vec<str>) -> str fails { Problem } {
+    skill_ttl(mut x, result)?
+    let entry = skill_entry(bw.raw(result, "skill"), secrets)?
+    if bw.text(entry, "uri") != x.target { fail malformed() }
+    entry
+}
+
+priv fn push_event(item: str) -> str fails { Problem } {
+    let input = bw.raw(item, "inputSchema")
+    let payload = bw.raw(item, "payloadSchema")
+    if !is_object(input) || !is_object(payload) { fail malformed() }
+    let modes = std.json.decode<Vec<str>>(bw.raw(item, "delivery")) catch { std.json.Bad { .. } => fail malformed() }
+    if !modes.contains("push") || (try parameter_headers(input,"{}")).is_err() { return "" }
+    let row = filtered(item, ["name", "description"])?
+    row = bw.put(row, "delivery", r#"["push"]"#)
+    bw.put(bw.put(row, "inputSchema", input), "payloadSchema", payload)
+}
+
+priv fn page_item(mut x: Exchange, access: Access, item: str, secrets: Vec<str>) fails { Problem } {
+    let key = match x.operation {
+        .Resources => "uri",
+        .Templates => "uriTemplate",
+        .Skills | .Manifest => "skill",
+        _ => "name"
+    }
+    let identifier = if key == "skill" { bw.text(bw.raw(item, "frontmatter"), "name") } else { bw.text(item, key) }
+    if identifier.is_empty() || identifier != scrub(identifier, secrets) { return }
+    let row = match x.operation {
+        .Resources | .Templates => {
+            let granted = if x.operation == .Resources { access.resources.contains(identifier) }
+                else { access.templates.contains(identifier) }
+            if !granted { return }
+            let _ = text_field(item, "name", 4096)?
+            filtered(item, [key.clone(), "name", "title", "description", "mimeType"])?
+        }
+        .Prompts | .Prompt => {
+            if !access.prompts.contains(identifier) { return }
+            prompt_descriptor(item)?
+        }
+        .Skills | .Manifest => {
+            let uri = bw.text(item, "uri")
+            if !access.skills.contains(identifier) && !access.skills.contains(uri) { return }
+            if x.operation == .Skills && bw.text(item, "resources") == "dynamic" { return }
+            skill_entry(item, secrets)?
+        }
+        .Events => {
+            if !access.events.contains(identifier) { return }
+            push_event(item)?
+        }
+        _ => fail malformed()
+    }
+    if row.is_empty() { return }
+    if x.names.contains(identifier) { fail Problem { message: "Ambiguous MCP entry." } }
+    if key == "skill" {
+        for prior in x.tools {
+            if bw.text(prior, "uri") == bw.text(row, "uri") { fail Problem { message: "Ambiguous MCP skill URI." } }
+        }
+    } else { row = transform(row, secrets, false, 0)? }
+    x.bytes += row.len() + 1
+    if x.bytes > MAX_MESSAGE { fail malformed() }
+    x.names.push(identifier.clone())
+    x.tools.push(move row)
+}
+
+priv fn content_page(mut x: Exchange, server: Server, result: str, secrets: Vec<str>) needs { std.sys.Clock } fails { Problem } {
+    let key = match x.operation {
+        .Resource | .SkillFile => {
+            x.output = resource_result(x, result, secrets)?
+            x.phase = .Done
+            return
+        }
+        .Resources => "resources",
+        .Templates => "resourceTemplates",
+        .Prompts | .Prompt => "prompts",
+        .Skills | .Manifest => { skill_ttl(mut x, result)?; "skills" }
+        .Events => "events",
+        _ => fail malformed()
+    }
+    let entries = bw.raw(result, key)
+    if !entries.starts_with("[") { fail malformed() }
+    for item in bw.items(entries) { page_item(mut x, server.access, item, secrets)? }
+    if has(result, "nextCursor") && !is_string(bw.raw(result, "nextCursor")) { fail malformed() }
+    let cursor = bw.text(result, "nextCursor")
+    if !cursor.is_empty() {
+        let max_pages: u64 = if x.operation == .Resources || x.operation == .Templates { 20 } else { 50 }
+        if cursor.len() > 8192 || x.cursors.contains(cursor) || x.cursors.len() + 1 >= max_pages {
+            fail Problem { message: "Invalid MCP pagination." }
+        }
+        x.cursors.push(move cursor)
+        return
+    }
+    if x.operation == .Manifest {
+        for item in x.tools {
+            if bw.text(item, "uri") == x.target || bw.text(bw.raw(item, "frontmatter"), "name") == x.target {
+                x.output = item.clone()
+                x.phase = .Done
+                return
+            }
+        }
+        // Never let a model turn an approved name into an arbitrary URI.
+        if !x.target.starts_with("skill://") || !server.access.skills.contains(x.target) {
+            fail Problem { message: "Unknown skill." }
+        }
+        x.phase = .Call
+    } else if x.operation == .Prompt {
+        for item in x.tools {
+            if bw.text(item, "name") != x.target { continue }
+            prompt_arguments(item, x.input)?
+            x.limit = deadline(server.timeout_ms)
+            x.phase = .Call
+            return
+        }
+        fail Problem { message: "MCP prompt not available." }
+    } else {
+        x.output = "[${std.text.join(x.tools, ",")}]"
+        x.phase = .Done
+    }
+}
