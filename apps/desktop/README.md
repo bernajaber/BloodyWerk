@@ -37,6 +37,14 @@ Choose **Check other apps** to scan local settings for connections, projects and
 
 In **Providers**, open a model to change its context limit. Choose an adjacent preset or type a custom token count. Clear the field to use the full window. Bifrost model details show which provider receives the request. For a custom model, leave all four prices blank to clear pricing or enter both input and output rates. Cache rates are optional.
 
+## Appearance
+
+On macOS and Linux, open **Appearance and mods → Appearance** to pick a theme and file icon pack. **Light** and **Dark** keep their setting when the computer changes appearance. On macOS, **System** follows the application appearance. A theme that supplies just one color mode temporarily overrides the preference. Other windows read a saved preference when you return to them. A failed save leaves the choice in effect for the current session.
+
+**Open themes folder** prepares missing examples. Each theme folder can contain a `theme.css` file with native color overrides. Hex colors, CSS color names, RGB, OKLCH and two-color sRGB mixes are supported. Use `--color-attention-ink` for text and `--color-primary` for artwork. Use `--color-floor-hover` for hover and `--color-selected` for selected controls. A theme can set `color-scheme` to `light` or `dark` to lock the mode. Selected packs reload when you return to a local window. Use **Refresh** to rescan all folders after editing.
+
+File and attachment lists use the selected pack’s static SVGs. Exact filenames take priority over compound extensions and then generic file icons. If an open-folder icon is missing, the closed-folder icon is used. A removed pack falls back to the built-in symbols and can be restored with **Refresh**.
+
 ## Working across views
 
 In **Files**, right-click a file or folder. **Copy Tree Path** keeps the workspace folder label. **Copy Relative Path** removes that first segment for nested items. **Copy Path** requests the full local path when available and falls back to the displayed tree path for remote workspaces.
@@ -114,6 +122,14 @@ On macOS and Linux, a connected window can receive `werk_panes` requests from a 
 - Browser requests with a URL require approval for that URL and a macOS browser helper.
 - A temporary pane normally closes at the end of the turn. Choose **Keep this tab open** to retain it. Editing the file, changing the dock or dragging the divider also retains it.
 - A request can address an existing pane, move an owned terminal tab or split a group. The renderer protects Chat, terminal termination and unsaved file edits. Windows uses manual panes without the model-driven renderer.
+
+## Model costs
+
+Hover over a turn’s cost or a subagent group’s cost to see how much your subscription covers. Select it to keep the explanation open. A turn total already includes the subagents it started. Expand **Tool details** for an individual subagent’s cost.
+
+A **plan** amount estimates the cost at API rates and carries no extra charge. **Plan + API** includes both the estimate and separately billed calls. **Estimated** means the model lacked a specific rate for some tokens. **Partial** means some calls had no recorded price. A known zero appears as **$0.00**. A turn with no known prices shows no cost.
+
+Select the usage total beside the composer to see the **Usage** page. Filter the report by project, bot, model or activity. Choose **Token details** to inspect input, output, cache reads and cache writes.
 
 ## Move files and folders
 
