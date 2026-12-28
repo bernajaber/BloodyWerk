@@ -5,6 +5,98 @@ priv fn file_manifest(key: str, data: str) -> str {
     bw.put(EMPTY_MANIFEST, "blobs", bw.put("{}", key, value))
 }
 
+priv fn gcs_manifest(key: str) -> str {
+    // GCS lists the lowercase hex MD5 checksum of the five bytes "hello".
+    let item = r#"{"size":5,"md5":"5d41402abc4b2a76b9719d911017c592"}"#
+    bw.put(EMPTY_MANIFEST, "blobs", bw.put("{}", key, item))
+}
+
+test "A legacy GCS listing is verified on first download and resumes from the cache using a local SHA-256" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory, FixtureDocuments } {
+        let temp = std.r#test.TempDir.with_prefix("engine-gcs-cache")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let e = synthetic_engine(root)?
+        let key = "skills/demo/SKILL.md"
+        let manifest = gcs_manifest(key)
+        Fixture.enqueue(200, NO_META)
+        Fixture.enqueue(200, manifest)
+        Fixture.enqueue(200, "wrong")
+        assert (try execute_pass(mut e, .Initial)).is_err()
+        assert !e.data.files.contains(key) && !std.sys.Fs.exists("${e.cache}/$key")?
+        Fixture.enqueue(200, NO_META)
+        Fixture.enqueue(200, manifest)
+        Fixture.enqueue(200, "hello")
+        execute_pass(mut e, .Initial)?
+        let file = e.data.files.get(key)?
+        assert file.cloud == fingerprint("hello") && file.listing_size == .Some(5)
+        assert file.listing_md5 == "5d41402abc4b2a76b9719d911017c592" && valid_file_base(key, file)
+        assert !std.sys.Fs.exists("$root/knowledge/$key")? && bw.load("${e.cache}/$key", "") == "hello"
+        let restarted = open_engine(root, authorized_client(e.client.dir, read_config(e.client.dir)?, bw.id())?)?
+        Fixture.enqueue(200, NO_META)
+        Fixture.enqueue(200, manifest)
+        execute_pass(mut restarted, .Initial)?
+        assert Fixture.requests().len() == 8
+        assert bw.save("${restarted.cache}/$key", "local")
+        Fixture.enqueue(200, NO_META)
+        Fixture.enqueue(200, manifest)
+        Fixture.enqueue(200, "hello")
+        execute_pass(mut restarted, .All)?
+        assert Fixture.requests().len() == 11 && bw.load("${e.cache}/$key", "") == "local"
+        assert bw.load("${e.cache}/skills/demo/SKILL.cloud-conflict.md", "") == "hello"
+    }
+}
+
+test "A matching legacy blob is not uploaded and a later same-size edit is sent without a second download" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory, FixtureDocuments } {
+        let temp = std.r#test.TempDir.with_prefix("engine-gcs-local")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let e = synthetic_engine(root)?
+        let key = "themes/sea/theme.css"
+        assert bw.save("$root/$key", "hello")
+        Fixture.enqueue(200, NO_META)
+        Fixture.enqueue(200, gcs_manifest(key))
+        Fixture.enqueue(200, "hello")
+        execute_pass(mut e, .Initial)?
+        assert Fixture.requests().len() == 3 && Fixture.requests()[2].method == "GET"
+        let base = e.data.files.get(key)?
+        assert base.synced == fingerprint("hello") && base.cloud == base.synced && base.cached.is_empty()
+        assert !std.sys.Fs.exists("${e.cache}/$key")?
+        assert bw.save("$root/$key", "other")
+        Fixture.enqueue(200, gcs_manifest(key))
+        Fixture.enqueue(200, r#"{"written":1,"bytes":5}"#)
+        execute_pass(mut e, .Files)?
+        assert Fixture.requests().len() == 5 && Fixture.requests()[4].path == "/api/sync/blobs-batch"
+        assert bw.text(bw.raw(uploaded_json(4)?, "blobs"), key) == "b3RoZXI="
+        let saved = e.data.files.get(key)?
+        assert saved.cloud == fingerprint("other") && saved.listing_md5.is_empty() && saved.listing_size.is_none()
+    }
+}
+
+test "A matching legacy checksum cannot bypass a bad SHA-256, missing digest, wrong size or corrupt listing" {
+    provide { std.sys.Host } {
+        let key = "themes/example.json"
+        let manifest = gcs_manifest(key)
+        let .Some(legacy) = parse_manifest(manifest)?.blobs.get_cloned(key) else { assert false; return }
+        assert received_hash(legacy, "hello")? == fingerprint("hello")
+        assert (try received_hash(legacy, "hello!")).is_err()
+        legacy.sha256 = .Some(fingerprint("world"))
+        assert (try received_hash(legacy, "hello")).is_err()
+        assert received_hash(legacy, "world")? == fingerprint("world")
+        legacy.sha256 = .None
+        legacy.md5 = .None
+        assert (try received_hash(legacy, "hello")).is_err()
+        assert (try listed_hash(legacy, FileBase {})).is_err()
+        for bad in ["abc", "5D41402ABC4B2A76B9719D911017C592", "5d41402abc4b2a76b9719d911017c59g"] {
+            assert (try parse_manifest(manifest.replace("5d41402abc4b2a76b9719d911017c592", bad))).is_err()
+            assert !valid_file_base(key, FileBase { cloud: fingerprint("hello"), listing_md5: bad.clone() })
+        }
+        assert !valid_file_base(key, FileBase { listing_size: .Some(5) })
+        assert !valid_file_base(key, FileBase { listing_md5: "5d41402abc4b2a76b9719d911017c592" })
+    }
+}
+
 test "Engine uploads eager native assets first, caches a legacy 404 and then transfers only an edited attachment" {
     provide { std.sys.Host, std.os.Libc, FixtureMemory, FixtureDocuments } {
         let temp = std.r#test.TempDir.with_prefix("engine-files")?
@@ -113,12 +205,14 @@ test "A purged thread never downloads its stale attachments, turn sidecars or ag
         for path in ["prior/attachments/stale.txt", "prior.agents/agent.gz", "prior.imported/data.bin",
             "prior.turns/patch.gz", "removed/attachments/stale.txt"] {
             let raw = file_manifest("threads/$path", "unused")
-            let plan = plan_files(mut e, files, parse_manifest(raw)?, false)?
+            let remote = parse_manifest(raw)?
+            let plan = plan_downloads(mut e, files, remote, false)?
+            plan_uploads(e, files, remote, false, mut plan)?
             assert plan.download.is_empty() && plan.upload.is_empty()
         }
         // A literal thread ID may also end with ".agents".
         let active = file_manifest("threads/prior.agents/attachments/a.txt", "ok")
-        assert plan_files(mut e, files, parse_manifest(active)?, false)?.download.len() == 1
+        assert plan_downloads(mut e, files, parse_manifest(active)?, false)?.download.len() == 1
         assert Fixture.requests().is_empty()
     }
 }
