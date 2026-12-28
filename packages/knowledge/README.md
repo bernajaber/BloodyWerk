@@ -219,7 +219,11 @@ Use `watch_recall()` to start a subscription to the readable scopes. On a host f
 
 Supply current messages as a vector of model-message JSON strings. With `thread_id`, the reader first requests a window when listing turns or reading one turn. A host without window support returns JSON `null` and implements the full reader. The host must authorize every read and search. Turn and tool-call reads page at 30,000 UTF-16 units. The regex engine searches one line at a time and rejects unsupported expressions. `history_api(current, action, input, exclude)` returns structured list, read and search results in the usual envelope. Pass the active tool-call id as `exclude` to avoid matching that call in the current thread.
 
-For a local in-memory implementation, initialize `ThreadIndex` with the calling thread id and its visibility tags, then use `index_thread(mut index, metadata, messages)` for each authorized thread. Include `id`, `title`, `updatedAt` in milliseconds, `projectId`, `projectName` and `visibility` in metadata. Provide the resulting `IndexedThreads(index)` layer. Visibility defaults to `org`. The index retains full authorized messages in memory, supports paged reads and strips context and reminders from search text. The host owns persistence and must refresh snapshots or revoke records when access changes. Local ranking prefers strict matches, then falls back to matches on at least two distinct terms. PostgreSQL stemming, ranking and database access controls are separate.
+For a local in-memory implementation, initialize `ThreadIndex` with the calling thread id and its visibility tags, then use `index_thread(mut index, metadata, messages)` for each authorized thread. Include `id`, `title`, `updatedAt` in milliseconds, `projectId`, `projectName` and `visibility` in metadata. Provide the resulting `IndexedThreads(index)` layer. Visibility defaults to `org`. The index retains full authorized messages in memory, supports paged reads and strips context and reminders from search text. The host owns persistence and must refresh snapshots or revoke records when access changes.
+
+The stored log numbers every user message, including steering messages, and includes any leading messages in turn one. Search, event rows and windowed reads use the same numbering. The Observer separately groups steering messages with the ongoing turn. Archive search supports quoted phrases, exclusions and `OR`. When no visible messages match strictly, the index can fall back to two distinct normalized terms. Title matches remain available in either case.
+
+Local search ranks threads by the number of distinct matching terms, then by recency. Within each thread it prefers a dense passage and picks the newest message on a tie. An unquoted search can also match all its terms in a short title in a different order. PostgreSQL has its own stemming, ranking and database access controls.
 
 ### Account archives and memory queries
 
@@ -269,6 +273,16 @@ Send an initial event to bind the project before a tool call. Send the pending q
 ```json
 {"moment":"pre-step","calls":[{"tool":"run_command","input":{"command":"git commit -m 'Update tests'"}}],"last":""}
 ```
+
+### Offline recall replay
+
+Use `replay_recall(config, now)` to evaluate an authorized `RecallReplay` snapshot at an explicit time in milliseconds. Provide JSON records for `projects`, `entries` and `threads`. Each thread needs an id, projectId and its ordered events. The optional `tallies` object supplies the per-entry feedback and `calls` supplies model usage records. The function reads no files and makes no model or tool calls.
+
+The default pass replays user messages and steering. Set `app_text` to include app-written messages, `steps` to evaluate tool executions, or `plain` to disable common-word, moment and location hints. Each thread starts with fresh recall history. Pinned entries, core entries and goals already appear in context. The report includes private messages and memory text, so keep it local. It returns ordered `rows`, aggregate counts, the twelve entries seen in the most threads, zero-based sample indices and per-kind call counts, failures, tokens and median times. Set `sample_size` to zero to omit sampling.
+
+### Replaying reflection
+
+`replay_reflection(history, model, saves)` runs the supplied `MemoryModel` against a saved transcript. Pass the model limits as `ObserverInput`. The latest observation supplies the starting log and its covered message count. Each planned save ends at the nearest user message boundary. If the Observer processes only part of that slice, the next save starts at the first uncovered message. The result reports the logs before and after replay, each save's coverage and usage, and any messages still uncovered. The original transcript and on-disk call log stay untouched. The host receives the usual callbacks and can supply recorded replies.
 
 ### Skill discovery and sources
 
@@ -344,6 +358,8 @@ The credential guard recognizes common key shapes, private keys, signed token sh
 | `host/src/data/pg` memory and event stores, `host/src/memory/memory-sql-tool.ts` | `memory_migrate.blood`, `archive_*.blood`, `memory_sql*.blood` |
 | `core/src/intelligence/memory`, `host/src/memory-watch`, `core/src/control/capabilities/app/memory-tool.ts` | `observe.blood`, `transcript.blood`, `review.blood`, `watch.blood`, `memory_tool.blood`, `render.blood`, `recall.blood`, `recall_hook.blood`, `moments.blood` |
 | `core/src/control/loop/memory-scheduler.ts`, `core/src/intelligence/memory/observer.ts` and `prompts.ts` | `session_*.blood`, `memory_session.blood`, `observation_worker.blood`, `observer*.blood` and `reflection.blood` |
+| `host/scripts/memory-replay.ts`, `host/scripts/memory-reflect-replay.ts` | `recall_replay.blood` and `observer_replay.blood` |
+| `host/evals/memory/fixtures/core-experience.ts`, `cases/core-experience-cases.ts`, `run-retrieval.ts` | The baseline fixtures, generator and checks in `retrieval_*_tests.blood` |
 | `core/src/intelligence/memory/discover.ts` and `host/src/issues/project-catch-up.ts` | `discovery.blood` and `projects.blood` |
 | `protocol/src/skills.ts`, `core/src/skills`, `host/src/skills/skill-sources.ts` and `docs/cli-ci-contract.md` | `skills*.blood`, `frontmatter.blood`, `source*.blood` and `bundled.blood` |
 | `host/src/memory/skill-watch.ts`, `core/src/intelligence/skills/pass.ts` and agent tool implementations | `learned*.blood`, `skill_watch.blood`, `skill_pass.blood` and `tools.blood` |
@@ -355,6 +371,8 @@ Review, discovery and filing use local rules plus optional host-provided inferen
 ## Verification
 
 The three optional PostgreSQL tests require the [marked disposable Linux fixture](POSTGRES.md). With no fixture configured, they report a skip. The archive tests that exercise local persistence, queries and access controls run independently.
+
+The native Core Experience baseline uses the pinned 24 labeled queries, 15 memories and 358 synthetic conversations. It checks expected memories, top-five thread recall, decision order, visibility, and the original messages at turns 187 and 164. The test generates the noisy tool output locally and never executes a command from the corpus. It exercises the local index with visibility filtering enabled.
 
 Run from the repository root with the pinned compiler after bootstrap. On a shared machine, prefix each compiler command with the build queue launcher.
 
