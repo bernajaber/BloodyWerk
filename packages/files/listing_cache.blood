@@ -1,0 +1,185 @@
+/// Bounded directory listings for an authenticated host. One provider
+/// fetch serves concurrent queries. Invalidation leaves an active reader
+/// its answer but cannot let that fetch replace the next generation.
+namespace files
+
+priv const LISTING_BYTES: u64 = 12 * 1024 * 1024
+priv const LISTING_FILES: u64 = 150_000
+priv const LISTING_ROOTS: u64 = 3
+
+priv struct CachedListing {
+    group: str
+    key: str
+    fetched: u64
+    bytes: u64
+    paths: Vec<str>
+}
+
+priv struct PendingListing {
+    group: str
+    key: str
+    ticket: u64
+    readers: u64 = 1
+}
+
+priv struct ListingState {
+    next: u64 = 0
+    pending: Vec<PendingListing> = []
+    recent: Vec<CachedListing> = []
+}
+
+pub struct ListingCache {
+    priv owner: str
+    priv ttl: u64
+    priv state: std.sync.Mutex<ListingState>
+    priv fetches: std.sync.SingleFlight<str, Vec<str>, str>
+}
+
+/// Open after authentication. Every subsequent access must still present
+/// the same owner, including a cache hit and delivery of an in-flight reply.
+pub fn listing_cache(ttl_ms: u64 = 60_000) -> ListingCache needs { FileListing } {
+    let owner = if listing_binding() is .Some(scope) { listing_owner(scope) } else { "" }
+    ListingCache { owner, ttl: std.num.min<u64>(ttl_ms, 60_000),
+        state: std.sync.Mutex.new<ListingState>(ListingState {}),
+        fetches: std.sync.SingleFlight.new<str, Vec<str>, str>() }
+}
+
+pub fn close_listing_cache(move cache: ListingCache) {
+    let ListingCache { fetches, state, .. } = move cache
+    std.sync.SingleFlight.release(move fetches)
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Invalidate this checkout across all its mounted directories. The next
+/// caller starts a new flight even when the old provider is still running.
+pub fn invalidate_listing(cache: ListingCache) -> bool needs { FileListing } {
+    let .Some(source) = listing_binding() else { return false }
+    if listing_owner(source) != cache.owner { return false }
+    let group = listing_group(source)
+    cache.state.with { mut state =>
+        state.pending.retain { item => item.group != group }
+        state.recent.retain { item => item.group != group }
+    }
+    true
+}
+
+priv fn current_listing(cache: ListingCache, key: str) -> Option<Vec<str>> needs { std.sys.Clock } {
+    let now = bw.now()
+    cache.state.with { mut state =>
+        state.recent.retain { row => row.fetched <= now && now - row.fetched < cache.ttl }
+        for i in 0..state.recent.len() {
+            if state.recent[i].key != key { continue }
+            let row = state.recent.remove(i) catch { NotFound => break }
+            let paths = row.paths.clone()
+            state.recent.push(move row)
+            return .Some(paths)
+        }
+        .None
+    }
+}
+
+// Each unfinished key has one ticket. Retiring the last waiter removes it
+// even when the operation failed or no worker ran because of cancellation.
+priv fn join_listing(cache: ListingCache, source: ListingScope, key: str) -> u64 {
+    let group = listing_group(source)
+    cache.state.with { mut state =>
+        for i in 0..state.pending.len() {
+            if state.pending[i].key != key { continue }
+            state.pending[i].readers += 1
+            return state.pending[i].ticket
+        }
+        if state.pending.len() >= 32 { return 0 }
+        state.next += 1
+        state.pending.push(PendingListing { group: group.clone(), key: key.clone(), ticket: state.next })
+        state.next
+    }
+}
+
+priv fn leave_listing(cache: ListingCache, ticket: u64) {
+    cache.state.with { mut state =>
+        for i in 0..state.pending.len() {
+            if state.pending[i].ticket != ticket { continue }
+            state.pending[i].readers -= 1
+            if state.pending[i].readers == 0 { let _ = state.pending.remove(i) catch { NotFound => return } }
+            break
+        }
+    }
+}
+
+priv fn remember_listing(cache: ListingCache, ticket: u64, fresh: CachedListing) {
+    cache.state.with { mut state =>
+        let active = false
+        for job in state.pending {
+            if job.ticket == ticket && job.key == fresh.key { active = true; break }
+        }
+        if !active { return }
+        state.recent.retain { row => row.key != fresh.key }
+        let files = fresh.paths.len()
+        let bytes = fresh.bytes
+        for row in state.recent { files += row.paths.len(); bytes += row.bytes }
+        while !state.recent.is_empty() &&
+            (state.recent.len() >= LISTING_ROOTS || files > LISTING_FILES || bytes > LISTING_BYTES) {
+            let old = state.recent.remove(0) catch { NotFound => return }
+            files -= old.paths.len()
+            bytes -= old.bytes
+        }
+        state.recent.push(fresh.clone())
+    }
+}
+
+priv fn fetch_listing(cache: ListingCache, source: ListingScope, key: str, ticket: u64)
+    -> Result<Vec<str>, str> needs { FileListing, std.sys.Clock } {
+    // A leader may have published between another caller's first probe and
+    // entry into SingleFlight. Recheck before asking the provider again.
+    if current_listing(cache, key) is .Some(found) { return .Ok(found) }
+    if !listing_matches(source) { return .Err("The listing source changed.") }
+    let paths = match FileListing.list_files() {
+        .Ok(value) => value
+        .Err(_) => return .Err("Could not list files in the selected checkout.")
+    }
+    if !listing_matches(source) { return .Err("The listing source changed.") }
+    if paths.len() > LISTING_FILES { return .Err("The directory listing is too large.") }
+    let bytes: u64 = 0
+    let seen = Set.new<str>()
+    for path in paths {
+        bytes += path.len() + 32
+        if bytes > LISTING_BYTES { return .Err("The directory listing is too large.") }
+        if path.is_empty() || (relative_name(path) ?? "") != path || !seen.insert(path.clone()) {
+            return .Err("Invalid directory listing.")
+        }
+    }
+    if !source.local && cache.ttl > 0 && !std.tasks.scope_cancelled() {
+        let record = CachedListing { group: listing_group(source), key: key.clone(), fetched: bw.now(), bytes, paths: paths.clone() }
+        remember_listing(cache, ticket, record)
+    }
+    .Ok(paths)
+}
+
+pub fn search_listing(cache: ListingCache, query: str) -> str needs { FileListing, std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return bw.ok("[]") }
+    if query.is_empty() || query.len() > 2000 || js_length(query) > 500 { return bw.err("Invalid file query.") }
+    let .Some(source) = listing_binding() else { return bw.err("File listing unavailable.") }
+    if listing_owner(source) != cache.owner { return bw.err("File listing unavailable.") }
+    let key = listing_key(source)
+    let paths = if current_listing(cache, key) is .Some(hit) { hit } else {
+        let ticket = join_listing(cache, source, key)
+        if ticket == 0 { return bw.err("Too many pending file listings.") }
+        defer leave_listing(cache, ticket)
+        let fetched = cache.fetches.run_cloned("$key/$ticket") {
+            fetch_listing(cache, source, key, ticket)
+        } catch { std.tasks.Cancelled { .. } => return bw.ok("[]") }
+        match fetched {
+            .Ok(value) => value
+            .Err(message) => return bw.err(message)
+        }
+    }
+    if std.tasks.scope_cancelled() { return bw.ok("[]") }
+    if !listing_matches(source) { return bw.err("The listing source changed.") }
+    let view = IndexView { index: Index { cwd: "", scope: "", built: 0, paths } }
+    let (hits, _) = rank_files(view, normalized_query(query), MatchWindow {}, 100)
+    let names: Vec<str> = []
+    for hit in hits { names.push(child(source.mount, hit.path)) }
+    if std.tasks.scope_cancelled() { return bw.ok("[]") }
+    if !listing_matches(source) { return bw.err("The listing source changed.") }
+    bw.ok(std.json.encode(names))
+}
