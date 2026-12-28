@@ -1,0 +1,122 @@
+/// Explicit local recovery. A free process lock alone cannot prove that a
+/// stale marker belongs to the current run. Bind it to this installation
+/// and the exact opening event before the first publication.
+namespace host
+
+priv fn checked_turns(root: str) -> bool needs { std.sys.Fs } {
+    if std.os.windows() || !bw.local_path(root) || root == "/" { return false }
+    let canonical = std.sys.Fs.resolve(root) ?? return false
+    if canonical == "/" { return false }
+    for dir in [root.clone(), std.path.join(root, "turns")] {
+        let info = std.sys.Fs.stat(dir) ?? return false
+        if !(info.kind is .Dir) || (info.mode & 0o022) != 0 { return false }
+    }
+    (std.sys.Fs.resolve(std.path.join(root, "turns")) ?? "") == std.path.join(canonical, "turns")
+}
+
+priv fn local_marker(path: str, size: u64) -> str needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return ""
+    if !(info.kind is .File) || info.len != size || info.nlink != 1 || (info.mode & 0o022) != 0 { return "" }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, size) ?? return ""
+    if bytes.len() != size || (std.sys.Fs.stat(path) ?? return "") != info { return "" }
+    bytes.to_str() ?? ""
+}
+
+priv fn local_run_stamp(host_id: str, id: str, token: str, opening: str) -> str {
+    let seal = std.enc.hex_32(std.crypto.sha256("turn-v1\n$host_id\n$id\n$token\n$opening"))
+    "$opening:$seal"
+}
+
+priv fn remember_local_run(home: Home, r: Run) -> str needs { Services } {
+    if !persistent(r) || r.turn.events.is_empty() || r.turn.status != "running" ||
+        bw.flag(r.options, "serverTurn") || bw.flag(r.options, "unattended") || bw.flag(r.options, "reviewProfile") ||
+        !bw.text(r.options, "dispatchId").is_empty() || !bw.text(r.options, "botId").is_empty() ||
+        bw.raw(r.options, "bot") != "null" || bw.num(r.options, "agentDepth") != 0 || !checked_turns(home.root) { return "" }
+    let start = r.turn.events[0]
+    if bw.text(start, "type") != "turn.started" || bw.text(start, "sessionId") != r.turn.id ||
+        bw.text(start, "projectId") != r.turn.project || bw.raw(start, "intent") != "null" ||
+        bw.raw(start, "queueId") != "null" || local_marker(turn_path(home.root, r.turn.id, "active"), 36) != r.token { return "" }
+    let owner = settings.local_run_owner(home.root)
+    if owner.is_empty() { return "" }
+    let opening = std.enc.hex_32(std.crypto.sha256(start))
+    let stamp = local_run_stamp(owner, r.turn.id, r.token, opening)
+    let path = turn_path(home.root, r.turn.id, "recovery")
+    if !missing_local_marker(path) && local_marker(path, 129).is_empty() { return "" }
+    // This is a recovery hint. Failure must not interrupt a working turn.
+    std.sys.Fs.write_durable(path, stamp, .Stable) catch { std.sys.IoError { .. } => return "" }
+    stamp
+}
+
+priv fn forget_local_run(home: Home, id: str, stamp: str) needs { std.sys.Fs } {
+    if stamp.is_empty() || !checked_turns(home.root) { return }
+    let path = turn_path(home.root, id, "recovery")
+    if local_marker(path, 129) == stamp { discard_file(path) }
+}
+
+priv fn missing_local_marker(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return true
+        std.sys.IoError { .. } => return false
+    }
+    false
+}
+
+priv fn recover_local_run(home: Home, id: str, owner: str) -> bool needs { Services } {
+    if !identifier(id) || owner.is_empty() || !checked_turns(home.root) { return false }
+    let .Some(lock) = std.sys.Fs.try_lock_path(turn_path(home.root, id, "run")) catch {
+        std.sys.IoError { .. } => return false
+    } else { return false }
+    defer std.sys.Fs.Lock.release(move lock)
+    let marker = turn_path(home.root, id, "active")
+    let proof = turn_path(home.root, id, "recovery")
+    let active = local_marker(marker, 36)
+    let uuid = std.Uuid.parse(active) catch { std.Malformed { .. } => return false }
+    let stamp = local_marker(proof, 129)
+    if uuid.text() != active || stamp.len() != 129 || !stamp.is_char_boundary(64) { return false }
+    let opening = stamp[0..64].clone()
+    if !std.enc.is_lower_hex(opening) || stamp != local_run_stamp(owner, id, active, opening) { return false }
+    let info = selected_session(home, id) catch { Problem { .. } => return false }
+    if bw.text(info, "threadId") != id || bw.text(info, "status") != "running" ||
+        bw.text(info, "placement") != "local" || bw.raw(info, "archivedAt") != "null" ||
+        is_bot_project(home, bw.text(info, "projectId")) { return false }
+    if !missing_local_marker(pause_file(home, id)) || !missing_local_marker(turn_path(home.root, id, "dispatch")) ||
+        !checked_turns(home.root) || local_marker(marker, 36) != active || local_marker(proof, 129) != stamp { return false }
+    let reply = workspace.interrupt_orphan(home.root, id, bw.num(info, "nextSeq"), opening)
+    if !bw.flag(reply, "ok") || bw.raw(reply, "value") != "true" { return false }
+    if checked_turns(home.root) && local_marker(marker, 36) == active {
+        let cancel = turn_path(home.root, id, "cancel")
+        if local_marker(cancel, 36) == active { discard_file(cancel) }
+        forget_local_run(home, id, stamp)
+        discard_file(marker)
+    }
+    true
+}
+
+priv fn recover_profile(home: Home) -> u64 needs { Services } {
+    if std.os.windows() || !bw.local_path(home.root) || !bw.local_path(home.cwd) || home.root == "/" { return 0 }
+    let root = std.sys.Fs.resolve(home.root) ?? return 0
+    let profile = std.sys.Fs.stat(home.root) ?? return 0
+    if root == "/" || !(profile.kind is .Dir) || (profile.mode & 0o022) != 0 ||
+        !(std.sys.Fs.exists("$root/workspace/index.json") ?? false) { return 0 }
+    let .Some(operation) = remote.try_archive_lock(root) catch { remote.ArchiveLockError { .. } => return 0 } else { return 0 }
+    defer std.sys.Fs.Lock.release(move operation)
+    let owner = settings.local_run_owner(root)
+    if owner.is_empty() { return 0 }
+    let _ = workspace.repair_interrupted_flags(root)
+    if !checked_turns(root) { return 0 }
+    let entries = std.sys.Fs.list("$root/turns") ?? return 0
+    let count: u64 = 0
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".recovery") { continue }
+        let id = entry.name[0..entry.name.len() - 9].clone()
+        if recover_local_run(at_home(root, home.cwd), id, owner) { count += 1 }
+    }
+    count
+}
+
+/// Local desktop bootstrap only. Recovery is best effort. A contended
+/// profile or an old unbound marker must still allow an ordinary read.
+pub fn recover_local_workspace(root: str, cwd: str) -> str needs { Services } {
+    let _ = recover_profile(at_home(root, cwd))
+    call("getWorkspace", "[]", root, cwd)
+}
