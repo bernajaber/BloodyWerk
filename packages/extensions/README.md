@@ -112,6 +112,8 @@ An installation, RPC method or page can require a reviewed file with `"requires"
 
 Each activity reader registers one listener. The latest 32 changes are kept up to 64 KiB per session. The host sends turn and bot lifecycle metadata after local commits. Message text, tool responses and bot instructions are excluded. A change of access or a restart clears the history.
 
+The desktop attaches the offered `runId` to renders, commands and RPC calls. While a request is pending it checks `activeRuns` in the UI snapshot. Changing or stopping the activation cancels the wait. A render times out after five seconds, and only a report for the same active view can count toward stopping the mod. A command or RPC releases the controls after thirty seconds and may still finish. Its late reply cannot replace a newer result.
+
 ### Host commands
 
 With Mods enabled, the local host offers `werk_mods` directly and through `call_tool` in the `werk` namespace. Bot calls are limited to `list` and `rpc`. Only declared `value`, `payload`, `published` and `session.info` operations are callable here. The host derives the workspace and thread from the active turn. A reply above 64,000 UTF-16 code units becomes a JSON preview with its original length. Never publish secrets in mod data or send them as tool inputs.
