@@ -50,6 +50,8 @@ The schema table uses named references so a lookup builds only the rules it visi
 
 ## Using the helpers
 
+- The desktop MCP listener and `channel("mcpInstallRequested")` share `MCP_INSTALL_REQUESTED_CHANNEL`.
+- Compact history uses `describe_schedule`. The formatter, `next_run_at` and `parse_schema("Schedule", raw)` share the schedule rules, normalization and diagnostics.
 - `RpcPeer.new()` creates an in-memory peer. Send the JSON from `begin`, `reply` or `push` over the caller's transport. Feed incoming frames to `receive`. Pass request events to `handle` for typed arguments, including byte arrays. A handler returning `.Pending` can later use `answer` with the original request ID. `close` cancels outstanding requests once.
 - `HttpHostEndpoint.call_request` and `events_request` prepare the URL, method, headers and body. Use `.None` for omitted arguments and `.Some(.Null)` for explicit null. `call_remote_host` takes a fetch function and a callback for expired sessions or outdated clients. `http_body` and `http_response` remain available for JSON envelopes.
 - Feed text or bytes to `SseDecoder` for push framing. For reconnect handling, drive `EventStream` with `start`, `response`, `feed`, `dropped`, `tick` and `stop`. Pass monotonic milliseconds and act on `SseAction` for connects, retries, expired sessions and outdated clients.
