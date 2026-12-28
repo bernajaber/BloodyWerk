@@ -1,0 +1,38 @@
+# Continuous integration
+
+Two workflows check this repository. **Green fast checks are not a validated release.**
+
+| | [Fast checks](../.github/workflows/ci.yml) | [Full validation](../.github/workflows/full.yml) |
+| --- | --- | --- |
+| Starts on | pushes to any branch, pull requests, manual | daily, manual, `v*` tags |
+| Systems | Linux | Linux, macOS, Windows |
+| Runs | check, lint, parity inventory, affected test shards | every fast check and shard, release builds, the suite with release programs, UI, packages, size and runtime budgets, storage, infrastructure, parity, dashboard |
+
+The fast checks aim to finish within 120 seconds. The last job prints the elapsed time and warns above the target. It never drops a test to meet it.
+
+## Not covered by the fast checks
+
+- macOS and Windows.
+- Tests that need a release program. They report a skip and run in the full workflow.
+- UI evidence, packages, size and runtime budgets, storage, infrastructure and paired parity.
+
+The daily full run also omits the Windows protocol comparison, because its launcher accepts only pushes and manual runs. Tags and manual runs require it.
+
+## Test selection
+
+`scripts/ci-shards.sh` divides the test files into 16 fixed shards. A selected shard always runs whole.
+
+A push is compared with the last green push of the same branch. A pull request is compared with its base. The selection includes changed packages, every package that depends on them, packages whose source names a changed file, and all tools. Changes to shared files such as `package.lock`, scripts or workflows select every shard. So does any change the script cannot attribute to a package.
+
+Most packages depend on `bw`, so changing it selects every shard. `scripts/ci-shards.tsv` places the slowest files to balance the shards. Other files, including new ones, get a shard from a hash of their path.
+
+```sh
+./scripts/ci-shards.sh select origin/main
+./scripts/ci.sh shard packages-6
+```
+
+## Compiler cache
+
+The cache holds compiled objects and fetched packages. Its key contains the system, architecture, shard and the hashes of the compiler bootstrap, Linux setup scripts and `package.lock`. Linked test programs and verdicts are removed before saving, and the tests run with `BLOOD_NO_VERDICT_CACHE=1`.
+
+Only daily and manual runs save it. Pushes and pull requests only restore it. GitHub also limits a manual run on a branch to that branch's cache. Without a cache the same checks run and take longer.
