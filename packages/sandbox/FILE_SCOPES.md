@@ -149,3 +149,33 @@ order. Independent script sessions share the file queue installed by the
 host. An unawaited listing cannot be iterated as a completed array. Native
 file operations finish synchronously, so a JavaScript rejection observer
 is outside this interpreter's scope.
+
+## Read-only foreground scripts
+
+An embedding host can call `scriptkit.script_reads` with a single project,
+disjoint candidate folders, a call ID, optional saved rules and an optional
+approval deadline. The result can be supplied to
+`scriptkit.execute_read_script`. A missing or invalid selection declines
+all file calls. The entry point requires the caller's task pool. Existing
+script entry points keep their original service requirements.
+
+The callback receives JSON approval requests and resolutions. A positive
+answer to a request applies to the displayed folder and this invocation.
+Return false to reject it. Results go directly back to the interpreter.
+The callback never receives the file contents. Waiting for an answer pauses
+the script's clock. The independent approval deadline and cancellation
+remain in effect. A host with a blocking prompt must also watch its own
+cancellation signal while the prompt is open.
+
+The interpreter submits all tickets in a group before asking the user.
+Two to four literal text reads, including a literal array mapped through
+`fs.read`, can share one decision and run on the task pool. The interpreter
+collects pages and records steps in argument order. Review pages stay
+limited to 200 lines. A saved denial or a replaced directory still blocks
+the read. A card that would need to describe a broader Git root than the
+displayed parent is declined.
+
+Outside grants apply only to text. Listing, search and image reads stay
+inside the original project. The entry point provides no writes, commands,
+catalog, history, background job or cross-invocation state. The normal
+application host does not register additional folders implicitly.

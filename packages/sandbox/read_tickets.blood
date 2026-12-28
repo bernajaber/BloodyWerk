@@ -1,0 +1,153 @@
+/// Bind a read-only card to an approved project and the host's existing
+/// registry. The approval flow owns policy, cancellation and saved rules.
+/// A card never names a narrower folder than the grant it would create.
+namespace sandbox
+
+/// Validate all host-provided inputs before enabling even local reads.
+priv fn read_review_inputs(call_id: str, rules: str) -> bool {
+    !call_id.is_empty() && call_id.len() <= 256 && printable(call_id) && valid_review_rules(rules)
+}
+
+priv struct ReadTicket {
+    priv session: u64
+    priv signal: u64
+    priv review: ReviewTicket
+    priv folder: Option<ReadFolder>
+    priv path: str
+}
+
+priv fn immediate_read(scope: OutsideReads, signal: u64, path: str, plan: ReviewPlan) -> ReadTicket {
+    ReadTicket { session: scope.session, signal, review: decided(plan), folder: .None, path: path.clone() }
+}
+
+priv fn registered_plan(flow: ApprovalFlow, path: str, signal: u64, local: bool) -> ReviewPlan {
+    flow.state.with { state =>
+        if state.cancelled || state.stopped.contains(signal) || signal == 0 || !known_policy(state.policy) {
+            denied_plan("The read was cancelled or the review policy is invalid.")
+        } else if local {
+            ReviewPlan { decision: "allow", action: "null" }
+        } else {
+            external_review(path, state.policy, review_rules(state))
+        }
+    }
+}
+
+priv fn request_read_folder(flow: ApprovalFlow, scope: OutsideReads, boxed: LocalWorkspace,
+    call_id: str, signal: u64, path: str) -> ReadTicket needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let unavailable = denied_plan("The requested file is outside the registered folders.")
+    if !current_project(scope, boxed) || !read_review_inputs(call_id, "[]") || path.len() > MAX_PATH {
+        return immediate_read(scope, signal, "", unavailable)
+    }
+    let local = (try resolve_local(boxed, path)).is_ok()
+    let plan = registered_plan(flow, path, signal, local)
+    if plan.decision == "deny" || local { return immediate_read(scope, signal, path, plan) }
+    let proposal = outside_folder(scope, boxed, path)
+    let .Some(folder) = proposal else {
+        if (try locate_read(scope, boxed, path)).is_err() { return immediate_read(scope, signal, path, unavailable) }
+        // A prior approval applies only if the current saved rules still
+        // permit the read. No additional card is necessary.
+        plan.decision = "allow"
+        return immediate_read(scope, signal, path, plan)
+    }
+    if folder.path() != bw.text(plan.action, "directory") {
+        return immediate_read(scope, signal, path, denied_plan("The proposed folder differs from the review directory."))
+    }
+    let review = review_folder(flow, call_id, signal, path)
+    ReadTicket { session: scope.session, signal, review, folder: proposal, path: path.clone() }
+}
+
+priv fn read_outcome(flow: ApprovalFlow, ticket: ReadTicket) -> ReviewPlan needs { std.sys.Clock } {
+    let stopped = flow.state.with { state =>
+        state.cancelled || state.stopped.contains(ticket.signal) || !known_policy(state.policy)
+    }
+    if stopped || std.tasks.scope_cancelled() { return denied_plan("The read was cancelled.") }
+    review_outcome(flow, ticket.review)
+}
+
+priv fn accept_read_folder(flow: ApprovalFlow, mut scope: OutsideReads, boxed: LocalWorkspace, ticket: ReadTicket) -> bool
+    needs { std.os.Libc, std.sys.Clock } {
+    if scope.session != ticket.session || !current_project(scope, boxed) { return false }
+    let plan = read_outcome(flow, ticket)
+    if plan.decision != "allow" { return false }
+    if ticket.folder is .Some(folder) {
+        if folder.session != scope.session || folder.path() != bw.text(plan.action, "directory") { return false }
+        // A sibling may have installed this exact grant already.
+        let granted = for item in scope.allowed {
+            if item.mount == folder.proposed.mount && item.identity == folder.proposed.identity { break true }
+        } else { false }
+        if !granted && !allow_read_folder(mut scope, boxed, folder, folder.path()) { return false }
+    }
+    (try locate_read(scope, boxed, ticket.path)).is_ok()
+}
+
+/// The host binds a group to a single policy and approval context. This
+/// object carries no access on its own and stores no cross-call approval.
+pub struct ReadReview {
+    pub policy: str
+    pub call_id: str
+    pub rules: str = "[]"
+    pub timeout_ms: u64 = 0
+}
+
+pub fn ReadReview.valid(options: ReadReview) -> bool {
+    known_policy(options.policy) && read_review_inputs(options.call_id, options.rules)
+}
+
+priv fn read_resolution(flow: ApprovalFlow, id: str) -> Option<str> needs { std.sys.Clock } {
+    for event in review_events(flow) {
+        if bw.text(event, "type") == "approval.resolved" && bw.text(event, "requestId") == id {
+            return .Some(event.clone())
+        }
+    }
+    .None
+}
+
+/// Bind approval tickets to one internal flow. Submit all of the reads
+/// before waiting for a reply. A denied, expired, cancelled or stale
+/// request leaves the caller's grants untouched. Return just the number
+/// of nanoseconds spent waiting for the host to answer.
+pub fn review_read_group(mut scope: OutsideReads, boxed: LocalWorkspace, opts: ReadReview,
+    paths: Vec<str>, notify: str -> bool) -> u64 needs { std.os.Libc, std.sys.Clock, std.sys.Random }
+    fails { LocalError } {
+    if !opts.valid() || paths.is_empty() || paths.len() > 4 {
+        fail local_error("Invalid file review group.")
+    }
+    if std.tasks.scope_cancelled() { fail local_error("The read was cancelled.") }
+    let flow = approval_flow(opts.policy, opts.rules, opts.timeout_ms)
+    defer close_flow(move flow)
+    let signal = std.sync.next_unique_id()
+    let tickets: Vec<ReadTicket> = []
+    for path in paths {
+        let ticket = request_read_folder(flow, scope, boxed, opts.call_id, signal, path)
+        let plan = read_outcome(flow, ticket)
+        if plan.decision == "deny" { fail local_error(plan.reason) }
+        tickets.push(move ticket)
+    }
+    let waited: u64 = 0
+    for event in review_events(flow) {
+        if bw.text(event, "type") != "approval.request" { continue }
+        let key = bw.text(event, "requestId")
+        if std.tasks.scope_cancelled() || read_resolution(flow, key).is_some() { break }
+        let before = std.sys.Clock.now()
+        let allow = notify(event)
+        let after = std.sys.Clock.now()
+        if after > before { waited = waited.saturating_add(after - before) }
+        if std.tasks.scope_cancelled() { cancel_reviews(flow, signal) }
+        else { let _ = respond_review(flow, key, allow) }
+        let .Some(response) = read_resolution(flow, key) else { fail local_error("No file review response.") }
+        let _ = notify(response)
+        if !bw.flag(response, "approved") { break }
+    }
+    if std.tasks.scope_cancelled() { fail local_error("The read was cancelled.") }
+    let pending = scope.clone()
+    for ticket in tickets {
+        let plan = read_outcome(flow, ticket)
+        if plan.decision != "allow" { fail local_error(plan.reason) }
+        if !accept_read_folder(flow, mut pending, boxed, ticket) {
+            fail local_error("The approved folder changed before the read.")
+        }
+    }
+    if std.tasks.scope_cancelled() { fail local_error("The read was cancelled.") }
+    scope = move pending
+    waited
+}
