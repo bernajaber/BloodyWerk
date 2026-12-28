@@ -72,6 +72,14 @@ Run `move_repo_memory` before starting skill edits. Supply `projects` with id, n
 
 `missing_memory_code` takes host-approved project or group metadata, including folder sources with absolute paths, plus an array of entries with id, text and optional details. It uses the local Git index with fetching disabled. Checks are bounded to sixty distinct names. A failed search leaves that name unmarked.
 
+### Checking and tidying long-term memory
+
+`dream(root, request)` reviews one scope with the host's `MemoryModel` and `ProjectHistory` services. Supply a `DreamRequest` with a scope and run id. It considers up to 300 current entries by default. It chooses up to eight source checks by age, type of evidence and read count. Set `transcripts` to enable authorized transcript reads and provide any recent thread ids in `recent`. Use `reads` for entry read counts and `gone` for a host-computed map of missing code names. With no map the review checks the approved local Git indexes.
+
+The model can cite a file only when it was readable under the workspace's folder sources. A thread must still be readable after loading and before committing changes. Only sources shown in this run qualify for checks. `parse_dream(text, entries, context)` exposes the line parser separately for inspection. The model response is treated as untrusted input.
+
+Filing, retrieval cues and checks can be recorded directly. A user profile requires at least five other entries. Project rewordings must keep most of the original words to apply directly. A named project's list stays flat and a pinned entry's wording always needs approval. Other changes to meaning, including merges and stale marks, go to the inbox with a limit of ten proposals per pass. Keep `apply_user_scope` off unless the host has authorization to update the user's own entries directly. The result includes counts of checks, applied changes and proposals, plus token usage.
+
 ### Host-provided memory models
 
 The optional `MemoryModel` service lets the host supply `generate(request)`, `cancelled()` and `on_call(record)`. The host owns the connection, enforces the requested timeout and stops in-flight work on cancellation. Requests include a prompt, system instructions, a schema name, output limit and no tools. Return JSON with `text`, optional `model`, `finishReason`, `usage` with `inputTokens` and `outputTokens`, or an `error`. A nonempty root enables a separate best-effort call log. It records counts, timings, model id and a bounded error, excluding prompts and responses. The host should keep sensitive content out of diagnostic messages.
@@ -261,7 +269,7 @@ The credential guard recognizes common key shapes, private keys, signed token sh
 
 This is a local Blood port of the above interfaces. It uses a new on-disk layout and does not directly open Werk databases or histories. The host provides checkout and group metadata. The default memory tool searches retained notes and turn excerpts. The archive API additionally reads authorized history supplied by its host. Named-group context requires a thread-aware tool or recall request. The generic `context` function has no thread identity. The separate context package handles request compaction and repeated-read reduction.
 
-Review, discovery and filing use local rules plus optional supplied results. They do not make provider calls, schedule daily dreaming, generate a global user profile, run vector retrieval, perform remote MCP skill discovery, or sync with a cloud memory backend. A static script scan cannot resolve arbitrary dynamically constructed commands. The frontmatter reader supports the upstream top-level string subset, including indented and block values. It is not a full YAML implementation. Matching uses the upstream ASCII search-term strategy and a local field-weighted ranker. Unicode normalization does not implement full NFKC. The bundled documents are derived from the pinned n8n Werk `packages/host/skills` under Apache-2.0. See the repository license and notice.
+Review, discovery and filing use local rules plus optional host-provided inference. The package has no built-in provider connections, background scheduler, vector retrieval, remote MCP skill discovery or cloud memory sync. A static script scan cannot resolve arbitrary dynamically constructed commands. The frontmatter reader supports the upstream top-level string subset, including indented and block values. It is not a full YAML implementation. Matching uses the upstream ASCII search-term strategy and a local field-weighted ranker. Unicode normalization does not implement full NFKC. The bundled documents are derived from the pinned n8n Werk `packages/host/skills` under Apache-2.0. See the repository license and notice.
 
 ## Verification
 
