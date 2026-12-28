@@ -4,6 +4,12 @@
 set -eu
 umask 077
 cd "$(dirname "$0")/../../.."
+case "${1:-}" in
+    '') paired=false ;;
+    --paired-native) paired=true; shift ;;
+    *) echo 'Expected no arguments or --paired-native and the native test selection.' >&2; exit 2 ;;
+esac
+unset BLOODYWERK_HOSTSTORE_EMBEDDED_BIN BLOODYWERK_HOSTSTORE_EMBEDDED_PSQL
 compiler=${BLOOD:-blood}
 if [ -z "${BLOOD:-}" ] && [ -x .local/toolchain/blood ]; then compiler=.local/toolchain/blood; fi
 command -v "$compiler" >/dev/null
@@ -77,7 +83,7 @@ BLOODYWERK_CLOUDSTORE_TEST_HYBRID=$(openssl rand -hex 4)
 export BLOODYWERK_CLOUDSTORE_TEST_PASSWORD BLOODYWERK_CLOUDSTORE_TEST_HYBRID
 hybrid="werk_cloudstore_hybrid_$BLOODYWERK_CLOUDSTORE_TEST_HYBRID"
 fixture_docker exec --user postgres --interactive --env BLOODYWERK_CLOUDSTORE_TEST_PASSWORD "$id" \
-    psql -X -qAt -w -U postgres -d postgres -v ON_ERROR_STOP=1 -v hybrid="$hybrid" <<'SQL'
+    psql -X -qAt -w -U postgres -d postgres -v ON_ERROR_STOP=1 -v hybrid="$hybrid" >/dev/null <<'SQL'
 \getenv pwd BLOODYWERK_CLOUDSTORE_TEST_PASSWORD
 SET password_encryption = 'scram-sha-256';
 CREATE ROLE werk_fixture LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD :'pwd';
@@ -103,6 +109,13 @@ SQL
 
 export BLOOD_NO_VERDICT_CACHE=1 BLOODYWERK_CLOUDSTORE_TEST_PSQL="$psql"
 export BLOODYWERK_CLOUDSTORE_TEST_PORT="$port" BLOODYWERK_CLOUDSTORE_TEST_CA="$scratch/ca.crt"
+if [ "$paired" = true ]; then
+    # The original runner has already exited. Only the fixed Blood test
+    # launcher runs here. Leave its JSON on stdout and clean up on exit.
+    test "${1:-}" = --json
+    PATH="$(dirname "$(command -v "$compiler")"):$PATH" ./scripts/test-native.sh "$@"
+    exit 0
+fi
 fixture_suite() {
     file=$1
     expected=$2
@@ -122,6 +135,7 @@ fixture_suite packages/knowledge/postgres_fixture_tests.blood 3
 fixture_suite packages/hoststore/postgres_fixture_tests.blood 8
 fixture_suite packages/hoststore/postgres_race_tests.blood 3
 fixture_suite packages/hoststore/postgres_account_tests.blood 2
+fixture_suite packages/hoststore/postgres_selection_tests.blood 1
 fixture_suite packages/hoststore/scratchpad_postgres_tests.blood 2
 fixture_suite packages/hoststore/scratchpad_race_tests.blood 2
 fixture_suite apps/server/postgres_fixture_tests.blood 1

@@ -144,10 +144,13 @@ if [ "$mode" != --from-build ]; then
         ./scripts/linux/setup.sh
         export BLOOD_CC="$root/.local/linux-wgpu/bin/clang"
     fi
-    # Keep the CLI and its small helper builds on one machine ticket.
+    # The remote-storage burst case starts the actual server as well.
     ./scripts/build-queue.sh ./scripts/build.sh cli
+    ./scripts/build-queue.sh ./scripts/build.sh server
 fi
 test -x build/bin/werk
+test -x build/bin/bloodywerk-terminal
+test -x build/bin/bloodywerk-server
 # Do not propagate the local npm config, a CI token or the user's profile.
 install_reference() {
     env -i HOME="$tmp/home" TMPDIR="$tmp/tmp" CI=true PATH="$PATH" "$@"
@@ -339,8 +342,29 @@ export BLOODYWERK_HOME="$tmp/native-profile"
 export BLOODYWERK_TEST_BIN="$root/build/bin/werk"
 export BLOODYWERK_TEST_WORKER="$BLOODYWERK_TEST_BIN"
 export BLOODYWERK_TERMINAL_WORKER="$root/build/bin/bloodywerk-terminal"
+export BLOODYWERK_SERVER_TEST_BIN="$root/build/bin/bloodywerk-server"
+# Do not accept a connection to an existing cluster. The two scratchpad
+# groups require separate memory, file and real PostgreSQL observations.
+unset BLOODYWERK_CLOUDSTORE_TEST_PSQL BLOODYWERK_CLOUDSTORE_TEST_CA BLOODYWERK_CLOUDSTORE_TEST_PASSWORD
+unset BLOODYWERK_CLOUDSTORE_TEST_PORT BLOODYWERK_CLOUDSTORE_TEST_HYBRID
+runner=(./scripts/test-native.sh)
+if [ -n "${BLOODYWERK_HOSTSTORE_EMBEDDED_BIN:-}" ] || [ -n "${BLOODYWERK_HOSTSTORE_EMBEDDED_PSQL:-}" ]; then
+    test -x "${BLOODYWERK_HOSTSTORE_EMBEDDED_BIN:?}/initdb"
+    test -x "$BLOODYWERK_HOSTSTORE_EMBEDDED_BIN/postgres"
+    test -x "${BLOODYWERK_HOSTSTORE_EMBEDDED_PSQL:?}"
+elif [ "$platform" = macos ] && [ -x /opt/homebrew/opt/postgresql@17/bin/postgres ]; then
+    export BLOODYWERK_HOSTSTORE_EMBEDDED_BIN=/opt/homebrew/opt/postgresql@17/bin
+    export BLOODYWERK_HOSTSTORE_EMBEDDED_PSQL="$BLOODYWERK_HOSTSTORE_EMBEDDED_BIN/psql"
+elif [ "$platform" = linux ] && [ -x /usr/lib/postgresql/17/bin/postgres ]; then
+    export BLOODYWERK_HOSTSTORE_EMBEDDED_BIN=/usr/lib/postgresql/17/bin
+    export BLOODYWERK_HOSTSTORE_EMBEDDED_PSQL="$BLOODYWERK_HOSTSTORE_EMBEDDED_BIN/psql"
+elif command -v docker >/dev/null && command -v psql >/dev/null; then
+    runner=(./packages/cloudstore/scripts/test-postgres.sh --paired-native)
+else
+    echo 'Missing disposable PostgreSQL 17 fixture. Paired scratchpad cases will remain incomplete.' >&2
+fi
 native_exit=0
-./scripts/build-queue.sh ./scripts/test-native.sh "$@" > "$tmp/run/native.json" || native_exit=$?
+./scripts/build-queue.sh "${runner[@]}" "$@" > "$tmp/run/native.json" || native_exit=$?
 check_checkout
 
 # Only sanitized records are published. Keep the raw logs outside build/.
