@@ -28,6 +28,11 @@ All public functions have no `fails` clause. Except for the raw helpers in the l
 | `take_reply(root, thread, request_id)` | Matching one-shot question response or `null` | Fs, Clock |
 | `group_impact(root, project_id, group_id)` | `{memories, revision}` across all active records, independent of the search limit | Fs, Clock |
 | `delete_group_memory(root, project_id, group_id)` | Number of entries removed, including stale or expired entries | Fs, Clock |
+| `cleanup_deleted_groups(root, workspace, removed)` | Removed entry count, with durable retry on failure | Fs, Clock |
+| `thread_memory_scopes(workspace, project, thread)` | Project, additional scopes and optional current named group | None |
+| `sync_memory_workspace(root, cwd, project, workspace)` | `null` after replacing membership metadata for one checkout | Fs, Clock |
+| `thread_memory_context(root, cwd, thread)` | Rendered index including the thread's current named group | Fs, Clock |
+| `named_memory(root, cwd, thread, input, policy, ask_first, secrets)` | Group write result with approval decision, output and optional card id | Fs, Clock, Random |
 | `memory_model(thread, choices)` | A one-shot model descriptor or `null` | None |
 | `memory_calls(root)` | Recent model calls in completion order | Fs |
 | `classify_candidates(root, input)` | Ordered labels and token usage | Fs, Clock, host-provided `MemoryModel` |
@@ -49,6 +54,14 @@ All public functions have no `fails` clause. Except for the raw helpers in the l
 The two scanned variants take a final `Vec<str>` of protected values for this request. The host supplies these separately from the user's input. The values are excluded from snapshots. They are checked when writing memory fields, approving pending proposals and restoring revisions. Use the regular calls when no additional values need screening.
 
 `memory_with_usage` and `call_with_usage` take the same parameters as their scanned counterparts and require the host service `MemoryTelemetry.track(record)`. The tool reports the operation, scope kind and search counts. The IPC wrapper reports success for manual changes, decisions and cleanup. No host telemetry service is used by the default calls.
+
+### Named projects
+
+For a host with its own workspace index, pass `projectsOn`, a `projects` array with ids, `memoryOff` and groups, and a `threads` array with ids, `projectId` and optional `workspaceGroupId` or `worktreeId`. Groups carry `id`, `name` and `worktreeIds`. Supply a complete membership snapshot to `sync_memory_workspace` after changes, including before responding to cards. Worktree membership takes priority. The current group and name apply to context, searches, new writes, learned rows and stale checks. Missing threads lose group access.
+
+Call `named_memory` only for group changes. The host may include a positive `typedTurn` on the active thread during a user-started turn and must clear it when the turn ends. The tool cannot supply it. The alternative incremental `observe` path uses the `typed` flag at turn start. A new fact from that turn can save unless the policy is `ask` or the host sets `ask_first` to true. Edits, removals and other additions receive a nonblocking inbox card. Check the nested tool result's `ok` for earlier dismissals and `meta.memoryProposal.id` for a card. The `secrets` vector supplies additional protected values.
+
+The workspace package already journals group deletion and retries `delete_group_memory`. A standalone host can instead call `cleanup_deleted_groups` with its complete current projects and groups and an array of deleted group scopes, then pass an empty array at startup to retry. Existing groups are protected.
 
 ### Import and source checks
 
