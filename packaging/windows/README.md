@@ -7,6 +7,11 @@ requests. The separate web client only starts when you launch it.
 
 ## Run the portable ZIP
 
+The executables use the Microsoft Visual C++ x64 runtime. If Windows reports
+a missing `VCRUNTIME140.dll`, install the current
+[Microsoft Visual C++ Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+The runtime is separate from the ZIP.
+
 Obtain the ZIP and its checksum from a trusted release. In PowerShell, from the
 directory containing both files, run the following commands.
 
