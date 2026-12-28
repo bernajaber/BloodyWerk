@@ -265,6 +265,8 @@ Only successful reads with verified read metadata qualify for repeated-output re
 
 ### Live tool catalogs
 
+For a long-running host, call `open_tool_provider(root, cwd, policy, servers = .None)` once. Pass `.Some(names)` for a restricted assignment or `.Some([])` to clear it. Check the `catalog` envelope for discovery success and the initial descriptors and guides. Each handle in `sessions` starts with its verified listing, including the output validators, and keeps the original Streamable HTTP session. Use `session_server(session)` to identify it. Call `provider_namespaces(provider)` for the current namespace array before each turn and `close_tool_provider(move provider)` when the host is done. The receipt contains no transport session IDs or output schemas. A restarted worker needs a new discovery.
+
 After persistent discovery, create `tool_session(root, cwd, policy, server, anchor)` with a verified native tool on that server as `anchor`. This uses `std.sys.Fs` and `std.sys.Random`. Keep the handle in memory. The first lookup opens a separate managed connection and checks the original discovery receipt. A new preflight, reassignment, credential change or lost anchor invalidates its access.
 
 - `refresh_tools(session, force = false)` returns the current descriptors. A complete list lasts five minutes. A failed page leaves the last complete catalog and its output validators together. `session_state`, `tool_details` and `session_summary` inspect the local view.
