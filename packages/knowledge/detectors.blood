@@ -111,14 +111,9 @@ priv fn review_details(input: str) -> str {
 
 priv fn watch_review_input(session: WatchSession, transcript: str, notes: Vec<str>) -> ModelRequest {
     let memory: Vec<str> = []
-    let scopes = session.config.also_read.clone()
-    scopes.push(USER_SCOPE.clone())
-    scopes.push(session.config.project.clone())
-    for entry in session.store.entries {
-        if !scopes.contains(bw.raw(entry, "scope")) || !active(entry, session.now) { continue }
+    for entry in watch_memory(session.store, session.config, session.now, false) {
         let text = bw.text(entry, "text")
         if !contains_protected(text, session.config.secrets) && !personal(text) { memory.push("- $text") }
-        if memory.len() == 200 { break }
     }
     if memory.is_empty() { memory.push("(empty)") }
     let prompt = "<memory>\n${std.text.join(memory, "\n")}\n</memory>"
@@ -146,25 +141,50 @@ priv fn skipped_review(root: str, config: WatchConfig, thread: str, now: u64) ->
     decision
 }
 
+// Adapter replies may omit empty evidence. Reject a malformed batch as a unit before
+// recording usage or turning any one of its facts into a suggestion.
+priv fn watch_review_facts(root: str, request: ModelRequest) -> (Vec<str>, str)
+    needs { MemoryModel, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let reply = tracked_call(root, request)?
+    let body = bw.text(reply, "text")
+    let message = "Malformed review reply."
+    require(bw.unique_json(body), message)?
+    let facts = elements(bw.raw(body, "facts"), 0, 3)?
+    for fact in facts {
+        require(one_of(bw.text(fact, "scope"), ["user", "project"]) && is_string(bw.raw(fact, "text")), message)?
+        require(!has(fact, "userSaid") || boolean(bw.raw(fact, "userSaid")), message)?
+        require(!has(fact, "from") || is_string(bw.raw(fact, "from")), message)?
+        if has(fact, "details") {
+            for detail in elements(bw.raw(fact, "details"), 0, std.u64.MAX)? {
+                require(is_string(bw.raw(detail, "key")) && is_string(bw.raw(detail, "value")), message)?
+            }
+        }
+    }
+    (facts, bw.raw(reply, "usage"))
+}
+
 priv fn review_timeline(root: str, config: WatchConfig, thread: str, transcript: str, mut state: WatchTimeline, now: u64) -> Vec<str>
     needs { MemoryModel, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
     if transcript.is_empty() || (state.redirections.is_empty() && !state.idle) || !config.memory_on || config.mode == "off" { return [] }
     let notes = state.redirections.clone()
     review_finished(mut state)
     let snapshot = watch_snapshot(root, config, now)?
-    if scoped_memory_off(snapshot.store, bw.text(config.project, "projectId"), thread) { return [] }
+    if scoped_memory_off(snapshot.store, watch_workspace(config), thread) { return [] }
     let source = if notes.is_empty() { "idle-review" } else { "redirection" }
     if notes.is_empty() && (snapshot.ledger.daily >= 40 || bw.num(snapshot.ledger.threads, thread) >= 3) {
         return [skipped_review(root, config, thread, now)?]
     }
-    let reply = tracked_call(root, watch_review_input(snapshot, transcript, notes))?
-    record_review_use(root, config, bw.raw(reply, "usage"), now)?
-    let body = bw.text(reply, "text")
-    require(bw.unique_json(body), "Malformed review reply.")?
-    let facts = elements(bw.raw(body, "facts"), 0, 3)?
+    let (facts, usage) = watch_review_facts(root, watch_review_input(snapshot, transcript, notes)) catch {
+        err => {
+            if MemoryModel.cancelled() { fail err }
+            // A single failed review must not prevent later threads from being reviewed.
+            return []
+        }
+    }
+    if !record_review_use(root, config, thread, usage, now)? { return [] }
     let candidates: Vec<Candidate> = []
     for fact in facts {
-        if !one_of(bw.text(fact, "scope"), ["user", "project"]) || bw.text(fact, "text").trim() == "" { continue }
+        if bw.text(fact, "text").trim() == "" { continue }
         let reason = if source == "redirection" { "The user redirected the agent." } else { "Found when looking back over the thread." }
         let c = from_durable(fact, reason)
         c.details = review_details(bw.raw(fact, "details"))
@@ -226,16 +246,16 @@ priv fn skip_event(event: str, thread: str) -> bool fails { Problem } {
     disabled_observation(event)? || disabled_observation(runtime)?
 }
 
-priv fn record_review_use(root: str, config: WatchConfig, usage: str, now: u64)
-    needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+priv fn record_review_use(root: str, config: WatchConfig, thread: str, usage: str, now: u64) -> bool
+    needs { MemoryModel, std.sys.Fs, std.sys.Random } fails { Problem } {
     let lock = std.sys.Fs.lock_path(memory_path(root)) catch { std.sys.IoError { .. } => fail problem("Could not lock memory.") }
     defer std.sys.Fs.Lock.release(move lock)
     let session = open_watch(root, config, now)?
-    let previous = session.ledger.usage
-    let input = bw.num(previous, "inputTokens") + bw.num(usage, "inputTokens")
-    let output = bw.num(previous, "outputTokens") + bw.num(usage, "outputTokens")
-    session.ledger.usage = "{\"inputTokens\":$input,\"outputTokens\":$output,\"calls\":${bw.num(previous, "calls") + 1}}"
+    require(!MemoryModel.cancelled(), "Memory request cancelled.")?
+    if scoped_memory_off(session.store, watch_workspace(config), thread) { return false }
+    add_watch_usage(mut session.ledger, bw.num(usage, "inputTokens"), bw.num(usage, "outputTokens"), 1)
     save_watch(root, session)?
+    true
 }
 
 /// Use one in-memory instance per thread. The host supplies events, sets the
@@ -251,7 +271,7 @@ priv fn advance_watch(mut watch: LiveWatch, root: str, settings: str, thread: st
     let config = watch_config(settings)?
     let _ = identifier(bw.q(thread))?
     require(!private_data(thread) && bw.local_path(root), "Invalid live watch context.")?
-    let binding = string_array([root.clone(), config.project.clone(), thread.clone()])
+    let binding = string_array([root.clone(), watch_workspace(config), config.project.clone(), thread.clone()])
     require(watch.binding == "" || binding == watch.binding, "Use a separate watch for each thread.")?
     if event != "" { require(bw.unique_json(event), "Invalid live watch event.")? }
     if config.mode == "off" || !config.memory_on || (event != "" && skip_event(event, thread)?) {
