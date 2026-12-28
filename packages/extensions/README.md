@@ -80,6 +80,8 @@ A declaration's `rpc` object maps method names to one of the following operation
 | `{"op":"settings.all"}` | Return all defined settings with the same fallback rules |
 | `{"op":"settings.changes"}` | Read this session's global and current workspace setting changes, including reset values |
 | `{"op":"workspace.list"}` or `{"op":"workspace.changes"}` | List project and bot workspace labels or this mod's recent access lists. Requires `workspace.read`. |
+| `{"op":"workspace.unsubscribe"}` | Stop recording further workspace access changes until the mod restarts. Existing changes remain readable. Requires `workspace.read`. |
+| `{"op":"storage.forWorkspace"}` | Read this mod's storage for the workspace ID in the payload. Deleted or disabled workspaces return an empty object. Requires `workspace.read`. |
 | `{"op":"mcp.servers"}` or `{"op":"mcp.status","server":"calendar"}` | Show the state and permitted tools for all declared servers or one server. All MCP methods require `mcp.read`. |
 | `{"op":"mcp.slot","slot":"workflow-engine"}` | Resolve the named `mcpSlots` declaration and return the matching server names and compact tool lists. |
 | `{"op":"mcp.changes"}` or `{"op":"mcp.unsubscribe"}` | Read the change count for this workspace since activation, or stop counting changes until the next activation. |
