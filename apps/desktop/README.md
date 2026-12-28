@@ -55,17 +55,21 @@ While enabled, sync runs across page changes and resumes after reopening the app
 
 Choose **Split view with chat** to keep a conversation beside Files, Search, Changes, Terminal or Browser where available. Use **+** in a strip to add a view to that group or choose an edge to split it. You can also drag a tab to the center or edge of another pane. Drag the divider to resize, use the arrow keys when it has focus, or double-click to balance the two sides.
 
+In a narrow window, Files, Search or Changes can move from the right of Chat to the bottom. Hide the sidebar with **Command+B** on macOS or **Control+B** elsewhere to make room on the right. Dragging the horizontal divider while the panel is below Chat saves that height separately from the wide split. Explicit bottom, top and left docks keep their positions. Terminal, Browser, artifact and nested groups keep the layout you chose.
+
 Use Command on macOS or Control on Linux and Windows with **T** to open **New artifact**, **D** for a split to the right, or **Shift+D** for one below. Search for an open tab, a completed artifact or a new view. A temporary picker disappears on relaunch. Selecting **New terminal** or **New browser** explicitly creates a session on supported platforms.
 
 From Chat, press **Command+Shift+E** on macOS or **Control+Shift+E** on Linux and Windows to show Files alongside your conversation. Press the same shortcut to close the empty explorer. Your draft and the Forward destination stay available.
 
 **Back** returns to the tab you covered, even if you picked a tab in another group. Moving focus between visible panes keeps **Forward** available. The toolbar skips closed tabs and deleted threads. An arrow dims when no destination remains in that direction. Navigation remembers up to 100 places in the current window.
 
+In a split, selecting a file or comparison reuses a clean preview in the target group. Look for the eye icon. To keep a tab while browsing, Command-click on macOS or Control-click on Linux and Windows. You can also right-click its tab and choose **Keep this preview**. Editing a file, adding review notes, pinning a tab or assigning a color protects the document.
+
 Right-click a tab to pin it or set its color. Pinned tabs appear first. Closing the selected tab returns to the previous tab in its group if it is still open. A second close chooses a neighbor. **W** with Command or Control leaves pinned tabs open. Hiding a terminal tab keeps its shell running. Use **Close terminal** in the terminal panel to end it.
 
 A conversation stays visible while Chat is at the front of any group in the focused window. Covering it with another tab or switching away from the window lets new activity set the unread badge. Returning to visible Chat clears the badge.
 
-The thread remembers its groups, proportions, selection, pins and tab colors. Restoring the window lists existing terminal and browser tabs for that thread without starting a shell or navigating to a URL. Choose **Reopen file** on a restored document to read its contents.
+The thread remembers its groups, proportions, selection, pins and tab colors. Restoring the window lists existing terminal and browser tabs for that thread without starting a shell or navigating to a URL. Choose **Reopen file** on a restored document or **Reopen comparison** on a saved diff to request its contents. If the comparison name was too long to save, select it again in Changes.
 
 On macOS and Linux, a connected window can receive `werk_panes` requests from a local model turn. The [host](../../packages/host/pane_context.blood) selects a window and supplies the layout. The [renderer](renderer.blood) checks the window, thread and active tab before applying a request. A request for a known inactive thread can be acknowledged and held in memory until that thread reopens. Closing the window drops unapplied requests.
 
