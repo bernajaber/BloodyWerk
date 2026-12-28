@@ -27,7 +27,7 @@ BLOODYWERK_WEB_TEST_BIN="$PWD/.local/testbin/web" \
 nice -n 10 .local/toolchain/blood --frozen test apps/web --engine native --timeout 150
 ```
 
-The Blood tests use synthetic data. They exercise HTTP framing, origin checks, session isolation, escaped markup, access revocation, stale changes, approval decisions, streamed deltas, cancellation and queue ordering. The optional executable scenario uses temporary homes, random keys, OS-assigned loopback ports and a fixture model endpoint. It runs the real HTTP services, checks the returned forms, follows changes across requests and checks clean shutdown. It also pairs a client and signs into an isolated local test account. It does not start a graphical browser or use a live identity or model provider. A second packaged test drives cloud checkout forms against a synthetic account API and verifies the file, conflict and Git requests over loopback.
+The Blood tests use synthetic data. They exercise HTTP framing, origin checks, session isolation, escaped markup, access revocation, stale changes, approval decisions, streamed deltas, cancellation and queue ordering. The optional executable scenario uses temporary homes, random keys, OS-assigned loopback ports and a fixture model endpoint. It runs the real HTTP services, checks the returned forms, follows changes across requests and checks clean shutdown. It also pairs a client and signs into an isolated local test account. It does not start a graphical browser or use a live identity or model provider. A second packaged test drives cloud checkout forms against a synthetic account API and verifies the file, conflict and Git requests over loopback. Google tests simulate the browser redirect, callback and token exchange with three disposable loopback listeners. They never contact an identity provider.
 
 Blood's Windows targets are experimental. Use a native Windows x64 Blood 0.0.25 toolchain, the system curl at `C:\Windows\System32\curl.exe`, and the direct environment variables for both secrets. Unix secret files and the two-executable scenario require Unix. Leave `BLOODYWERK_WEB_TEST_BIN` unset on Windows.
 
@@ -63,7 +63,7 @@ Open the exact `http://127.0.0.1:<port>` address printed on startup. Use the con
 | `BLOODYWERK_WEB_PORT` | Browser listener port. Defaults to `4318`. Choose `0` for an OS-assigned port or `1024` through `65535`. |
 | `BLOODYWERK_WEB_TOKEN_FILE` or `BLOODYWERK_WEB_TOKEN` | Required starting API bearer. Its role depends on the connection mode below. |
 | `BLOODYWERK_WEB_ACCESS_KEY_FILE` or `BLOODYWERK_WEB_ACCESS_KEY` | Required local access key, distinct from the API bearer. |
-| `BLOODYWERK_WEB_AUTH` | One of `provisioned` (default), `pair` or `local`. All three require the local access key. |
+| `BLOODYWERK_WEB_AUTH` | Choose `provisioned` (default), `pair`, `local` or `google`. All require the local access key. |
 | `BLOODYWERK_WEB_LOCAL_ACCOUNT` | Required only in `local` mode. Set one synthetic email address for the isolated test server. Leave unset in other modes. |
 
 Choose exactly one source per secret. Use random bearer strings of 32–512 characters. On Unix, prefer regular files of at most 1 KiB, mode 0400 or 0600, with one link. The reader refuses symlinks. Environment values can be visible to other processes with sufficient privileges.
@@ -73,8 +73,13 @@ Choose exactly one source per secret. Use random bearer strings of 32–512 char
 - **Provisioned** uses the starting bearer for the workspace. Prefer a dedicated device bearer on a pairing server. A pairing operator bearer also works. In account modes supply an issued account session, including for Google accounts. Signing out ends local access and clears drafts. The configured bearer stays valid.
 - **Pair** requires a bearer authorized by the pairing server and a one-use six-digit code supplied by the host. Enter a device name and confirm the temporary pairing. The browser never receives the issued device bearer. A pairing code alone cannot authorize an API call.
 - **Local** is for an isolated loopback HTTP test server with local sign-in and its operator bearer. Enter the configured test address and confirm. The server accepts the address without proving ownership. The web process uses PKCE, checks the return state and verifies the returned account and session. Keep this mode away from real accounts.
+- **Google** requires the [trusted HTTPS login gateway](../server/README.md#authentication-and-tls) and the server’s dedicated login bearer in `BLOODYWERK_WEB_TOKEN_FILE`. Keep the operator bearer separate. The gateway authenticates the browser on the login routes, and forwards the issued user session on API routes. Configure its exact HTTPS origin in `BLOODYWERK_WEB_ENDPOINT`. To use an existing session without starting a new login, choose **Provisioned**.
 
-Pair and local sign-in rotate the provisional cookie and form token before workspace access. Sign-out, replacement sign-in, idle expiry and orderly shutdown request revocation of the temporary grant. If a connection fails or the process is killed, revocation may need to be completed from another authorized client.
+For Google, sign in to the local app and confirm **Prepare sign-in**. Check the displayed gateway, then use **Continue with Google** in the same browser on this computer. Leave the original tab open. After choosing an account, return to that tab, select **Check sign-in status**, confirm it was your request and select **Open workspace** within one minute. Do not share the sign-in or return URLs. Cancel and start again if either expires.
+
+Only this mode opens a second, temporary listener on a random `127.0.0.1` port. It accepts a single matching return state for up to ten minutes. It has no workspace routes and ignores browser cookies. The verifier stays in memory. After confirmation, the app redeems the one-use code with PKCE, then verifies the server mode, account and session against the authenticated API. Cancelling, signing out, replacing the session or timing out discards the pending attempt.
+
+Pair, local and Google sign-in rotate the provisional cookie and form token before workspace access. Sign-out, replacement sign-in, idle expiry and orderly shutdown request revocation of the temporary grant. If a connection fails or the process is killed, revocation may need to be completed from another authorized client.
 
 Use **Settings → Connection** to check the API version, sign-in mode, storage and turn availability. Open the device or account session list explicitly to review and revoke access. The client rechecks the selected record and refuses to remove a known current connection from this list. The server cannot identify the current device for a provisioned pairing bearer, so revoking a device can disconnect you. An API 401 clears local access.
 
@@ -128,7 +133,7 @@ The client re-reads relevant snapshots before sensitive changes. The server enfo
 
 The listener accepts 16 local connections, one request each. Short API calls run serially with a ten-second timeout per call. Separate nonblocking pipes receive turn events and results or wait for a confirmed cloud action. One web turn or one cloud operation runs at a time. Some tools pause during a turn. Limits include 16 KiB request headers, 128 KiB form bodies, 32 KiB UTF-8 prompts, 16,000-byte notes, 16 MiB API replies, 100 KiB message previews and 4 MiB rendered pages.
 
-The current remote API does not provide a complete board read workflow, desktop queue mutation or remote tool and question decisions under its default policy. The Google callback needs an authorized gateway, so use a provisioned account session. Terminal access, the host filesystem, desktop worktree transfers, pushing Git changes, model administration, interactive artifact execution and background notifications remain outside this client.
+The current remote API does not provide a complete board read workflow, desktop queue mutation or remote tool and question decisions under its default policy. Terminal access, the host filesystem, desktop worktree transfers, pushing Git changes, model administration, interactive artifact execution and background notifications remain outside this client.
 
 ## Upstream and wire contract
 
