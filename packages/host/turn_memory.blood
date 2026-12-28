@@ -1,0 +1,148 @@
+/// In-turn memory belongs to one run. Its private text is never part of
+/// the event log, exported thread, usage rows or a parent agent's history.
+/// Adapted from Werk control/loop/memory-scheduler.ts (Apache-2.0).
+namespace host
+
+@derive(std.Json)
+priv struct TurnMemory {
+    record: str = "{}"
+    active: str = "{}"
+    failures: u64 = 0
+    measured_at: u64 = 0
+    images: u64 = 0
+}
+
+priv fn visible_history(r: Run) -> str {
+    if bw.num(r.memory.active,"covers") == 0 { return core.array(r.turn.messages) }
+    context.resume_view(r.turn.messages,r.memory.active,"[]",true)
+}
+
+priv fn projected_tokens(r: Run, limits: str) -> u64 {
+    let visible = visible_history(r)
+    let measure = limits.clone()
+    let at = r.memory.measured_at
+    if at > 0 && at <= r.turn.messages.len() && r.turn.tokens > 0 {
+        let pending = r.turn.messages.len()-at
+        let n = bw.items(visible).len()
+        if n >= pending {
+            measure = bw.put(measure,"messages","${n-pending}")
+            measure = bw.put(measure,"tokens","${r.turn.tokens}")
+            measure = bw.put(measure,"images","${r.memory.images}")
+        }
+    }
+    context.next_request_tokens(active_prompt(r),visible,r.tools,measure)
+}
+
+priv fn memory_progress(home: Home, mut r: Run, fields: str) -> bool needs { Runtime } {
+    core.emit(mut r.turn,"memory.updated",fields)
+    publish(home,mut r) catch {
+        Problem { message } => { core.terminate(mut r.turn,"failed",message); return false }
+    }
+    !check_cancel(home,mut r)
+}
+
+/// The observer uses the same checked connection, with no callable tools.
+/// This is a private request with its own output budget and no prompt cache
+/// key shared with the agent.
+priv fn observation_request(r: Run, conn: str, covers: u64) -> str needs { std.sys.Clock } {
+    let start = bw.num(r.memory.record,"covers")
+    let window = bw.num(r.options,"contextLimit")
+    let system = context.observer_system()
+    let slice = core.array(r.turn.messages.slice(start,covers))
+    let turns = context.turns_before(r.turn.messages,start)
+    let prompt = context.observer_prompt(r.memory.record,slice,turns,window/100)
+    let rows = core.array([core.role_message("system",system),core.role_message("user",prompt)])
+    let estimate = context.estimate("",rows,"[]")
+    if estimate >= window { return "" }
+    let maximum = bw.num(conn,"maxOutput")
+    let thinking = bw.num(conn,"thinkingTokens")
+    let limit = std.num.min(window-estimate,16384+std.num.min(thinking,window))
+    if maximum > 0 { limit = std.num.min(maximum,limit) }
+    let request = bw.put(conn,"messages",rows)
+    request = bw.put(request,"tools","[]")
+    request = bw.put(request,"maxTokens","$limit")
+    request = bw.put(request,"sessionTurn","true")
+    bw.put(request,"stream","true")
+}
+
+priv fn private_observation(home: Home, r: Run, request: str) -> str needs { Runtime } {
+    provide { ModelProgress(home.root,r.owner,r.token) } {
+        models.complete_cancellable(request)
+    }
+}
+
+priv fn memory_step(usage: str) -> str {
+    let step = "{}"
+    for key in ["input","output","cacheRead","cacheWrite","reasoning"] {
+        step = bw.put(step,"${key}Tokens","${bw.num(usage,key)}")
+    }
+    step
+}
+
+priv fn write_observation(home: Home, mut r: Run, conn: str, covers: u64) -> bool needs { Runtime } {
+    let start = bw.num(r.memory.record,"covers")
+    if start >= covers || covers > r.turn.messages.len() { return false }
+    let pending = covers-start
+    let begin = bw.now()
+    if !memory_progress(home,mut r,"\"phase\":\"observing\",\"messages\":$pending,\"forced\":true") { return false }
+    let request = observation_request(r,conn,covers)
+    let reply = "{}"
+    if !request.is_empty() {
+        reply = private_observation(home,r,request)
+        account(home,mut r,conn,reply,elapsed(begin),"memory.observer")
+        if r.turn.status != "running" || check_cancel(home,mut r) { return false }
+    }
+    let value = bw.raw(reply,"value")
+    let usage = bw.raw(value,"usage")
+    let result = "{}"
+    if bw.flag(reply,"ok") && core.incomplete_reply(bw.text(value,"finishReason")) == "null"
+        && bw.items(bw.raw(value,"toolCalls")).is_empty() {
+        result = context.append_observation(r.memory.record,bw.text(value,"text"),usage,covers,bw.num(r.options,"contextLimit")/100)
+    }
+    let fields = "\"messages\":$pending,\"durationMs\":${elapsed(begin)}"
+    if !bw.flag(result,"ok") {
+        r.memory.failures += 1
+        // A service's error may quote private transcript content.
+        let _ = memory_progress(home,mut r,"\"phase\":\"failed\",$fields,\"failures\":${r.memory.failures}")
+        return false
+    }
+    let before = bw.num(r.memory.record,"tokens")
+    r.memory.failures = 0
+    r.memory.record = bw.raw(result,"value")
+    let after = bw.num(r.memory.record,"tokens")
+    fields.push(",\"reflected\":false,\"tokensBefore\":$before,\"tokensAfter\":$after")
+    fields.push(",\"model\":${bw.raw(conn,"model")},\"step\":${memory_step(usage)}")
+    memory_progress(home,mut r,"\"phase\":\"observed\",$fields")
+}
+
+priv fn no_room(mut r: Run) {
+    core.terminate(mut r.turn,"context-full","The conversation no longer fits this thread's context window.")
+}
+
+/// Return true only when the next provider request has a fresh resume
+/// point. The ordinary retry policy handles any unresolved refusal.
+priv fn compact_history(home: Home, mut r: Run, conn: str, limits: str, emergency: bool) -> bool needs { Runtime } {
+    let window = bw.num(r.options,"contextLimit")
+    if bw.flag(r.options,"memoryOff") || bw.flag(r.options,"serverTurn") || window == 0 { return false }
+    if r.turn.messages.len() <= 1 { return false }
+    let before = projected_tokens(r,limits)
+    let fixed = context.estimate(active_prompt(r),"[]",r.tools)
+    let used = bw.num(r.memory.active,"covers")
+    let plan = context.observation_plan(r.turn.messages,r.memory.record,used,window,fixed,before,emergency,r.memory.failures)
+    if plan.blocked && !emergency { no_room(mut r); return false }
+    if !plan.resume || plan.covers <= used { return false }
+    if plan.covers > bw.num(r.memory.record,"covers") && !write_observation(home,mut r,conn,plan.covers) {
+        if !emergency && before > window && r.turn.status == "running" { no_room(mut r) }
+        return false
+    }
+    if bw.num(r.memory.record,"covers") != plan.covers { return false }
+    r.memory.active = r.memory.record.clone()
+    r.memory.measured_at = 0
+    r.turn.tokens = 0
+    let after = projected_tokens(r,limits)
+    let fields = "\"phase\":\"resumed\",\"reason\":\"limit\",\"tokensBefore\":$before,\"tokensAfter\":$after"
+    if plan.mid_turn { fields.push(",\"midTurn\":true") }
+    if !memory_progress(home,mut r,fields) { return false }
+    if after > window { no_room(mut r); return false }
+    true
+}
