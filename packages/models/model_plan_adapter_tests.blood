@@ -1,0 +1,222 @@
+namespace models
+
+priv const PLAN_COMPLETED: str = r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","output_text":"ok"}}"#
+priv const PLAN_RATE_LIMIT: str = r#"{"type":"response.failed","response":{"id":"resp_fail","status":"failed","error":{"code":"rate_limit_exceeded","message":"Too many requests"}}}"#
+
+priv fn plan_input(name: str) -> str {
+    let config = PLAN_FIXTURE.replace("gpt-6.1-sol", name)
+    bw.put(bw.put(config, "sessionTurn", "true"), "stream", "false")
+}
+
+priv fn expected_plan_affinity(wire: str, session: str, thread: str, request: str) needs { std.r#test.Asserts } {
+    assert wire.contains("\r\nsession-id: $session\r\n")
+    assert wire.contains("\r\nthread-id: $thread\r\n")
+    assert wire.contains("\r\nx-client-request-id: $request\r\n")
+    assert !wire.contains("\r\nsession_id:") && !wire.contains("\r\nconversation_id:")
+}
+
+test "Model plan wire sends only the bearer, bounded affinity and stateless Responses fields" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, Quiet } {
+        let content = r#"[{"type":"text","text":"<context>shared</context>","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"text","text":"mentions prompt_cache_breakpoint in text"}]"#
+        let messages = "[{\"role\":\"user\",\"content\":$content}]"
+        let req = bw.put(plan_input("gpt-5"), "messages", messages)
+        req = bw.put(bw.put(req, "maxTokens", "4096"), "effort", bw.q("medium"))
+        req = bw.put(bw.put(req, "temperature", "0.7"), "store", "true")
+        req = bw.put(req, "cacheKey", bw.q("workspace-key-123"))
+        req = bw.put(req, "prompt_cache_breakpoint", r#"{"mode":"explicit"}"#)
+        req = bw.put(req, "prompt_cache_retention", bw.q("24h"))
+        req = bw.put(req, "prompt_cache_options", r#"{"foo":1}"#)
+        let (result, seen) = serve_plan(req, [fixture_reply(200, events([PLAN_COMPLETED]))])?
+        assert bw.flag(result, "ok") && bw.text(bw.raw(result, "value"), "text") == "ok"
+        assert seen.len() == 1 && seen[0].contains("Authorization: Bearer synthetic.plan-grant")
+        expected_plan_affinity(seen[0], "workspace-key-123", "workspace-key-123", "workspace-key-123")
+        let body = request_body(seen[0])
+        for key in ["max_output_tokens", "temperature", "prompt_cache_retention", "prompt_cache_options", "prompt_cache_breakpoint"] {
+            assert !bw.keys(body).contains(key)
+        }
+        let rows = bw.items(bw.raw(body, "input"))
+        assert rows.len() == 1 && bw.text(rows[0], "role") == "user"
+        let parts = bw.items(bw.raw(rows[0], "content"))
+        assert parts.len() == 2
+        for item in parts {
+            assert bw.text(item, "type") == "input_text" && bw.keys(item).len() == 2
+        }
+        assert bw.text(parts[0], "text") == "<context>shared</context>"
+        assert bw.text(parts[1], "text") == "mentions prompt_cache_breakpoint in text"
+        assert bw.flag(body, "stream") && bw.raw(body, "store") == "false"
+        assert bw.raw(body, "include") == r#"["reasoning.encrypted_content"]"#
+        assert !body.contains("synthetic.plan-grant")
+    }
+}
+
+test "Model plan wire hashes long keys deterministically and leaves callers in control of the three routing hints" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, Quiet } {
+        let long = "workspace-"
+        for _ in 0..80 { long.push("a") }
+        let req = bw.put(plan_input("gpt-5"), "cacheKey", bw.q(long))
+        let ok = fixture_reply(200, events([PLAN_COMPLETED]))
+        let (first, initial) = serve_plan(req, [ok.clone()])?
+        assert bw.flag(first, "ok") && initial.len() == 1
+        let key = bw.text(request_body(initial[0]), "prompt_cache_key")
+        assert key.starts_with("pck_") && key.len() <= 64 && !initial[0].contains(long)
+        expected_plan_affinity(initial[0], key, key, key)
+        let headers = r#"{"session-id":"caller-session","thread-id":"caller-thread","X-Client-Request-Id":"caller-req","Authorization":"ignored-authorization","x-unrelated":"ignored-field"}"#
+        let (second, custom) = serve_plan(bw.put(req, "headers", headers), [ok.clone()])?
+        assert bw.flag(second, "ok") && custom.len() == 1
+        assert bw.text(request_body(custom[0]), "prompt_cache_key") == key
+        expected_plan_affinity(custom[0], "caller-session", "caller-thread", "caller-req")
+        assert !custom[0].contains("ignored-authorization") && !custom[0].contains("ignored-field")
+        let (third, missing) = serve_plan(bw.put(req, "cacheKey", bw.q("   ")), [ok.clone()])?
+        assert bw.flag(third, "ok") && missing.len() == 1
+        assert !bw.keys(request_body(missing[0])).contains("prompt_cache_key")
+        for name in ["session-id", "thread-id", "x-client-request-id"] { assert !missing[0].contains("\r\n$name:") }
+        let duplicate = r#"{"session-id":"ab","Session-ID":"cd"}"#
+        let id = split_model("openai/gpt-5")?
+        assert (try plan_target(bw.put(req, "headers", duplicate), id)).is_err()
+        let injected = r#"{"session-id":"a\r\nx-extra: value"}"#
+        let parsed = plan_target(bw.put(req, "headers", injected), id)?
+        assert parsed.affinity.session.starts_with("pck_") && !parsed.affinity.session.contains("x-extra")
+    }
+}
+
+test "Model plan resolution uses a ChatGPT subscription without consulting unrelated provider keys" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "not-selected")
+        let config = plan_input("gpt-5")
+        let target = plan_target(config, split_model("openai/gpt-5")?)?
+        assert target.provider == "openai" && target.model == "gpt-5" && target.key.is_empty()
+        assert target.plan.is_some() && target.protocol == .Responses
+        let denied = bw.put(config, "subscription", r#"{"kind":"claude-cli","configDir":"/tmp/claude"}"#)
+        let reason = match try plan_target(denied, split_model("openai/gpt-5")?) {
+            .Err(e) => e.message.clone(), .Ok(_) => "",
+        }
+        assert reason == PLAN_CLAUDE
+    }
+}
+
+test "Model plan wire rejects foreign origins and redirects and returns reconnect guidance on authorization failure" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, Quiet } {
+        let req = plan_input("gpt-5")
+        let origin = bw.q("https://evil.example/v1")
+        let foreign = bw.put(bw.put(req, "baseUrl", origin), "baseURL", origin)
+        assert (try plan_target(foreign, split_model("openai/gpt-5")?)).is_err()
+        assert !curl_command(15).args.contains("--location")
+        let redirect = fixture_reply(302, "").replace("Connection:", "Location: https://evil.example/\r\nConnection:")
+        let (blocked, redirected) = serve_plan(req, [redirect])?
+        assert redirected.len() == 1 && !bw.flag(blocked, "ok") && bw.num(blocked, "statusCode") == 302
+        assert !blocked.contains("evil.example")
+        let (denied, requests) = serve_plan(req, [fixture_reply(401, "unauthorized")])?
+        assert requests.len() == 1 && !bw.flag(denied, "ok") && bw.num(denied, "statusCode") == 401
+        assert bw.text(denied, "error").contains(PLAN_RECONNECT) && !denied.contains("synthetic.plan-grant")
+        assert !bw.flag(denied, "isRetryable")
+    }
+}
+
+test "Model plan stream errors preserve rate, upstream and client classifications without provider text" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, Quiet } {
+        let cases: Vec<(str, u64, str, bool)> = [
+            (r#"{"type":"error","error":{"code":"rate_limit_exceeded","message":"Too many requests"}}"#, 429, "rate_limit_exceeded", true),
+            (r#"{"type":"error","code":"server_error","message":"Upstream overloaded"}"#, 502, "server_error", true),
+            (r#"{"type":"error","code":"context_length_exceeded","message":"Too long"}"#, 400, "context_length_exceeded", false),
+        ]
+        for item in cases {
+            let (payload, status, code, retry) = item.clone()
+            let event = "event: error\ndata: $payload\n\n"
+            let (result, requests) = serve_plan(plan_input("gpt-5"), [fixture_reply(200, event)])?
+            assert requests.len() == 1 && !bw.flag(result, "ok") && bw.num(result, "statusCode") == status
+            assert bw.text(result, "code") == code && bw.flag(result, "isRetryable") == retry
+            for text in ["Too many requests", "Upstream overloaded", "Too long"] { assert !result.contains(text) }
+        }
+        let limited = plan_stream_failure(r#"{"type":"error","error":{"status":418,"code":"unexpected-private-id","message":"private"}}"#)
+        assert bw.num(limited.metadata, "statusCode") == 418 && !limited.metadata.contains("private")
+        assert !limited.message.contains("private")
+    }
+}
+
+test "Model plan discovery intersects account IDs with the local OpenAI catalog and refuses an unavailable list" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, Quiet } {
+        let first = Model { id: "gpt-6.3-astra", name: "GPT-6.3 Astra", window: 1_050_000, output: 128_000 }
+        let other = Model { id: "gpt-5.5", name: "GPT-5.5", window: 1_050_000, output: 128_000 }
+        let provider = Provider { id: "openai", name: "OpenAI", adapter: "openai", models: [first, other] }
+        let catalog = Catalog { providers: [provider] }
+        let listed = r#"{"data":[{"id":"gpt-6.3-astra"},{"id":"unknown-model"}]}"#
+        let replies: Vec<str> = [fixture_reply(200, listed), fixture_reply(403, "Forbidden")]
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (found, denied, requests) = scope {
+            let server = fork { serve(listener, replies) }
+            let (success, failure) = provide { FixturePlanHttp(port) } {
+                (try discover_plan(PLAN_FIXTURE, catalog), try discover_plan(PLAN_FIXTURE, catalog))
+            }
+            (success, failure, server.join_ok())
+        }
+        assert requests.len() == 2 && denied.is_err()
+        for request in requests { assert request.starts_with("GET /v1/models ") && request_body(request).is_empty() }
+        let selected = bw.items(found?)
+        assert selected.len() == 1 && bw.text(selected[0], "id") == "gpt-6.3-astra"
+        assert bw.text(selected[0], "name") == "GPT-6.3 Astra" && bw.num(selected[0], "contextWindow") == 1_050_000
+        let grant = plan_grant(PLAN_FIXTURE)?
+        for unsupported in [r#"{"data":[]}"#, r#"{"data":[{"id":"unknown-model"}]}"#, r#"{"data":[{"id":"gpt-5.5"},{"id":null}]}"#,
+            r#"{"data":[{"id":"gpt-5.5","visibility":"hide"}]}"#,
+            r#"{"data":[{"id":"gpt-5.5","visibility":"hide"},{"id":"gpt-5.5"}]}"#,
+            r#"{"data":[{"id":"gpt-5.5"},{"id":"gpt-5.5","visibility":"hide"}]}"#, r#"{"models":null,"data":[{"id":"gpt-5.5"}]}"#] {
+            assert (try plan_models(catalog, unsupported, grant)).is_err()
+        }
+        assert plan_models(catalog, r#"{"models":[],"data":[{"id":"gpt-5.5"}]}"#, grant)? == "[]"
+    }
+}
+
+test "Model plan failed responses map to a rate limit without replaying a denied bearer or sending blocked fields" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, Quiet } {
+        let config = bw.put(plan_input("gpt-5"), "effort", bw.q("medium"))
+        config = bw.put(bw.put(config, "maxTokens", "999"), "temperature", "0.7")
+        let (denied, stale) = serve_plan(config, [fixture_reply(401, "")])?
+        assert stale.len() == 1 && bw.num(denied, "statusCode") == 401
+        let sent = request_body(stale[0])
+        assert bw.raw(sent, "temperature") == "null" && bw.raw(sent, "max_output_tokens") == "null"
+        assert bw.raw(sent, "include") == r#"["reasoning.encrypted_content"]"#
+        let (refused, later) = serve_plan(config, [fixture_reply(200, events([PLAN_RATE_LIMIT]))])?
+        assert later.len() == 1 && bw.num(refused, "statusCode") == 429
+        assert bw.text(refused, "code") == "rate_limit_exceeded" && bw.flag(refused, "isRetryable")
+    }
+}
+
+test "Model plan selection suppresses priority service on ChatGPT even when a catalog model allows it" {
+    let config = bw.put(plan_input("gpt-5.4"), "fast", "true")
+    let id = split_model("openai/gpt-5.4")?
+    let plan = plan_target(config, id)?
+    assert subscription_config(config) && bw.text(bw.raw(config, "subscription"), "kind") == "chatgpt-oauth"
+    assert plan.plan.is_some() && plan.speed == .Default
+    assert bw.raw(request_body_for(config, plan, false)?, "service_tier") == "null"
+    assert requested_speed(config, id, .Responses)? == .Priority
+    let claude = bw.put(config, "authKind", bw.q("claude-subscription"))
+    assert (try plan_target(claude, id)).is_err()
+}
+
+test "Model plan nonstreaming SSE failures retain numeric retry and rate limit hints while withholding request IDs" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, Quiet } {
+        let sse = "event: response.failed\ndata: $PLAN_RATE_LIMIT\n\n"
+        let wire = fixture_reply(200, sse).replace("application/json", "text/event-stream")
+        let hints = "retry-after: 12\r\nretry-after-ms: 12000\r\nx-request-id: req_123\r\nx-ratelimit-remaining-requests: 0\r\n"
+        wire = wire.replace("Connection:", "${hints}Connection:")
+        let (result, seen) = serve_plan(plan_input("gpt-5.4"), [wire])?
+        assert seen.len() == 1 && bw.num(result, "statusCode") == 429
+        let headers = bw.raw(result, "responseHeaders")
+        assert bw.text(headers, "retry-after") == "12" && bw.text(headers, "retry-after-ms") == "12000"
+        assert bw.text(headers, "x-ratelimit-remaining-requests") == "0"
+        assert !headers.contains("x-request-id") && !result.contains("req_123")
+    }
+}
+
+test "Model plan cancellation and incomplete events never schedule an automatic replay" {
+    for payload in [r#"{"type":"response.cancelled"}"#,
+        r#"{"type":"response.completed","response":{"status":"cancelled"}}"#,
+        r#"{"type":"response.completed","response":{"status":"incomplete"}}"#,
+        r#"{"type":"response.canceled","error":{"code":"server_error"}}"#,
+        r#"{"type":"response.incomplete","response":{"status":"incomplete"}}"#] {
+        let .Err(failure) = try decode_plan(events([payload.clone()])) else { fail problem("Accepted a cancelled plan response.") }
+        assert bw.raw(failure.metadata, "isRetryable") == "false" && bw.num(failure.metadata, "statusCode") == 0
+        assert failure.message.contains("canceled") || failure.message.contains("incomplete")
+    }
+}

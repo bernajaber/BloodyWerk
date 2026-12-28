@@ -1,0 +1,237 @@
+namespace host
+
+priv const PAGE_LIMITS: str = r#"{"warnAfterSteps":20,"stopAfterSteps":30,"warnAfterRepeats":2,"stopAfterRepeats":3}"#
+
+priv struct GuardRun {
+    result: str
+    outputs: Vec<str> = []
+    requests: Vec<str>
+}
+
+priv fn guard_reply(n: u64, tool: str, input: str) -> str {
+    let call = bw.put(loop_call(tool,input),"id",bw.q("c$n"))
+    loop_model_reply(call,"",10,5,0)
+}
+
+/// A guard can stop short of the final scripted answer. Stop accepting
+/// requests as soon as the driver exits, including on a failure.
+priv fn serve_steps(listener: std.os.Fd, replies: Vec<str>, done: std.sync.Atomic<u32>)
+    -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let requests: Vec<str> = []
+    let deadline = std.sys.Clock.now()+15_000_000_000
+    while done.load(std.sync.Ordering.Acquire) == 0 && std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let request = read_fixture(fd,deadline)
+        if request.is_empty() { break }
+        let reply = if requests.len() < replies.len() { replies[requests.len()].clone() }
+            else { fixture_reply(400,r#"{"error":{"message":"Unexpected model request"}}"#) }
+        std.sys.Net.set_nonblocking(fd,false) catch { std.sys.IoError { .. } => break }
+        std.sys.Net.send(fd,reply) catch { std.sys.IoError { .. } => break }
+        requests.push(request)
+        deadline = std.sys.Clock.now()+15_000_000_000
+    }
+    requests
+}
+
+priv layer GuardProgress(file: str, log: std.sync.Mutex<Vec<str>>, failed: std.sync.Atomic<u32>):
+    Progress needs { Services } {
+    fn cancelled() -> bool { false }
+    fn event(row: str) {
+        log.with { events => events.push(row.clone()) }
+        if !file.is_empty() && bw.text(row,"type") == "tool.finished" && !bw.save(file,bw.text(row,"callId")) {
+            failed.store(1,std.sync.Ordering.Release)
+        }
+    }
+}
+
+priv fn work_with_guard(h: Home, mut r: Run, rewrite: str, log: std.sync.Mutex<Vec<str>>,
+    failed: std.sync.Atomic<u32>) -> str needs { Services } fails { Problem } {
+    provide { GuardProgress(rewrite,log,failed) } {
+        work(h,mut r)?
+        finalize_run(h,mut r)?
+    }
+}
+
+priv fn guarded_session(h: Home, prompt: str, policy: str, options: str, replies: Vec<str>,
+    max_steps: u64 = 50, rewrite: str = "") -> GuardRun
+    needs { Services, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let opts = bw.put(loop_prompt(std.sys.Net.local_port(listener)?,prompt),"policy",bw.q(policy))
+    opts = bw.put(opts,"maxSteps","$max_steps")
+    let id = new_thread(h,opts)?
+    let r = prepare(h,id,normalize_options(opts)?,bw.id())?
+    r.turn.guard_options = options.clone()
+    r.tools = if policy == "read-only" { scriptkit.definitions(policy,false) } else { sandbox.definitions(policy,false) }
+    r.system_prompt = context.system(r.options,h.cwd,"{}",r.tools)
+    let done = std.sync.Atomic.new<u32>(0)
+    let failed = std.sync.Atomic.new<u32>(0)
+    let log = std.sync.Mutex.new<Vec<str>>([])
+    let (outcome,requests) = scope {
+        let server = fork { serve_steps(listener,replies,done) }
+        let attempted = try work_with_guard(h,mut r,rewrite,log,failed)
+        done.store(1,std.sync.Ordering.Release)
+        let requests = server.join_ok()
+        (attempted,requests)
+    }
+    let live = log.into_inner()
+    let result = match outcome { .Err(e) => fail e, .Ok(value) => value }
+    assert failed.load(std.sync.Ordering.Acquire) == 0
+    assert core.array(live) == bw.raw(result,"events")
+    let run = GuardRun { result,requests }
+    for row in r.turn.messages {
+        if bw.text(row,"role") == "tool" { run.outputs.push(bw.text(row,"content")) }
+    }
+    run
+}
+
+test "Four repeated file reads put the sole warning on result three and publish the pause error" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-read-repeat")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        assert bw.save(std.path.join(h.cwd,"app.ts"),"export const x = 1;\n")
+        let replies: Vec<str> = []
+        for i in 1..5u64 { replies.push(guard_reply(i,"read_file",r#"{"path":"app.ts"}"#)) }
+        replies.push(text_reply("should not be reached"))
+        let run = guarded_session(h,"fix app.ts","ask",PAGE_LIMITS,replies)?
+        assert bw.text(run.result,"status") == "step-limit" && run.requests.len() == 4
+        let error = bw.text(run.result,"error")
+        assert error.starts_with("Paused: ") && error.contains("re-read parts of app.ts 3 times")
+        let finish = repaired_events(run.result,"turn.finished")
+        assert finish.len() == 1 && bw.text(finish[0],"status") == "step-limit"
+        assert bw.text(finish[0],"error") == error
+        assert run.outputs.len() == 4
+        assert !run.outputs[1].contains("stop re-reading") && !run.outputs[3].contains("stop re-reading")
+        assert run.outputs[2].contains("<system_reminder>") && run.outputs[2].contains("stop re-reading")
+        assert !run.result.contains("stop re-reading")
+        assert request_body(run.requests[3]).contains("stop re-reading")
+    }
+}
+
+priv fn run_script_reads(h: Home, mode: str) -> GuardRun
+    needs { Services, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    let file = std.path.join(h.cwd,"data.txt")
+    assert bw.save(file,"${"same\n".repeat(11)}same")
+    let replies: Vec<str> = []
+    for i in 0..12u64 {
+        let title = if mode == "pages" { "Next line" } else if mode == "changes" { "Check status" } else { "Check $i" }
+        let code = if mode == "pages" {
+            "state.line = (state.line ?? 0) + 1;\nreturn await fs.read(\"data.txt\", {offset: state.line, limit: 1})"
+        } else if mode == "changes" {
+            "return await fs.read(\"data.txt\", {limit: 1})"
+        } else { "return await fs.read(\"data.txt\") // $i" }
+        replies.push(guard_reply(i,"run_script","{\"title\":${bw.q(title)},\"code\":${bw.q(code)}}"))
+    }
+    replies.push(text_reply("Done"))
+    let rewrite = if mode == "changes" { file.clone() } else { "" }
+    let run = guarded_session(h,"Read data.txt","read-only","{}",replies,200,rewrite)?
+    let finished = repaired_events(run.result,"tool.finished")
+    assert finished.len() == run.outputs.len()
+    for event in finished { std.r#test.assert_msg(bw.flag(event,"ok"),bw.text(event,"output")) }
+    assert !run.result.contains("scriptRead")
+    run
+}
+
+test "Changing script titles and comments still pauses the seventh read of identical file content" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-repeat")?
+        defer tmp.close_quiet()
+        let run = run_script_reads(isolated_home(tmp.path())?,"repeat")?
+        assert bw.text(run.result,"status") == "step-limit"
+        assert bw.text(run.result,"error").contains("repeated run_script 7 times")
+        assert run.outputs.len() == 7 && run.requests.len() == 7
+        assert run.outputs[3].contains("Stop repeating this read")
+        let all = std.text.join(run.outputs,"")
+        assert all.count("Stop repeating") == 1 && !all.contains("scriptRead")
+    }
+}
+
+test "A script using its state counter reads twelve identical successive lines without a warning" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-pages")?
+        defer tmp.close_quiet()
+        let run = run_script_reads(isolated_home(tmp.path())?,"pages")?
+        assert bw.text(run.result,"status") == "completed" && run.outputs.len() == 12
+        for row in run.outputs { assert bw.text(row,"result") == "same" && !row.contains("Stop repeating") }
+    }
+}
+
+test "A script reading the same offset sees all twelve file revisions without a warning" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-changes")?
+        defer tmp.close_quiet()
+        let run = run_script_reads(isolated_home(tmp.path())?,"changes")?
+        assert bw.text(run.result,"status") == "completed" && run.outputs.len() == 12
+        assert run.outputs[11].contains("\"result\":\"c10\"")
+        assert !std.text.join(run.outputs,"").contains("Stop repeating")
+    }
+}
+
+test "A real file edit between two pairs of reads breaks the streak and the session completes" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-read-edit")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let file = std.path.join(h.cwd,"app.ts")
+        assert bw.save(file,"export const x = 1;\n")
+        let read = r#"{"path":"app.ts"}"#
+        let edit = r#"{"path":"app.ts","old_string":"x = 1","new_string":"x = 2"}"#
+        let opts = r#"{"warnAfterSteps":2,"stopAfterSteps":3,"warnAfterRepeats":2,"stopAfterRepeats":3}"#
+        let run = guarded_session(h,"update x","yolo",opts,[
+            guard_reply(1,"read_file",read),guard_reply(2,"read_file",read),guard_reply(3,"edit_file",edit),
+            guard_reply(4,"read_file",read),guard_reply(5,"read_file",read),text_reply("Updated x to 2.")
+        ])?
+        assert bw.text(run.result,"status") == "completed" && bw.text(run.result,"text") == "Updated x to 2."
+        assert bw.load(file,"") == "export const x = 2;\n"
+        assert run.outputs.len() == 5 && run.outputs[1].contains("stop re-reading") && run.outputs[4].contains("stop re-reading")
+    }
+}
+
+test "Failed no-op edits warn on the second result and pause after four unchanged writes" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-noop-edit")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let file = std.path.join(h.cwd,"app.ts")
+        assert bw.save(file,"export const x = 1;\n")
+        let noop = r#"{"path":"app.ts","old_string":"x = 1","new_string":"x = 1"}"#
+        let opts = r#"{"warnAfterCallRepeats":2,"stopAfterCallRepeats":4}"#
+        let replies: Vec<str> = []
+        for i in 1..5u64 { replies.push(guard_reply(i,"edit_file",noop)) }
+        replies.push(text_reply("should not be reached"))
+        let run = guarded_session(h,"fix app.ts","yolo",opts,replies)?
+        let error = bw.text(run.result,"error")
+        assert bw.text(run.result,"status") == "step-limit" && run.requests.len() == 4
+        assert error.starts_with("Paused: ") && error.contains("4 no-op edits in a row")
+        assert run.outputs.len() == 4 && run.outputs[0].contains("old_string and new_string are identical")
+        assert run.outputs[1].contains("<system_reminder>") && run.outputs[1].contains("2 consecutive no-op edits")
+        assert bw.load(file,"") == "export const x = 1;\n"
+    }
+}
+
+test "Four truncated file pages use their actual line ranges and complete normally" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-read-dense")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let lines: Vec<str> = []
+        for i in 1..401u64 {
+            let num = "${10000+i}"
+            lines.push("line-${num[1..5]}: ${"x".repeat(380)}")
+        }
+        assert bw.save(std.path.join(h.cwd,"dense.txt"),std.text.join(lines,"\n"))
+        let read = r#"{"path":"dense.txt"}"#
+        let run = guarded_session(h,"read dense.txt","ask",PAGE_LIMITS,[
+            guard_reply(1,"read_file",read),guard_reply(2,"read_file",bw.put(read,"offset","100")),
+            guard_reply(3,"read_file",bw.put(read,"offset","200")),guard_reply(4,"read_file",bw.put(read,"offset","300")),
+            text_reply("Finished reading dense.txt.")
+        ],20)?
+        assert bw.text(run.result,"status") == "completed" && bw.text(run.result,"text") == "Finished reading dense.txt."
+        assert run.outputs.len() == 4 && !std.text.join(run.outputs,"").contains("stop re-reading")
+        assert run.outputs[0].contains("continue with offset=") && run.outputs[3].contains("line-0300")
+    }
+}

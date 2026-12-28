@@ -71,44 +71,52 @@ priv fn request_target(raw: str, port: u16) -> str {
     first[1].clone()
 }
 
-priv fn response_page(peer: std.os.Fd, status: str, location: str, message: str) needs { std.sys.Net } {
+priv fn response_page(peer: std.os.Fd, status: str, location: str, message: str, html: bool = false) needs { std.sys.Net } {
     let head = "HTTP/1.1 $status\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n"
-    head.push("Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n")
-    head.push("Content-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n")
+    let media = if html { "text/html" } else { "text/plain" }
+    head.push("Content-Security-Policy: ${callback_policy()}\r\n")
+    head.push("Content-Type: $media; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n")
     if !location.is_empty() { head.push("Location: $location\r\n") }
     head.push("Content-Length: ${message.len()}\r\nConnection: close\r\n\r\n$message")
     std.sys.Net.send(peer, head) catch { std.sys.IoError { .. } => return }
 }
 
-/// Unrelated requests cannot consume a pending sign-in. A matching denial
-/// completes it without displaying the provider's raw callback or message.
-priv fn callback_code(login: Login, target: str) -> str fails { Problem } {
+priv fn callback_query(target: str) -> str {
     let prefix = "/oauth/callback?"
     if !target.starts_with(prefix) || target.contains("#") || target.len() > 12_288 { return "" }
-    let query = target[prefix.len()..target.len()]
-    let at: u64 = 0
-    let fields = "{}"
-    while at < query.len() {
-        let pair = std.url.next_param(query, mut at) catch {
-            NotFound { .. } => break,
-            std.Malformed { .. } => return ""
-        }
-        if pair.key != "code" && pair.key != "state" && pair.key != "iss" && pair.key != "error" { continue }
-        if has(fields, pair.key) || controls(pair.value) { return "" }
-        fields = bw.put(fields, pair.key, bw.q(pair.value))
-    }
+    target[prefix.len()..target.len()].clone()
+}
+
+/// Unrelated requests cannot consume a pending sign-in. A matching denial
+/// completes it without displaying the provider's raw callback or message.
+priv fn callback_code(login: Login, target: str, report_issuer: bool = false) -> str fails { Problem } {
+    let fields = callback_fields(callback_query(target))
     if login.state.is_empty() || bw.text(fields, "state") != login.state { return "" }
     if (login.authority.check_issuer || has(fields, "iss")) && bw.text(fields, "iss") != login.authority.issuer {
+        if report_issuer { fail Problem { message: "MCP authorization response issuer is missing or incorrect." } }
         return ""
     }
-    if has(fields, "error") { fail Problem { message: "MCP sign-in declined." } }
+    if has(fields, "error") {
+        if bw.text(fields,"error") == "access_denied" { fail Problem { message: "MCP sign-in declined (access_denied)." } }
+        fail Problem { message: "MCP sign-in declined." }
+    }
     let code = bw.text(fields, "code")
     if code.is_empty() || code.len() > 8192 { return "" }
     code
 }
 
-priv fn wait_for_code(listener: std.os.Fd, port: u16, login: Login, attempt: Attempt, limit: u64) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Net } fails { Problem } {
+priv fn finish_login(login: Login, attempt: Attempt, target: SignInTarget, dirs: Vec<str>, code: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, Keyring, Cancellation } fails { Problem } {
+    verify_attempt(attempt)?
+    check_target(target,attempt.root,dirs)?
+    let grant = request_token(login,code,"")?
+    commit_grant(target,attempt,dirs,grant)?
+}
+
+priv fn wait_for_login(listener: std.os.Fd, port: u16, login: Login, attempt: Attempt, limit: u64,
+    server: SignInTarget, dirs: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, Keyring, Cancellation }
+    fails { Problem } {
     let location = authorization_url(login)
     if location.len() > 16_384 || controls(location) { fail oauth_failure() }
     let started = false
@@ -128,23 +136,37 @@ priv fn wait_for_code(listener: std.os.Fd, port: u16, login: Login, attempt: Att
         defer std.sys.Net.close_quiet(move peer)
         let raw = local_request(peer, std.num.min(deadline(1000), limit))
         let target = request_target(raw, port)
+        verify_attempt(attempt) catch {
+            e => { response_page(peer,"404 Not Found","","No pending sign-in."); fail e }
+        }
         if !started && target == "/oauth/start" {
             started = true
             response_page(peer, "302 Found", location, "Opening the sign-in page.")
             continue
         }
-        let code = callback_code(login, target) catch {
+        if !started {
+            response_page(peer,"404 Not Found","","No matching sign-in.")
+            continue
+        }
+        let name = server.launch.server.name
+        let code = callback_code(login, target,true) catch {
             e => {
-                response_page(peer, "400 Bad Request", "", "Sign-in declined. You may close this tab.")
+                response_page(peer,"200 OK","",oauth_page(false,name,e.message,"Bloodywerk"),true)
                 fail e
             }
         }
-        if code.is_empty() || !started {
-            response_page(peer, "400 Bad Request", "", "This is not the expected sign-in response.")
+        if code.is_empty() {
+            response_page(peer,"404 Not Found","","No matching sign-in.")
             continue
         }
-        response_page(peer, "200 OK", "", "Response received. Return to Bloodywerk to finish signing in.")
-        return code
+        finish_login(login,attempt,server,dirs,code) catch {
+            e => {
+                response_page(peer,"200 OK","",oauth_page(false,name,"The authorization could not be completed.","Bloodywerk"),true)
+                fail e
+            }
+        }
+        response_page(peer,"200 OK","",oauth_page(true,name,"","Bloodywerk"),true)
+        return
     }
     fail Problem { message: "MCP sign-in timed out." }
 }

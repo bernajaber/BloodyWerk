@@ -136,6 +136,16 @@ Automatic polling starts disabled. A running desktop can poll while the saved sw
 
 The host provisions a private bot project on save. It resolves the saved model and checkout, checks current permissions, then runs through the ordinary turn, cancellation and approval paths. A detached worker receives IDs and a one-use ticket over stdin. It reads the prompt and authority from the locked task store. Pending actions stay bound to the original conversation and provider route. Use `cancelTurn` with the conversation ID to stop a running or waiting turn.
 
+### Foreground events
+
+When a task store exists, the host forwards ordinary local turns after the workspace commits them, even without terminal hooks. A first turn emits `thread.created`. A question or approval emits `thread.needs-you`, and a completed, failed, cancelled or step-limited turn emits `thread.finished`. A fork inherits its previous turns. Resuming an approval continues the same turn. Archiving emits `thread.archived` once per changed conversation, including linked children in the same checkout. Restoring a thread allows its next archive to fire again.
+
+Scheduled dispatches use their existing claim and finish path. Bot conversations, bot projects, private threads, automations, server turns, reviews and temporary runs are excluded from foreground delivery. A live steer stays in its current turn. Each queued message that starts a new turn can produce a separate finish. Trigger prompts identify the thread by its workspace title and link. A title can include the first line of a message. The foreground adapter omits transcripts, queued messages, approval details, tool arguments, errors and assistant replies. A successful board turn can start a reviewer round. The last successful reviewer queues one check-in in the original conversation.
+
+The task store records the committed sequence and resulting queue changes under one lock. A workspace refresh can update metadata without replaying previous turns. Confirmed deletion clears queued work for that thread, invalidates outstanding worker tickets and closes pending claims. This includes unused threads removed with a workspace group and expired threads removed by archive cleanup. A delivery failure leaves the committed turn intact and records the operation and time in `last-task-delivery-error.json`. The host does not retry foreground actions automatically.
+
+Archiving a thread that is waiting for approval interrupts the turn. The host retires that approval and closes its scheduled claim as interrupted. Restoring the thread permits a new turn. The old action stays invalid. If a worker still holds the thread lock, the next restore or new turn checks the interruption sequence before clearing the saved approval.
+
 ### Task store calls
 
 The following names are available directly via `tasks.call`. They are absent from `tasks.methods()`. The host exposes only the runner controls above and keeps the underlying claim operations private.
@@ -143,6 +153,7 @@ The following names are available directly via `tasks.call`. They are absent fro
 | Name | Arguments | Effect |
 | --- | --- | --- |
 | `tasksContext` | `[context]` | Merge selected settings and workspace metadata, returning the count of updated threads |
+| `tasksCommitted` | `[receipt]` | Deliver a private turn, archive or restore receipt with the workspace revision and committed thread sequence |
 | `tasksEvent` | `[event]` | Match an inbound Loop or enabled mod event and return `{matched}` |
 | `tasksSource` | `[mirror]` | Attach, read or detach a local source mirror |
 | `tasksSnapshot` | `[]` | Read boards, cards, routines, threads, queue and history without raw runner results or event logs |

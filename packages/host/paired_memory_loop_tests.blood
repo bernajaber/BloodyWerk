@@ -20,13 +20,35 @@ priv fn memory_overflow() -> str {
     fixture_reply(400,r#"{"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#)
 }
 
+priv fn memory_tool(mut r: Run, call: core.Call, outputs: Vec<str>, cursor: std.sync.Atomic<u64>)
+    needs { std.sys.Clock } fails { Problem } {
+    let n = cursor.fetch_add(1,std.sync.Ordering.AcqRel)
+    if n >= outputs.len() || !core.offers(r.tools,call.name) || call.invalid { fail problem("Unexpected fixture tool.") }
+    core.begin_tool(mut r.turn,bw.now())
+    if call.name == "ping" { std.sys.Clock.sleep(std.time.millis(30)) }
+    core.tool_result(mut r.turn,true,"${call.name} succeeded",outputs[n],bw.now())
+}
+
+priv layer FixtureMemoryTools(outputs: Vec<str>, cursor: std.sync.Atomic<u64>): Foreground needs { std.sys.Clock } {
+    fn execute(_home: Home, mut r: Run, call: core.Call, _scripts: scriptkit.SessionState) fails { Problem } {
+        memory_tool(mut r,call,outputs,cursor)?
+    }
+}
+
+priv fn drive_memory(h: Home, mut r: Run, outputs: Vec<str>, cursor: std.sync.Atomic<u64>)
+    needs { Runtime } fails { Problem } {
+    provide { FixtureMemoryTools(outputs,cursor) } { drive(h,mut r)? }
+}
+
 priv fn memory_fixture(h: Home, listener: std.os.Fd, prompt: str, window: u64,
-    replies: Vec<str>, outputs: Vec<str>, off: bool = false) -> MemoryFixture
+    replies: Vec<str>, outputs: Vec<str>, off: bool = false,
+    policy: context.MemoryPolicy = context.MemoryPolicy {}, separate: str = "") -> MemoryFixture
     needs { Runtime, std.r#test.Asserts } fails { Problem } {
     let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail problem("No local fixture port.") }
     let opts = bw.put(turn_options(port,prompt),"contextLimit","$window")
     opts = bw.put(opts,"ephemeral","true")
     let r = prepare(h,bw.id(),normalize_options(opts)?,bw.id())?
+    r.memory.policy = policy
     if off {
         r.options = bw.put(r.options,"memoryOff","true")
         let (system,tools) = prompt_for(h,r.options,r.grants)?
@@ -40,37 +62,56 @@ priv fn memory_fixture(h: Home, listener: std.os.Fd, prompt: str, window: u64,
         r.tools = core.array(fixtures)
         r.system_prompt = context.system(r.options,h.cwd,"{}",r.tools)
     }
+    let cursor = std.sync.Atomic.new<u64>(0)
+    let done = std.sync.Atomic.new<u32>(0)
     scope {
-        let server = fork { serve(listener,replies) }
-        let attempted = try supply_results(h,mut r,outputs)
+        let server = fork {
+            if separate.is_empty() { serve_steps(listener,replies,done) } else { memory_replies(listener,replies,separate,done) }
+        }
+        let attempted = try drive_memory(h,mut r,outputs,cursor)
+        done.store(1,std.sync.Ordering.Release)
         let requests = server.join_ok()
         if attempted is .Err(e) { fail e }
         let result = finalize_run(h,mut r)?
         let captured = MemoryFixture { result, history:core.array(r.turn.messages), log:r.memory.record.clone() }
-        assert requests.len() == replies.len()
+        std.r#test.assert_msg(cursor.load(std.sync.Ordering.Acquire) == outputs.len(),r.turn.error)
         for request in requests {
             let body = request_body(request)
-            if body.contains("You are an Observer of a coding conversation") { captured.observer.push(body) }
+            if body.contains("You are the Observer of a coding conversation") { captured.observer.push(body) }
             else { captured.agent.push(body) }
         }
+        let count = replies.len()+(if separate.is_empty() { 0 } else { 1 })
+        std.r#test.assert_msg(requests.len() == count,"expected $count, agent ${captured.agent.len()}, observer ${captured.observer.len()}, ${r.turn.error}")
         captured
     }
 }
 
-priv fn supply_results(h: Home, mut r: Run, outputs: Vec<str>) needs { Runtime, std.r#test.Asserts } fails { Problem } {
-    for output in outputs {
-        // One overflow recovery may re-enter this same model step.
-        for _ in 0..2 {
-            if core.current(r.turn).is_some() || r.turn.status != "running" { break }
-            publish(h,mut r)?
-            ask_model(h,mut r)
+/// Concurrent requests may reach the listener in either order. Use the
+/// system prompt to route the observer without changing the agent script.
+priv fn memory_replies(listener: std.os.Fd, replies: Vec<str>, observer: str, done: std.sync.Atomic<u32>)
+    -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let seen: Vec<str> = []
+    let index: u64 = 0
+    let observed = false
+    let deadline = std.sys.Clock.now()+10_000_000_000
+    while done.load(std.sync.Ordering.Acquire) == 0 && std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
         }
-        let .Some(call) = core.current(r.turn) else { fail problem("Fixture expected a tool. ${r.turn.status} ${r.turn.error}") }
-        assert core.offers(r.tools,call.name) && !call.invalid
-        core.begin_tool(mut r.turn,bw.now())
-        core.tool_result(mut r.turn,true,"${call.name} succeeded",output,bw.now())
+        defer std.sys.Net.close_quiet(move fd)
+        let request = read_fixture(fd,deadline)
+        if request.is_empty() { break }
+        let is_observer = request_body(request).contains("You are the Observer of a coding conversation")
+        let extra = (is_observer && observed) || (!is_observer && index >= replies.len())
+        let reply = if extra { fixture_reply(400,r#"{"error":{"message":"Unexpected model request"}}"#) }
+            else if is_observer { observer.clone() } else { replies[index].clone() }
+        std.sys.Net.set_nonblocking(fd,false) catch { std.sys.IoError { .. } => break }
+        std.sys.Net.send(fd,reply) catch { std.sys.IoError { .. } => break }
+        seen.push(request)
+        deadline = std.sys.Clock.now()+10_000_000_000
+        if is_observer { observed = true } else { index += 1 }
     }
-    work(h,mut r)?
+    seen
 }
 
 test "A nearly full turn resumes after a large tool output and keeps a stable prompt prefix" {

@@ -1,0 +1,139 @@
+namespace gitops
+
+priv struct SlotGroup {
+    command: std.sys.Command
+    state: str
+}
+
+priv fn slot_command(g: SlotGroup, log: std.sync.Channel<str>, release: std.sync.Latch)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let held = git_slot(g.state, .Normal)?
+    defer std.sys.Fs.Lock.release(move held)
+    if log.send("start").is_err() { fail problem("Could not record a Git start.") }
+    if !release.wait_timeout(std.time.millis(10000)) { fail problem("Timed out waiting for all Git slots to fill.") }
+    std.sys.Clock.sleep(std.time.millis(15))
+    let out = std.sys.Process.run_status(g.command) catch { e => fail io_problem(e) }
+    if out.status != .Code(0) || line(out.stdout) != "main" { fail problem("Unexpected branch.") }
+    if log.send("end").is_err() { fail problem("Could not record a Git end.") }
+}
+
+priv fn launch_slots(g: SlotGroup, n: u64, log: std.sync.Channel<str>, release: std.sync.Latch)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    std.tasks.parallel_for(n) { _ =>
+        slot_command(g, log, release) catch { Problem { message } => { let _ = log.send(message.clone()) } }
+    }
+}
+
+priv fn background_waiter(g: SlotGroup) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < until {
+        let waiting = std.sys.Fs.try_lock_path("${g.state}/locks/background") ?? return false
+        if move waiting is .Some(free) { std.sys.Fs.Lock.release(move free) }
+        else { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+priv fn interactive_read(g: SlotGroup, root: str, r: Repo) -> str needs { Access } fails { Problem } {
+    let first = git_slot(g.state, .Interactive)?
+    defer std.sys.Fs.Lock.release(move first)
+    // The real diff uses the other reserved slot, then releases it.
+    let reply = call("getFileDiff", r#"["t","a.txt","unstaged"]"#, root, r.dir)
+    if !bw.flag(reply, "ok") { fail problem(bw.text(reply, "error")) }
+    let second = git_slot(g.state, .Interactive)?
+    defer std.sys.Fs.Lock.release(move second)
+    if move available_slot("${g.state}/locks", .Interactive)? is .Some(excess) {
+        std.sys.Fs.Lock.release(move excess)
+        fail problem("Allowed more than ten commands.")
+    }
+    bw.text(bw.raw(reply, "value"), "modified")
+}
+
+priv fn slot_burst(base: str, initial: u64, extra: u64, high: bool)
+    needs { Access, std.tasks.Tasks, std.r#test.Asserts } fails { Problem } {
+    let root = "$base/data"
+    let r = work_repo(base)?
+    let g = SlotGroup { command: command(r, ["branch", "--show-current"]), state: state_folder(root)? }
+    write(r, "a.txt", "changed\n")?
+    let release = std.sync.Latch.new(1)
+    let log = std.sync.Channel.unbounded<str>()
+    defer log.release()
+    let peak: u64 = 0
+    let active: u64 = 0
+    let completed: u64 = 0
+    scope {
+        let background = fork { launch_slots(g, initial, log, release) }
+        for _ in 0..8 {
+            let .Ok(event) = log.recv_timeout(5_000_000_000) else { assert false; break }
+            std.r#test.assert_msg(event == "start", "Failed before filling all eight slots: $event")
+            active += 1
+        }
+        peak = active
+        assert active == 8 && log.len() == 0 && background_waiter(g)
+        if high {
+            assert (try interactive_read(g, root, r)) is .Ok(body) && body == "changed\n"
+            assert log.len() == 0
+        }
+        if extra > 0 {
+            let more = fork { launch_slots(g, extra, log, release) }
+            release.count_down()
+            more.join_ok()
+        } else { release.count_down() }
+        background.join_ok()
+    }
+    while log.len() > 0 {
+        let .Ok(event) = log.try_recv() else { assert false; break }
+        if event == "start" {
+            active += 1
+            if active > peak { peak = active }
+        } else {
+            std.r#test.assert_msg(event == "end", "Git job failed: $event")
+            assert active > 0
+            active -= 1
+            completed += 1
+        }
+    }
+    assert active == 0 && completed == initial + extra && peak == 8
+}
+
+test "Twenty simultaneous Git calls plus four submitted at handoff finish with exactly eight active at peak" {
+    provide { GitFixture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_checkout { base => slot_burst(base, 20, 4, false)? }?
+    }
+}
+
+priv fn rejected_slot(state: str) needs { Access } fails { Problem } {
+    let held = git_slot(state, .Normal)?
+    defer std.sys.Fs.Lock.release(move held)
+    fail problem("boom")
+}
+
+test "A failed Git task releases its permit and the next ten calls can fill all eight slots" {
+    provide { GitFixture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_checkout { base =>
+            let state = state_folder("$base/data")?
+            assert (try rejected_slot(state)) is .Err(Problem { message }) && message == "boom"
+            slot_burst(base, 10, 0, false)?
+        }?
+    }
+}
+
+test "An interactive diff completes with all eight background slots held and three more calls waiting" {
+    provide { GitFixture, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_checkout { base => slot_burst(base, 11, 0, true)? }?
+    }
+}
+
+test "Reading status with the profile under the checkout creates no command lock files in the project" {
+    provide { GitFixture } {
+        with_checkout { base =>
+            let r = work_repo(base)?
+            let state = "${r.dir}/profile"
+            let status = rpc(r, state, "getWorktreeStatus", r#"["p"]"#)?
+            assert bw.raw(bw.raw(status, "current"), "dirty") == "0"
+            assert !exists("$state/gitops/locks")
+            assert git(r, ["status", "--porcelain"])?.trim() == ""
+        }?
+    }
+}

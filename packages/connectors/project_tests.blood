@@ -52,6 +52,12 @@ test "MCP untrusted checkout discovery reads no secrets and proposes trust befor
         assert KeyStats.stats().reads == 0
         assert preflight(root,cwd,"",false,"yolo")? == "[]"
         assert KeyStats.stats().reads == 0
+        assert session_namespaces(root,cwd).is_empty()
+        let context = startup_context(root,cwd)
+        assert context.contains("- local: not started") && context.contains("werk_mcp")
+        assert context.contains("action \"trust\"") && context.contains("approval card")
+        assert !context.contains("FIXTURE_KEY") && !context.contains(root) && !context.contains("offline-sentinel")
+        assert startup_context(root,cwd,"[]").is_empty()
         for action in ["status","list","sign_in"] {
             let input = "{\"action\":\"$action\",\"name\":\"local\"}"
             let card = bw.raw(management_review(root,cwd,"fixture-project",input),"value")
@@ -68,16 +74,20 @@ test "MCP untrusted checkout discovery reads no secrets and proposes trust befor
 }
 
 test "MCP trust rejects stale missing and foreign files then invalidates approval on an edit" {
-    provide { std.sys.Host, MemoryKeys() } {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, MemoryKeys(), Uninterrupted } {
         let dir = std.r#test.TempDir.with_prefix("mcp-path-review")?
         defer dir.close_quiet()
         let root = dir.path()
         let cwd = dir.join("repo")?
         let path = std.path.join(cwd,".mcp.json")
-        assert project_write(cwd,"local",r#"{"command":"fixture"}"#)
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert project_write(cwd,"local",project_config(port,"before"))
         let initial = manage(root,cwd,PROJECT_VIEW)?
         let stale = bw.put(bw.put(PROJECT_VIEW,"type",bw.q("mcp.trust")),"files",bw.raw(initial,"untrustedFiles"))
-        assert project_write(cwd,"local",r#"{"command":"changed"}"#)
+        assert project_write(cwd,"local",project_config(port,"after"))
         let message = manage(root,cwd,stale) catch { Problem { message, .. } => message }
         assert message.contains("missing, changed")
         assert trust_store(root)? == "{}"
@@ -86,11 +96,26 @@ test "MCP trust rejects stale missing and foreign files then invalidates approva
         let denied = manage(root,cwd,foreign) catch { Problem { message, .. } => message }
         assert denied.contains("outside this project")
         assert (try manage(root,dir.join("different")?,current)).is_err()
+        let input = r#"{"action":"trust"}"#
+        let card = bw.raw(management_review(root,cwd,"fixture-project",input,"fixture-checkout"),"value")
+        assert bw.text(app_request(card),"worktreeId") == "fixture-checkout"
+        let refused = management_run(root,cwd,"fixture-project",input,card,"other") catch { Problem { message, .. } => message }
+        assert refused.contains("Worktree") && trust_store(root)? == "{}"
         assert bw.raw(manage(root,cwd,current)?,"untrustedFiles") == "[]"
+        let stop = std.sync.Atomic.new<u32>(0)
+        let seen: Vec<str> = []
+        scope {
+            let server = fork { serve_fixture(listener,stop) }
+            defer { change(stop,1); seen = std.tasks.Task.join_ok(move server) }
+            assert catalog_names(preflight(root,cwd,"",false,"read-only")?) == ["local/echo"]
+            assert session_namespaces(root,cwd) == ["local"]
+        }
+        assert count_requests(seen,"POST /project-after ") == 3
         assert !std.sys.Fs.exists(global_path(root))?
-        assert project_write(cwd,"local",r#"{"command":"fixture"}"#)
+        assert project_write(cwd,"local",project_config(port,"before"))
         assert server_state(manage(root,cwd,PROJECT_VIEW)?,"local") == "untrusted"
         assert persistent(root,cwd,true)?.launches.is_empty()
+        assert preflight(root,cwd,"",false,"read-only")? == "[]" && session_namespaces(root,cwd).is_empty()
         assert (try manage(root,cwd,current)).is_err()
         std.sys.Fs.remove(path)?
         assert (try manage(root,cwd,current)).is_err()
@@ -122,6 +147,7 @@ test "MCP global servers take precedence and repository duplicates use the first
 }
 
 test "MCP stdio resolves global commands at home and project commands beside the definition" {
+    if std.os.target() is .Windows | .Wasm { return }
     provide { std.sys.Host, MemoryKeys() } {
         let dir = std.r#test.TempDir.with_prefix("mcp-cwd")?
         defer dir.close_quiet()
@@ -129,7 +155,8 @@ test "MCP stdio resolves global commands at home and project commands beside the
         let home = dir.join("home")?
         let cwd = dir.join("one")?
         std.sys.Fs.make_dir_all(home)?
-        let config = fixture_entry("/bin/cat","[]")
+        let pwd = if std.sys.Fs.exists("/bin/pwd")? { "/bin/pwd" } else { "/usr/bin/pwd" }
+        let config = fixture_entry(pwd,"[]")
         assert bw.save(global_path(root),settings_entry("global",config))
         assert project_write(cwd,"local",config)
         provide { std.sys.Env.Test } {
@@ -141,6 +168,12 @@ test "MCP stdio resolves global commands at home and project commands beside the
             assert launches[1].server.name == "local" && launches[1].cwd == cwd
             assert bound(root,cwd,"global")?.launch.cwd == home
             assert bound(root,cwd,"local")?.launch.cwd == cwd
+            // Compare physical directories even when the temp path uses a symlink.
+            for launch in launches {
+                let actual = child_line(launch)?
+                let identity = std.sys.Fs.stat(launch.cwd)?.file_id()
+                assert identity.is_some() && std.sys.Fs.stat(actual)?.file_id() == identity
+            }
         }
     }
 }
@@ -173,7 +206,21 @@ test "MCP identically named servers in two worktrees keep separate calls and rec
             assert echo_text(root,one,"shared")? == "one:x"
             assert echo_text(root,two,"shared")? == "two:x"
             assert receipt_path(root,one,"",false) != receipt_path(root,two,"",false)
+            assert session_namespaces(root,one) == ["shared"] && session_namespaces(root,two) == ["shared"]
+            provide { Uninterrupted } {
+                let first = tool_session(root,one,"yolo","shared","echo")
+                defer close_tool_session(move first)
+                let second = tool_session(root,two,"yolo","shared","echo")
+                defer close_tool_session(move second)
+                assert first.issued != second.issued && first.instance != second.instance
+                let input = r#"{"text":"x"}"#
+                assert call_session_tool(first,"echo",input).output == "one:x"
+                assert call_session_tool(second,"echo",input).output == "two:x"
+                assert catalog_names(tool_details(first)) == ["shared/echo","shared/shout"]
+                assert session_state(first) == "connected" && session_state(second) == "connected"
+            }
             assert close_checkout(root,one) && close_checkout(root,two)
+            assert session_namespaces(root,one).is_empty() && session_namespaces(root,two).is_empty()
             assert server_state(manage(root,one,PROJECT_VIEW)?,"shared") == "idle"
             assert server_state(manage(root,two,PROJECT_VIEW)?,"shared") == "idle"
         }

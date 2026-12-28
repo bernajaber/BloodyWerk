@@ -1,0 +1,148 @@
+namespace host
+
+priv fn watch_starting(h: Home) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let probe = std.sys.Fs.try_lock_path("${h.root}/git-watch.lock") catch { std.sys.IoError { .. } => return false }
+        if move probe is .Some(lock) {
+            std.sys.Fs.Lock.release(move lock)
+            std.sys.Clock.sleep(std.time.millis(1))
+        } else { return true }
+    }
+    false
+}
+
+priv fn watch_stopping(h: Home, signal: std.sync.Channel<str>) -> str needs { Services } {
+    let _ = signal.send("stopping")
+    let reply = call("unwatchCheckout", "[]", h.root, h.cwd)
+    let _ = signal.send("stopped")
+    reply
+}
+
+test "Linked checkout watches observe index staging and shared branch creation with no intervening worktree writes" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let (h, p) = git_fixture(temp.path())?
+            let (tree, folder) = git_test_tree(h, p, "watched")
+            let args = "[${git_test_place(p, tree)}]"
+            std.sys.write_text("$folder/file.txt", "changed\n")?
+            assert git_test_call(h, "watchCheckout", args) == "null"
+            assert git_test_call(h, "pollCheckout", "[]") == "false"
+            let _ = fixture_git(folder, ["add", "file.txt"])?
+            assert git_test_call(h, "pollCheckout", "[]") == "true"
+            assert git_test_call(h, "pollCheckout", "[]") == "false"
+            assert git_test_call(h, "unwatchCheckout", "[]") == "null"
+            assert git_test_call(h, "watchCheckout", args) == "null"
+            assert git_test_call(h, "pollCheckout", "[]") == "false"
+            let _ = fixture_git(folder, ["branch", "b0"])?
+            assert git_test_call(h, "pollCheckout", "[]") == "true"
+            assert git_test_call(h, "pollCheckout", "[]") == "false"
+            assert git_test_call(h, "unwatchCheckout", "[]") == "null"
+            assert std.sys.Fs.read_text("$folder/file.txt")? == "changed\n"
+        }
+    }
+}
+
+test "Stopping a checkout watch during worktree resolution prevents a late start from observing staging" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let (h, p) = git_fixture(temp.path())?
+            let (tree, folder) = git_test_tree(h, p, "stopping")
+            let args = "[${git_test_place(p, tree)}]"
+            std.sys.write_text("$folder/file.txt", "changed\n")?
+            let signal = std.sync.Channel.unbounded<str>()
+            defer signal.release()
+            let gate = std.sys.Fs.open("${h.root}/workspace/lock", .ReadWriteCreateNoFollow)?
+            std.sys.Fs.lock(gate, .Exclusive) catch { e => { std.sys.Fs.close_quiet(move gate); fail e } }
+            let (busy, entering, pending, start, stop) = scope {
+                let watcher = fork { call("watchCheckout", args, h.root, h.cwd) }
+                let held = watch_starting(h)
+                let stopper = fork { watch_stopping(h, signal) }
+                let first = signal.recv_timeout(1_000_000_000)
+                let until_release = signal.recv_timeout(5_000_000)
+                std.sys.Fs.close_quiet(move gate)
+                (held, first, until_release, watcher.join_ok(), stopper.join_ok())
+            }
+            assert busy && entering is .Ok("stopping") && pending is .Err(.Timeout)
+            assert verified(start) == "null" && verified(stop) == "null"
+            let _ = fixture_git(folder, ["add", "file.txt"])?
+            assert git_test_call(h, "pollCheckout", "[]") == "false"
+            assert !std.sys.Fs.exists("${h.root}/gitops/watch.json")?
+            assert git_test_call(h, "unwatchCheckout", "[]") == "null"
+        }
+    }
+}
+
+test "A plain folder outside Git reports its own file changes and stops after release" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            // Bound Git discovery to this disposable fixture even inside a repository.
+            std.sys.write_text("${temp.path()}/.git", "no repository")?
+            let p = bw.raw(git_test_call(h, "createProject", "[{\"name\":\"plain\",\"folders\":[${bw.q(h.cwd)}]}]"), "id")
+            let args = "[${git_test_place(p, "null")}]"
+            assert git_test_call(h, "watchCheckout", args) == "null"
+            assert git_test_call(h, "pollCheckout", "[]") == "false"
+            std.sys.write_text("${h.cwd}/a.txt", "0")?
+            assert git_test_call(h, "pollCheckout", "[]") == "true"
+            assert git_test_call(h, "pollCheckout", "[]") == "false"
+            assert git_test_call(h, "unwatchCheckout", "[]") == "null"
+            std.sys.write_text("${h.cwd}/a.txt", "after")?
+            assert git_test_call(h, "pollCheckout", "[]") == "false"
+        }
+    }
+}
+
+test "A missing checkout stops the previous watch and a subsequent valid checkout still delivers changes" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let (h, p) = git_fixture(temp.path())?
+            let gone = "${temp.path()}/gone"
+            std.sys.Fs.make_dir_all(gone)?
+            let missing = bw.raw(git_test_call(h, "createProject", "[{\"name\":\"gone\",\"folders\":[${bw.q(gone)}]}]"), "id")
+            std.sys.Fs.remove_tree(gone)?
+            let present = "[${git_test_place(p, "null")}]"
+            let absent = "[${git_test_place(missing, "null")}]"
+            assert git_test_call(h, "watchCheckout", present) == "null"
+            assert git_test_call(h, "watchCheckout", absent) == "null"
+            std.sys.write_text("${h.cwd}/a.txt", "0")?
+            assert git_test_call(h, "pollCheckout", "[]") == "false"
+            assert git_test_call(h, "watchCheckout", present) == "null"
+            std.sys.write_text("${h.cwd}/a.txt", "1")?
+            assert git_test_call(h, "pollCheckout", "[]") == "true"
+            assert !std.sys.Fs.exists(gone)?
+            assert git_test_call(h, "unwatchCheckout", "[]") == "null"
+        }
+    }
+}
+
+test "Deleted explorer roots and missing worktrees return empty listings and allow checkout watch release" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let (h, p) = git_fixture(temp.path())?
+            let local = "[${git_test_place(p, "null")}]"
+            let missing = "[${git_test_place(p, bw.q("wt-missing"))}]"
+            assert git_test_call(h, "watchCheckout", local) == "null"
+            assert git_test_call(h, "watchCheckout", missing) == "null"
+            assert git_test_call(h, "pollCheckout", "[]") == "false"
+            let _ = git_denied(h, "watchCheckout", r#"[{"projectId":"unknown","worktreeId":null}]"#)
+            std.sys.Fs.remove_tree(h.cwd)?
+            assert git_test_call(h, "listDir", r#"["project"]"#) == "[]"
+            assert git_test_call(h, "watchCheckout", local) == "null"
+            assert git_test_call(h, "watchCheckout", missing) == "null"
+            assert git_test_call(h, "unwatchCheckout", "[]") == "null"
+            assert git_test_call(h, "pollCheckout", "[]") == "false"
+            assert !std.sys.Fs.exists(h.cwd)?
+        }
+    }
+}

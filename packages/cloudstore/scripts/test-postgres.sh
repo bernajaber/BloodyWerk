@@ -98,3 +98,13 @@ SQL
 export BLOOD_NO_VERDICT_CACHE=1 BLOODYWERK_CLOUDSTORE_TEST_PSQL="$psql"
 export BLOODYWERK_CLOUDSTORE_TEST_PORT="$port" BLOODYWERK_CLOUDSTORE_TEST_CA="$scratch/ca.crt"
 "$compiler" --frozen test packages/cloudstore/postgres_fixture_tests.blood --engine native --timeout 180
+knowledge_log="$scratch/knowledge.log"
+if ! "$compiler" --frozen test packages/knowledge/postgres_fixture_tests.blood --engine native --timeout 180 > "$knowledge_log" 2>&1; then
+    cat "$knowledge_log" >&2
+    exit 1
+fi
+cat "$knowledge_log"
+grep -Eq '(^| )executed=3 passed=3 failed=0 skipped=0 refused=0( |$)' "$knowledge_log" || {
+    echo 'All three PostgreSQL knowledge tests must run and pass.' >&2
+    exit 1
+}

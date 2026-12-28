@@ -58,6 +58,7 @@ Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline commen
 | `BLOODYWERK_LINEAR_KEY` | Optional personal Linear API key for read-only GraphQL over system TLS. This takes priority over MCP. |
 | `BLOODYWERK_LINEAR_MCP` | Trusted Linear server name. Defaults to `linear`. The host verifies the requested read grant, connection and tool definition without replacing an active model’s discovery receipt. |
 | `BLOODYWERK_LINEAR_ACCOUNT` | Stable, account-specific MCP identity, changed on account switches. Without it, MCP display caches are disabled. Direct API caches use a digest of the key. |
+| `BLOODYWERK_FORGE_SUMMARY_MODEL` | Optional exact saved model ID for new local project outcomes. The host also requires the profile's approved background route for that connection and enabled prompt suggestions. The default is local counts. |
 | `BLOODYWERK_PLAIN_MCP` | Explicitly enables Plain resolution using the named server's read-only `get_thread`. |
 | `BLOODYWERK_FORGE_LAUNCH=1` | Allows local project worktree, thread and queue creation. |
 
@@ -71,6 +72,12 @@ For MCP, the host must have called `connectors.prepare(root, projectFolder, "", 
 
 ### Session dispatcher
 
+The Blood host routes Forge methods through `session_call` and publishes committed turn boundaries through `session_event`. Each invocation consumes its own outcome jobs and performs plan reads synchronously. The host keeps automatic Linear transitions disabled and delivers reviewed ticket starts through the workspace queue. Opening a drawer can backfill local counts but cannot submit a conversation to a model.
+
+The host answers a single text or choice question only from a resumable interactive turn. It checks the saved approval against the last committed request, model connection, project, group and checkout while holding the turn lease. Other approvals still require the original conversation. The read-only `project_brief` tool is offered to eligible interactive project turns on saved connections. It uses local evidence and the same private workspace exclusions as application tools. A model connection alone does not authorize a Linear read.
+
+The optional summary helper must match both the explicit model ID and the current profile route stored under `bw.PROMPT_VIEW`. Billing requires the same approval at the start and finish, a saved primary connection, enabled project memory and a matching idle session sequence. Subscription helpers are excluded. The host publishes the finished event first, then consumes the summary job before returning from the turn.
+
 An owning host can expose `forge.session_methods()` through `forge.session_call(host, name, args)`. Construct `forge.SessionHost` from the private state directory and resolved checkout. Bind its services once for that host. Keep the queue alive across requests and drain it from a worker outside the event loop.
 
 - `IssueHost` supplies live Linear connection state and task records outside the active Todo snapshot. It receives workspace broadcasts after link commits, overlay removals on explicit edits and `projectLinearChanged` for refreshed plans. An empty removal ID clears all matching source links except `keep`. `StatelessIssues` uses snapshots and connector reads alone.
@@ -80,6 +87,10 @@ An owning host can expose `forge.session_methods()` through `forge.session_call(
 - Leave `started_at` at zero and use `ManualLinear` to disable automatic status changes. To opt in, supply the host startup time in milliseconds, an authorized `LinearWorkflow` and `QueuedLinearRefresh`. A live first turn or a successful PR poll can then advance an explicitly linked issue. Use the resolved thread checkout for `getBranchPr` and the main project directory for `getWorktreePrs`. Bind the workflow to the same project and account. A successful transition queues a refresh of every linked group. Custom `LinearRefresh` implementations must schedule their work without polling PRs inside the callback.
 
 ### Host workflow events
+
+The host's shared approval helper checks the verified connector identity for ordinary and nested tool calls. A write to the configured `github` server or an aliased GitHub client requires a matching interactive review. The connector's normal write grant and policy still apply. A saved rule that names only the tool and server cannot approve a different account. The host validates bot ownership and the bot's own grant before honoring its automatic write policy. Ephemeral turns cannot approve a GitHub write.
+
+For a follow reply, the review keeps the resolved input, item key and preview. The host adds a connection binding for the original arguments, including any opaque item handle. The connector rechecks the item and connection immediately before dispatch. The binding never becomes a tool argument.
 
 For a GitHub MCP action, call `forge.github_write_gate` with the evaluated policy decision and `McpOrigin` before applying saved approval rules. Bind `SessionGithub` to the host's trusted GitHub server names and bot ownership, or supply `GithubConnections` from the live session. The gate checks the active client even when the server is named differently. Otherwise permitted writes require a prompt under both `auto` and `yolo`. Read-only actions, existing denials and actions owned by the bot policy are unchanged. This middleware is separate from the GitHub CLI repository write setting.
 

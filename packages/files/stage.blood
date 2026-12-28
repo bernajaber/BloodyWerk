@@ -12,37 +12,68 @@ priv fn stage_key(key: str) -> bool {
     true
 }
 
-/// Stage descriptions are written after their bodies. The queue lives on disk so
-/// distinct CLI invocations can share pending files without trusting file mtimes.
-priv fn stage(root: str, meta: str, body: [u8]) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, winfiles.System } fails { Error } {
-    let lock = state_lock(root)?
-    defer lock.release()
-    let key = unique()?
-    let dir = directory(root, "staged", true)?
-    defer dir.close_quiet()
-    let keys = bw.items(load_state(root, "pending.json", "[]")?)
-    if keys.len() > 30 { fail problem("Invalid preview queue.") }
-    let kept: Vec<str> = []
-    for i in 0..keys.len() {
-        let old = bw.unquote(keys[i])
-        if !stage_key(old) { fail problem("Invalid preview key.") }
-        if keys.len() - i >= 30 {
-            for file in ["$old.json", old.clone()] {
-                dir.unlink_at(file, 0) catch {
-                    std.os.Errno { code } => if code != std.os.ENOENT { fail io_failure(code) }
-                }
-            }
-        } else { kept.push(keys[i].clone()) }
+/// At most one excess item can exist while a failed prune awaits retry.
+/// Validate the complete queue before touching either member of a pair.
+priv fn pending_keys(root: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let raw = load_state(root, "pending.json", "[]")?
+    let keys = std.json.decode<Vec<str>>(raw) catch { _ => fail problem("Invalid preview queue.") }
+    if keys.len() > 31 { fail problem("Invalid preview queue.") }
+    let seen = Set.new<str>()
+    for key in keys {
+        if !stage_key(key) || !seen.insert(key.clone()) { fail problem("Invalid preview key.") }
     }
+    keys
+}
+
+priv fn drop_pending(dir: std.os.DirFd, key: str) needs { std.os.Libc } fails { Error } {
+    for file in ["$key.json", key.clone()] {
+        dir.unlink_at(file, 0) catch {
+            std.os.Errno { code } => if code != std.os.ENOENT { fail io_failure(code) }
+        }
+    }
+}
+
+priv fn trim_pending(root: str, dir: std.os.DirFd, mut keys: Vec<str>)
+    needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if keys.len() <= 30 { return }
+    drop_pending(dir, keys[0])?
+    let _ = keys.remove(0) catch { std.NotFound {} => fail invalid() }
+    save_state(root, "pending.json", std.json.encode(keys))?
+}
+
+/// Commit the body first, its description last, and the durable creation
+/// order before pruning. Failed eviction cannot forget the newly added key.
+priv fn commit_pending(root: str, dir: std.os.DirFd, key: str, meta: str, body: [u8], mut keys: Vec<str>)
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, winfiles.System } fails { Error } {
     let has_body = bw.raw(meta, "path") == "null"
     if has_body && !publish_private(dir, key, body, false)? { fail problem("Preview collision.") }
     errdefer { if has_body { let _ = remove_temp(dir, key) } }
     if !publish_private(dir, "$key.json", meta, false)? { fail problem("Preview collision.") }
     errdefer { let _ = remove_temp(dir, "$key.json") }
-    kept.push(bw.q(key))
-    save_state(root, "pending.json", array(kept))?
+    keys.push(key.clone())
+    save_state(root, "pending.json", std.json.encode(keys))?
+}
+
+priv fn stage(root: str, meta: str, body: [u8]) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, winfiles.System } fails { Error } {
+    let lock = state_lock(root)?
+    defer lock.release()
+    let keys = pending_keys(root)?
+    let key = unique()?
+    let dir = directory(root, "staged", true)?
+    defer dir.close_quiet()
+    trim_pending(root, dir, mut keys)?
+    commit_pending(root, dir, key, meta, body, mut keys)?
+    trim_pending(root, dir, mut keys)?
     "$PENDING_PREFIX$key"
+}
+
+priv fn stage_project_media(root: str, cwd: str, rel: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, winfiles.System } fails { Error } {
+    let content_type = mime(ext(rel))
+    if media_kind(content_type).is_empty() { return .None }
+    let meta = "{\"project\":${bw.q(cwd)},\"type\":${bw.q(content_type)},\"path\":${bw.q(child(cwd, rel))}}"
+    .Some(stage(root, meta, "")?)
 }
 
 /// Werk's encodeWire JSON representation of Uint8Array is a singleton
@@ -84,23 +115,22 @@ priv fn stage_pending(name: str, args: Vec<str>, root: str) -> str
 
 priv fn clear_pending(root: str, args: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Error } {
-    arity(args, 0)?
+    let fresh = args.len() == 1 && args[0] == "true"
+    if !fresh { arity(args, 0)? }
     let lock = state_lock(root)?
     defer lock.release()
-    let keys = bw.items(load_state(root, "pending.json", "[]")?)
-    if !keys.is_empty() {
+    let keys = pending_keys(root)?
+    if inspect(root, "staged")?.is_some() {
         let dir = directory(root, "staged", false)?
         defer dir.close_quiet()
-        for raw in keys {
-            let key = bw.unquote(raw)
-            if !stage_key(key) { fail problem("Invalid preview key.") }
-            for file in ["$key.json", key.clone()] {
-                dir.unlink_at(file, 0) catch {
-                    std.os.Errno { code } => if code != std.os.ENOENT { fail io_failure(code) }
-                }
-            }
-        }
+        for key in keys { drop_pending(dir, key)? }
     }
     save_state(root, "pending.json", "[]")?
+    if fresh {
+        // Never recursively remove unrelated files sharing the staging area.
+        let parent = open_root(root)?
+        defer parent.close_quiet()
+        let _ = try parent.unlink_at("staged", std.os.AT_REMOVEDIR)
+    }
     "null"
 }

@@ -1,0 +1,193 @@
+namespace connectors
+
+priv fn catalog_fixture_answer(raw: str) -> str {
+    let json = "Content-Type: application/json\r\n"
+    if raw.starts_with("GET /down/") {
+        return fixture_http("503 Unavailable",json,r#"{"error":"fixture failed"}"#)
+    }
+    if raw.contains("/v0/servers?") {
+        let data = registry_fixture().replace("https://api.githubcopilot.com/mcp","https://mcp.linear.app/mcp/")
+        return fixture_http("200 OK",json,data)
+    }
+    let base = "GET /.well-known/oauth-protected-resource"
+    if raw.starts_with("$base/redirect/") { return fixture_http("302 Found","Location: /would-follow\r\n","") }
+    let resource = if raw.starts_with("$base/insecure/") { "http://public.invalid/mcp-server/http" }
+        else if raw.starts_with("$base/wrong/") { "https://public.invalid/wrong" }
+        else if raw.starts_with("$base/query/") { "https://public.invalid/mcp-server/http?x=1" }
+        else if raw.starts_with("$base/user/") { "https://synthetic:value@public.invalid/mcp-server/http" }
+        else { "https://public.invalid/sub/mcp-server/http" }
+    fixture_http("200 OK",json,bw.put("{}","resource",bw.q(resource)))
+}
+
+priv fn serve_catalog(listener: std.os.Fd, stop: std.sync.Atomic<u32>, reached: std.sync.Atomic<u32>, release: std.sync.Atomic<u32>)
+    -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let seen: Vec<str> = []
+    let until = deadline(15_000)
+    while stop.load(std.sync.Ordering.Acquire) == 0 && std.sys.Clock.now() < until {
+        let peer = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        let raw = fixture_read(peer)
+        seen.push(raw.clone())
+        if raw.starts_with("GET /slow/") {
+            reached.store(1,std.sync.Ordering.Release)
+            while stop.load(std.sync.Ordering.Acquire) == 0 && release.load(std.sync.Ordering.Acquire) == 0 &&
+                std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        std.sys.Net.send(peer,catalog_fixture_answer(raw)) catch { std.sys.IoError { .. } => continue }
+    }
+    seen
+}
+
+priv fn catalog_ids(view: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for row in bw.items(bw.raw(view,"entries")) { ids.push(bw.text(row,"id")) }
+    ids
+}
+
+priv fn source_for(root: str, url: str) -> CatalogSource {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOODYWERK_MCP_REGISTRY_URL",url)
+        catalog_source(root)
+    }
+}
+
+test "MCP registry requests only latest matching versions and surfaces a failed HTTP status" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let stop = std.sync.Atomic.new<u32>(0)
+        let reached = std.sync.Atomic.new<u32>(0)
+        let release = std.sync.Atomic.new<u32>(0)
+        let requests: Vec<str> = []
+        scope {
+            let server = fork { serve_catalog(listener,stop,reached,release) }
+            defer { stop.store(1,std.sync.Ordering.Release); requests = std.tasks.Task.join_ok(move server) }
+            let entries = registry_search(url,"weather","")?
+            assert entries.len() == 1 && bw.text(entries[0],"id") == "registry:com.acme/weather"
+            let error = ""
+            let down: Vec<str> = registry_search("$url/down","x","") catch { Problem { message, .. } => { error = message; [] } }
+            assert down.is_empty() && error.contains("503") && !error.contains("fixture failed")
+        }
+        assert requests.len() == 2
+        assert requests[0].starts_with("GET /v0/servers?search=weather&version=latest&limit=30 ")
+        assert !requests[0].contains("Authorization:") && !requests[1].contains("Authorization:")
+    }
+}
+
+test "MCP catalog snapshots queue one normalized search and merge results without curated duplicates" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("mcp-catalog-snapshot")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let source = source_for(root,url)
+        defer close_catalog_source(move source)
+        let before = bw.raw(catalog_snapshot(source,"linear"),"value")
+        assert bw.text(before,"registry") == "searching" && catalog_ids(before) == ["linear"]
+        assert listed_registry_entry(root,url,"registry:com.acme/weather").is_none()
+        let _ = catalog_snapshot(source,"LINEAR ")
+        let stop = std.sync.Atomic.new<u32>(0)
+        let reached = std.sync.Atomic.new<u32>(0)
+        let release = std.sync.Atomic.new<u32>(0)
+        let requests: Vec<str> = []
+        scope {
+            let server = fork { serve_catalog(listener,stop,reached,release) }
+            defer { stop.store(1,std.sync.Ordering.Release); requests = std.tasks.Task.join_ok(move server) }
+            assert refresh_catalog(source)
+            let done = bw.raw(catalog_snapshot(source,"LINEAR "),"value")
+            assert bw.text(done,"registry") == "done"
+            assert catalog_ids(done) == ["linear","registry:com.acme/weather"]
+            let .Some(entry) = listed_registry_entry(root,url,"registry:com.acme/weather") else { fail bad_request() }
+            assert entry == bw.at(bw.raw(done,"entries"),1)
+            assert bw.text(bw.raw(catalog_snapshot(source,"l"),"value"),"registry") == "off"
+            assert bw.text(bw.raw(catalog_snapshot(source,""),"value"),"registry") == "off"
+            assert !refresh_catalog(source)
+        }
+        assert requests.len() == 1 && requests[0].starts_with("GET /v0/servers?search=linear&")
+    }
+}
+
+test "MCP curated results remain available throughout a slow lookup and after registry failure" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("mcp-catalog-outage")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let failing = source_for(root,"$url/down")
+        defer close_catalog_source(move failing)
+        let slow = source_for(root,"$url/slow")
+        defer close_catalog_source(move slow)
+        let stop = std.sync.Atomic.new<u32>(0)
+        let reached = std.sync.Atomic.new<u32>(0)
+        let release = std.sync.Atomic.new<u32>(0)
+        scope {
+            let server = fork { serve_catalog(listener,stop,reached,release) }
+            defer { stop.store(1,std.sync.Ordering.Release); let _ = std.tasks.Task.join_ok(move server) }
+            let _ = catalog_snapshot(failing,"linear")
+            assert refresh_catalog(failing)
+            let failed = bw.raw(catalog_snapshot(failing,"linear"),"value")
+            assert bw.text(failed,"registry") == "unavailable" && catalog_ids(failed) == ["linear"]
+            let _ = catalog_snapshot(slow,"notion")
+            let work = fork { refresh_catalog(slow) }
+            let sent = await_request(reached)
+            let waiting = bw.raw(catalog_snapshot(slow,"notion"),"value")
+            let duplicate = refresh_catalog(slow)
+            release.store(1,std.sync.Ordering.Release)
+            let refreshed = std.tasks.Task.join_ok(move work)
+            assert sent && !duplicate && refreshed
+            assert bw.text(waiting,"registry") == "searching" && catalog_ids(waiting) == ["notion"]
+            assert bw.text(bw.raw(catalog_snapshot(slow,"notion"),"value"),"registry") == "done"
+        }
+    }
+}
+
+test "MCP n8n local discovery ignores remote inputs redirects and unusable resources without changing the saved instance" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, MemoryKeys() } {
+        let temp = std.r#test.TempDir.with_prefix("mcp-n8n-probe")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        credential_change(root,bw.put("{}","N8N_INSTANCE_URL",bw.q(url)))?
+        let before = credential_index(root)?
+        let hosted = document_store(false)
+        defer close_document_store(move hosted)
+        let local = document_store(true)
+        defer close_document_store(move local)
+        let stop = std.sync.Atomic.new<u32>(0)
+        let reached = std.sync.Atomic.new<u32>(0)
+        let release = std.sync.Atomic.new<u32>(0)
+        let requests: Vec<str> = []
+        scope {
+            let server = fork { serve_catalog(listener,stop,reached,release) }
+            defer { stop.store(1,std.sync.Ordering.Release); requests = std.tasks.Task.join_ok(move server) }
+            let input = bw.put("{}","discoverN8n",bw.q(url))
+            assert bw.text(bw.raw(document_catalog(local,input),"value"),"detectedN8nUrl") == "https://public.invalid/sub"
+            assert !has(bw.raw(document_catalog(hosted,input),"value"),"detectedN8nUrl")
+            for bad in ["https://external.invalid","localhost.example.invalid:5678","http://user:fake@localhost:5678"] {
+                assert discover_n8n(bad).is_empty()
+            }
+            for bad in ["insecure","wrong","query","user","redirect"] {
+                assert discover_n8n("$url/$bad").is_empty()
+            }
+        }
+        assert requests.len() == 6 && credential_index(root)? == before
+        assert read_slot(root,bw.raw(before,"N8N_INSTANCE_URL")) == url
+        for raw in requests {
+            assert raw.starts_with("GET /.well-known/oauth-protected-resource/")
+            assert !raw.contains("Authorization:") && !raw.contains("Cookie:") && !raw.contains("would-follow")
+        }
+    }
+}

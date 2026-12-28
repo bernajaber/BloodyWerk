@@ -2,12 +2,24 @@
 
 Run `./scripts/parity.sh` from a clean checkout for a full comparison. Use this mode for consolidated releases and shared CI. On a trusted local checkout, `./scripts/parity.sh incremental` reuses successful Werk invocations and schedules only missing reference files. Every reported comparison still needs a new native Blood verdict.
 
+## Reference review
+
+Each entry in `parity/reference.tsv` records the test path and reviewed blob. A reviewed file may have specific exceptions in `parity/exclusions.tsv`. Each exception must name the platform or `all`, the exact scenario ID, path, line, blob and reason. A changed pin, moved test, overlapping exception or unmapped ID fails validation when the stored identity no longer matches. The plan command without a platform selects the common subset.
+
+An excluded case stays in the report as pending, with its reason. It contributes no native selection or cached result, even when another test from that file passed. The exact remaining selection determines the file cache key. Remove an exception only after reviewing and testing the fixture in the target isolation environment.
+
+## Database fixtures
+
+The reviewed host database tests create their own PostgreSQL cluster from the pinned optional dependency. They connect on loopback and never use a developer database. On macOS the launcher disables the unused Unix socket in the disposable installation’s configuration sample before initdb runs. It replaces the file to avoid changing a hard-linked pnpm store entry. The shared system temporary directory stays read-only. Linux gives each file a private temporary directory and shared memory mount, plus synthetic user and group records for the unprivileged runner. The runtime digest includes the numeric IDs on Linux.
+
+The archive deletion fixture checks asynchronous cleanup after a fixed 100 ms. A late cleanup is a failed reference run. Keep that result out of the cache and investigate the timing separately.
+
 ## Runner interface
 
 These are internal commands for the trusted parity launcher. Use a new, private, canonical scratch directory (mode `0700`) for each run. Write the plan and runtime metadata before executing either test engine. Raw TAP, exit files and native verdicts that predate selection cannot establish a new measurement.
 
 ```text
-pairwerk plan SCRATCH
+pairwerk plan SCRATCH PLATFORM
 pairwerk cache-restore PLATFORM SCRATCH .local/reference-cache
 pairwerk cache-store PLATFORM SCRATCH .local/reference-cache
 pairwerk compare PLATFORM REVISION SCRATCH build/OUTPUT [.local/reference-cache]
@@ -18,7 +30,7 @@ pairwerk compare PLATFORM REVISION SCRATCH build/OUTPUT [.local/reference-cache]
 3. Execute the required references with the same frozen dependencies, reviewed isolation profile and disposable fixtures as a full run. Reverify the extracted tree. Store the new outcomes only after verification. Calling store without restore refreshes the entire selection. A full run can also omit store to avoid accessing any cache.
 4. Execute the original native selection with the native engine and Blood's verdict cache disabled. Supply the cache argument to compare only after restore. Compare rechecks the current plan, environment and every restored receipt. A changed or missing receipt stops the comparison. Start again with a fresh scratch directory.
 
-The runtime file has one tab-separated row with a final LF. Its seven fields, in order, are the platform (`macos` or `linux`), machine architecture, OS kernel release, SHA-256 of the Node runtime, pnpm version (`12.4.2`), isolation tool (`sandbox-exec` or `bwrap`) and SHA-256 of that executable. The launcher fingerprints Node 24.22.3, its shared runtime where applicable, and the Git and ripgrep executables and versions used inside the isolated reference profile. Install ripgrep before running the paired tests. macOS uses Homebrew Git when available and otherwise prefers Apple Command Line Tools. The runner enables module mocks only for the Electron preview fixture.
+The runtime file has one tab-separated row with a final LF. Its seven fields, in order, are the platform (`macos` or `linux`), machine architecture, OS kernel release, SHA-256 of the Node runtime, pnpm version (`12.4.2`), isolation tool (`sandbox-exec` or `bwrap`) and SHA-256 of that executable. The launcher fingerprints Node 24.22.3, its shared runtime where applicable, and the Git and ripgrep executables and versions used inside the isolated reference profile. Install ripgrep before running the paired tests. macOS uses Homebrew Git when available and otherwise prefers Apple Command Line Tools. The runner enables Node module mocks only for preview, review drafts and the two voice fixtures. The latter three use the pinned desktop renderer’s TypeScript path aliases.
 
 ## Validation and trust
 

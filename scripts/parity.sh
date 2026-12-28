@@ -26,9 +26,16 @@ if [ "$platform" = linux ] && [ -x "$root/.local/linux-wgpu/bin/clang" ]; then
 fi
 
 ./scripts/upstream.sh verify
-for tool in caseindex pairwerk parityreport; do
-    ./scripts/build-queue.sh blood --frozen build "$tool.main" --dev -o "$tmp/$tool"
-done
+# Build the small tools consecutively under one queue ticket. Release the
+# ticket before extracting the reference or installing dependencies.
+./scripts/build-queue.sh sh -ec '
+    for tool in caseindex pairwerk parityreport; do
+        blood --frozen build "$tool.main" --dev -o "$1/$tool"
+    done
+    if [ "$2" = verify ]; then
+        blood --frozen build casebook.main --dev -o "$1/casebook"
+    fi
+' parity-tools "$tmp" "$mode"
 mkdir -p "$tmp/run" "$tmp/home" "$tmp/tmp" "$tmp/ref"
 mirror="$root/.local/werk.git"
 git -C "$mirror" archive "$pin" | tar -xf - -C "$tmp/ref"
@@ -44,8 +51,13 @@ verify_reference() {
 }
 reference_git read-tree "$pin"
 verify_reference
-"$tmp/pairwerk" plan "$tmp/run"
-if [ "$mode" = verify ]; then exit 0; fi
+"$tmp/pairwerk" plan "$tmp/run" "$platform"
+if [ "$mode" = verify ]; then
+    # Extraction checks the pinned blobs, produces no execution evidence,
+    # and keeps upstream test values out of the public report.
+    "$tmp/casebook" summary "$tmp/ref"
+    exit 0
+fi
 check_checkout() {
     if [ "$(git rev-parse HEAD)" != "$revision" ] ||
         [ -n "$(git status --porcelain --untracked-files=normal -- apps packages tools parity scripts upstream workspace.blood package.lock)" ]; then
@@ -84,6 +96,7 @@ fi
 cp "$rg_bin" "$tmp/bin/rg"
 ln -s "$git_bin" "$tmp/bin/git"
 runtime_info() {
+        if [ "$platform" = linux ]; then printf '%s %s\n' "$(id -u)" "$(id -g)"; fi
         shasum -a 256 < "$node"
         shasum -a 256 < "$tmp/bin/git"
         shasum -a 256 < "$tmp/bin/rg"
@@ -114,7 +127,8 @@ if [ "$mode" != --from-build ]; then
         ./scripts/linux/setup.sh
         export BLOOD_CC="$root/.local/linux-wgpu/bin/clang"
     fi
-    ./scripts/build.sh cli
+    # Keep the CLI and its small helper builds on one machine ticket.
+    ./scripts/build-queue.sh ./scripts/build.sh cli
 fi
 test -x build/bin/werk
 # Do not propagate the local npm config, a CI token or the user's profile.
@@ -127,6 +141,23 @@ if [ -s "$scheduled" ]; then (
     cd "$tmp/ref"
     install_reference "$tmp/pm/node_modules/.bin/pnpm" install --frozen-lockfile --ignore-scripts
 ); fi
+if [ "$platform" = linux ]; then
+    # initdb and Git resolve the unprivileged namespace user by ID. Do
+    # not expose host accounts or any other account database.
+    printf 'test:x:%s:%s:Fixture:/tmp/h:/bin/sh\n' "$(id -u)" "$(id -g)" > "$tmp/passwd"
+    printf 'test:x:%s:\n' "$(id -g)" > "$tmp/group"
+elif [ -s "$scheduled" ]; then
+    # Werk connects to its ephemeral database over loopback. Keep initdb
+    # from creating a second listener and lock file in the shared /tmp.
+    # Replace the sample in this disposable installation only. pnpm may
+    # hard-link package files to its content-addressed store.
+    for sample in "$tmp/ref"/node_modules/.pnpm/@embedded-postgres+darwin-*/node_modules/@embedded-postgres/darwin-*/native/share/postgresql/postgresql.conf.sample; do
+        [ -f "$sample" ] || continue
+        cat "$sample" > "$sample.bw"
+        printf "\nunix_socket_directories = ''\n" >> "$sample.bw"
+        mv "$sample.bw" "$sample"
+    done
+fi
 verify_reference
 
 # Keep the network limited to in-process fixtures and loopback. Stock Werk's
@@ -135,7 +166,7 @@ run_reference() {
     local folder=$1
     shift
     if [ "$platform" = macos ]; then
-        env -i HOME="$folder/h" TMPDIR="$folder/t" USER=test LC_ALL=C TZ=UTC PATH="$tmp/bin:/usr/bin:/bin" \
+        env -i ${tsx_env[@]+"${tsx_env[@]}"} HOME="$folder/h" TMPDIR="$folder/t" USER=test LC_ALL=C TZ=UTC PATH="$tmp/bin:/usr/bin:/bin" \
             GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 \
             /usr/bin/sandbox-exec -D BIN="$tmp/bin" -D BASE="$tmp" -D REF="$tmp/ref" -D RUN="$folder" -D NODE="$node" \
             -f "$root/scripts/reference-macos.sb" "$node" "$@"
@@ -146,11 +177,12 @@ run_reference() {
         /usr/bin/bwrap --die-with-parent --new-session --unshare-all --unshare-user \
             --disable-userns --cap-drop ALL --clearenv --ro-bind /usr /usr \
             --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /bin /bin \
-            --dev /dev --proc /proc --ro-bind /etc/hosts /etc/hosts \
+            --dev /dev --tmpfs /dev/shm --proc /proc --ro-bind /etc/hosts /etc/hosts \
+            --ro-bind "$tmp/passwd" /etc/passwd --ro-bind "$tmp/group" /etc/group \
             --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
             --ro-bind "$tmp/bin" /runtime/bin --ro-bind "$node" /runtime/node --ro-bind "$tmp/ref" /ref --chdir /ref \
             --bind "$folder" /tmp --setenv HOME /tmp/h --setenv TMPDIR /tmp/t \
-            --setenv PATH /runtime/bin:/usr/bin:/bin --setenv USER test --setenv TZ UTC --setenv LC_ALL C \
+            ${tsx_mount[@]+"${tsx_mount[@]}"} --setenv PATH /runtime/bin:/usr/bin:/bin --setenv USER test --setenv TZ UTC --setenv LC_ALL C \
             --setenv GIT_CONFIG_NOSYSTEM 1 --setenv GIT_ALLOW_PROTOCOL file --setenv GIT_TERMINAL_PROMPT 0 \
             -- /runtime/node "$@"
     fi
@@ -164,9 +196,20 @@ run_module() {
         (
             cd "$tmp/ref"
             result=0
-            # Only the preview harness replaces Electron imports with test doubles.
+            # These renderer harnesses replace Electron or the host with
+            # deterministic test doubles. Resolve their renderer aliases
+            # from the immutable source tree only.
             set --
-            if [ "$source" = apps/desktop/test/preview.test.ts ]; then set -- --experimental-test-module-mocks; fi
+            tsx_env=()
+            tsx_mount=()
+            case "$source" in
+                apps/desktop/test/preview.test.ts) set -- --experimental-test-module-mocks ;;
+                apps/desktop/test/review-drafts.test.ts|apps/desktop/test/voice-realtime-clients.test.ts|apps/desktop/test/voice-shortcut.test.ts)
+                    set -- --experimental-test-module-mocks
+                    tsx_env=(TSX_TSCONFIG_PATH=apps/desktop/tsconfig.web.json)
+                    tsx_mount=(--setenv TSX_TSCONFIG_PATH apps/desktop/tsconfig.web.json)
+                    ;;
+            esac
             run_reference "$profile" "$@" --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
                 --import tsx --import ./packages/host/raw-loader.mjs --test --test-timeout=30000 \
                 --test-isolation=none --test-reporter=tap "--test-name-pattern=$pattern" "$source" \

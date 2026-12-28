@@ -1,0 +1,390 @@
+namespace files
+
+/// Use a real late-sorted ignore file to observe each recursive scan, after
+/// the source directory was already enumerated. Cached searches only stat
+/// this marker. All reads and writes still go to the disposable filesystem.
+priv layer ScanReads(marker: std.sys.Stat, reads: std.sync.Shared<std.sync.Mutex<u64>>, on_read: u64, path: str, fail_at: u64):
+    std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if at == 0 && marker.file_id().is_some() && std.sys.Fs.stat_fd(fd)?.file_id() == marker.file_id() {
+            let count = std.sync.Shared.with_mutex<u64, u64>(reads, |mut n: u64| { n += 1; n })
+            if count == on_read { std.sys.write_text(path, "during scan")? }
+            if count == fail_at { fail std.sys.io(.Denied, "temporary fixture failure") }
+        }
+        n
+    }
+    ..
+}
+
+priv fn scan_marker(cwd: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$cwd/zz")?
+    std.sys.write_text("$cwd/zz/.ignore", "# scan marker\n")?
+    std.sys.Fs.stat("$cwd/zz/.ignore")?
+}
+
+priv fn scan_count(reads: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 { std.sync.Shared.with_mutex<u64, u64>(reads, |mut n: u64| { n }) }
+
+priv fn matched_paths(hits: Vec<Hit>, prefix: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for row in hits { paths.push(child(prefix, row.path)) }
+    paths
+}
+
+priv fn find_indexed(root: str, cwd: str, query: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    search_files(root, cwd, [bw.q(""), bw.q(query)]) ?? "failure"
+}
+
+/// write_text uses an atomic rename. Hold the same inode for a content change.
+priv fn overwrite_index_fixture(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+test "Bounded filename ranking retains prefix and word-start matches before hits in the parent path" {
+    let query = normalized_query("app")
+    let hits: Vec<Hit> = []
+    for path in ["app/src/index.ts", "src/my-app.ts", "src/app.ts", "src/application.ts", "README.md"] {
+        keep_match(mut hits, 3, path, score_lower_path(query, std.text.lower(path)))
+        assert hits.len() <= 3
+    }
+    assert matched_paths(hits, "") == ["src/app.ts", "src/application.ts", "src/my-app.ts"]
+}
+
+test "Concurrent cold searches and a warmup share one real scan, followed by cache hits" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-pair")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        let marker = scan_marker(cwd)?
+        let reads = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move reads)
+        std.sys.write_text("$cwd/src/alpha.ts", "")?
+        std.sys.write_text("$cwd/src/beta.ts", "")?
+        std.sys.write_text("$cwd/README.md", "")?
+        let init = state_lock(root)?
+        init.release()
+        provide { ScanReads(marker, reads, 0, "", 0) } {
+            let held = std.sys.Fs.lock_path("$root/files/index.lock")?
+            let (first, second, warmed) = scope {
+                let a = fork { find_indexed(root, cwd, "alpha") }
+                let b = fork { find_indexed(root, cwd, "beta") }
+                let warm = fork { warm_index(root, cwd, []) ?? "failure" }
+                std.sys.Fs.Lock.release(move held)
+                (a.join_ok(), b.join_ok(), warm.join_ok())
+            }
+            assert first == r#"["repo/src/alpha.ts"]"# && second == r#"["repo/src/beta.ts"]"# && warmed == "null"
+            assert scan_count(reads) == 1 && index_catalog(root).len() == 1
+            assert find_indexed(root, cwd, "readme") == r#"["repo/README.md"]"#
+            assert scan_count(reads) == 1
+        }
+    }
+}
+
+test "Git metadata churn leaves the index clean while generated and source additions refresh lazily on search" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-pair")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        let marker = scan_marker(cwd)?
+        let reads = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move reads)
+        std.sys.Fs.make_dir_all("$cwd/.git")?
+        std.sys.write_text("$cwd/src/index.ts", "")?
+        provide { ScanReads(marker, reads, 0, "", 0) } {
+            assert find_indexed(root, cwd, "index") == r#"["repo/src/index.ts"]"#
+            assert scan_count(reads) == 1
+            std.sys.write_text("$cwd/.git/index.lock", "")?
+            std.sys.write_text("$cwd/.git/HEAD", "")?
+            assert find_indexed(root, cwd, "index") == r#"["repo/src/index.ts"]"#
+            assert scan_count(reads) == 1
+            std.sys.Fs.make_dir_all("$cwd/dist")?
+            std.sys.Fs.make_dir_all("$cwd/node_modules/pkg")?
+            std.sys.write_text("$cwd/dist/bundle.js", "")?
+            std.sys.write_text("$cwd/node_modules/pkg/index.js", "")?
+            assert scan_count(reads) == 1
+            assert find_indexed(root, cwd, "index").contains("repo/node_modules/pkg/index.js")
+            assert scan_count(reads) == 2
+            std.sys.write_text("$cwd/src/new-file.ts", "")?
+            assert scan_count(reads) == 2
+            assert find_indexed(root, cwd, "new-file") == r#"["repo/src/new-file.ts"]"#
+            assert scan_count(reads) == 3
+        }
+    }
+}
+
+test "File search refreshes created, renamed, externally added and deleted paths and honors both ignore files on disk" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-pair")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        let project = "${temp.path()}/proj"
+        std.sys.Fs.rename(cwd, project)?
+        std.sys.Fs.make_dir_all("$project/.git")?
+        std.sys.write_text("$project/.gitignore", "ignored.log\n")?
+        std.sys.write_text("$project/src/existing.ts", "export const a = 1;\n")?
+        std.sys.write_text("$project/ignored.log", "secret\n")?
+        std.sys.write_text("$project/.env.local", "KEY=1\n")?
+        assert find_indexed(root, project, "existing") == r#"["proj/src/existing.ts"]"#
+        assert find_indexed(root, project, "env.local") == r#"["proj/.env.local"]"#
+        assert find_indexed(root, project, "ignored.log") == "[]"
+        let fresh = "$project/src/fresh-feature.ts"
+        std.sys.write_text(fresh, "export const b = 2;\n")?
+        assert find_indexed(root, project, "fresh-feature") == r#"["proj/src/fresh-feature.ts"]"#
+        let renamed = "$project/src/renamed-feature.ts"
+        std.sys.Fs.rename(fresh, renamed)?
+        assert find_indexed(root, project, "fresh-feature") == "[]"
+        assert find_indexed(root, project, "renamed-feature") == r#"["proj/src/renamed-feature.ts"]"#
+        std.sys.write_text("$project/src/external-added.ts", "export const c = 3;\n")?
+        std.sys.write_text("$project/.ignore", "src/existing.ts\n")?
+        assert find_indexed(root, project, "external-added") == r#"["proj/src/external-added.ts"]"#
+        assert find_indexed(root, project, "existing") == "[]"
+        std.sys.Fs.remove(renamed)?
+        assert find_indexed(root, project, "renamed-feature") == "[]"
+    }
+}
+
+test "An edit during a scan triggers one more pass and a failed refresh retains the prior table for retry" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-pair")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        let marker = scan_marker(cwd)?
+        let reads = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move reads)
+        std.sys.write_text("$cwd/src/one.ts", "")?
+        provide { ScanReads(marker, reads, 1, "$cwd/src/mid-scan.ts", 3) } {
+            assert find_indexed(root, cwd, "one") == r#"["repo/src/one.ts"]"#
+            assert find_indexed(root, cwd, "mid-scan") == r#"["repo/src/mid-scan.ts"]"#
+            assert scan_count(reads) == 2
+            let prior = std.sys.Fs.read_text("$root/files/index.json")?
+            std.sys.write_text("$cwd/src/recovered.ts", "")?
+            assert find_indexed(root, cwd, "mid-scan") == "failure"
+            assert scan_count(reads) == 3 && std.sys.Fs.read_text("$root/files/index.json")? == prior
+            assert find_indexed(root, cwd, "recovered") == r#"["repo/src/recovered.ts"]"#
+            assert scan_count(reads) == 4
+        }
+    }
+}
+
+test "A file added to an already enumerated subfolder during refresh is found immediately and cached roots expire" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-pair")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        let marker = scan_marker(cwd)?
+        let reads = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move reads)
+        std.sys.write_text("$cwd/src/a.ts", "")?
+        std.sys.Fs.make_dir_all("$cwd/dist")?
+        std.sys.write_text("$cwd/dist/main.js", "")?
+        provide { std.sys.Clock.Test, ScanReads(marker, reads, 2, "$cwd/src/created-mid-refresh.ts", 0) } {
+            let limits = IndexLimits { ttl_ms: 5000 }
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            let one = index_view(root, cwd, "", false, limits)?
+            assert one.index.paths.contains("dist/main.js") && scan_count(reads) == 1
+            std.sys.write_text("$cwd/src/other.ts", "")?
+            let next = index_view(root, cwd, "", false, limits)?
+            assert matched_files(root, next, "repo", "created-mid-refresh") == r#"["repo/src/created-mid-refresh.ts"]"#
+            assert scan_count(reads) == 3
+            std.sys.Clock.Test.advance(std.time.millis(6000))
+            let latest = index_view(root, cwd, "", false, limits)?
+            assert scan_count(reads) == 4 && latest.index.built == 7000
+            std.sys.Fs.remove("$cwd/dist/main.js")?
+            let removed = index_view(root, cwd, "", false, limits)?
+            assert matched_files(root, removed, "repo", "dist/main") == "[]"
+        }
+    }
+}
+
+test "Progressive prefix narrowing and backspacing agree with a full scan with both cached and on-demand lowercase paths" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-pair")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        let paths = ["src/App.tsx", "src/Application.tsx", "src/components/ApplePicker.tsx", "src/utils/append.ts",
+            "packages/core/apply-patch.ts", "README.md"]
+        for path in paths {
+            std.sys.Fs.make_dir_all("$cwd/${parent(path)}")?
+            std.sys.write_text("$cwd/$path", "")?
+        }
+        for limit in [100u64, 0u64] {
+            let dir = "$root-$limit"
+            let view = index_view(dir, cwd, "", false, IndexLimits { pre_lower: limit })?
+            assert view.index.lower.is_empty() == (limit == 0)
+            let pages: Vec<Vec<str>> = []
+            let previous = MatchWindow {}
+            for q in ["a", "ap", "app", "appl", "apple", "app"] {
+                assert narrows(view, q, previous) == (pages.len() > 0 && pages.len() < 5)
+                let (hits, next) = rank_files(view, q, previous, 100)
+                let (full, _) = rank_files(view, q, MatchWindow {}, 100)
+                let results = matched_paths(hits, "repo")
+                assert results == matched_paths(full, "repo")
+                assert matched_files(dir, view, "repo", q) == std.json.encode(results)
+                pages.push(results)
+                previous = next
+            }
+            assert pages[0].len() >= pages[1].len() && pages[2] == pages[5]
+            assert pages[3] == ["repo/packages/core/apply-patch.ts", "repo/src/Application.tsx", "repo/src/components/ApplePicker.tsx"]
+            assert pages[4] == ["repo/src/components/ApplePicker.tsx"]
+            let memo = std.sys.Fs.read_text("$dir/files/index-matches.json")?
+            assert !memo.contains("apple") && !memo.contains("App.tsx")
+        }
+    }
+}
+
+test "Least recently used roots are discarded at the root and file limits and expire after the unwatched interval" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-pair")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        for name in ["a", "b", "c"] {
+            std.sys.Fs.make_dir_all("$cwd/$name")?
+            std.sys.write_text("$cwd/$name/${name}1.ts", "")?
+            std.sys.write_text("$cwd/$name/${name}2.ts", "")?
+        }
+        provide { std.sys.Clock.Test } {
+            let limits = IndexLimits { roots: 2, files: 5, ttl_ms: 1000 }
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            let a = index_view(root, "$cwd/a", "", false, limits)?
+            std.sys.Clock.Test.advance(std.time.millis(100))
+            let b = index_view(root, "$cwd/b", "", false, limits)?
+            let first = index_catalog(root)
+            assert a.index.built == 1000 && b.index.built == 1100
+            assert first.len() == 2 && first[0].count + first[1].count == 4
+            assert first[0].cwd == "$cwd/a" && first[1].cwd == "$cwd/b"
+            std.sys.Clock.Test.advance(std.time.millis(100))
+            let c = index_view(root, "$cwd/c", "", false, limits)?
+            let next = index_catalog(root)
+            assert next.len() == 2 && next[0].count + next[1].count == 4
+            assert next[0].cwd == "$cwd/b" && next[1].cwd == "$cwd/c"
+            assert !std.sys.Fs.exists("$root/files/${slot_name(first[0].slot)}")?
+            std.sys.Clock.Test.advance(std.time.millis(500))
+            let hit = index_view(root, "$cwd/c", "", false, limits)?
+            assert hit.revision == c.revision && hit.index.built == 1200
+            std.sys.Clock.Test.advance(std.time.millis(600))
+            let expired = index_view(root, "$cwd/c", "", false, limits)?
+            assert expired.revision != hit.revision && expired.index.built == 2300
+            std.sys.Clock.Test.advance(std.time.millis(120_001))
+            let _ = index_view(root, "$cwd/a", "", false, limits)?
+            assert index_catalog(root).len() == 1
+        }
+    }
+}
+
+test "A subdirectory search reuses an indexed parent and a cancelled task can search no further roots" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-pair")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        let marker = scan_marker(cwd)?
+        let reads = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move reads)
+        for path in ["packages/host/src/app.ts", "packages/host/src/index.ts", "packages/core/src/app.ts", "packages/hosting/src/app.ts"] {
+            std.sys.Fs.make_dir_all("$cwd/${parent(path)}")?
+            std.sys.write_text("$cwd/$path", "")?
+        }
+        provide { ScanReads(marker, reads, 0, "", 0) } {
+            assert bw.items(find_indexed(root, cwd, "app")).len() == 3
+            assert scan_count(reads) == 1
+            let view = index_view(root, cwd, "packages/host", false, IndexLimits {})?
+            assert matched_files(root, view, "host", "app") == r#"["host/src/app.ts"]"#
+            assert search_files(root, cwd, [bw.q("repo/packages/host"), bw.q("app")])? == r#"["repo/packages/host/src/app.ts"]"#
+            assert scan_count(reads) == 1 && index_catalog(root).len() == 1
+            let empty = scope {
+                std.tasks.scope_token().cancel()
+                find_indexed("$root-other", "${temp.path()}/other", "app")
+            }
+            assert empty == "[]" && !std.sys.Fs.exists("$root-other")?
+            assert scan_count(reads) == 1
+        }
+    }
+}
+
+test "Ordinary in-place content edits keep the file table and an edited ignore rule refreshes it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-pair")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        let marker = scan_marker(cwd)?
+        let reads = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move reads)
+        for name in ["a", "b", "c"] { std.sys.write_text("$cwd/src/$name.ts", "first")? }
+        std.sys.write_text("$cwd/.gitignore", "# empty\n")?
+        provide { ScanReads(marker, reads, 0, "", 0) } {
+            assert find_indexed(root, cwd, "a") == r#"["repo/src/a.ts"]"#
+            assert scan_count(reads) == 1
+            overwrite_index_fixture("$cwd/src/a.ts", "new contents")?
+            assert find_indexed(root, cwd, "a") == r#"["repo/src/a.ts"]"#
+            assert scan_count(reads) == 1
+            overwrite_index_fixture("$cwd/.gitignore", "src/c.ts\n")?
+            assert find_indexed(root, cwd, "a") == r#"["repo/src/a.ts"]"#
+            assert scan_count(reads) == 2
+            assert !find_indexed(root, cwd, "c.ts").contains("repo/src/c.ts")
+            std.sys.write_text("$cwd/src/brand-new.ts", "")?
+            assert find_indexed(root, cwd, "b") == r#"["repo/src/b.ts","repo/src/brand-new.ts"]"#
+            assert find_indexed(root, cwd, "brand-new") == r#"["repo/src/brand-new.ts"]"#
+        }
+    }
+}
+
+test "Mixed-case path scoring matches lowercase indexing for ASCII and Unicode filename and parent queries" {
+    let paths = ["src/App.tsx", "packages/Host/src/File-Index.ts", "docs/Café/Übung-Guide.md",
+        "src/UPPER_CASE_NAME.ts", "a/b/c/index.ts"]
+    for raw in ["app", "fileindex", "cafe", "übung", "upper", "abci", "zzz"] {
+        let q = normalized_query(raw)
+        for path in paths {
+            let expected = score_lower_path(q, std.text.lower(path))
+            assert score_path(q, path) == expected
+        }
+    }
+}
+
+test "Narrowing is bound to a complete table and cannot hide new matches or cross subfolder boundaries" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-pair")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        std.sys.Fs.make_dir_all("$cwd/other")?
+        std.sys.write_text("$cwd/src/alpha.ts", "")?
+        std.sys.write_text("$cwd/other/apple.ts", "")?
+        assert find_indexed(root, cwd, "ap") == r#"["repo/other/apple.ts","repo/src/alpha.ts"]"#
+        std.sys.write_text("$cwd/src/application.ts", "")?
+        let files = find_indexed(root, cwd, "app")
+        assert files == r#"["repo/other/apple.ts","repo/src/application.ts"]"#
+        let source = search_files(root, cwd, [bw.q("src"), bw.q("appl")])?
+        assert source == r#"["src/application.ts"]"#
+        assert search_files(root, cwd, [bw.q("other"), bw.q("apple")])? == r#"["other/apple.ts"]"#
+        let old = index_catalog(root)
+        assert old.len() == 1
+        std.sys.write_text("$root/files/index.json", "{broken")?
+        assert find_indexed(root, cwd, "apple") == r#"["repo/other/apple.ts"]"#
+        assert bw.valid(std.sys.Fs.read_text("$root/files/index.json")?)
+        let memo = std.json.decode<MatchWindow>(std.sys.Fs.read_text("$root/files/index-matches.json")?)?
+        memo.indices.push(999999)
+        std.sys.write_text("$root/files/index-matches.json", std.json.encode(memo))?
+        assert find_indexed(root, cwd, "apple") == r#"["repo/other/apple.ts"]"#
+    }
+}

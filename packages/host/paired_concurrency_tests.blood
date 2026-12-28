@@ -1,0 +1,345 @@
+namespace host
+
+/// Hold matching calls at a barrier to measure overlap independently of
+/// event order. File calls still use the workspace sandbox and its queue.
+priv struct BatchTrace {
+    active: u64 = 0
+    peak: u64 = 0
+    serial: Vec<str> = []
+    started: Vec<str> = []
+    finished: Vec<str> = []
+}
+
+priv layer ProbeTools(trace: std.sync.Mutex<BatchTrace>, target: u64):
+    IndependentTools needs { IndependentTools, std.sys.Clock } {
+    let gate: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move gate)
+
+    fn handles(name: str) -> bool {
+        one_of(["custom_op","throw_op","wait"],name) || IndependentTools.handles(name)
+    }
+
+    fn concurrency(job: ToolJob) -> ParallelPolicy fails { Problem } {
+        match job.call.name {
+            "custom_op" => ParallelPolicy { enabled:bw.text(job.call.input,"mode") == "read" }
+            "throw_op" => fail problem("boom")
+            "wait" => ParallelPolicy { enabled:true }
+            _ => IndependentTools.concurrency(job)?
+        }
+    }
+
+    fn invoke(job: ToolJob) -> str {
+        let id = job.call.id
+        let name = job.call.name
+        let input = job.call.input
+        let custom = one_of(["wait","custom_op","throw_op"],name)
+        let serial = if name == "throw_op" || (name == "custom_op" && bw.text(input,"mode") == "write") {
+            bw.text(input,"id")
+        } else if bw.text(input,"path") == "c.txt" {
+            first(bw.text(input,"content"),bw.text(input,"new_string")).trim()
+        } else { "" }
+        let concurrent = serial.is_empty() && id != "r-same"
+        let active = trace.with { mut t =>
+            t.started.push(id.clone())
+            if concurrent {
+                t.active += 1
+                t.peak = std.num.max(t.peak,t.active)
+            }
+            if !serial.is_empty() { t.serial.push("start:$serial") }
+            t.active
+        }
+        if concurrent {
+            if active >= target { gate.notify_all() }
+            let _ = gate.wait_timeout(2_000_000_000)
+        }
+        if !serial.is_empty() { std.sys.Clock.sleep(std.time.millis(25)) }
+        if name == "wait" {
+            // Complete in a different order from the model's original list.
+            std.sys.Clock.sleep(std.time.millis(if id == "c1" { 55 } else if id == "c2" { 25 } else { 1 }))
+        }
+        let response = if custom {
+            let output = if name == "wait" { "done" } else if name == "throw_op" { bw.text(input,"id") }
+                else { "${bw.text(input,"mode")}:${bw.text(input,"id")}" }
+            bw.ok(bw.q(output))
+        } else { IndependentTools.invoke(job) }
+        trace.with { mut t =>
+            if concurrent { t.active -= 1 }
+            if !serial.is_empty() { t.serial.push("end:$serial") }
+            t.finished.push(id.clone())
+        }
+        response
+    }
+}
+
+priv fn batch_call(id: str, name: str, input: str) -> str {
+    bw.put(loop_call(name,input),"id",bw.q(id))
+}
+
+priv fn batch_reply(calls: Vec<str>) -> str {
+    loop_model_reply(std.text.join(calls,","),"",10,5,0)
+}
+
+priv struct BatchRun {
+    result: str
+    trace: BatchTrace
+    sent: Vec<str> = []
+    saved: Vec<str> = []
+}
+
+priv fn run_instrumented(h: Home, mut r: Run, trace: std.sync.Mutex<BatchTrace>, target: u64)
+    -> str needs { Runtime } fails { Problem } {
+    provide { WorkspaceTools, ProbeTools(trace,target) } {
+        work_with_tools(h,mut r)?
+        finalize_run(h,mut r)?
+    }
+}
+
+priv fn run_batch(h: Home, prompt: str, policy: str, calls: Vec<str>, target: u64,
+    cancelled: bool = false) -> BatchRun needs { Runtime, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let opts = bw.put(loop_prompt(std.sys.Net.local_port(listener)?,prompt),"policy",bw.q(policy))
+    let id = new_thread(h,opts)?
+    let r = prepare(h,id,normalize_options(opts)?,bw.id())?
+    let tools = bw.items(sandbox.definitions(policy,false))
+    for name in ["wait","custom_op","throw_op","load_skill"] {
+        let props = r#"{"mode":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"}}"#
+        tools.push(core.describe(name,"Fixture tool",props,"[]"))
+    }
+    r.tools = core.array(tools)
+    r.system_prompt = context.system(r.options,h.cwd,"{}",r.tools)
+    let replies: Vec<str> = [batch_reply(calls),text_reply("done")]
+    let stop = std.sync.Atomic.new<u32>(0)
+    let trace = std.sync.Mutex.new<BatchTrace>(BatchTrace {})
+    let (outcome,requests) = scope {
+        let server = fork { serve_steps(listener,replies,stop) }
+        let attempt = try run_instrumented(h,mut r,trace,target)
+        stop.store(1,std.sync.Ordering.Release)
+        let requests = server.join_ok()
+        (attempt,requests)
+    }
+    let captured = trace.into_inner()
+    let result = match outcome { .Ok(value) => value, .Err(e) => fail e }
+    let run = BatchRun { result, trace:captured }
+    let events = bw.items(bw.raw(run.result,"events"))
+    for i in 0..events.len() { assert bw.raw(events[i],"seq") == "$i" }
+    let expected = if cancelled { "cancelled" } else { "completed" }
+    std.r#test.assert_msg(bw.text(run.result,"status") == expected,run.result)
+    assert requests.len() == (if cancelled { 1 } else { 2 })
+    for row in bw.items(bw.raw(request_body(requests[requests.len()-1]),"messages")) {
+        if bw.text(row,"role") == "tool" { run.sent.push(bw.text(row,"tool_call_id")) }
+    }
+    for row in r.turn.messages {
+        if bw.text(row,"role") == "tool" { run.saved.push(bw.text(row,"tool_call_id")) }
+    }
+    if !cancelled { assert run.sent == run.saved }
+    run
+}
+
+test "A concurrency predicate overlaps reads and runs both writes serially" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-concurrent-predicate")?
+        defer tmp.close_quiet()
+        let run = run_batch(isolated_home(tmp.path())?,"run","yolo",[
+            batch_call("r1","custom_op",r#"{"mode":"read","id":"1"}"#),
+            batch_call("r2","custom_op",r#"{"mode":"read","id":"2"}"#),
+            batch_call("w1","custom_op",r#"{"mode":"write","id":"1"}"#),
+            batch_call("w2","custom_op",r#"{"mode":"write","id":"2"}"#)
+        ],2)?
+        assert run.trace.peak == 2 && run.trace.active == 0
+        assert run.trace.serial == ["start:1","end:1","start:2","end:2"]
+        assert run.sent == ["r1","r2","w1","w2"]
+    }
+}
+
+test "A throwing concurrency predicate falls back to one call at a time" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-concurrent-throw")?
+        defer tmp.close_quiet()
+        let run = run_batch(isolated_home(tmp.path())?,"run","yolo",[
+            batch_call("c1","throw_op",r#"{"id":"1"}"#),batch_call("c2","throw_op",r#"{"id":"2"}"#)
+        ],2)?
+        assert run.trace.serial == ["start:1","end:1","start:2","end:2"]
+        assert run.sent == ["c1","c2"]
+    }
+}
+
+test "Three simultaneous wait calls reach history and the model in request order" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-concurrent-waits")?
+        defer tmp.close_quiet()
+        let run = run_batch(isolated_home(tmp.path())?,"go","yolo",[
+            batch_call("c1","wait","{}"),batch_call("c2","wait","{}"),batch_call("c3","wait","{}")
+        ],3)?
+        assert run.trace.peak == 3 && run.trace.active == 0
+        assert run.trace.finished.len() == 3 && run.saved == ["c1","c2","c3"]
+        assert run.sent == ["c1","c2","c3"]
+        let finishes = repaired_events(run.result,"tool.finished")
+        assert finishes.len() == 3
+        for i in 0..finishes.len() {
+            assert bw.text(finishes[i],"callId") == run.sent[i] && bw.text(finishes[i],"output") == "done"
+            assert bw.num(finishes[i],"startedAt") > 0 && bw.num(finishes[i],"finishedAt") >= bw.num(finishes[i],"startedAt")
+        }
+    }
+}
+
+test "Local skill loads are concurrent and keep their own results" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-concurrent-skills")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let skill = std.path.join(h.cwd,".agents/skills/guide/SKILL.md")
+        assert bw.save(skill,"---\nname: guide\ndescription: Read the guide\n---\nLocal instructions\n")
+        let run = provide { std.sys.Env.Empty } {
+            run_batch(h,"read the guide","auto",[
+                batch_call("s1","load_skill",r#"{"name":"guide"}"#),batch_call("s2","load_skill",r#"{"name":"guide"}"#)
+            ],2)?
+        }
+        assert run.trace.peak == 2 && run.sent == ["s1","s2"]
+        for row in repaired_events(run.result,"tool.finished") {
+            std.r#test.assert_msg(bw.flag(row,"ok") && bw.text(row,"output").contains("Local instructions"),row)
+        }
+    }
+}
+
+priv fn check_serial_approvals(h: Home) needs { Runtime, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let opts = loop_prompt(std.sys.Net.local_port(listener)?,"write two files")
+    let calls: Vec<str> = [
+        batch_call("a1","write_file",r#"{"path":"x.txt","content":"x"}"#),
+        batch_call("a2","write_file",r#"{"path":"y.txt","content":"y"}"#)
+    ]
+    let (first,requests) = loop_builtins(h,listener,opts,[batch_reply(calls)])?
+    let x = std.path.join(h.cwd,"x.txt")
+    let y = std.path.join(h.cwd,"y.txt")
+    assert requests.len() == 1 && bw.text(first,"status") == "awaiting-approval"
+    let one = repaired_events(first,"approval.request")
+    assert one.len() == 1 && bw.text(one[0],"callId") == "a1"
+    assert !std.sys.Fs.exists(x)? && !std.sys.Fs.exists(y)?
+    let a1 = loop_answer(first,"approve","")
+    let second = verified(stream_turn("[$a1]",h.root,h.cwd))
+    assert bw.text(second,"status") == "awaiting-approval"
+    let two = repaired_events(second,"approval.request")
+    let resolved = repaired_events(second,"approval.resolved")
+    assert two.len() == 2 && resolved.len() == 1 && bw.text(two[1],"callId") == "a2"
+    assert bw.raw(one[0],"requestId") == bw.raw(resolved[0],"requestId")
+    assert bw.num(resolved[0],"seq") < bw.num(two[1],"seq")
+    assert bw.load(x,"") == "x" && !std.sys.Fs.exists(y)?
+    let (last,sent) = model_fixture(h,listener,loop_answer(second,"approve",""),[text_reply("done")])
+    let result = verified(last)
+    assert sent.len() == 1 && bw.text(result,"status") == "completed"
+    assert repaired_events(result,"approval.resolved").len() == 2 && bw.load(y,"") == "y"
+}
+
+test "Disjoint automatic edits overlap while same file edits and approval requests serialize" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-concurrent-edits")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        assert bw.save(std.path.join(h.cwd,"a.txt"),"hello A\n")
+        assert bw.save(std.path.join(h.cwd,"b.txt"),"hello B\n")
+        let run = run_batch(h,"edit files","auto",[
+            batch_call("e1","edit_file",r#"{"path":"a.txt","old_string":"hello A","new_string":"hi A"}"#),
+            batch_call("e2","edit_file",r#"{"path":"b.txt","old_string":"hello B","new_string":"hi B"}"#),
+            batch_call("w1","write_file",r#"{"path":"c.txt","content":"first\n"}"#),
+            batch_call("w2","edit_file",r#"{"path":"c.txt","old_string":"first","new_string":"second"}"#)
+        ],2)?
+        assert run.trace.peak == 2 && run.trace.serial == ["start:first","end:first","start:second","end:second"]
+        assert run.sent == ["e1","e2","w1","w2"]
+        let finished = repaired_events(run.result,"tool.finished")
+        assert finished.len() == 4 && bw.text(finished[3],"callId") == "w2" && bw.flag(finished[3],"ok")
+        assert bw.load(std.path.join(h.cwd,"a.txt"),"") == "hi A\n"
+        assert bw.load(std.path.join(h.cwd,"b.txt"),"") == "hi B\n"
+        assert bw.load(std.path.join(h.cwd,"c.txt"),"") == "second\n"
+        check_serial_approvals(h)?
+    }
+}
+
+test "A disjoint read overlaps a write but reading the same file waits for its new bytes" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-concurrent-rw")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        assert bw.save(std.path.join(h.cwd,"same.txt"),"before\n")
+        assert bw.save(std.path.join(h.cwd,"other.txt"),"other\n")
+        let run = run_batch(h,"write then read","yolo",[
+            batch_call("w","write_file",r#"{"path":"same.txt","content":"after\n"}"#),
+            batch_call("r-other","read_file",r#"{"path":"other.txt"}"#),
+            batch_call("r-same","read_file",r#"{"path":"same.txt"}"#)
+        ],2)?
+        let starts = repaired_events(run.result,"tool.started")
+        let finished = repaired_events(run.result,"tool.finished")
+        assert starts.len() == 3 && finished.len() == 3 && run.trace.peak == 2
+        assert bw.text(finished[0],"callId") == "w" && bw.text(starts[1],"callId") == "r-other"
+        assert bw.num(starts[1],"seq") < bw.num(finished[0],"seq")
+        assert bw.text(starts[2],"callId") == "r-same" && bw.num(starts[2],"seq") > bw.num(finished[0],"seq")
+        assert bw.text(finished[2],"callId") == "r-same" && bw.text(finished[2],"output").contains("after")
+        assert !bw.text(finished[2],"output").contains("before")
+    }
+}
+
+priv layer StopAtBatch: Progress {
+    let stopped: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+    fn cancelled() -> bool { stopped.load(std.sync.Ordering.Acquire) != 0 }
+    fn event(row: str) {
+        if bw.text(row,"type") == "tool.started" { stopped.store(1,std.sync.Ordering.Release) }
+    }
+}
+
+priv fn pair_of_writes() -> Vec<str> {
+    [
+        batch_call("a","write_file",r#"{"path":"first.txt","content":"first"}"#),
+        batch_call("b","write_file",r#"{"path":"second.txt","content":"second"}"#)
+    ]
+}
+
+test "Cancellation at group publication closes both calls without invoking either worker" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, StopAtBatch } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-concurrent-stop")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let run = run_batch(h,"write two files","auto",pair_of_writes(),2,true)?
+        assert run.trace.started.is_empty() && run.trace.finished.is_empty()
+        assert !std.sys.Fs.exists(std.path.join(h.cwd,"first.txt"))? && !std.sys.Fs.exists(std.path.join(h.cwd,"second.txt"))?
+        let started = repaired_events(run.result,"tool.started")
+        let finished = repaired_events(run.result,"tool.finished")
+        assert started.len() == 2 && finished.len() == 2 && run.saved == ["a","b"]
+        for i in 0..2u64 {
+            let row = finished[i]
+            assert bw.text(row,"callId") == bw.text(started[i],"callId") && !bw.flag(row,"ok")
+            assert bw.text(row,"output").contains("Cancelled") && !bw.keys(row).contains("startedAt") && !bw.keys(row).contains("finishedAt")
+        }
+    }
+}
+
+test "A saved deny suppresses only the matching batch member before worker dispatch" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-concurrent-deny")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let rule = r#"{"decision":"deny","match":{"kind":"write","path":"first.txt"}}"#
+        let _ = verified(settings.call("settings","[{\"type\":\"settings.addRule\",\"rule\":$rule}]",h.root,h.cwd))
+        let run = run_batch(h,"write two files","auto",pair_of_writes(),1)?
+        assert run.trace.started == ["b"] && run.trace.finished == ["b"]
+        assert !std.sys.Fs.exists(std.path.join(h.cwd,"first.txt"))? && bw.load(std.path.join(h.cwd,"second.txt"),"") == "second"
+        let rows = repaired_events(run.result,"tool.finished")
+        assert rows.len() == 2 && bw.flag(rows[0],"denied") && !bw.flag(rows[0],"ok")
+        assert !bw.keys(rows[0]).contains("startedAt") && !bw.keys(rows[0]).contains("finishedAt")
+        assert bw.flag(rows[1],"ok") && bw.num(rows[1],"startedAt") > 0
+        assert run.sent == ["a","b"]
+    }
+}
+
+test "Path aliases duplicate writes and broad readers cannot race a writer" {
+    let write = ParallelPolicy { enabled:true, writes:true, key:"/work/doc" }
+    let nested = ParallelPolicy { enabled:true, key:"/work/doc/child" }
+    let read = ParallelPolicy { enabled:true, key:"/work/doc" }
+    let other = ParallelPolicy { enabled:true, key:"/work/docs" }
+    let broad = ParallelPolicy { enabled:true, broad:true }
+    assert !can_join([write.clone()],read) && !can_join([read.clone()],write) && !can_join([write.clone()],write)
+    assert !can_join([write.clone()],nested) && !can_join([nested],write)
+    assert !can_join([broad.clone()],write) && !can_join([write.clone()],broad)
+    assert can_join([read.clone()],read) && can_join([write],other) && can_join([read,broad],other)
+    assert !can_join([],ParallelPolicy { enabled:true,writes:true })
+}

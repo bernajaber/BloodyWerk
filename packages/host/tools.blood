@@ -21,6 +21,8 @@ priv fn invoke_grant(home: Home, r: Run, input: str) -> str needs { Runtime } {
     if !args.starts_with("{") { return bw.err("MCP input must be an object.") }
     for entry in bw.items(r.grants) {
         if bw.text(entry,"namespace") != server || bw.text(entry,"tool") != tool { continue }
+        if bw.text(entry,"access") == "event-review" { return bw.err("This action requires the original event approval.") }
+        if bot_event_intent(r.options,r.prior_events) != "null" { return invoke_bot_event_read(home,r,entry,args) }
         if bw.text(entry,"access") != "read" && (r.turn.policy != "yolo" || r.owner != r.turn.id) {
             return bw.put(bw.err("This connection does not grant write access."),"denied","true")
         }
@@ -51,6 +53,13 @@ priv fn tool_needs_decision(call: core.Call, policy: str) -> bool {
 }
 
 priv fn execute_tool(home: Home, mut r: Run, call: core.Call) -> str needs { Runtime } fails { Problem } {
+    let scripts = scriptkit.session_state()
+    defer scripts.close()
+    execute_tool_in_session(home,mut r,call,scripts)?
+}
+
+priv fn execute_tool_in_session(home: Home, mut r: Run, call: core.Call, scripts: scriptkit.SessionState)
+    -> str needs { Runtime } fails { Problem } {
     if app_call(call) { return app_execute(home,mut r,call) }
     if mcp_execute(home,mut r,call) is .Some(result) { return result.clone() }
     let arg = call.input
@@ -58,17 +67,20 @@ priv fn execute_tool(home: Home, mut r: Run, call: core.Call) -> str needs { Run
     let approved = r.turn.approved
     let review = bw.flag(r.options,"reviewProfile")
     match call.name {
+        "project_brief" => host_project_brief(home,r,call)
         "load_skill" => skill_body(home,r,arg)
         "memory" => knowledge.memory(home.root,home.cwd,r.turn.id,arg,policy,approved)
         "skill" => knowledge.skill(home.root,home.cwd,r.turn.id,arg,policy,approved)
         "find_tools" => discover_tools(app_catalog(r.tools,r.grants),arg)
         "call_tool" => invoke_grant(home,r,arg)
         "read_history" => scriptkit.history(arg,all_events(r))
-        "run_script" => scriptkit.execute(arg,if bw.flag(r.options,"ephemeral") { "" } else { home.root.clone() },home.cwd,r.turn.id,all_events(r),policy,review)
+        "run_script" => execute_catalog_script(home,mut r,call,scripts)
         "spawn_agent" => spawn_read_only(home,mut r,call)?
         "show_view" | "show_code_guide" | "show_page" => show_artifact(home,r,call)
         "list_comments" | "reply_to_comment" => answer_comment_tool(home,mut r,call)
-        _ => sandbox.execute(call.name,arg,home.cwd,policy,approved,review)
+        _ => sandbox.execute_in_session(call.name,arg,sandbox.FileContext {
+            cwd: home.cwd.clone(), policy: policy.clone(), approved, review
+        })
     }
 }
 
@@ -92,10 +104,21 @@ priv fn apply_output(mut r: Run, call: core.Call, envelope: str, finished: u64) 
     let summary = if typed { bw.text(value,"summary") } else { "${call.name} finished" }
     let meta = if typed { bw.raw(value,"meta") } else { "null" }
     let success = !typed || (bw.raw(meta,"ok") != "false" && !bw.flag(meta,"denied"))
+    let seq = r.turn.sequence
     core.tool_result_with_meta(mut r.turn,success,summary,context.truncate_middle(body,128000),meta,finished)
+    if success && typed && tool_image_message(mut r.turn,call,bw.raw(value,"images"),r.image_input) && persistent(r) {
+        r.pending_images.push(PendingImages { seq,position:r.turn.messages.len()-1,tool:call.name.clone() })
+    }
 }
 
 priv fn tool_step(home: Home, mut r: Run, call: core.Call) needs { Runtime } fails { Problem } {
+    let scripts = scriptkit.session_state()
+    defer scripts.close()
+    tool_step_with_state(home,mut r,call,scripts)?
+}
+
+priv fn tool_step_with_state(home: Home, mut r: Run, call: core.Call, scripts: scriptkit.SessionState)
+    needs { Runtime } fails { Problem } {
     if r.turn.cursor == 0 { clean_app_batch(mut r.turn,r.options) }
     if app_call(call) && app_reject_invalid(mut r,call) { return }
     if mcp_reject_invalid(mut r,call) { return }
@@ -112,22 +135,20 @@ priv fn tool_step(home: Home, mut r: Run, call: core.Call) needs { Runtime } fai
         core.tool_result(mut r.turn,false,"Bot access denied","The saved bot does not have permission for this action.",bw.now())
         return
     }
+    if bot_event_step(home,mut r,call) { return }
     if call.name == "ask_user" && core.question_action(call.input) == "null" {
         core.tool_result(mut r.turn,false,"Invalid question","Provide one to six questions with valid prompts, choices and labels.",bw.now())
         return
     }
     if !r.turn.approved && recall_for_action(home,mut r,call,"pre-step","null") {
-        // The rule is passed only as bounded, untrusted context on the next
-        // request. Do not put private memory in exportable tool results.
-        core.tool_result(mut r.turn,false,"Review relevant memory",
-            "The action did not run. Review the relevant memory first, adjust the action if needed, and retry it only if appropriate.",bw.now())
+        defer_for_memory(mut r)
         return
     }
     if !r.turn.approved && app_call(call) && app_pause(home,mut r,call) { return }
     if !r.turn.approved && !app_call(call) && mcp_pause(home,mut r,call) { return }
     let rule = saved_tool_rule(home,r,call)?
     if rule == "deny" {
-        core.tool_denied(mut r.turn,"Access denied","The saved permissions refuse this operation.",bw.now())
+        deny_by_rule(mut r)
         return
     }
     if rule == "allow" && tool_needs_decision(call,r.turn.policy) { r.turn.approved = true }
@@ -146,8 +167,22 @@ priv fn tool_step(home: Home, mut r: Run, call: core.Call) needs { Runtime } fai
         pane_step(home,mut r,call)
         return
     }
-    let result = execute_tool(home,mut r,call)?
-    let finished = bw.now()
+    let result = execute_tool_in_session(home,mut r,call,scripts)?
+    if r.turn.status != "running" { return }
+    complete_tool(home,mut r,call,result,bw.now())
+}
+
+priv fn defer_for_memory(mut r: Run) needs { std.sys.Clock } {
+    // Keep the private reminder out of exportable results.
+    core.tool_result(mut r.turn,false,"Review relevant memory",
+        "The action did not run. Review the relevant memory first, adjust the action if needed, and retry it only if appropriate.",bw.now())
+}
+
+priv fn deny_by_rule(mut r: Run) needs { std.sys.Clock } {
+    core.tool_denied(mut r.turn,"Access denied","The saved permissions refuse this operation.",bw.now())
+}
+
+priv fn complete_tool(home: Home, mut r: Run, call: core.Call, result: str, finished: u64) needs { Services } {
     if !bw.flag(r.options,"appChanged") {
         let _ = recall_for_action(home,mut r,call,"step",bw.raw(bw.raw(result,"value"),"meta"))
     }

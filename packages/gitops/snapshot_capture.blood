@@ -1,0 +1,121 @@
+/// Local Git plumbing only. The host resolves the checkout from the thread,
+/// then supplies bounded file bytes through its descriptor-based reader.
+namespace gitops
+
+pub service SnapshotReader {
+    fn read_file(cwd: str, path: str, remaining: u64) -> Option<(bool, bool, Vec<u8>)>
+}
+
+priv const MAX_SNAPSHOT_FILES: u64 = 4096
+
+priv fn secret_name(path: str) -> bool {
+    for part in path.split("/") {
+        let name = std.text.ascii_lower_str(part)
+        if name == ".env" || name.starts_with(".env.") || name == ".npmrc" || name == ".netrc" ||
+            name == ".ssh" || name == ".aws" || name == ".gnupg" || name.starts_with("id_rsa") ||
+            name.starts_with("id_ed25519") || name.ends_with(".pem") || name.ends_with(".key") ||
+            name.ends_with(".p12") || name.ends_with(".pfx") { return true }
+    }
+    false
+}
+
+priv fn snapshot_checkout(r: Repo) needs { Disk } fails { Problem } {
+    let local = std.sys.Fs.stat("${r.dir}/.git") catch { _ => fail problem("Select a Git checkout root.") }
+    if !(local.kind is .Dir | .File) || canonical(r.dir)? != r.dir || repo_top(r) != r.dir {
+        fail problem("Snapshots require the registered Git checkout root.")
+    }
+    // Reject configured filters before Git examines working files. Capture
+    // uses literal bytes without a clean filter, and restore cannot rely on
+    // a checkout transformation or a sparse view of the tree.
+    let options = run(r, ["config", "--name-only", "--get-regexp", "^(filter\\.|extensions\\.partialclone$|remote\\..*\\.promisor$)"])?
+    let sparse = run(r, ["config", "--bool", "--get", "core.sparsecheckout"])?
+    if options.status != .Code(1) || (sparse.status != .Code(1) &&
+        (sparse.status != .Code(0) || std.sys.decode_utf8_lossy(sparse.stdout).trim() != "false")) {
+        fail problem("Snapshots require a complete checkout without custom filters or sparse checkout.")
+    }
+    let replacements = run(r, ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace"])?
+    if replacements.status != .Code(0) || !replacements.stdout.is_empty() || !replacements.stderr.is_empty() {
+        fail problem("Snapshot verification requires a repository without Git replacement objects.")
+    }
+    if tip(r, "HEAD") == "" { fail problem("The repository has no commits yet.") }
+}
+
+priv fn snapshot_feed(r: Repo, args: Vec<str>, input: [u8]) -> str needs { GitIO } fails { Problem } {
+    let child = std.sys.spawn_stdin(command(r, args)) catch { e => fail io_problem(e) }
+    child.write_all(input) catch {
+        e => { std.sys.PipeChild.abort(move child); fail io_problem(e) }
+    }
+    let out = std.sys.PipeChild.close(move child) catch { e => fail io_problem(e) }
+    if out.status != .Code(0) { fail problem("Git could not process the local snapshot.") }
+    line(out.stdout)
+}
+
+priv fn snapshot_paths(r: Repo) -> Vec<str> needs { Disk } fails { Problem } {
+    let output = git(r, ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all",
+        "--untracked-files=all", "--", "."])?
+    let entries = parse_status(output)
+    let paths: Vec<str> = []
+    let seen = Set.new<str>()
+    for row in entries {
+        if secret_name(row.path) || !seen.insert(row.path.clone()) { continue }
+        if row.path.len() > 4096 || row.path.contains("\\") || paths.len() >= MAX_SNAPSHOT_FILES {
+            fail problem("Too many files or an unsupported path in this checkout.")
+        }
+        guard_path(r, row.path)?
+        paths.push(row.path.clone())
+    }
+    paths.sort()
+    paths
+}
+
+priv fn snapshot_revisions(r: Repo, paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for path in paths { out.push(stamp("${r.dir}/$path")) }
+    out
+}
+
+/// Prepare one tree without ever staging to the user's index. The path
+/// checks and byte budget cover staged, unstaged and new files alike.
+priv fn working_tree_snapshot(r: Repo, state: str, base: str, limit: u64) -> str
+    needs { Access, SnapshotReader } fails { Problem } {
+    idle(r)?
+    let paths = snapshot_paths(r)?
+    let revisions = snapshot_revisions(r, paths)
+    let temp = temp_index(r, state)?
+    defer cleanup_file(temp.index)
+    defer cleanup_file("${temp.index}.lock")
+    let _ = git(temp, ["read-tree", base.clone()])?
+    let remaining = std.num.min(MAX_SNAPSHOT_BYTES, limit)
+    let records = ""
+    let zero = "0".repeat(base.len())
+    for path in paths {
+        let .Some((present, executable, data)) = SnapshotReader.read_file(r.dir, path, remaining) else {
+            fail problem("An entry is unsafe, changed during capture, or exceeds the snapshot limit.")
+        }
+        if !present {
+            records.push("0 $zero\t$path\0")
+            continue
+        }
+        if data.len() > remaining { fail problem("Snapshot byte limit exceeded.") }
+        remaining -= data.len()
+        let hash = snapshot_feed(temp, ["hash-object", "-w", "--no-filters", "--stdin"], data)?
+        if !valid_sha(hash) { fail problem("Invalid Git snapshot object.") }
+        let mode = if executable { "100755" } else { "100644" }
+        records.push("$mode $hash\t$path\0")
+    }
+    if !records.is_empty() { let _ = feed(temp, ["update-index", "-z", "--index-info"], records)? }
+    let tree = line(git(temp, ["write-tree"])?)
+    if !valid_sha(tree) || tip(r, "HEAD") != base || snapshot_paths(r)? != paths ||
+        snapshot_revisions(r, paths) != revisions {
+        fail problem("The checkout changed during capture. Retry when it is idle.")
+    }
+    tree
+}
+
+priv fn snapshot_commit(r: Repo, thread: str, tree: str, base: str) -> str needs { GitIO } fails { Problem } {
+    let raw = git(r, ["-c", "user.name=Werk", "-c", "user.email=snapshots@werk.invalid",
+        "-c", "commit.gpgsign=false", "commit-tree", tree.clone(), "-p", base.clone(), "-m", "Werk snapshot of thread $thread"])?
+    let commit = line(raw)
+    if !valid_sha(commit) { fail problem("Invalid snapshot commit.") }
+    commit
+}

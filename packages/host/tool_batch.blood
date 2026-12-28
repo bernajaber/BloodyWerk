@@ -1,0 +1,164 @@
+/// Batch only adjacent, pre-authorized operations. The foreground owns the
+/// turn and its event sequence, checks current permissions, and publishes
+/// results in the order requested. Workers borrow immutable jobs only.
+/// Adapted from Werk control/loop/tool-runner.ts (Apache-2.0).
+namespace host
+
+priv struct ParallelPolicy {
+    enabled: bool = false
+    writes: bool = false
+    broad: bool = false
+    key: str = ""
+}
+
+priv struct ToolJob {
+    call: core.Call
+    cwd: str
+    policy: str
+    review: bool
+    root: str = ""
+    skills: str = ""
+    directory: str = ""
+    ephemeral: bool = false
+    environment: Vec<(str,str)> = []
+    blocked: str = ""
+}
+
+priv struct JobResult {
+    response: str
+    start: u64
+    end: u64
+}
+
+/// This registry belongs to the host. A model cannot declare a tool or a
+/// concurrency predicate in arguments or in the description it receives.
+priv shareable service IndependentTools {
+    fn handles(name: str) -> bool
+    fn concurrency(job: ToolJob) -> ParallelPolicy from {} fails { Problem }
+    fn invoke(job: ToolJob) -> str from {}
+}
+
+priv fn touches(one: str, two: str) -> bool {
+    !one.is_empty() && !two.is_empty() &&
+        (one == two || one.starts_with("$two/") || two.starts_with("$one/"))
+}
+
+priv fn can_join(batch: Vec<ParallelPolicy>, next: ParallelPolicy) -> bool {
+    if !next.enabled || (next.writes && next.key.is_empty()) { return false }
+    for first in batch {
+        if !first.writes && !next.writes { continue }
+        if first.broad || next.broad || touches(first.key,next.key) { return false }
+    }
+    true
+}
+
+priv fn skill_variables() -> Vec<(str,str)> needs { std.sys.Env } {
+    let env: Vec<(str,str)> = []
+    for name in ["HOME","USERPROFILE","WERK_APP_SKILLS_DIR","WERK_MODS"] {
+        if std.sys.Env.var(name) is .Some(value) { env.push((name.clone(),value.clone())) }
+    }
+    env
+}
+
+/// Do not discover MCP tools while scanning ahead. An unresolved or
+/// qualified name can still take the ordinary serial resolution path.
+priv fn local_skill(home: Home, r: Run, input: str) -> bool needs { Services } {
+    let name = bw.text(input,"name")
+    if name.is_empty() { return false }
+    if !mcp_enabled(r.options) || !persistent(r) { return true }
+    let scope = bw.put("{}","projectId",bw.q(r.turn.project))
+    let local = unwrap(knowledge.session_context(home.root,home.cwd,"","","",false,scope)) ?? return false
+    for item in bw.items(bw.raw(local,"skills")) {
+        if bw.text(item,"name") == name { return true }
+    }
+    false
+}
+
+priv fn plan_jobs(home: Home, r: Run) -> Vec<ToolJob> needs { Runtime, IndependentTools } {
+    let jobs: Vec<ToolJob> = []
+    let policies: Vec<ParallelPolicy> = []
+    let size: u64 = 0
+    let review = bw.flag(r.options,"reviewProfile")
+    for i in r.turn.cursor..r.turn.calls.len() {
+        if jobs.len() == core.MAX_PARALLEL_CALLS { break }
+        let call = r.turn.calls[i]
+        if call.invalid || call.input.is_empty() || !IndependentTools.handles(call.name) ||
+            !app_offered(r.tools,call) || app_call(call) || mcp_app_call(call).is_some() ||
+            !bw.unique_json(call.input) || tool_needs_decision(call,r.turn.policy) { break }
+        size += call.input.len()
+        if size > 8_388_608 { break }
+        let job = ToolJob { call:call.clone(),cwd:home.cwd.clone(),policy:r.turn.policy.clone(),review }
+        if call.name == "load_skill" {
+            // MCP-backed skills can require a review or a cache update.
+            if !local_skill(home,r,call.input) { break }
+            job.root = home.root.clone()
+            job.directory = bw.text(r.options,"skillsDir")
+            job.skills = selection(r.options)
+            job.ephemeral = bw.flag(r.options,"ephemeral")
+            job.environment = skill_variables()
+        }
+        let next = IndependentTools.concurrency(job) ?? ParallelPolicy {}
+        if !can_join(policies,next) {
+            // Disabled or throwing predicates run one at a time, through
+            // precisely the same implementation and result path.
+            if jobs.is_empty() { jobs.push(job) }
+            break
+        }
+        jobs.push(job)
+        policies.push(next)
+    }
+    jobs
+}
+
+priv fn run_job(job: ToolJob) -> JobResult from {} needs { IndependentTools, std.sys.Clock } {
+    if !job.blocked.is_empty() { return JobResult { response:job.blocked.clone(),start:0,end:0 } }
+    let start = std.num.max(bw.now(),1)
+    let response = IndependentTools.invoke(job)
+    JobResult { response,start,end:std.num.max(bw.now(),start) }
+}
+
+priv fn suppress_action(home: Home, mut r: Run, call: core.Call) -> str needs { Services } {
+    if recall_for_action(home,mut r,call,"pre-step","null") {
+        return "recall"
+    }
+    // If the current settings could not be read, this operation cannot
+    // run. Resolve its event along with the rest of the group.
+    if (saved_tool_rule(home,r,call) ?? "deny") == "deny" { return "deny" }
+    ""
+}
+
+priv fn independent_step(home: Home, mut r: Run) -> bool needs { Runtime, IndependentTools } fails { Problem } {
+    if r.turn.calls.len() < 2 || r.turn.approved || r.turn.call_started != 0 || !r.turn.pending.is_empty() ||
+        bw.flag(r.options,"appChanged") || !bw.text(r.options,"taskRoute").is_empty() ||
+        !bw.text(r.options,"dispatchId").is_empty() || app_bot_turn(r.options) { return false }
+    let jobs = plan_jobs(home,r)
+    if jobs.is_empty() { return false }
+    if r.turn.cursor == 0 { clean_app_batch(mut r.turn,r.options) }
+    if !core.begin_tool_group(mut r.turn,jobs.len(),bw.now()) { return false }
+    publish(home,mut r)?
+    let stopped = false
+    for i in 0..jobs.len() {
+        if cancelled(home.root,r.owner,r.token) { stopped = true; break }
+        let reason = suppress_action(home,mut r,jobs[i].call)
+        jobs[i].blocked = reason
+    }
+    if stopped || cancelled(home.root,r.owner,r.token) {
+        for _ in jobs {
+            r.turn.execution_started = 0
+            core.tool_result(mut r.turn,false,"Cancelled","Cancelled: the user stopped the agent before this call ran.",bw.now())
+        }
+        core.terminate(mut r.turn,"cancelled","Cancelled")
+        return true
+    }
+    let results = std.tasks.par_map(jobs.view_of(), |job: ToolJob| -> JobResult { run_job(job) })
+    for i in 0..jobs.len() {
+        let job = jobs[i]
+        let result = results[i]
+        r.turn.execution_started = result.start
+        if job.blocked == "recall" { defer_for_memory(mut r) }
+        else if job.blocked == "deny" { deny_by_rule(mut r) }
+        else { complete_tool(home,mut r,job.call,result.response,result.end) }
+    }
+    let _ = check_cancel(home,mut r)
+    true
+}

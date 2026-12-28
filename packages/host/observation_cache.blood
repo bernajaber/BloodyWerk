@@ -1,0 +1,154 @@
+/// Restartable private observations. An index applies to one exact event
+/// history, model account and checkout, never just a thread identifier.
+namespace host
+
+@derive(std.Json)
+priv struct CachedObservation {
+    version: u64
+    scope: str
+    project: str
+    history: str
+    sequence: u64
+    count: u64
+    record: str
+    active: str
+    changed: str
+    model: str
+    called: u64
+    measured: u64
+    images: u64
+    reflect_after: u64
+    ceiling_after: u64
+}
+
+priv fn keep_observations(r: Run) -> bool {
+    persistent(r) && !bw.flag(r.options,"serverTurn") && !bw.flag(r.options,"memoryOff") &&
+        !bw.flag(r.options,"appMoved") && !app_bot_turn(r.options) &&
+        bw.text(r.options,"dispatchId").is_empty() && bw.text(r.options,"taskRoute").is_empty() &&
+        identifier(r.turn.project) && identifier(r.turn.id)
+}
+
+/// A model switch on the same route invalidates the provider's prefix
+/// cache. A different account, endpoint or workspace invalidates the
+/// observation itself. No route, system prompt or credential is saved.
+priv fn observation_scope(r: Run) -> str {
+    let fields: Vec<str> = [r.turn.id.clone(),r.turn.project.clone(),r.cwd.clone()]
+    for key in ["groupId","worktreeId","connectionId","baseUrl","reviewProfile"] {
+        fields.push(bw.raw(r.options,key))
+    }
+    observation_key(std.json.encode(fields))
+}
+
+priv fn valid_record(rows: Vec<str>, record: str, maximum: u64) -> bool {
+    if !bw.unique_json(record) { return false }
+    let covers = bw.num(record,"covers")
+    if covers == 0 || covers > maximum || context.resume_point(rows,covers).is_none() { return false }
+    let normalized = context.observer_prior(record)
+    !bw.text(normalized,"observations").trim().is_empty() && bw.num(normalized,"covers") == covers
+}
+
+priv fn restore_observation(home: Home, mut r: Run, info: str) needs { std.sys.Fs, std.sys.Clock } {
+    if bw.flag(r.options,"memoryOff") { evict_observation(home.root,r.turn.id); return }
+    if !keep_observations(r) || r.turn.messages.len() < 2 { return }
+    let dir = observation_dir(home.root)
+    if dir.is_empty() { return }
+    let raw = read_private(observation_file(dir,r.turn.id))
+    if raw.is_empty() || !bw.unique_json(raw) { return }
+    let saved = std.json.decode<CachedObservation>(raw) catch { _ => return }
+    if saved.version != 1 || saved.scope != observation_scope(r) ||
+        saved.project != observation_key(r.turn.project) || saved.history != observation_key(r.prior_events) ||
+        saved.sequence != bw.num(info,"nextSeq") || saved.count != r.turn.messages.len()-1 ||
+        !valid_record(r.turn.messages,saved.record,saved.count) { return }
+    let latest = bw.num(saved.record,"covers")
+    if saved.active != "{}" && !valid_record(r.turn.messages,saved.active,latest) { return }
+    let changed = std.json.decode<Vec<str>>(saved.changed) catch { _ => return }
+    if changed.len() > 40 { return }
+    let now = bw.now()
+    let rest = std.u64.saturating_add(now,REFLECT_REST_MS)
+    r.memory.record = saved.record.clone()
+    r.memory.active = saved.active.clone()
+    r.memory.changed = saved.changed.clone()
+    r.memory.last_call_at = std.num.min(now,saved.called)
+    r.memory.cached_model = saved.model.clone()
+    r.memory.reflect_after = std.num.min(rest,saved.reflect_after)
+    r.memory.ceiling_after = std.num.min(rest,saved.ceiling_after)
+    if saved.measured > 0 && saved.model == r.turn.model {
+        r.memory.measured_at = saved.count
+        r.memory.images = saved.images
+        r.turn.tokens = saved.measured
+    }
+    r.memory.awaiting_resume = latest > bw.num(saved.active,"covers")
+}
+
+/// A warm provider cache keeps its original prefix. The ordinary window
+/// planner takes care of crowded and over-limit resumes, including the
+/// mandatory "limit" reason and startup overflow recovery.
+priv fn resume_cached_observation(home: Home, mut r: Run, limits: str) needs { Runtime } {
+    r.memory.awaiting_resume = false
+    if !keep_observations(r) { return }
+    let policy = r.memory.policy
+    let window = bw.num(r.options,"contextLimit")
+    let (plan,_) = memory_plan(r,limits)
+    if plan.resume || plan.blocked { return }
+    let switched = !r.memory.cached_model.is_empty() && r.memory.cached_model != r.turn.model
+    let at = std.num.max(r.memory.last_call_at,bw.num(r.memory.record,"at"))
+    if !switched && policy.cache_ttl_ms > 0 && elapsed(at) <= policy.cache_ttl_ms { return }
+    let rows = r.turn.messages.slice(0,r.turn.messages.len()-1)
+    let old = context.resume_view(rows,r.memory.active,r.memory.changed)
+    let sent = context.next_request_tokens(active_prompt(r),old,r.tools,limits)
+    if !context.worth_resuming(std.num.max(sent,r.turn.tokens),window,policy) { return }
+    let before = if r.turn.tokens > 0 { r.turn.tokens } else { sent }
+    r.memory.active = r.memory.record.clone()
+    r.memory.changed = changed_since_observation(r,r.memory.active)
+    r.memory.measured_at = 0
+    r.turn.tokens = 0
+    let after = bw.num(r.memory.active,"tokens")
+    let _ = memory_progress(home,mut r,"\"phase\":\"resumed\",\"tokensBefore\":$before,\"tokensAfter\":$after")
+}
+
+/// Resolve the current persisted scope again on each side of an observer
+/// request. Queue delivery may have stripped a private queueId, so compare
+/// the replayed transcript too when the serialized events differ.
+priv fn committed_history(home: Home, r: Run) -> str needs { Services } {
+    if !keep_observations(r) || home.cwd != r.cwd || r.turn.persistence_offset != r.turn.events.len() { return "" }
+    let id = r.turn.id
+    let info = selected_session(home,id) catch { _ => return "" }
+    if bw.text(info,"threadId") != id || bw.text(info,"projectId") != r.turn.project ||
+        bw.text(info,"status") != "idle" || bw.raw(info,"archivedAt") != "null" ||
+        bw.text(info,"placement") == "cloud" || bw.flag(info,"memoryOff") ||
+        bw.text(info,"worktreeId") != bw.text(r.options,"worktreeId") ||
+        first(bw.text(info,"workspaceGroupId"),"default") != first(bw.text(r.options,"groupId"),"default") ||
+        bw.text(info,"modelId") != bw.text(r.options,"modelSpec") || bw.num(info,"nextSeq") != r.turn.sequence { return "" }
+    let cwd = folder_for(home,bw.q(id)) catch { _ => return "" }
+    if cwd != home.cwd { return "" }
+    let history = session_events(home,id,info) catch { _ => return "" }
+    let current = all_events(r)
+    if history != current && context.history(history) != context.history(current) { return "" }
+    let rows = bw.items(context.history(history))
+    if rows.len() != r.turn.messages.len() || rows.is_empty() { return "" }
+    for i in 0..rows.len() {
+        if bw.text(rows[i],"role") != bw.text(r.turn.messages[i],"role") { return "" }
+    }
+    observation_key(history)
+}
+
+priv fn save_checkpoint(home: Home, r: Run, dir: str, history: str) -> bool needs { Services } {
+    let n = r.turn.messages.len()
+    let covers = bw.num(r.memory.record,"covers")
+    if history.is_empty() || covers == 0 || covers > n || !keep_observations(r) { return false }
+    let measured = if r.memory.measured_at == n { r.turn.tokens } else { 0 }
+    let saved = CachedObservation {
+        version:1, scope:observation_scope(r), project:observation_key(r.turn.project),
+        history:history.clone(), sequence:r.turn.sequence, count:n, record:r.memory.record.clone(),
+        active:r.memory.active.clone(), changed:r.memory.changed.clone(), model:r.turn.model.clone(),
+        called:r.memory.last_call_at, measured, images:r.memory.images,
+        reflect_after:r.memory.reflect_after, ceiling_after:r.memory.ceiling_after
+    }
+    if !store_observation(dir,r.turn.id,std.json.encode(saved)) { return false }
+    // A deletion or a history edit may commit without the thread lease.
+    if committed_history(home,r) != history {
+        discard_file(observation_file(dir,r.turn.id))
+        return false
+    }
+    true
+}

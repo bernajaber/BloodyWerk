@@ -1,0 +1,135 @@
+namespace host
+
+/// Enqueue a real live message from the event callback while the stream or
+/// tool is active. The queue claim and the turn run on their ordinary paths.
+priv layer SteerOnEvent(root: str, thread: str, trigger: str, text: str, log: std.sync.Mutex<Vec<str>>,
+    accepted: std.sync.Atomic<u32>): Progress needs { Services } {
+    fn cancelled() -> bool { false }
+    fn event(row: str) {
+        log.with { events => events.push(row.clone()) }
+        let kind = bw.text(row,"type")
+        let when = (kind == "tool.started" && bw.text(row,"callId") == trigger) ||
+            (kind == "assistant.delta" && bw.text(row,"text") == trigger)
+        if !when || accepted.load(std.sync.Ordering.Acquire) != 0 { return }
+        let args = queue_input(thread,text,"steer")
+        let result = workspace.queue_for_host(root,"queueMessage",args,.Steer)
+        let item = bw.raw(bw.raw(result,"value"),"value")
+        if bw.flag(item,"steering") { accepted.store(1,std.sync.Ordering.Release) }
+    }
+}
+
+priv fn work_with_steering(h: Home, mut r: Run, id: str, trigger: str, text: str,
+    log: std.sync.Mutex<Vec<str>>, accepted: std.sync.Atomic<u32>) -> str needs { Services } fails { Problem } {
+    provide { SteerOnEvent(h.root,id,trigger,text,log,accepted) } {
+        work(h,mut r)?
+        finalize_run(h,mut r)?
+    }
+}
+
+priv fn steered_turn(h: Home, listener: std.os.Fd, prompt: str, trigger: str, text: str, replies: Vec<str>)
+    -> RecoveredStream needs { Services, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    let opts = bw.put(loop_prompt(std.sys.Net.local_port(listener)?,prompt),"maxSteps","20")
+    let id = new_thread(h,opts)?
+    let r = prepare(h,id,normalize_options(opts)?,bw.id())?
+    let accepted = std.sync.Atomic.new<u32>(0)
+    let log = std.sync.Mutex.new<Vec<str>>([])
+    let (outcome,requests) = scope {
+        let server = fork { serve(listener,replies) }
+        let attempted = try work_with_steering(h,mut r,id,trigger,text,log,accepted)
+        let requests = server.join_ok()
+        (attempted,requests)
+    }
+    let live = log.into_inner()
+    let run = match outcome { .Err(e) => fail e, .Ok(value) => value }
+    assert accepted.load(std.sync.Ordering.Acquire) == 1
+    assert bw.raw(run,"events") == core.array(live)
+    let saved = session_events(h,id,selected_session(h,id)?)?
+    assert bw.raw(selected_session(h,id)?,"queued") == "[]"
+    RecoveredStream { run,requests,live,saved,history:core.array(r.turn.messages) }
+}
+
+test "An accepted steer joins after the current tool without becoming a new turn" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-steer-tool")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let turn = steered_turn(h,listener,"format it","step_01","use tabs",[
+            tool_reply("list_files","{}"),text_reply("Using tabs.")
+        ])?
+        assert turn.requests.len() == 2
+        assert queue_texts(turn.saved,"turn.started") == ["format it"]
+        assert queue_texts(turn.saved,"turn.steered") == ["use tabs"]
+        let finish = repaired_events(turn.run,"tool.finished")
+        let steer = repaired_events(turn.run,"turn.steered")
+        assert finish.len() == 1 && steer.len() == 1 && bw.num(steer[0],"seq") > bw.num(finish[0],"seq")
+        assert bw.text(steer[0],"text") == "use tabs" && !turn.saved.contains("system_reminder")
+        let second = request_body(turn.requests[1])
+        assert second.contains("use tabs") && second.contains("Your next response MUST include visible text")
+        let users: Vec<str> = []
+        for row in bw.items(turn.history) { if bw.text(row,"role") == "user" { users.push(row.clone()) } }
+        assert users.len() == 2 && bw.flag(users[1],"steered") && !bw.flag(users[0],"steered")
+        let last = turn.live[turn.live.len()-1]
+        assert bw.text(last,"type") == "turn.finished" && bw.text(last,"status") == "completed"
+    }
+}
+
+test "A routed thread steer preserves its sender without a user reply reminder" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-steer-sender")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let t = core.start("t","p",r#"{"prompt":"format it"}"#,"[]",core.role_message("user","format it"),0,1)
+        let intent = r#"{"kind":"thread","threadId":"t-2","title":"Protocol"}"#
+        let item = bw.put(r#"{"text":"rebase first","attachments":[]}"#,"intent",intent)
+        core.receive(mut t,r#"{"toolCalls":[{"id":"c1","name":"list_files","arguments":{}}]}"#,2)
+        core.begin_tool(mut t,3)
+        core.tool_result(mut t,true,"Listed","[]",4)
+        let event = steer_event(t,item,5)
+        assert core.record_steer(mut t,event,steer_content(h,"t",item)?)
+        core.receive(mut t,r#"{"text":"Rebasing."}"#,6)
+        assert bw.raw(t.events[bw.num(event,"seq")],"intent") == intent
+        assert !core.array(t.messages).contains("Your next response MUST include visible text")
+        assert t.status == "completed"
+    }
+}
+
+test "Steering during the final delta makes the agent answer again before finishing" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-steer-final")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let done = stream_reply([stream_delta("Done."),STREAM_TOOL_STOP.replace("tool_calls","stop"),"[DONE]"])
+        let turn = steered_turn(h,listener,"go","Done.","one more thing",[done,text_reply("Also done.")])?
+        assert turn.requests.len() == 2 && request_body(turn.requests[1]).contains("one more thing")
+        assert bw.text(turn.run,"text") == "Also done."
+        let last = turn.live[turn.live.len()-1]
+        assert bw.text(last,"type") == "turn.finished" && bw.text(last,"status") == "completed"
+    }
+}
+
+test "A steer on the third invalid tool step resets the streak and permits recovery on call six" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-steer-streak")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let replies: Vec<str> = []
+        for i in 1..6u64 {
+            replies.push(stream_reply([stream_input_start("bad-$i","read_file","{unrepairable:::json"),STREAM_TOOL_STOP,"[DONE]"]))
+        }
+        replies.push(text_reply("Recovered after steer."))
+        let steer = "Stop calling tools and just reply"
+        let turn = steered_turn(h,listener,"go","bad-3",steer,replies)?
+        let last = turn.live[turn.live.len()-1]
+        assert bw.text(last,"type") == "turn.finished" && bw.text(last,"status") == "completed"
+        assert turn.requests.len() == 6 && bw.text(turn.run,"text") == "Recovered after steer."
+        assert !request_body(turn.requests[2]).contains(steer) && request_body(turn.requests[3]).contains(steer)
+        assert queue_texts(turn.saved,"turn.steered") == [steer]
+        assert repaired_events(turn.run,"tool.finished").len() == 5
+    }
+}

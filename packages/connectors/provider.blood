@@ -5,7 +5,8 @@ namespace connectors
 
 priv struct Sources {
     launches: Vec<Launch>,
-    fingerprint: str
+    fingerprint: str,
+    configuration: str = ""
 }
 
 priv fn run_path(cwd: str, path: str) -> str {
@@ -19,13 +20,14 @@ priv fn assigned_server(assigned: Option<Vec<str>>, name: str) -> bool {
     ids.contains(digest("mcp/assigned\0$name"))
 }
 
-priv fn persistent(root: str, cwd: str, writes: bool, assigned: Option<Vec<str>> = .None) -> Sources
+priv fn persistent(root: str, cwd: str, writes: bool, assigned: Option<Vec<str>> = .None,
+    renewing: str = "") -> Sources
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Keyring } fails { Problem } {
     let files = files_for(root, [std.path.normalize(cwd)])
     let index = credential_index(root)?
     let seen: Vec<str> = []
     let launches: Vec<Launch> = []
-    let fingerprint = digest(index)
+    let fingerprint = ""
     if assigned.is_some() { fingerprint.push(digest(std.json.encode(assigned))) }
     for file in files {
         if file.trusted { fingerprint.push("${digest(file.path)}${file.hash}") }
@@ -44,12 +46,18 @@ priv fn persistent(root: str, cwd: str, writes: bool, assigned: Option<Vec<str>>
                 }
             }
             launch.observation = observation_key(file,name,index)
-            let _ = attach_grant(mut launch, root, index) catch {
+            let attached = attach_grant(mut launch, root, index, name == renewing) catch {
                 Problem { message, .. } => {
                     if server.required { fail Problem { message } }
                     launch.startup_error = message
                     false
                 }
+            }
+            let withdrawn = !launch.url.is_empty() && !has_auth(launch.server) &&
+                bw.flag(auth_status(auth_file(root,oauth_key(launch.url))),"needsAuth")
+            if !attached && (requires_login(launch) || withdrawn) && launch.startup_error.is_empty() {
+                if server.required { fail auth_needed() }
+                launch.startup_error = auth_needed().message
             }
             locate(mut launch) catch {
                 Problem { message, .. } => {
@@ -60,15 +68,16 @@ priv fn persistent(root: str, cwd: str, writes: bool, assigned: Option<Vec<str>>
             launches.push(move launch)
         }
     }
-    Sources { launches, fingerprint: digest(fingerprint) }
+    Sources { launches, fingerprint: digest("${digest(index)}$fingerprint"), configuration: digest(fingerprint) }
 }
 
-priv fn sources(root: str, cwd: str, path: str, ephemeral: bool, policy: str, assigned: Option<Vec<str>> = .None) -> Sources
+priv fn sources(root: str, cwd: str, path: str, ephemeral: bool, policy: str, assigned: Option<Vec<str>> = .None,
+    renewing: str = "") -> Sources
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Keyring } fails { Problem } {
     let writes = policy == "yolo"
     if !ephemeral {
         if !path.is_empty() { fail Problem { message: "--mcp-config requires --ephemeral." } }
-        return persistent(root, cwd, writes, assigned)?
+        return persistent(root, cwd, writes, assigned, renewing)?
     }
     if path.is_empty() { return Sources { launches: [], fingerprint: "" } }
     let text = document(path, MAX_CONFIG, false) catch { Problem { .. } => fail invalid() }
@@ -86,13 +95,17 @@ priv fn receipt_path(root: str, cwd: str, path: str, ephemeral: bool) -> str {
 priv struct Verified {
     server: str,
     grant: str,
-    definition: str
+    definition: str,
+    @std.Json(omit_empty: true) renewal: str = ""
 }
 
 @derive(std.Json)
 priv struct Receipt {
     issued: str,
     entries: Vec<Verified>,
+    @std.Json(omit_empty: true) ask_source: str = "",
+    @std.Json(omit_empty: true) reviews: Vec<WriteReview> = [],
+    @std.Json(omit_empty: true) retries: Option<u64> = .None,
     @std.Json(omit_empty: true) reports: Vec<Observation> = [],
     @std.Json(omit_empty: true) assigned: Option<Vec<str>> = .None
 }
@@ -109,6 +122,14 @@ priv fn server_id(source: Sources, policy: str, launch: Launch) -> str {
 
 priv fn grant_id(id: str, tool: str, access: str) -> str {
     digest("$id:$tool:$access")
+}
+
+/// An unreviewed persistent read may follow the same account through token
+/// rotation. All reviewed calls and all writes still need the exact slot.
+priv fn read_renewal(source: Sources, policy: str, launch: Launch, tool: str, access: str) -> str {
+    if access != "read" || launch.renewal.is_empty() || source.configuration.is_empty() { return "" }
+    let fields: Vec<str> = [source.configuration.clone(),policy.clone(),launch.server.name.clone(),tool.clone(),launch.renewal.clone()]
+    digest("mcp/read-renewal/1\0${std.json.encode(fields)}")
 }
 
 priv fn read_receipt(file: str) -> Receipt needs { std.sys.Fs } fails { Problem } {
@@ -161,23 +182,43 @@ priv fn exchange(launch: Launch, tool: str, input: str, secrets: Vec<str>, expec
     else { exchange_http(launch, tool, input, secrets, expected)? }
 }
 
-priv fn discover(launch: Launch, secrets: Vec<str>) -> str needs { std.sys.Clock, std.sys.Process } {
-    if !launch.startup_error.is_empty() { return bw.err(scrub(launch.startup_error,secrets)) }
-    let value = exchange(launch, "", "{}", secrets) catch {
-        Problem { message, .. } => return bw.err(scrub("MCP server \"${launch.server.name}\": $message", secrets))
-    }
-    bw.ok(value)
+priv layer StartupSignal(stop: std.sync.Atomic<u32>): Cancellation {
+    fn cancelled() -> bool { stop.load(std.sync.Ordering.Acquire) != 0 }
 }
 
-priv fn discover_all(launches: Vec<Launch>, secrets: Vec<str>) -> Vec<str> needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn discover_tools(launch: Launch, secrets: Vec<str>) -> str needs { std.sys.Clock, std.sys.Process, Cancellation } fails { Problem } {
+    checkpoint()?
+    if !ready(launch,secrets) { fail Problem { message: "Configuration unavailable." } }
+    let x = begin(launch.server,"","{}")?
+    perform(launch,mut x,secrets)?
+}
+
+priv fn discover(launch: Launch, secrets: Vec<str>, stop: std.sync.Atomic<u32>) -> str needs { std.sys.Clock, std.sys.Process } {
+    if !launch.startup_error.is_empty() { return bw.err(scrub(launch.startup_error,secrets)) }
+    provide { StartupSignal(stop) } {
+        let value = discover_tools(launch,secrets) catch {
+            Problem { message, .. } => return bw.err(scrub("MCP server \"${launch.server.name}\": $message", secrets))
+        }
+        bw.ok(value)
+    }
+}
+
+priv fn discover_all(launches: Vec<Launch>, secrets: Vec<str>, stop: std.sync.Atomic<u32>) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     if launches.is_empty() { return [] }
-    if launches.len() == 1 { return [discover(launches[0], secrets)] }
+    if launches.len() == 1 { return [discover(launches[0], secrets, stop)] }
     std.tasks.for_n_bounded<str>(launches.len(), 32, |i: u64| -> str {
-        discover(launches[i], secrets)
+        discover(launches[i], secrets, stop)
     })
 }
 
 priv fn preflight(root: str, cwd: str, path: str, ephemeral: bool, policy: str, assigned: Option<Vec<str>> = .None) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks, Keyring } fails { Problem } {
+    let stop = std.sync.Atomic.new<u32>(0)
+    startup(root,cwd,path,ephemeral,policy,assigned,stop)?
+}
+
+priv fn startup(root: str, cwd: str, path: str, ephemeral: bool, policy: str, assigned: Option<Vec<str>>, stop: std.sync.Atomic<u32>) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks, Keyring } fails { Problem } {
     if ephemeral && path.is_empty() { return "[]" }
     if !bw.local_path(root) || !bw.local_path(cwd) { fail invalid() }
@@ -188,6 +229,7 @@ priv fn preflight(root: str, cwd: str, path: str, ephemeral: bool, policy: str, 
     }
     let issued = bw.id()
     publish_receipt(root, file, Receipt { issued: issued.clone(), entries: [], assigned: assigned.clone() }, true)?
+    provide { StartupSignal(stop) } { checkpoint()? }
     if assigned is .Some(ids) {
         if ephemeral || !path.is_empty() { fail invalid() }
         if ids.is_empty() { return "[]" }
@@ -198,7 +240,8 @@ priv fn preflight(root: str, cwd: str, path: str, ephemeral: bool, policy: str, 
     for launch in source.launches {
         if launch.server.required && !ready(launch, secrets) { fail invalid() }
     }
-    let replies = discover_all(source.launches, secrets)
+    let replies = discover_all(source.launches, secrets, stop)
+    provide { StartupSignal(stop) } { checkpoint()? }
     let tools: Vec<str> = []
     let entries: Vec<Verified> = []
     let reports: Vec<Observation> = []
@@ -218,14 +261,28 @@ priv fn preflight(root: str, cwd: str, path: str, ephemeral: bool, policy: str, 
             bytes += item.len() + 1
             if bytes > MAX_MESSAGE { fail Problem { message: "MCP tool catalog too large." } }
             let grant = grant_id(id, bw.text(item, "tool"), bw.text(item, "access"))
-            entries.push(Verified { server: id.clone(), grant, definition: digest(item) })
+            let renewal = read_renewal(source,policy,source.launches[i],bw.text(item,"tool"),bw.text(item,"access"))
+            entries.push(Verified { server: id.clone(), grant, definition: digest(item), renewal })
             tools.push(item.clone())
         }
     }
-    if !entries.is_empty() || !reports.is_empty() {
-        publish_receipt(root, file, Receipt { issued, entries, reports, assigned: assigned.clone() }, false)?
+    provide { StartupSignal(stop) } { checkpoint()? }
+    let ask_source = if policy == "ask" && !ephemeral && assigned.is_none() { source.fingerprint.clone() } else { "" }
+    if !entries.is_empty() || !reports.is_empty() || !ask_source.is_empty() {
+        publish_receipt(root, file, Receipt { issued, entries, reports, ask_source, assigned: assigned.clone() }, false)?
     }
     "[${std.text.join(tools, ",")}]"
+}
+
+/// Run discovery shares one host-owned cancellation flag across all probes.
+/// A stopped run retires its old receipt and publishes no partial grants.
+pub fn prepare_run(root: str, cwd: str, config_path: str, policy: str, stop: std.sync.Atomic<u32>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks } {
+    let path = run_path(cwd,config_path)
+    provide { SystemKeyring } {
+        let tools = startup(root,cwd,path,true,policy,.None,stop) catch { Problem { message, .. } => return bw.err(message) }
+        bw.ok(tools)
+    }
 }
 
 /// Return a JSON RPC envelope containing only verified native descriptors.
@@ -258,55 +315,63 @@ pub fn prepare_assigned(root: str, cwd: str, policy: str, servers: Vec<str>) -> 
 
 priv fn call_granted(root: str, cwd: str, path: str, ephemeral: bool, policy: str, server: str, tool: str, input: str) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, Keyring } fails { Problem } {
-    provide { Uninterrupted } { checked_call(root, cwd, path, ephemeral, policy, server, tool, input)? }
+    provide { Uninterrupted } { checked_call(root,cwd,path,ephemeral,policy,server,tool,input,.None,"","","",false)? }
 }
 
 priv fn checked_call(root: str, cwd: str, path: str, ephemeral: bool, policy: str, server: str, tool: str, input: str,
-    pinned: Option<Binding> = .None, definition: str = "") -> str
+    pinned: Option<Binding> = .None, definition: str = "", binding: str = "", original: str = "",
+    shared_retries: bool = true, bot_thread: str = "") -> str
     needs { BoundServices } fails { Problem } {
     checkpoint()?
-    if !bw.local_path(root) || !bw.local_path(cwd) || !valid_name(server, false) || !valid_name(tool, true) { fail denied() }
     let body = checked(input, false)?
     if !is_object(body) { fail Problem { message: "MCP arguments must be a JSON object." } }
     let file = receipt_path(root, cwd, path, ephemeral)
-    let receipt = read_receipt(file)?
-    if receipt.entries.is_empty() || !assigned_server(receipt.assigned,server) ||
-        (ephemeral && receipt.assigned.is_some()) { fail denied() }
-    let source = sources(root, cwd, path, ephemeral, policy, receipt.assigned)?
-    let secrets = all_secrets(source.launches)
-    for launch in source.launches {
-        if launch.server.name != server { continue }
-        let access = access_for(launch.server, tool)
-        if access.is_empty() { fail denied() }
-        let id = server_id(source, policy, launch)
-        if pinned is .Some(pin) {
-            if ephemeral || policy != "yolo" || access != "write" || definition.len() != 64 ||
-                server_id(source, policy, pin.launch) != id { fail denied() }
-        }
-        let grant = grant_id(id, tool, access)
-        for entry in receipt.entries {
-            if entry.server != id || entry.grant != grant || entry.definition.len() != 64 { continue }
-            if !definition.is_empty() && entry.definition != definition { fail denied() }
-            if !ready(launch, secrets) { fail denied() }
-            let x = begin(launch.server, tool, body, entry.definition)?
-            x.reply = pinned.is_some()
-            return perform(launch, mut x, secrets) catch {
-                error => {
-                    // A returned application error is a completed MCP reply.
-                    // Never reconnect a failed run transport or replay a call.
-                    if ephemeral && !error.completed_call {
-                        revoke(root, file, receipt.issued, id)?
-                    }
-                    if !ephemeral && error.message == auth_needed().message {
-                        reject_authorization(root,file,receipt.issued,launch.observation) ?? ()
-                    }
-                    fail error
-                }
-            }
-        }
-        fail denied()
+    let rotating = bot_thread.is_empty() && !ephemeral && binding.is_empty() && pinned.is_none() && definition.is_empty()
+    let selected = active_tool(root,cwd,path,ephemeral,policy,server,tool,pinned,definition,rotating)?
+    if rotating && selected.access == "read" && !selected.launch.url.is_empty() {
+        let read = ReadCall { root: root.clone(), cwd: cwd.clone(), policy: policy.clone(), server: server.clone(),
+            tool: tool.clone(), issued: selected.issued.clone(), entry: selected.entry.clone(), shared: shared_retries }
+        return persistent_read(read,selected,body)?
     }
-    fail denied()
+    let x = begin(selected.launch.server,tool,body,selected.entry.definition)?
+    x.reply = pinned.is_some()
+    if !bot_thread.is_empty() {
+        if ephemeral || !path.is_empty() || pinned.is_some() || !binding.is_empty() || !original.is_empty() ||
+            definition.len() != 64 || (policy != "ask" && policy != "read-only") { fail denied() }
+        let pin = bot_read_assignment(root,file,policy,server,tool,selected)?
+        x.snapshot = true
+        x.bot_origin = digest("$bot_thread:${pin.account}")
+        provide { BotReadOperation(root,cwd,policy,server,tool,selected.issued,definition,pin) } {
+            return execute_tool_call(root,file,false,selected,mut x)?
+        }
+    }
+    if !binding.is_empty() {
+        if binding.len() != 64 || !std.enc.is_lower_hex(binding) { fail denied() }
+        let arguments = if x.reply && !original.is_empty() { approval_arguments(original)? } else { digest(stable(body)) }
+        if tool_binding(root,cwd,policy,tool,selected,arguments) != binding { fail changed_account() }
+        provide { ReviewedOperation(root,cwd,path,ephemeral,policy,server,tool,arguments,binding) } {
+            return execute_tool_call(root,file,ephemeral,selected,mut x)?
+        }
+    }
+    provide { StandardOperation } { execute_tool_call(root,file,ephemeral,selected,mut x)? }
+}
+
+priv fn execute_tool_call(root: str, file: str, ephemeral: bool, selected: ActiveTool, mut x: Exchange) -> str
+    needs { BoundServices, ToolCheck } fails { Problem } {
+    perform_checked(selected.launch,mut x,selected.secrets) catch {
+        error => {
+            // A returned application error is a completed MCP reply.
+            // Never reconnect a failed run transport or replay a call.
+            if ephemeral && !error.completed_call {
+                revoke(root,file,selected.issued,selected.entry.server)?
+            }
+            if !ephemeral && error.message == auth_needed().message {
+                reject_authorization(root,file,selected.issued,selected.launch.observation) ?? ()
+                fail Problem { message: "MCP authorization required. The server ${selected.launch.server.name} needs a sign-in.", stop_stream: true }
+            }
+            fail error
+        }
+    }
 }
 
 /// Same authorization and receipt checks as invoke, with a live host signal

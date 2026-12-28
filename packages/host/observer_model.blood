@@ -1,0 +1,127 @@
+/// The observer and reflector share a checked model connection with this
+/// turn. Neither can invoke a tool, choose an endpoint, or observe a delta.
+/// Usage is returned to the foreground separately from private output.
+namespace host
+
+priv const OBSERVATION_MS: u64 = 300000
+priv const REFLECT_REST_MS: u64 = 300000
+priv const OBSERVER_BATCHES: u64 = 5
+
+priv struct MemoryCharge {
+    purpose: str
+    receipt: str
+    duration: u64
+}
+
+priv struct ObservationReply {
+    result: str
+    charges: Vec<MemoryCharge>
+    duration: u64
+}
+
+/// Input and output totals already include their detail fields.
+priv fn memory_receipt(reply: str) -> str {
+    let usage = bw.raw(bw.raw(reply,"value"),"usage")
+    let measured = "null"
+    if usage.starts_with("{") {
+        measured = "{}"
+        for key in ["input","output","reasoning","cacheRead","cacheWrite","cacheWrite1h"] {
+            if bw.raw(usage,key) != "null" { measured = bw.put(measured,key,"${bw.num(usage,key)}") }
+        }
+    }
+    let result = "{\"ok\":${bw.flag(reply,"ok")},\"value\":{\"usage\":$measured}}"
+    if bw.text(reply,"error") == "Cancelled" { result = bw.put(result,"error","\"Cancelled\"") }
+    result
+}
+
+priv fn memory_generation(conn: str, reply: str) -> str {
+    let value = bw.raw(reply,"value")
+    let usage = context.observer_usage(bw.raw(value,"usage"))
+    let reason = bw.text(value,"finishReason")
+    let incomplete = core.incomplete_reply(reason)
+    let finish = if bw.text(incomplete,"kind") == "length" { "length" } else { reason.clone() }
+    let out = "{\"model\":${bw.raw(conn,"model")},\"usage\":$usage,\"finishReason\":${bw.q(finish)}}"
+    if !bw.flag(reply,"ok") || !bw.items(bw.raw(value,"toolCalls")).is_empty() ||
+        (incomplete != "null" && finish != "length") || bw.flag(reply,"interruptedTool") {
+        // Provider errors sometimes quote the prompt. Only the status
+        // and normalized finish reason can affect observation policy.
+        out = bw.put(out,"statusCode","${bw.num(reply,"statusCode")}")
+        return bw.put(out,"error","\"Memory generation failed.\"")
+    }
+    bw.put(out,"text",bw.q(bw.text(value,"text")))
+}
+
+priv fn private_request(conn: str, instruction: str, window: u64, remaining: u64) -> str {
+    let system = core.role_message("system",bw.text(instruction,"system"))
+    let user = core.role_message("user",bw.text(instruction,"prompt"))
+    let rows = core.array([system,user])
+    let estimate = context.estimate("",rows,"[]")
+    if estimate >= window || remaining == 0 { return "" }
+    let maximum = bw.num(instruction,"maxOutputTokens")
+    let limit = std.num.min(window-estimate,maximum)
+    if bw.num(conn,"maxOutput") > 0 { limit = std.num.min(bw.num(conn,"maxOutput"),limit) }
+    if limit == 0 { return "" }
+    let timeout = bw.num(instruction,"timeoutMs")
+    let request = bw.put(conn,"messages",rows)
+    request = bw.put(request,"tools","[]")
+    request = bw.put(request,"sessionTurn","true")
+    request = bw.put(request,"oneShot","true")
+    request = bw.put(request,"stream","true")
+    request = bw.put(request,"maxTokens","$limit")
+    request = bw.put(request,"temperature",bw.raw(instruction,"temperature"))
+    let first = std.num.min(OBSERVATION_MS,bw.num(instruction,"firstChunkMs"))
+    let stall = std.num.min(OBSERVATION_MS,bw.num(instruction,"chunkMs"))
+    request = bw.put(request,"firstResponseTimeoutMs","$first")
+    request = bw.put(request,"streamStallTimeoutMs","$stall")
+    let ms = if timeout == 0 { remaining } else { std.num.min(timeout,remaining) }
+    bw.put(request,"timeoutMs","$ms")
+}
+
+priv layer SessionMemory(conn: str, window: u64, began: u64, charges: std.sync.Mutex<Vec<MemoryCharge>>):
+    knowledge.MemoryModel needs { std.sys.Env, std.sys.Clock, std.sys.Process, models.Cancellation } {
+    fn cancelled() -> bool {
+        models.Cancellation.cancelled() || elapsed(began) >= OBSERVATION_MS
+    }
+
+    fn generate(request: str) -> str {
+        let kind = bw.text(request,"kind")
+        if !one_of(["observer","reflector"],kind) || bw.raw(request,"tools") != "[]" ||
+            !bw.flag(request,"oneShot") || models.Cancellation.cancelled() {
+            return r#"{"error":"Memory generation unavailable."}"#
+        }
+        let remaining = std.u64.saturating_sub(OBSERVATION_MS,elapsed(began))
+        let planned = private_request(conn,request,window,remaining)
+        if planned.is_empty() { return r#"{"error":"No space for memory generation."}"# }
+        let at = bw.now()
+        let reply = models.complete_cancellable(planned)
+        let duration = elapsed(at)
+        let receipt = memory_receipt(reply)
+        charges.with { rows => rows.push(MemoryCharge { purpose:"memory.$kind",receipt:receipt.clone(),duration }) }
+        memory_generation(conn,reply)
+    }
+
+    // Only the host ledger stores call receipts. The private memory model
+    // gets no context root for a second log or long-term memory updates.
+    fn on_call(_record: str) {}
+}
+
+priv fn generate_observation(conn: str, job: ObservationJob, at: u64, charges: std.sync.Mutex<Vec<MemoryCharge>>)
+    -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, models.Cancellation } {
+    provide { SessionMemory(conn,job.window,at,charges) } {
+        knowledge.run_observer(job.rows,job.input)
+    }
+}
+
+priv fn request_observation(conn: str, job: ObservationJob)
+    -> ObservationReply needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, models.Cancellation } {
+    let at = bw.now()
+    let charges = std.sync.Mutex.new<Vec<MemoryCharge>>([])
+    let result = generate_observation(conn,job,at,charges)
+    ObservationReply { result,charges:charges.into_inner(),duration:elapsed(at) }
+}
+
+priv fn charge_observation(home: Home, mut r: Run, conn: str, received: ObservationReply) needs { Services } {
+    for charge in received.charges {
+        account(home,mut r,conn,charge.receipt,charge.duration,charge.purpose)
+    }
+}

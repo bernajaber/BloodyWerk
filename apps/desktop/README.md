@@ -13,7 +13,9 @@ mkdir "$trial/project"
 BLOODYWERK_HOME="$trial/state" build/bin/BloodyWerk --project "$trial/project"
 ```
 
-Use **Choose model** in the composer to select a [provider](../../packages/models/README.md). Open the command palette with Command+K on macOS or Control+K on Linux and Windows. The palette lists the views available on the current platform.
+Use **Choose model** in the composer to select a [provider](../../packages/models/README.md). Open the command palette with Command+K on macOS or Control+K on Linux and Windows. Type a view, thread title, workspace, worktree or status such as “waiting”. Use the arrow keys to highlight a match and Return to open it.
+
+To search conversations directly, press Command+E on macOS or Control+E on Linux and Windows. The current workspace appears first. Choose the **more** row to see the rest of a workspace’s threads. Escape returns to the previous list. To move through waiting, failed or unread conversations, choose **Next unread thread** or press Command+J on macOS or Control+Alt+J elsewhere.
 
 On macOS, [voice input](../../docs/voice.md) requires activation in Settings and confirmation for each recording. Review the transcript in the composer before sending it.
 
@@ -26,6 +28,20 @@ On macOS, [voice input](../../docs/voice.md) requires activation in Settings and
 | `--smoke` | Exit once startup requests settle. A startup error produces a nonzero exit code. |
 | `--snapshot FILE.png` | Run the smoke check and save the window image. Linux uses an offscreen surface for this option. |
 | `--offscreen-snapshot FILE.png` | Run the same startup check in a headless window and save the result. |
+
+## Keyboard, voice and suggested prompts
+
+Open **Settings → Keyboard shortcuts → Keyboard map** to search key combinations or choose a keyboard layout. On macOS and Linux, enable **Vim-style navigation** under **Appearance and mods → Keymap**. Press Escape in the composer for normal mode. Press **g** then **t** to change tabs, **Space** twice for the command palette or **i** to write.
+
+When voice input is enabled, the waveform in the toolbar opens a local review panel. Try “switch pane” or “read this tab”. You can also type a [structured request](../../docs/voice.md#review-local-actions) to read another open tab by name or ID. Each desktop operation needs confirmation. File and terminal excerpts come from the tab's loaded buffer. Switching the workspace or changing the selected tab can invalidate a review.
+
+To request follow-up ideas, enable **Prompt suggestions** in Settings and approve the displayed model. After an answer, the app can share recent conversation text with that provider. Usage may cost extra. Press **Tab** or **Right Arrow** in an empty composer to accept a suggestion as an editable draft. Choose **Stop automatic suggestions** to revoke access.
+
+## Link and page previews
+
+Right-click a supported GitHub, Linear or Plain link in chat and choose **Preview Link** to request a card. **Copy Link** copies the original destination. A preview can contact a [configured provider](../../packages/platform/README.md) or an authorized read-only connector. Closing the menu detaches that viewer from any in-flight request. Switching workspaces cancels obsolete lookups. An observed change to the signed-in account clears displayed saved pages, pending renders, link cards and their in-memory cache. Windows supports HTTPS and authorized HTTP connectors. Local command connectors require macOS or Linux.
+
+Choose **Read** on a saved page for a text preview of up to 200,000 characters. On Apple Silicon with the WebKit helper installed, choose **Preview page** for an inline canvas or **Preview** with the page label for a saved build. The image includes up to 1 MiB of HTML. Scripts, external stylesheets and linked files stay disabled. The separate file link opens project source. A saved build can survive subsequent edits or deletion of the project file.
 
 ## Account sync
 
@@ -41,7 +57,13 @@ Choose **Split view with chat** to keep a conversation beside Files, Search, Cha
 
 Use Command on macOS or Control on Linux and Windows with **T** to open **New artifact**, **D** for a split to the right, or **Shift+D** for one below. Search for an open tab, a completed artifact or a new view. A temporary picker disappears on relaunch. Selecting **New terminal** or **New browser** explicitly creates a session on supported platforms.
 
+From Chat, press **Command+Shift+E** on macOS or **Control+Shift+E** on Linux and Windows to show Files alongside your conversation. Press the same shortcut to close the empty explorer. Your draft and the Forward destination stay available.
+
+**Back** returns to the tab you covered, even if you picked a tab in another group. Moving focus between visible panes keeps **Forward** available. The toolbar skips closed tabs and deleted threads. An arrow dims when no destination remains in that direction. Navigation remembers up to 100 places in the current window.
+
 Right-click a tab to pin it or set its color. Pinned tabs appear first. Closing the selected tab returns to the previous tab in its group if it is still open. A second close chooses a neighbor. **W** with Command or Control leaves pinned tabs open. Hiding a terminal tab keeps its shell running. Use **Close terminal** in the terminal panel to end it.
+
+A conversation stays visible while Chat is at the front of any group in the focused window. Covering it with another tab or switching away from the window lets new activity set the unread badge. Returning to visible Chat clears the badge.
 
 The thread remembers its groups, proportions, selection, pins and tab colors. Restoring the window lists existing terminal and browser tabs for that thread without starting a shell or navigating to a URL. Choose **Reopen file** on a restored document to read its contents.
 
@@ -58,6 +80,12 @@ On macOS and Linux, a connected window can receive `werk_panes` requests from a 
 Choose **Edit** in a Markdown preview to work one block at a time. Use the arrows to move through the document. The toolbar changes headings, lists, quotes and code blocks. You can also move or duplicate a block, insert a paragraph and check off tasks. Edit the selected lines directly above the live preview. HTML and scripts stay inert.
 
 **Source** shows the same buffer in pages of 80 lines. Use it for long blocks or documents above the block editor's limits. **Done** leaves editing mode and **Save** writes your changes after checking the original file for edits on disk. Copy your draft before reloading if a conflict occurs.
+
+## Review patches
+
+In **Code review**, open **Files** and choose **Show patches in the file list**. A wide window can show the old and new lines side by side. Select a line range to open the full file and comment on that side of the change. The list previews the first six edits per file and marks shortened excerpts.
+
+Nearby patches open first. As you stop scrolling, the review prepares more patches in the background. It keeps a file with a draft open and releases distant editors when space runs short or the view stays hidden.
 
 ## Verify a build
 
