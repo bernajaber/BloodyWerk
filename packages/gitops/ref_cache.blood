@@ -1,0 +1,137 @@
+/// Fast branch and integration reads for ordinary .git folders and linked
+/// worktrees. Unknown layouts always fall back to Git.
+namespace gitops
+
+priv struct GitDirs { own: str, common: str }
+
+priv fn metadata_text(file: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 16_384) catch { std.sys.IoError { .. } => return "" }
+    (bytes.to_str() ?? "").trim()
+}
+
+priv fn metadata_path(base: str, target: str) -> str needs { std.sys.Fs } {
+    if target == "" || target.contains("\0") { return "" }
+    let path = if std.path.is_abs(target) { target.clone() } else { std.path.join(base, target) }
+    let normal = std.path.normalize(path)
+    if (std.sys.Fs.resolve(normal) ?? "") != normal { return "" }
+    normal
+}
+
+priv fn git_dirs(root: str) -> Option<GitDirs> needs { std.sys.Fs } {
+    if root.starts_with("\\\\") || root.starts_with("//") || !std.path.is_abs(root) { return .None }
+    let real = std.sys.Fs.resolve(root) ?? return .None
+    let dot = "$real/.git"
+    let info = std.sys.Fs.lstat(dot) ?? return .None
+    let own = dot.clone()
+    if info.kind is .File {
+        let path = std.text.strip_prefix(metadata_text(dot), "gitdir: ") ?? return .None
+        own = metadata_path(real, path)
+        if own == "" || metadata_path(own, metadata_text("$own/gitdir")) != dot { return .None }
+    } else if !(info.kind is .Dir) { return .None }
+    let common = if exists("$own/commondir") { metadata_path(own, metadata_text("$own/commondir")) } else { own.clone() }
+    if common == "" || (own != common && !own.starts_with("$common/worktrees/")) ||
+        !exists("$own/HEAD") || !exists("$common/objects") || exists("$common/reftable") { return .None }
+    .Some(GitDirs { own, common })
+}
+
+// Some("") means detached or idle. None means that only Git can tell.
+priv fn read_local_branch(root: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dirs) = git_dirs(root) else { return .None }
+    let head = metadata_text("${dirs.own}/HEAD")
+    if valid_sha(std.text.ascii_lower_str(head)) { return .Some("") }
+    let name = std.text.strip_prefix(head, "ref: refs/heads/") ?? return .None
+    if (try validate_ref(name)).is_err() { return .None }
+    .Some(name)
+}
+
+priv fn read_local_integration(root: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dirs) = git_dirs(root) else { return .None }
+    let dir = dirs.own
+    if exists("$dir/rebase-merge") || exists("$dir/rebase-apply") { return .Some("rebase") }
+    if exists("$dir/MERGE_HEAD") { return .Some("merge") }
+    .Some("")
+}
+
+priv fn ref_stamp(r: Repo) -> str needs { std.sys.Fs } {
+    let .Some(dirs) = git_dirs(r.dir) else { return "" }
+    let own = dirs.own
+    let common = dirs.common
+    let data = "$own\0$common\0"
+    for file in ["$own/HEAD", "$own/config.worktree", "$common/HEAD", "$common/config", "$common/packed-refs"] {
+        data.push("${stamp(file)}\0")
+    }
+    let refs = "$common/refs"
+    let queue: Vec<str> = [refs.clone()]
+    let count: u64 = 0
+    while !queue.is_empty() {
+        let folder = queue.pop() ?? return ""
+        let info = std.sys.Fs.lstat(folder) ?? return ""
+        if !(info.kind is .Dir) { return "" }
+        data.push("$folder\0${stamp(folder)}\0")
+        let entries = std.sys.Fs.list(folder) ?? return ""
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        for entry in entries {
+            if folder == refs && entry.kind is .Dir && (entry.name == "rokura" || entry.name == "rokura-turns") { continue }
+            let path = "$folder/${entry.name}"
+            if entry.kind is .Dir { queue.push(path.clone()) }
+            else if entry.kind is .File { data.push("$path\0${stamp(path)}\0") }
+            else { return "" }
+            count += 1
+            if count > 100_000 || data.len() > 16_777_216 { return "" }
+        }
+    }
+    let trees = "$common/worktrees"
+    data.push("${stamp(trees)}\0")
+    if exists(trees) {
+        let info = std.sys.Fs.lstat(trees) ?? return ""
+        if !(info.kind is .Dir) { return "" }
+        let entries = std.sys.Fs.list(trees) ?? return ""
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        for entry in entries {
+            if !(entry.kind is .Dir) { return "" }
+            let path = "$trees/${entry.name}"
+            data.push("$path\0${stamp("$path/HEAD")}\0${stamp("$path/gitdir")}\0")
+        }
+    }
+    digest(data)
+}
+
+@derive(std.Json)
+priv struct RefEntry {
+    key: str
+    fingerprint: str
+    at: u64
+    value: str
+}
+
+priv const REF_CACHE_BYTES: u64 = 4_194_304
+
+// A stateless RPC host can share read-only listings between invocations.
+// Bound the slot count and verify the full key on every hit. A collision
+// costs one extra read. Mutating commands never consult this cache.
+@inline
+priv fn by_refs(r: Repo, state: str, what: str, read: () -> str fails E)
+    -> str needs { std.sys.Fs, std.sys.Clock } fails { Problem, E } {
+    let directory = "$state/refs"
+    if canonical(directory)? != directory { fail problem("The branch cache must not be redirected.") }
+    let inside = state == r.dir || state.starts_with("${r.dir}/")
+    let fingerprint = if inside { "" } else { ref_stamp(r) }
+    let hash = std.crypto.sha256("$what\0${r.dir}")
+    let key = std.enc.hex_32(hash)
+    let slot = (hash[0].to_u64() * 256 + hash[1].to_u64()) % 2_000
+    let file = "$directory/$slot.json"
+    let now = bw.now()
+    if fingerprint != "" && (try std.sys.Fs.read_regular_bounded_nofollow(file, REF_CACHE_BYTES)) is .Ok(data) {
+        if (try std.json.decode<RefEntry>(data.to_str() ?? "")) is .Ok(entry) {
+            if entry.key == key && entry.fingerprint == fingerprint && now >= entry.at && now - entry.at < 30_000 {
+                return entry.value.clone()
+            }
+        }
+    }
+    let value = read()?
+    if fingerprint != "" && value.len() < REF_CACHE_BYTES {
+        let body = std.json.encode(RefEntry { key, fingerprint, at: now, value: value.clone() })
+        if body.len() <= REF_CACHE_BYTES { let _ = bw.save(file, body) }
+    }
+    value
+}

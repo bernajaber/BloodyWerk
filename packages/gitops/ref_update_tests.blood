@@ -1,0 +1,146 @@
+namespace gitops
+
+priv fn competing_fetch(base: str) -> (Repo, str, str) needs { Disk } fails { Problem } {
+    let r = origin_fixture(base)?
+    let peer = other_clone(base)?
+    advance(peer, "incoming.txt", "incoming\n")?
+    let remote = tip(peer, "HEAD")
+    let lock = ".git/refs/remotes/origin/main.lock"
+    write(r, lock, "held by test\n")?
+    (r, "${r.dir}/$lock", remote)
+}
+
+test "A pull retries once after the competing remote ref writer releases its lock" {
+    provide { GitFixture } {
+        with_checkout { base =>
+            let (r, lock, remote) = competing_fetch(base)?
+            let args: Vec<str> = ["pull", "--rebase", "--autostash"]
+            let calls: u64 = 0
+            let before = tip(r, "HEAD")
+            let _ = with_ref_retry(args) {
+                calls += 1
+                let out = run(r, args)?
+                if calls == 1 {
+                    assert out.status != .Code(0)
+                    assert std.sys.decode_utf8_lossy(out.stderr).contains("cannot lock ref")
+                    assert tip(r, "HEAD") == before
+                    std.sys.Fs.remove(lock)?
+                }
+                out
+            }?
+            assert calls == 2
+            assert tip(r, "HEAD") == remote && tip(r, "origin/main") == remote
+            assert std.sys.Fs.read_text("${r.dir}/incoming.txt")? == "incoming\n"
+        }?
+    }
+}
+
+test "A persistent remote ref lock fails a fetch after exactly three real attempts" {
+    provide { GitFixture } {
+        with_checkout { base =>
+            let (r, lock, remote) = competing_fetch(base)?
+            let args: Vec<str> = ["fetch", "-q", "origin", "main"]
+            let attempts: u64 = 0
+            let .Err(failure) = try with_ref_retry(args) {
+                attempts += 1
+                run(r, args)?
+            } else { fail problem("Expected a locked fetch.") }
+            assert failure.message.contains("cannot lock ref")
+            assert attempts == 3 && exists(lock)
+            assert tip(r, "origin/main") != remote
+            std.sys.Fs.remove(lock)?
+            let _ = update_refs(r, args)?
+            assert tip(r, "origin/main") == remote
+        }?
+    }
+}
+
+test "A locked commit and a fetch outside Git both fail on the first attempt" {
+    provide { GitFixture } {
+        with_checkout { base =>
+            let r = work_repo(base)?
+            write(r, ".git/refs/heads/main.lock", "held\n")?
+            let before = tip(r, "HEAD")
+            write(r, "a.txt", "new\n")?
+            let _ = git(r, ["add", "a.txt"])?
+            let commit_args: Vec<str> = ["commit", "-m", "x"]
+            let calls: u64 = 0
+            let .Err(locked) = try with_ref_retry(commit_args) {
+                calls += 1
+                run(r, commit_args)?
+            } else { fail problem("Expected the locked commit to fail.") }
+            assert locked.message.contains("Another Git operation") && tip(r, "HEAD") == before
+            let fetch: Vec<str> = ["fetch", "origin"]
+            let .Err(failure) = try with_ref_retry(fetch) {
+                calls += 1
+                run(repo(base), fetch)?
+            } else { fail problem("Expected the fetch to fail outside Git.") }
+            assert failure.message.contains("not a Git repository") && calls == 2
+        }?
+    }
+}
+
+priv fn locked_fetch(r: Repo, state: str, window: FetchWindow) -> bool needs { Disk, std.sys.Clock } {
+    let lock = lock_repo(r, state) catch { Problem { .. } => return false }
+    defer std.sys.Fs.Lock.release(move lock)
+    refresh_origin(r, window, "main")
+}
+
+test "Overlapping main and linked checkout refreshes write just one FETCH_HEAD for the common branch" {
+    provide { GitFixture, std.tasks.PoolTasks } {
+        with_checkout { base =>
+            let r = origin_fixture(base)?
+            let peer = other_clone(base)?
+            let wt = repo("$base/wt")
+            let _ = git(r, ["worktree", "add", "-qb", "topic", wt.dir.clone()])?
+            advance(peer, "one", "first\n")?
+            let local_head = line(git(r, ["rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD"])?)
+            let linked_head = line(git(wt, ["rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD"])?)
+            assert local_head != linked_head && !exists(local_head) && !exists(linked_head)
+            let state = state_folder("$base/data")?
+            let main = fetch_window(r, state)?
+            let linked = fetch_window(wt, state)?
+            scope {
+                let a = fork { locked_fetch(r, state, main) }
+                let b = fork { locked_fetch(wt, state, linked) }
+                let first = a.join_ok()
+                let second = b.join_ok()
+                assert first && second
+            }
+            assert exists(local_head) != exists(linked_head)
+            assert tip(r, "origin/main") == tip(peer, "HEAD")
+            advance(peer, "two", "later\n")?
+            let result = rpc(r, "$base/data", "checkDefaultBranch", r#"["p","local",true]"#)?
+            assert bw.flag(result, "fetched") && tip(wt, "origin/main") == tip(peer, "HEAD")
+        }?
+    }
+}
+
+test "Tracking ref races and packed ref locks are distinct from merge conflicts" {
+    assert ref_lock_error("error: cannot lock ref 'refs/remotes/origin/main': is at 1111 but expected 2222")
+    assert ref_lock_error(" ! [rejected] main -> origin/main  (unable to update local ref)")
+    assert ref_lock_error("fatal: Unable to create '/r/.git/packed-refs.lock': File exists.")
+    assert !ref_lock_error("CONFLICT (content): Merge conflict in a.ts")
+    assert !ref_lock_error("cannot lock ref 'refs/heads/main'")
+    assert !ref_lock_error("unable to create '.git/index.lock'")
+    assert git_verb(["-c", "x=fetch", "-C", "pull", "--no-pager", "fetch", "origin"]) == "fetch"
+    assert git_verb(["-c", "a=b", "commit", "-m", "pull"]) == "commit"
+}
+
+test "The same tracking ref lock never replays an update ref command" {
+    provide { GitFixture } {
+        with_checkout { base =>
+            let (r, lock, _) = competing_fetch(base)?
+            let old = tip(r, "origin/main")
+            commit_file(r, "local.txt", "local\n", "only local")?
+            let args: Vec<str> = ["update-ref", "refs/remotes/origin/main", tip(r, "HEAD")]
+            let attempts: u64 = 0
+            let .Err(failure) = try with_ref_retry(args) {
+                attempts += 1
+                run(r, args)?
+            } else { fail problem("Expected the tracking ref lock to block update-ref.") }
+            assert attempts == 1 && failure.message.contains("cannot lock ref")
+            assert exists(lock) && tip(r, "origin/main") == old
+        }?
+    }
+}
