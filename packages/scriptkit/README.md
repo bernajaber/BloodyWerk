@@ -129,12 +129,18 @@ The host controls the workspace, approvals and process lifetime.
   filesOnly?}?)` returns structured `{path, line, text}` matches or a list
   of paths. The directory defaults to `.`. Limits and truncation follow
   the sandbox. Review enforces 200 lines per read and 30 matches per search.
-- Only host policy `yolo` with review disabled permits `fs.write(path, text)`,
+- An interactive local turn under `ask` may submit `fs.write(path, text)`
+  as its first tool operation. The host displays the complete text, up to
+  8192 bytes, and waits for explicit approval. Use a relative path in an
+  existing folder. The host rechecks the requested path, original file
+  state and saved permissions on replay. A steering message leaves this
+  approval open. Standalone scripts and background jobs cannot request it.
+- The `yolo` policy with review disabled permits `fs.write(path, text)`,
   `fs.edit(path, old, replacement, {replaceAll?}?)`,
   `fs.multiEdit(path, edits)` and `fs.batchEdit([{path, edits}])`.
   Edits accept camelCase or snake_case keys. Each multi-edit is atomic for
-  one file. A batch can report partial success. Under `ask` and `auto`
-  use a separately approved direct tool. `read-only` and review reject writes.
+  one file. A batch can report partial success. For other edits under `ask`
+  or `auto`, use a direct file tool. `read-only` and review reject writes.
 
 ## Sandboxed commands
 
