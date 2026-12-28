@@ -71,7 +71,11 @@ To request follow-up ideas, enable **Prompt suggestions** in Settings and approv
 
 ## Workspace images and unsaved edits
 
-Open **Workspaces**, edit a workspace and select **Workspace settings**. Choose a local PNG, JPEG, WebP or GIF, or use **Paste image** to read a PNG from the clipboard. The editor accepts one raster image up to 8 MiB and 12 megapixels, with a maximum of 16,384 pixels on either side. It creates a static PNG up to 128 pixels on its longest edge. Simple static SVG files up to 64 KiB keep their vector data. Scripts, external references, styles, transforms and unsupported shapes are refused. The local file path stays out of the workspace record.
+Open **Workspaces**, edit a workspace and select **Workspace settings**. Search icons by name or keyword. For example, “git branch” finds the branch icon and “delete” also finds the trash can. The picker starts with the original 40 workspace icons and shows up to 96 choices per page. Use the arrow buttons to change pages. Older Lucide names still resolve to their current drawings.
+
+Paste an emoji into the search field to use the first emoji in the text. The shuffle button pairs an original icon with a vivid color. You can also choose any of the 16 swatches yourself.
+
+Choose a local PNG, JPEG, WebP or GIF, or use **Paste image** to read a PNG from the clipboard. The editor accepts one raster image up to 8 MiB and 12 megapixels, with a maximum of 16,384 pixels on either side. It creates a static PNG up to 128 pixels on its longest edge. Simple static SVG files up to 64 KiB keep their vector data. Scripts, external references, styles, transforms and unsupported shapes are refused. The local file path stays out of the workspace record.
 
 **Restore icon** returns to the original image or glyph. **Remove image** keeps the underlying glyph and color. **Clear** removes the icon. Choose **Done** and **Review** to inspect the draft before saving. A changed workspace is checked again before the update. If you leave the editor with unsaved changes, **Keep editing** preserves them. Undoing all edits clears the prompt.
 
