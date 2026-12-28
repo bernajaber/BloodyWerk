@@ -8,16 +8,16 @@ The host supplies the services. Blood 0.0.25 restricts `std.sys.Host` to the exe
 
 ```blood
 pub fn complete(request: str) -> str
-    needs { std.sys.Env, std.sys.Clock, std.sys.Process }
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random }
 
 pub service Cancellation { fn cancelled() -> bool }
 pub service Deltas { fn text(value: str) }
 
 pub fn complete_cancellable(request: str) -> str
-    needs { std.sys.Env, std.sys.Clock, std.sys.Process, Cancellation }
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, Cancellation }
 
 pub fn complete_streaming(request: str) -> str
-    needs { std.sys.Env, std.sys.Clock, std.sys.Process, Cancellation, Deltas }
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, Cancellation, Deltas }
 ```
 
 All three take one JSON object encoded as a string. A minimal turn with an optional function tool looks like this.
@@ -50,7 +50,7 @@ All three take one JSON object encoded as a string. A minimal turn with an optio
 - Optional `effort` accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `off` and `on`. A resolved model can supply its catalog `reasoning` control with `via`, `levels` and optional `budgets`. With that control the adapter selects a supported default if the requested effort is unavailable and translates budgets or toggles to native fields. `maxTokens` is an integer from 1 through 1,048,576. Anthropic defaults to 4,096. ChatGPT plan requests omit the wire limit.
 - An optional numeric `temperature` from 0 to 2 is passed to eligible models, including an explicit zero. Gemini uses `generationConfig` and Ollama uses `options`. Messages caps it at 1. The adapter omits temperature for ChatGPT subscriptions and incompatible reasoning modes.
 - `responseFormat` or `response_format` accepts the Chat Completions `text`, `json_object` and `json_schema` shapes. Each adapter translates to its native format. Anthropic JSON object mode uses a prompt instruction. Schema support still depends on the selected model, and the caller should validate the result.
-- Optional `cacheKey` is a nonsecret conversation identifier. Responses uses `prompt_cache_key`, OpenRouter uses `user` and OpenCode Go uses `x-opencode-session`. OpenCode Go also accepts nonsecret `tags.threadId`, `tags.botId` or `tags.agentId` in that order before `cacheKey`, and generates a per-turn identifier when none is present. It identifies the client as `bloodywerk`. Long or unsafe identifiers are hashed. OpenRouter Gemini requests preserve plain tool text by wrapping it as a JSON result.
+- Optional `cacheKey` is a nonsecret conversation identifier. Responses uses `prompt_cache_key`, OpenRouter uses `user` and OpenCode Go uses `x-opencode-session`. OpenCode Go also accepts nonsecret `tags.threadId`, `tags.botId` or `tags.agentId` in that order before `cacheKey`, and generates a random UUID v4 once per turn when none is present, reusing it across retries. It identifies the client as `bloodywerk`. Long or unsafe identifiers are hashed. OpenRouter Gemini requests preserve plain tool text by wrapping it as a JSON result.
 - Direct Anthropic adaptive thinking requests pair `block_binding.prefix_mismatch_behavior` with the required beta header. Budgets, disabled thinking and gateways omit both. Anthropic uses ephemeral caching unless `oneShot:true`. DeepSeek schema requests use JSON object mode and include the schema in a system instruction.
 - A nonsecret `workspaceKey` lets GPT-5.6+ Responses models on OpenAI and Bifrost share a cache. On OpenRouter it selects `session_id` for the same OpenAI models and for Claude, Gemini and DeepSeek. Explicit `promptCacheKey` or OpenRouter `user` values take precedence. Routing fields are bounded and never alter the private replay binding, which stays specific to the thread. Subscription requests keep their thread key. With a cache key present, a trusted caller can supply `session-id`, `thread-id` or `x-client-request-id` in `headers` as bounded routing hints. No other caller header reaches a plan request.
 - For eligible models the first user message can carry `contextState` with `workspace:true` and `prefixBytes` naming the end of the trusted workspace prefix in its first text part. One-shot calls, unmarked markup, malformed boundaries and older turns are left alone. This metadata is never forwarded to a provider.
@@ -144,7 +144,7 @@ OpenRouter Gemini tool calls can use the same private `responseState` mechanism 
 ```blood
 pub fn methods() -> Vec<str>
 pub fn call(name: str, args: str, root: str, cwd: str) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random }
 pub fn catalog(root: str) -> str needs { std.sys.Fs }
 pub fn rates(root: str, model: str, named: bool = false) -> str needs { std.sys.Fs }
 ```
