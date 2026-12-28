@@ -51,7 +51,7 @@ verify_reference() {
 }
 reference_git read-tree "$pin"
 verify_reference
-"$tmp/pairwerk" plan "$tmp/run"
+"$tmp/pairwerk" plan "$tmp/run" "$platform"
 if [ "$mode" = verify ]; then
     # Extraction checks the pinned blobs, produces no execution evidence,
     # and keeps upstream test values out of the public report.
@@ -148,7 +148,7 @@ run_reference() {
     local folder=$1
     shift
     if [ "$platform" = macos ]; then
-        env -i HOME="$folder/h" TMPDIR="$folder/t" USER=test LC_ALL=C TZ=UTC PATH="$tmp/bin:/usr/bin:/bin" \
+        env -i ${tsx_env[@]+"${tsx_env[@]}"} HOME="$folder/h" TMPDIR="$folder/t" USER=test LC_ALL=C TZ=UTC PATH="$tmp/bin:/usr/bin:/bin" \
             GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 \
             /usr/bin/sandbox-exec -D BIN="$tmp/bin" -D BASE="$tmp" -D REF="$tmp/ref" -D RUN="$folder" -D NODE="$node" \
             -f "$root/scripts/reference-macos.sb" "$node" "$@"
@@ -163,7 +163,7 @@ run_reference() {
             --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
             --ro-bind "$tmp/bin" /runtime/bin --ro-bind "$node" /runtime/node --ro-bind "$tmp/ref" /ref --chdir /ref \
             --bind "$folder" /tmp --setenv HOME /tmp/h --setenv TMPDIR /tmp/t \
-            --setenv PATH /runtime/bin:/usr/bin:/bin --setenv USER test --setenv TZ UTC --setenv LC_ALL C \
+            ${tsx_mount[@]+"${tsx_mount[@]}"} --setenv PATH /runtime/bin:/usr/bin:/bin --setenv USER test --setenv TZ UTC --setenv LC_ALL C \
             --setenv GIT_CONFIG_NOSYSTEM 1 --setenv GIT_ALLOW_PROTOCOL file --setenv GIT_TERMINAL_PROMPT 0 \
             -- /runtime/node "$@"
     fi
@@ -177,9 +177,20 @@ run_module() {
         (
             cd "$tmp/ref"
             result=0
-            # Only the preview harness replaces Electron imports with test doubles.
+            # These renderer harnesses replace Electron or the host with
+            # deterministic test doubles. Resolve their renderer aliases
+            # from the immutable source tree only.
             set --
-            if [ "$source" = apps/desktop/test/preview.test.ts ]; then set -- --experimental-test-module-mocks; fi
+            tsx_env=()
+            tsx_mount=()
+            case "$source" in
+                apps/desktop/test/preview.test.ts) set -- --experimental-test-module-mocks ;;
+                apps/desktop/test/review-drafts.test.ts|apps/desktop/test/voice-realtime-clients.test.ts|apps/desktop/test/voice-shortcut.test.ts)
+                    set -- --experimental-test-module-mocks
+                    tsx_env=(TSX_TSCONFIG_PATH=apps/desktop/tsconfig.web.json)
+                    tsx_mount=(--setenv TSX_TSCONFIG_PATH apps/desktop/tsconfig.web.json)
+                    ;;
+            esac
             run_reference "$profile" "$@" --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
                 --import tsx --import ./packages/host/raw-loader.mjs --test --test-timeout=30000 \
                 --test-isolation=none --test-reporter=tap "--test-name-pattern=$pattern" "$source" \
