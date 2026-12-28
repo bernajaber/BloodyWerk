@@ -2,9 +2,10 @@
 /// fresh accounts, so they can run on the same schema as the other suite.
 namespace hoststore
 
-priv fn raw_account_check(db: Database, removed: bool) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+priv fn raw_account_check(db: Database, peer: Database, removed: bool) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
     let sql = pg_begin(db,true)?
     defer pg_close(move sql)
+    let backend = pg_query(mut sql,"SELECT pg_backend_pid()")?
     let table = relation("records")?
     let query = "SELECT account_id,body->>'id',body->>'removed' FROM $table"
     assert pg_query(mut sql,query)? == "${db.account}|t1|$removed\n"
@@ -12,6 +13,19 @@ priv fn raw_account_check(db: Database, removed: bool) needs { std.sys.Host, std
     // SET LOCAL must expire even when the client remains connected.
     let _ = pg_query(mut sql,"BEGIN READ ONLY")?
     assert pg_query(mut sql,query)?.is_empty()
+    pg_commit(mut sql)?
+    // Reuse this exact backend for the other account, then return it
+    // after a rollback. No account selection may survive either boundary.
+    pg_check(mut sql,peer,true)?
+    assert pg_query(mut sql,"SELECT pg_backend_pid()")? == backend
+    assert pg_query(mut sql,query)? == "${peer.account}|t1|${!removed}\n"
+    let _ = pg_query(mut sql,"ROLLBACK")?
+    let _ = pg_query(mut sql,"BEGIN READ ONLY")?
+    assert pg_query(mut sql,query)?.is_empty()
+    pg_commit(mut sql)?
+    pg_check(mut sql,db,true)?
+    assert pg_query(mut sql,"SELECT pg_backend_pid()")? == backend
+    assert pg_query(mut sql,query)? == "${db.account}|t1|$removed\n"
     pg_commit(mut sql)?
 }
 
@@ -67,8 +81,8 @@ test "Live PostgreSQL enforces account policies and arbitrates competing record 
         let beta = f.db.clone()
         beta.account = "hostfixture_${fresh_hex(16)?}"
         check_isolation(postgres_store(f.db)?,postgres_store(beta)?)?
-        raw_account_check(f.db,true)?
-        raw_account_check(beta,false)?
+        raw_account_check(f.db,beta,true)?
+        raw_account_check(beta,f.db,false)?
         check_competition(fresh_store(f.db)?)?
         check_stale_journal(fresh_store(f.db)?)?
         check_corrupt_columns(fresh_store(f.db)?)?
@@ -140,5 +154,68 @@ test "Live PostgreSQL saves fifty threads atomically and reads them concurrently
         defer fixture_stop(move started)
         thread_burst(postgres_store(f.db)?)?
         check_bulk_rollback(fresh_store(f.db)?)?
+        let paged = f.db.clone()
+        paged.account = "hostfixture_${fresh_hex(16)?}"
+        check_paged_rows(paged)?
     }
+}
+
+/// The first message cannot share a response with any other row and the
+/// remaining history fills two complete pages plus a final partial page.
+priv fn check_paged_rows(db: Database) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let store = postgres_store(db)?
+    let log = thread_log(store,0)
+    let preamble = "{\"role\":\"system\",\"content\":${bw.q("x".repeat(1_048_577))}}"
+    let history: Vec<str> = [preamble]
+    for i in 0..260 {
+        let role = if i == 0 || i == 130 { "user" } else { "assistant" }
+        history.push("{\"role\":\"$role\",\"content\":\"message $i\"}")
+    }
+    log.write("long",ThreadData { history:history.clone() })?
+    let cold = thread_log(store,0,true)
+    assert cold.read("long")?.history == history
+    assert cold.counts().reads == 5
+    let first = cold.turn_window("long",1)?
+    assert first.total == 2 && first.messages == history.slice(0,131)
+    let second = cold.turn_window("long",2)?
+    assert second.total == 2 && second.messages == history.slice(131,261)
+
+    // Change the first row after a complete page and one in the final
+    // partial page. The migration must visit both in the same transaction.
+    let sql = pg_begin(db)?
+    defer pg_close(move sql)
+    let versions = relation("migrations")?
+    let messages = relation(MESSAGES)?
+    let key = bind(thread_key("long")?)
+    let marker = "DELETE FROM $versions WHERE account_id=$ACCOUNT AND version=19 RETURNING version"
+    assert pg_query(mut sql,marker)? == "19\n"
+    let raw = r#"{"role":"assistant","content":"legacy \ud800"}"#
+    let change = """
+UPDATE $messages SET body=${bind(raw)}::json,hash='old'
+WHERE account_id=$ACCOUNT AND id=$key AND idx IN (129,259) RETURNING idx
+"""
+    let edits = pg_query(mut sql,change)?.lines()
+    assert edits.len() == 2 && edits.contains("129") && edits.contains("259")
+    pg_commit(mut sql)?
+    assert migrate(db)? == [19u64]
+    let fixed = r#"{"role":"assistant","content":"legacy �"}"#
+    history[129] = fixed.clone()
+    history[259] = fixed.clone()
+    assert cold.read("long")?.history == history
+
+    pg_check(mut sql,db,false)?
+    let extra = "INSERT INTO $messages(id,idx,body,hash) VALUES ($key,261,'{}'::json,'extra') RETURNING idx"
+    assert pg_query(mut sql,extra)? == "261\n"
+    pg_commit(mut sql)?
+    assert (try cold.read("long")).is_err()
+    assert (try cold.turn_window("long",2)).is_err()
+
+    pg_check(mut sql,db,false)?
+    let remove = "DELETE FROM $messages WHERE account_id=$ACCOUNT AND id=$key AND idx=261 RETURNING idx"
+    assert pg_query(mut sql,remove)? == "261\n"
+    let missing = "DELETE FROM $messages WHERE account_id=$ACCOUNT AND id=$key AND idx=129 RETURNING idx"
+    assert pg_query(mut sql,missing)? == "129\n"
+    pg_commit(mut sql)?
+    assert (try cold.read("long")).is_err()
+    assert (try cold.turn_window("long",1)).is_err()
 }
