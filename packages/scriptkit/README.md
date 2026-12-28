@@ -268,9 +268,17 @@ record with the original input and output where available.
 
 Only visible user and assistant text and paired tool events are projected.
 Streaming fragments are combined, explicit finished output takes precedence
-over chunks, and withdrawn turns are removed. Both APIs reject cross-thread
-requests. The host must supply the actual history, including older events
-if they should remain searchable.
+over chunks, and withdrawn turns are removed. The host supplies the events.
+A foreground conversation may use an explicit `threadId` with `history.list`,
+`history.read` or `history.search` when project history is enabled. The host
+checks that the requested thread is idle and visible in the same local
+workspace group. A missing, inaccessible or moved thread fails closed.
+
+When the script catalog advertises `mem`, use `mem.query({sql})` for a
+read-only local search and `mem.read_history({thread_id, turn})` to verify
+the source. The host rechecks the live lease and group membership on each
+read. A separate connector named `mem` retains its own grant and cannot
+read this projection. See the [memory query limits](../knowledge/README.md).
 
 ## Bounds and differences from upstream
 
