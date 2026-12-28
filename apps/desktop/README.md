@@ -35,6 +35,12 @@ When voice input is enabled, the waveform in the toolbar opens a local review pa
 
 To request follow-up ideas, enable **Prompt suggestions** in Settings and approve the displayed model. After an answer, the app can share recent conversation text with that provider. Usage may cost extra. Press **Tab** or **Right Arrow** in an empty composer to accept a suggestion as an editable draft. Choose **Stop automatic suggestions** to revoke access.
 
+## Link and page previews
+
+Right-click a supported GitHub, Linear or Plain link in chat and choose **Preview Link** to request a card. **Copy Link** copies the original destination. A preview can contact a [configured provider](../../packages/platform/README.md) or an authorized read-only connector. Closing the menu detaches that viewer from any in-flight request. Switching workspaces cancels obsolete lookups. An observed change to the signed-in account clears displayed saved pages, pending renders, link cards and their in-memory cache. Windows supports HTTPS and authorized HTTP connectors. Local command connectors require macOS or Linux.
+
+Choose **Read** on a saved page for a text preview of up to 200,000 characters. On Apple Silicon with the WebKit helper installed, choose **Preview page** for an inline canvas or **Preview** with the page label for a saved build. The image includes up to 1 MiB of HTML. Scripts, external stylesheets and linked files stay disabled. The separate file link opens project source. A saved build can survive subsequent edits or deletion of the project file.
+
 ## Account sync
 
 On macOS and Linux, open **Account**, verify the HTTPS server and sign in through the browser. For a one-time transfer, choose an upload or download and review the destination. For continuing two-way transfers, select **Background sync**, review what will be shared and choose **Turn on sync**. Signing in alone keeps the workspace local. A profile created before the sync engine that never completed its first sync may require a fresh sign-in.

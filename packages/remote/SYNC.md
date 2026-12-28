@@ -15,12 +15,18 @@ The native account server requires a configured HTTPS endpoint, valid signed-in 
 | Projects and conversations | Sync portable project names, sources, groups, thread summaries and validated public events. Local paths are removed from source and attachment records. Folder sources on a new device require local binding. An existing local project's name and icon can change without replacing its local bindings. |
 | Preferences | Only theme names, voice display preferences, prompt suggestions and the board, projects and todos display flags enter the local sync adapter. Other model settings, execution permissions, credentials, keyring entries and machine identifiers stay local. |
 | Tasks | Share local todo fields and checklist items. External task providers and task-to-project or thread links stay local. Only bot appearance and name are shared. New bot profiles are muted, read-only and have no jobs, triggers or routines. |
-| Files | Include eligible thread attachments, native theme JSON and CSS, learned Skill descriptions, content-addressed previews and explicitly staged blobs under the account client's `blobs/` directory. Executable integrations, account control files, project checkouts, global Skills and browser caches are outside the inventory. |
+| Files | Include eligible thread attachments, native theme JSON and CSS, learned Skill descriptions and explicitly staged blobs under the account client's `blobs/` directory. Executable integrations, account control files, project checkouts, global Skills, browser caches and local preview snapshots are outside the inventory. |
 | Downloads | Verify each blob before storing it under `<root>/remote/downloads/<server-and-account-digest>/`. Keep concurrent file versions in separate `.cloud-conflict` copies. The cache is inert and excluded from future uploads. A downloaded Skill, theme or attachment is never installed automatically. |
 
 The native server advertises SHA-256 and size. Background sync also accepts an older Werk Google Cloud Storage listing that supplies only an MD5 transport checksum and size. An unfamiliar listing requires an authenticated HTTPS download, verification against that checksum and a local SHA-256 calculation before comparison or caching. A supplied SHA-256 always takes precedence. Size alone is insufficient. Manual downloads continue to require SHA-256 metadata.
 
 A server can store other passive version 1 data from compatible peers. For example, collection documents such as `mcp/servers.json` merge by ID or key and the newer `updatedAt`. The native desktop does not activate or export an arbitrary server definition, automation, credential or application document. Conversation events are projected through the workspace's portable serializer. The client preserves existing legacy model context on a matching cloud revision without installing it in the local runtime.
+
+## Reading saved previews
+
+The desktop checks the local snapshot first. On macOS and Linux, a missing snapshot can use the current background sync authorization only for a registered, retained thread in the same account’s completed sync checkpoint. The reader verifies cached bytes by SHA-256, including legacy folders and older manifests that omit an asset size. If needed, it requests the page under `/_preview/` on the configured server without redirects. The session and grant are checked again before the response is released. A failed or stale lookup returns no page and leaves the account signed in.
+
+The local `preview-assets` directory can contain files from unrelated projects. Background sync excludes that directory. An application can still explicitly stage eligible files under `remote/blobs`. See the [cloud preview integration](README.md#cloud-preview-integration) for the sandbox publication boundary.
 
 ## Operation and recovery
 

@@ -55,6 +55,12 @@ Manual transfers use the version 1 sync endpoints under `/api/sync/` for `manife
 - Optimization acts only on staged files. It migrates legacy previews to content-addressed gzip assets, verifies compressed agent logs and turn patches before removing originals, updates turn indexes and removes unreferenced assets after a five-minute grace period. Invalid manifests prevent garbage collection.
 - Limits include 20 MiB per thread, 256 MiB per workspace snapshot, 25 MiB per blob, 2 GiB of changed blobs per direction, 100,000 records or files per inventory, and 64 MiB per JSON response. Thread fetches start at 40 IDs and shrink on size errors. Small files below 256 KiB use batches targeting 2 MiB, with individual PUT fallback on a missing batch endpoint. Only idempotent sync requests have bounded retries.
 
+## Cloud preview integration
+
+`remote.read_preview` serves registered local snapshots and can recover missing pages through the [current sync account](SYNC.md#reading-saved-previews). The caller supplies a scheme URL, never a server, token or local file path. A server without the preview endpoint can return a missing page.
+
+`remote.publish_cloud_canvas` is a typed integration point for a trusted sandbox runner. It requires the runner’s `CloudPageAuthority` for the current server, account, project and thread along with the account’s active sync grant. It accepts fresh inline page input only, verifies the stored gzip asset, uploads that asset first and publishes its manifest last. A failed upload can resume only with the same input and call. This operation is unavailable through the desktop RPC and the current local turn runner never supplies cloud authority.
+
 ## Cloud host requirements
 
 The local candidate scan uses the project's first registered folder, three levels of subdirectories and up to 50 candidate files. It skips links, build directories and templates. A local Git repository can use the system Git `check-ignore` query. No secret file contents are sent by setup.

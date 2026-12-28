@@ -1,0 +1,186 @@
+/// Connected applications are queried only for their explicit read grants.
+/// A transport detail is for private classification. Only a trusted local
+/// diagnostic can become an error label on the card.
+namespace platform
+
+priv struct PreviewServer {
+    state: str
+    tools: Vec<str> = []
+}
+
+priv struct PreviewResult {
+    ok: bool = false
+    needs_auth: bool = false
+    text: str = ""
+    structured: str = "null"
+    detail: str = ""
+    diagnostic: str = ""
+}
+
+priv struct PreviewContext {
+    root: str
+    cwd: str
+    limit: u64
+}
+
+priv service PreviewMcp {
+    fn server(ctx: PreviewContext, name: str) -> PreviewServer
+    fn read(ctx: PreviewContext, name: str, tool: str, args: str) -> PreviewResult fails { Error }
+}
+
+priv layer NativePreviewMcp: PreviewMcp needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    fn server(ctx: PreviewContext, name: str) -> PreviewServer {
+        let tools = connectors.preview_grants(ctx.root, ctx.cwd, name)
+        let state = if tools.is_empty() { "disabled" } else { "connected" }
+        PreviewServer { state, tools }
+    }
+
+    fn read(ctx: PreviewContext, name: str, tool: str, args: str) -> PreviewResult fails { Error } {
+        let reply = connectors.preview_read(ctx.root, ctx.cwd, name, tool, args, ctx.limit)
+        PreviewResult { ok: bw.flag(reply, "ok"), needs_auth: bw.flag(reply, "needsAuth"),
+            text: bw.text(reply, "text"), structured: bw.raw(reply, "structuredContent"), detail: bw.text(reply, "error") }
+    }
+}
+
+priv fn check_preview_time(ctx: PreviewContext) needs { std.sys.Clock } fails { Error } {
+    if std.sys.Clock.now() >= ctx.limit { fail problem("Link preview timed out.") }
+}
+
+priv fn preview_call(ctx: PreviewContext, server: PreviewServer, source: str, tool: str, args: str) -> PreviewResult
+    needs { PreviewMcp, std.sys.Clock } fails { Error } {
+    if !server.tools.contains(tool) { return PreviewResult { needs_auth: true } }
+    check_preview_time(ctx)?
+    let result = PreviewMcp.read(ctx, source, tool, args)?
+    check_preview_time(ctx)?
+    result
+}
+
+priv fn preview_data(reply: PreviewResult) -> str {
+    if reply.structured != "null" { return reply.structured.clone() }
+    let text = reply.text.trim()
+    if bw.unique_json(text) { return text }
+    let fence = text.split("```")
+    if fence.len() < 3 { return "null" }
+    let data = fence[1].trim()
+    if data.starts_with("json") { data = data[4..data.len()].trim() }
+    if bw.unique_json(data) { data } else { "null" }
+}
+
+priv fn missing_item(source: str, text: str) -> bool {
+    let lower = text.ascii_lower_str()
+    if source == "linear" { return lower.contains("could not find referenced issue") }
+    if source == "plain" {
+        return lower.contains("thread not found") || lower.contains("could not find") || lower.contains("does not exist")
+    }
+    let marker = "404 not found"
+    let at = lower.find(marker) catch { std.NotFound {} => return false }
+    let end = at + marker.len()
+    if at > 0 && (std.text.is_ascii_alnum(lower.byte(at - 1)) || lower.byte(at - 1) == '_') { return false }
+    end == lower.len() || (!std.text.is_ascii_alnum(lower.byte(end)) && lower.byte(end) != '_')
+}
+
+priv fn preview_failure(item: Item, note: str) -> str {
+    let result = card_state(item, "error")
+    if note.is_empty() { return result }
+    bw.put(result, "error", bw.q(card_text(note)))
+}
+
+priv fn render_answer(item: Item, reply: PreviewResult) -> str fails { Error } {
+    if reply.needs_auth { return UNSUPPORTED }
+    if reply.ok {
+        let data = preview_data(reply)
+        if item.source == "linear" {
+            let nested = bw.raw(data, "issue")
+            let issue = if nested.starts_with("{") { nested } else { data }
+            if !bw.text(issue, "title").trim().is_empty() { return linear_card(item, issue, true)? }
+        } else if (try plain_card(item, data)) is .Ok(card) { return card }
+    }
+    let detail = if reply.detail.is_empty() { reply.text.clone() } else { reply.detail.clone() }
+    if missing_item(item.source, detail) { return card_state(item, "not-found") }
+    if !reply.ok { return preview_failure(item, reply.diagnostic) }
+    preview_failure(item, if item.source == "linear" { "Linear sent an issue with no title." }
+        else { "Could not read Plain thread details." })
+}
+
+priv fn connected_linear(ctx: PreviewContext, item: Item, server: PreviewServer) -> str
+    needs { PreviewMcp, std.sys.Clock } fails { Error } {
+    let fields = r#"["id","title","url","status","statusType","priority","assignee","team","updatedAt"]"#
+    let args = bw.put("{}", "id", bw.q(item.key))
+    let reply = preview_call(ctx, server, "linear", "get_issue", bw.put(args, "fields", fields))?
+    if !reply.ok && !reply.needs_auth {
+        let lower = reply.detail.ascii_lower_str()
+        if lower.contains("fields") || lower.contains("argument") || lower.contains("unrecognized") || lower.contains("additional") {
+            reply = preview_call(ctx, server, "linear", "get_issue", args)?
+        }
+    }
+    render_answer(item, reply)?
+}
+
+priv fn connected_github_read(ctx: PreviewContext, item: Item, server: PreviewServer, pull: bool) -> Response
+    needs { PreviewMcp, std.sys.Clock } fails { Error } {
+    let tool = if pull { "pull_request_read" } else { "issue_read" }
+    let parts = item.repo.split("/")
+    let key = if pull { "pullNumber" } else { "issue_number" }
+    let args = "{\"method\":\"get\",\"owner\":${bw.q(parts[0])},\"repo\":${bw.q(parts[1])},\"$key\":${item.number}}"
+    let reply = preview_call(ctx, server, "github", tool, args)?
+    if reply.needs_auth { return Response { status: 401, body: "" } }
+    let data = preview_data(reply)
+    if reply.ok && !bw.text(data, "title").trim().is_empty() { return Response { status: 200, body: data } }
+    let detail = if reply.detail.is_empty() { reply.text.clone() } else { reply.detail.clone() }
+    if missing_item("github", detail) { return Response { status: 404, body: "" } }
+    Response { status: 503, body: "" }
+}
+
+priv fn connected_github(ctx: PreviewContext, item: Item, server: PreviewServer) -> str
+    needs { PreviewMcp, std.sys.Clock } fails { Error } {
+    let pull = item.kind == "pull-request"
+    let first = connected_github_read(ctx, item, server, pull)?
+    if github_answer(item, first, .None)? is .Some(card) { return card }
+    let second = connected_github_read(ctx, item, server, !pull) catch { Error { .. } => Response { status: 503, body: "" } }
+    github_answer(item, first, .Some(second))? ?? card_state(item, "error")
+}
+
+priv fn fetch_connected(ctx: PreviewContext, item: Item) -> str needs { PreviewMcp, std.sys.Clock } fails { Error } {
+    check_preview_time(ctx)?
+    let server = PreviewMcp.server(ctx, item.source)
+    check_preview_time(ctx)?
+    if server.state != "connected" && server.state != "idle" && server.state != "connecting" { return UNSUPPORTED }
+    match item.source {
+        "linear" => connected_linear(ctx, item, server)?
+        "github" => connected_github(ctx, item, server)?
+        "plain" => {
+            let args = "{\"threadId\":${bw.q(item.key)},\"id\":${bw.q(item.key)}}"
+            for tool in ["get_thread", "getThread", "thread"] {
+                if server.tools.contains(tool) {
+                    return render_answer(item, preview_call(ctx, server, "plain", tool, args)?)?
+                }
+            }
+            UNSUPPORTED
+        }
+        _ => UNSUPPORTED
+    }
+}
+
+/// The direct GitHub token is the user's opt-in credential. A failed token
+/// request can fall back to a granted MCP read. A 401 carries no information
+/// about item visibility, while a 404 from a valid token is a real answer.
+priv fn link_preview(args: Vec<str>, root: str, cwd: str, timeout_ms: u64 = 15_000) -> str
+    needs { PreviewMcp, Http, std.sys.Clock, std.sys.Env } fails { Error } {
+    if args.len() != 1 { fail invalid() }
+    let href = string_arg(args[0], 2000)?
+    let .Some(item) = match_link(href) else { return UNSUPPORTED }
+    let limit = std.sys.Clock.now().saturating_add(timeout_ms * 1_000_000)
+    let ctx = PreviewContext { root: root.clone(), cwd: cwd.clone(), limit }
+    let key = if item.source == "github" { "BLOODYWERK_GITHUB_TOKEN" } else { "BLOODYWERK_LINEAR_KEY" }
+    let public = (std.sys.Env.var("BLOODYWERK_PUBLIC_PREVIEWS") ?? "") == "1"
+    let token = std.sys.Env.var(key) ?? ""
+    let direct = resolve_preview(item, token, public, limit)
+    if std.sys.Clock.now() >= limit { return preview_failure(item, "Link preview timed out.") }
+    if bw.text(direct, "state") == "ok" {
+        if !token.is_empty() && direct.contains(token) { return card_state(item, "error") }
+        return direct
+    }
+    let via_app = fetch_connected(ctx, item) catch { Error { message } => preview_failure(item, message) }
+    if bw.text(via_app, "state") == "ok" || direct == UNSUPPORTED { return via_app }
+    direct
+}
