@@ -51,6 +51,8 @@ Selective commits build a private index from HEAD and refresh only the selected 
 
 When `commitAttribution` is enabled, the host adds the selected model and effort to staged thread commits and suggested messages. It records helper labels from the thread's agent events at turn completion. A successful thread commit consumes helper credit. A rejected commit, a suggestion or a Place commit leaves the credit available. Place commits keep the supplied message. Host callers can request the current trailer reminder with `git_commit_note`.
 
+The host keeps the last processed helper event sequence and pending labels in a private per-thread workspace record. With attribution off, helper events advance the sequence without saving new labels. A repeated turn notification after enabling attribution cannot recover those helpers. A plain staged commit can clear damaged credit without first decoding it.
+
 For a local commit preview, pass authorized `CommitFolder` entries to `staged_diff`. The result contains the staged stat and patch plus up to fifteen recent commit subjects. The default limit is 60,000 UTF-16 units. A trailing notice counts omitted units. This helper reads only the requested folders and never sends patches to a model. The `suggestCommitMessage` RPC still returns a local subject based on file names.
 
 Thread diffs resolve successful tool edits by file and replay them against the same pinned Git blobs used to display each diff. Batches contain up to 32 paths. Each blob is read by byte length and checked for binary data before decoding. A missing HEAD entry stays distinct from a tracked empty file.
