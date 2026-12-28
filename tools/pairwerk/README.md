@@ -1,0 +1,33 @@
+# Pairwerk reference reuse
+
+Run the parity launcher from a clean checkout. The default is a full comparison. Use fresh references for consolidated releases, shared CI and module shards. Local incremental runs may reuse successful Werk invocations. Every reported comparison still needs a new native Blood verdict.
+
+## Runner interface
+
+These are internal commands for the trusted parity launcher. Use a new, private, canonical scratch directory (mode `0700`) for each run.
+
+```text
+pairwerk plan SCRATCH
+pairwerk cache-restore PLATFORM SCRATCH .local/reference-cache
+pairwerk cache-store PLATFORM SCRATCH .local/reference-cache
+pairwerk compare PLATFORM REVISION SCRATCH build/OUTPUT [.local/reference-cache]
+```
+
+1. Verify the full upstream commit, tree, extracted files and scenario inventory. Generate the plan and exact native selection. Record the pinned Node version in `node.txt` and the runner details below in `runtime.tsv`.
+2. For local reuse, restore before running any tests. The command writes `pending.tsv` with only the missing rows of `plan.tsv` in the same order and format. An empty file means the dependency installation and reference invocations can be skipped. On a full run, omit restore and use the complete plan.
+3. Execute the required references with the same frozen dependencies, reviewed isolation profile and disposable fixtures as a full run. Reverify the extracted tree. Store the new outcomes only after verification. Calling store without restore refreshes the entire selection. A full run can also omit store to avoid accessing any cache.
+4. Execute the original native selection with the native engine and Blood's verdict cache disabled. Supply the cache argument to compare only after restore. Compare rechecks the current plan, environment and every restored receipt. A changed or missing receipt stops the comparison. Start again with a fresh scratch directory.
+
+The runtime file has one tab-separated row with a final LF. Its seven fields, in order, are the platform (`macos` or `linux`), machine architecture, OS kernel release, SHA-256 of the Node runtime, pnpm version (`12.4.2`), isolation tool (`sandbox-exec` or `bwrap`) and SHA-256 of that executable. Use the launcher to fingerprint the exact Node 24.22.3 installation, including shared runtime components where applicable.
+
+## Validation and trust
+
+One receipt covers one reviewed source file and its exact selector. The key includes the full pin and tree, upstream file inventory and pnpm lock blob, test path, blob, case identities and literal names, exact pattern, runtime fields, runner and isolation sources, Blood workspace and dependency lock, and cache schema. The full upstream tree covers imported modules and fixture inputs. A new selection in one file leaves the keys of other unchanged files intact. A change to the runtime, verified upstream tree, dependency lock or isolation configuration invalidates the affected receipts.
+
+Only zero-exit TAP 13 runs with complete numbered records, matching titles, nested plans, metadata and a consistent final summary qualify. A skipped, todo, cancelled, failed, missing or extra test prevents reuse of that file. A failed refresh retires the old receipt. A parent that runs additional, unselected children can still be measured fresh.
+
+Pairwerk keeps the cache at `.local/reference-cache/` (mode `0700`) and generates a separate random 32-byte authentication key at `.local/reference-cache.key` (mode `0600`). Receipt files contain the schema, key digest, test count, original TAP digest, whole milliseconds and an HMAC-SHA-256 tag. The verifier reconstructs titles from the validated selection. It never takes paths, names or status strings from a cache entry. A separate authenticated record binds the restored set to the scratch directory and native selection.
+
+Trust the checkout, the local user, the parity launcher and the isolated producers of the raw results. Anyone able to read the signing key or invoke store on fabricated local inputs is inside that trust boundary. Never import a key, populate the cache from a shared artifact, upload the cache or sign raw output from an untrusted source. Discard the cache and key if their provenance is uncertain. Comparison evidence contains the reference provenance, original TAP digest, per-file key digest and `reference_cached` flag. The key, raw TAP, diagnostics and native verdict contents stay private.
+
+The restore message reports the sum of historical Node durations for verified hits, rounded down per invocation. It excludes installation, launcher overhead and native execution. Measure wall time separately when comparing end-to-end turnaround.
