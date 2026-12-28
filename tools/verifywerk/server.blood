@@ -1,0 +1,274 @@
+/// One poll loop owns the script cursor and all live sockets. Delays and
+/// deliberate hangs on one response leave the control routes available.
+namespace verifywerk
+
+priv bundle Loop = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv const LISTENER: u64 = std.u64.MAX
+priv const MAX_CLIENTS: u64 = 8
+priv const READ_LIMIT_NS: u64 = 5_000_000_000
+priv const STREAM_LIMIT_NS: u64 = 120_000_000_000
+
+@derive(Copy, Eq)
+priv enum Phase { Reading, Writing, Hanging, Done, Aborted }
+
+priv struct Client {
+    phase: Phase = .Reading
+    deadline: u64
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    request: Request = Request { method: "", target: "" }
+    body_start: u64 = 0
+    sequence: u64 = 0
+    status: u64 = 0
+    due: u64 = 0
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    blocked: bool = false
+    events: Vec<str> = []
+    next: u64 = 0
+    delay_ns: u64 = 0
+    hang: bool = false
+}
+
+priv struct Server {
+    port: u16
+    limit: u64
+    accepted: u64 = 0
+    active: u64 = 0
+    clients: Vec<Client> = []
+}
+
+priv fn complete_request(mut client: Client, port: u16) -> bool fails { Problem } {
+    if client.body_start == 0 {
+        let end = std.bytes.find(client.rx.view_of(), 0, client.rx.len(), b"\r\n\r\n")
+        if end == client.rx.len() {
+            if end > MAX_HEADER + 3 { fail problem("HTTP headers are too large.") }
+            return false
+        }
+        if end > MAX_HEADER { fail problem("HTTP headers are too large.") }
+        let text = client.rx.to_str_range(0, end) catch { _ => fail problem("Invalid HTTP header bytes.") }
+        client.request = headers(text, port)?
+        client.body_start = end + 4
+    }
+    let total = client.body_start + client.request.length
+    if client.rx.len() > total { fail problem("Unexpected bytes beyond body.") }
+    if client.rx.len() < total { return false }
+    if client.request.length > 0 {
+        client.request.body = client.rx.to_str_range(client.body_start, total) catch { _ => fail problem("Expected UTF-8.") }
+    }
+    true
+}
+
+priv fn begin_reply(mut client: Client, move reply: Response, now: u64) {
+    client.rx = std.bytes.Bytes.new()
+    client.request = Request { method: "", target: "" }
+    client.phase = .Writing
+    client.status = reply.status
+    client.deadline = now + STREAM_LIMIT_NS
+    client.due = now + reply.first_delay * 1_000_000
+    client.delay_ns = reply.chunk_delay * 1_000_000
+    client.hang = reply.hang
+    client.tx.push_str("HTTP/1.1 ${reply.status} Fixture\r\nConnection: close\r\nCache-Control: no-cache\r\n")
+    if reply.events.is_empty() {
+        client.tx.push_str("Content-Type: application/json\r\nContent-Length: ${reply.body.len()}\r\n\r\n")
+        client.tx.push_str(reply.body)
+    } else {
+        client.tx.push_str("Content-Type: text/event-stream\r\n\r\n")
+        if client.delay_ns == 0 {
+            for frame in reply.events { client.tx.push_str(frame) }
+        } else {
+            client.events = move reply.events
+        }
+    }
+}
+
+priv fn receive(fd: std.os.Fd, mut client: Client, port: u16, mut model: Model, now: u64)
+    needs { std.sys.Net, std.sys.Clock } {
+    let n = std.sys.Net.recv_upto(fd, mut client.rx, 65_536) catch {
+        e => {
+            if !(e.kind is .WouldBlock) && !e.is_interrupted() { client.phase = .Aborted }
+            return
+        }
+    }
+    if n == 0 || client.phase != .Reading { client.phase = .Aborted; return }
+    let ready = complete_request(mut client, port) catch {
+        Problem { message } => {
+            begin_reply(mut client, error_response(400, message), now)
+            return
+        }
+    }
+    if !ready { return }
+    let before = model.sequence
+    let reply = respond(mut model, client.request, std.sys.Clock.wall()) catch {
+        Problem { message } => error_response(400, message)
+    }
+    if model.sequence > before { client.sequence = model.sequence }
+    begin_reply(mut client, move reply, now)
+}
+
+/// Stop after a bounded burst so a slow or very large stream cannot
+/// monopolize the listener. Wait for writability only after backpressure.
+priv fn flush(fd: std.os.Fd, mut client: Client, now: u64) needs { std.sys.Net } {
+    if client.phase != .Writing || now < client.due { return }
+    for _ in 0..32 {
+        if client.sent < client.tx.len() {
+            let count = std.sys.Net.send_from(fd, client.tx, client.sent) catch {
+                e => {
+                    if !(e.kind is .WouldBlock) && !e.is_interrupted() { client.phase = .Aborted }
+                    return
+                }
+            }
+            if count == 0 { client.phase = .Aborted; return }
+            client.sent += count
+            if client.sent < client.tx.len() { return }
+        }
+        client.sent = 0
+        client.tx = std.bytes.Bytes.new()
+        let index = client.next
+        if index == client.events.len() {
+            client.phase = if client.hang { .Hanging } else { .Done }
+            return
+        }
+        client.tx.push_str(client.events[index])
+        client.next += 1
+        // Delay after each text, reasoning or tool delta. The role, finish
+        // marker, usage and DONE frames are delivered without extra pauses.
+        if index > 1 && (client.hang || index + 2 < client.events.len()) {
+            client.due = now + client.delay_ns
+            return
+        }
+    }
+}
+
+priv fn finish_log(mut model: Model, client: Client) {
+    if client.sequence == 0 { return }
+    // A reset or history eviction can remove a streaming record. Never
+    // attribute its completion to a newer request in the same slot.
+    for i in 0..model.requests.len() {
+        if model.requests[i].n != client.sequence { continue }
+        model.requests[i].status = if client.phase == .Aborted { "aborted" }
+            else if client.status >= 400 { "error" } else { "done" }
+        return
+    }
+}
+
+priv fn close_sockets(move sockets: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
+    Vec.drain_with<Option<std.os.Fd>>(move sockets) { move held =>
+        if move held is .Some(socket) { std.sys.Net.close_quiet(move socket) }
+    }
+}
+
+priv fn open_server(listener: std.os.Fd, mut poller: std.sys.Poller, limit: u64) -> Server
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    Server { port: std.sys.Net.local_port(listener)?, limit }
+}
+
+priv fn accept_clients(listener: std.os.Fd, mut server: Server, mut poller: std.sys.Poller,
+    mut sockets: Vec<Option<std.os.Fd>>, now: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    for _ in 0..MAX_CLIENTS {
+        let fd: std.os.Fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(socket) => move socket
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.is_interrupted() { return }
+                fail e
+            }
+        }
+        let slot = sockets.len_linear()
+        for i in 0..sockets.len_linear() { if sockets[i] is .None { slot = i; break } }
+        if slot == MAX_CLIENTS { std.sys.Net.close_quiet(move fd); continue }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable)) catch {
+            e => { std.sys.Net.close_quiet(move fd); fail e }
+        }
+        let client = Client { deadline: now + READ_LIMIT_NS }
+        if slot == sockets.len_linear() {
+            sockets.push_linear(.Some(move fd))
+            server.clients.push(move client)
+        } else {
+            let old = std.mem.replace<Option<std.os.Fd>>(mut sockets[slot], .Some(move fd))
+            if move old is .Some(previous) { std.sys.Net.close_quiet(move previous) }
+            server.clients[slot] = move client
+        }
+        server.accepted += 1
+        server.active += 1
+        if server.accepted == server.limit {
+            std.sys.Poll.deregister_fd(mut poller, listener.borrow())?
+            return
+        }
+    }
+}
+
+priv fn next_wait(server: Server, now: u64, budget: u64) -> u64 {
+    let wait = budget
+    for client in server.clients {
+        if client.phase == .Done || client.phase == .Aborted { continue }
+        wait = std.num.min(wait, client.deadline.saturating_sub(now))
+        if client.phase == .Writing && !client.blocked { wait = std.num.min(wait, client.due.saturating_sub(now)) }
+    }
+    wait
+}
+
+priv fn poll_once(listener: std.os.Fd, mut server: Server, mut model: Model,
+    mut poller: std.sys.Poller, mut sockets: Vec<Option<std.os.Fd>>, budget: u64)
+    needs { Loop } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let wait = next_wait(server, std.sys.Clock.now(), budget)
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait)) catch {
+        e => { if e.is_interrupted() { return }; fail e }
+    }
+    let now = std.sys.Clock.now()
+    let port = server.port
+    let ready = false
+    for event in events {
+        let i = event.token.raw
+        if i == LISTENER { ready = true; continue }
+        if i >= server.clients.len() { continue }
+        if sockets[i] is .Some(fd) {
+            if event.readable { receive(fd, mut server.clients[i], port, mut model, now) }
+            else if event.error || event.hangup { server.clients[i].phase = .Aborted }
+        }
+    }
+    for i in 0..server.clients.len() {
+        if sockets[i] is .None { continue }
+        if now >= server.clients[i].deadline {
+            if server.clients[i].phase == .Reading {
+                begin_reply(mut server.clients[i], error_response(400, "Request timed out."), now)
+            } else { server.clients[i].phase = .Aborted }
+        }
+        if sockets[i] is .Some(fd) {
+            flush(fd, mut server.clients[i], now)
+            let blocked = server.clients[i].phase == .Writing && server.clients[i].due <= now &&
+                server.clients[i].sent < server.clients[i].tx.len()
+            if blocked != server.clients[i].blocked && (server.clients[i].phase == .Writing || server.clients[i].phase == .Hanging) {
+                let interest = std.sys.Interest.of(.Readable)
+                if blocked { interest = interest.with(.Writable) }
+                std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, interest)?
+                server.clients[i].blocked = blocked
+            }
+        }
+        if server.clients[i].phase == .Aborted || server.clients[i].phase == .Done {
+            finish_log(mut model, server.clients[i])
+            let old = std.mem.replace<Option<std.os.Fd>>(mut sockets[i], .None)
+            if move old is .Some(socket) {
+                std.sys.Poll.deregister_fd(mut poller, socket.borrow()) ?? ()
+                std.sys.Net.close_quiet(move socket)
+            }
+            server.clients[i] = Client { phase: .Done, deadline: 0 }
+            server.active -= 1
+        }
+    }
+    if ready && (server.limit == 0 || server.accepted < server.limit) {
+        accept_clients(listener, mut server, mut poller, mut sockets, now)?
+    }
+}
+
+priv fn serve_connections(listener: std.os.Fd, mut model: Model, count: u64) needs { Loop } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let sockets = Vec.new_linear<Option<std.os.Fd>>()
+    defer close_sockets(move sockets)
+    let server = open_server(listener, mut poller, count)?
+    while count == 0 || server.accepted < count || server.active > 0 {
+        poll_once(listener, mut server, mut model, mut poller, mut sockets, 1_000_000_000)?
+    }
+}
