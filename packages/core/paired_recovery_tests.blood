@@ -1,0 +1,171 @@
+namespace core
+
+priv fn paired_drop(mut t: Turn, text: str, error: str, timing: str) {
+    if !text.is_empty() { emit(mut t, "assistant.delta", "\"text\":${bw.q(text)}") }
+    provider_failure(mut t, error, text, timing, 100 + bw.num(timing, "ms"))
+}
+
+test "An overloaded response schedules retrying then waiting before recovery" {
+    let t = paired_turn("hello", r#"{"maxSteps":1}"#)
+    let error = bw.put(UNAVAILABLE, "responseHeaders", r#"{"retry-after-ms":"20"}"#)
+    assert may_call_model(mut t)
+    provider_failure(mut t, error, "", r#"{"ms":500,"received":false}"#, 600)
+    assert t.delay_ms == 20 && may_call_model(mut t)
+    provider_waiting(mut t, 620)
+    receive(mut t, r#"{"text":"Recovered!","finishReason":"stop","usage":{"input":10,"output":5}}"#, 621)
+    finish(mut t, "{}", 521)
+    assert !may_call_model(mut t)
+    assert t.steps == 1 && t.status == "completed"
+    assert bw.text(turn_events(t, "turn.finished")[0], "status") == "completed"
+    let statuses = turn_events(t, "model.status")
+    assert statuses.len() == 2
+    assert bw.text(statuses[0],"phase") == "retrying"
+    assert bw.text(statuses[1],"phase") == "waiting"
+    for event in statuses {
+        assert bw.num(event,"attempt") == 2
+        assert bw.num(event,"maxAttempts") == 3
+        assert bw.text(event,"reason") == "503 overloaded"
+    }
+}
+
+test "A second first-response timeout ends the turn with a two-attempt diagnostic" {
+    let t = paired_turn("hello", "{}")
+    let timing = r#"{"timedOut":true,"ms":60,"firstResponseTimeoutMs":60,"backoffMs":[0,0]}"#
+    for i in 0..2u64 {
+        assert may_call_model(mut t)
+        provider_failure(mut t, r#"{"error":"First response timed out"}"#, "", timing, 160 + i * 60)
+    }
+    assert !may_call_model(mut t)
+    finish(mut t, "{}", 120)
+    let done = turn_events(t, "turn.finished")
+    assert done.len() == 1 && bw.text(done[0],"status") == "failed"
+    assert bw.text(done[0],"error").starts_with("The model provider did not respond within 0s (tried 2 times)")
+}
+
+test "A first-response timeout lowers the cap to two while a good retry completes" {
+    let t = paired_turn("hello", "{}")
+    let timing = r#"{"timedOut":true,"ms":60,"firstResponseTimeoutMs":60,"backoffMs":[10,10]}"#
+    assert may_call_model(mut t)
+    provider_failure(mut t, r#"{"error":"First response timed out"}"#, "", timing, 160)
+    assert may_call_model(mut t) && t.delay_ms == 10
+    provider_waiting(mut t,170)
+    receive(mut t,r#"{"text":"Back online"}"#,171)
+    assert !may_call_model(mut t) && t.status == "completed" && t.text == "Back online"
+    let retry = turn_events(t,"model.status")[0]
+    assert bw.text(retry,"phase") == "retrying" && bw.text(retry,"reason") == "Response timed out"
+    assert bw.num(retry,"attempt") == 2 && bw.num(retry,"maxAttempts") == 2
+}
+
+test "Reasoning end after a stalled stream preserves sixty-five seconds of silence" {
+    let t = paired_turn("hello", "{}")
+    let timing = r#"{"ms":65000,"quietMs":65000,"received":true,"backoffMs":[0,0]}"#
+    for i in 1..4u64 {
+        assert may_call_model(mut t)
+        provider_failure(mut t, r#"{"code":"UND_ERR_SOCKET","message":"terminated"}"#,"",timing, 100 + i * 65000)
+    }
+    finish(mut t,"{}",195000)
+    let done = turn_events(t,"turn.finished")
+    assert done.len() == 1 && bw.text(done[0],"status") == "failed"
+    assert bw.text(done[0],"error").contains("nothing had arrived for the last 1m 5s")
+    assert !bw.text(done[0],"error").contains("mid-reply")
+}
+
+test "A reasoning-only stream reset adds no assistant text to the retry" {
+    let t = paired_turn("hello","{}")
+    assert may_call_model(mut t)
+    paired_drop(mut t,"",RESET,r#"{"received":true,"backoffMs":[0,0]}"#)
+    assert may_call_model(mut t)
+    for row in bw.items(prompt_messages(t)) { assert bw.text(row,"role") != "assistant" }
+    receive(mut t,r#"{"text":"All good!"}"#,102)
+    assert t.status == "completed" && t.text == "All good!" && !may_call_model(mut t)
+}
+
+test "A partial stream appears in the retry and merges into a single saved answer" {
+    let t = paired_turn("explain","{}")
+    assert may_call_model(mut t)
+    paired_drop(mut t,"Part one, ",RESET,r#"{"received":true,"backoffMs":[0,0]}"#)
+    assert may_call_model(mut t)
+    let retry = bw.items(prompt_messages(t))
+    assert retry.len() == 3
+    assert retry[1] == role_message("assistant","Part one, ")
+    assert bw.text(retry[2],"content").contains("Continue seamlessly")
+    receive(mut t,r#"{"text":"part two."}"#,102)
+    assert t.status == "completed" && t.text == "Part one, part two." && !may_call_model(mut t)
+    assert t.messages == [role_message("user","explain"),role_message("assistant","Part one, part two.")]
+}
+
+test "An interrupted tool input closes as failed and only the replacement call runs" {
+    let t = paired_turn("run ping", r#"{"policy":"auto"}"#)
+    let error = r#"{"code":"ECONNRESET","interruptedTool":true,"interruptedToolId":"c1","interruptedToolName":"ping"}"#
+    paired_drop(mut t,"Running ping. ",error,r#"{"backoffMs":[0,0]}"#)
+    assert current(t).is_none() && may_call_model(mut t)
+    assert last_prompt_text(prompt_messages(t)).contains("NOT executed")
+    receive(mut t,r#"{"toolCalls":[{"name":"ping","id":"c2","arguments":{"value":"ok"}}]}"#,103)
+    let runs: u64 = 0
+    while current(t) is .Some(call) {
+        assert call.id == "c2" && call.name == "ping"
+        begin_tool(mut t,104)
+        let result = "pong:${bw.text(call.input,"value")}"
+        tool_result(mut t,true,result,result,105)
+        runs += 1
+    }
+    assert runs == 1 && may_call_model(mut t)
+    receive(mut t,r#"{"text":"Done."}"#,106)
+    assert t.status == "completed"
+    let starts = turn_events(t,"tool.started")
+    let done = turn_events(t,"tool.finished")
+    assert starts.len() == 2 && done.len() == 2
+    assert bw.text(starts[0],"callId") == "c1" && bw.text(done[0],"callId") == "c1"
+    assert bw.raw(done[0],"ok") == "false" && bw.text(done[1],"output") == "pong:ok"
+}
+
+test "A later stream failure never repeats an already completed tool" {
+    let t = paired_turn("mutate 42",r#"{"policy":"auto"}"#)
+    assert may_call_model(mut t)
+    receive(mut t,r#"{"toolCalls":[{"id":"c1","name":"mutate","arguments":{"id":"42"}}]}"#,101)
+    let runs: u64 = 0
+    while current(t) is .Some(call) {
+        begin_tool(mut t,102)
+        let output = "mutated:${bw.text(call.input,"id")}"
+        tool_result(mut t,true,output,output,103)
+        runs += 1
+    }
+    assert may_call_model(mut t) && runs == 1
+    paired_drop(mut t,"Updated ",RESET,r#"{"backoffMs":[0,0]}"#)
+    assert may_call_model(mut t) && current(t).is_none()
+    assert prompt_messages(t).contains("mutated:42")
+    receive(mut t,r#"{"text":"item 42."}"#,105)
+    assert t.status == "completed" && t.text == "Updated item 42."
+    assert turn_events(t,"tool.started").len() == 1 && turn_events(t,"tool.finished").len() == 1
+    assert !may_call_model(mut t)
+}
+
+test "A provider error finish after visible text can resume without duplicating the prefix" {
+    let t = paired_turn("greet","{}")
+    let attempts = paired_attempts(mut t, [r#"{"text":"Hello ","finishReason":"error","usage":{"input":10,"output":5}}"#, r#"{"text":"world!","finishReason":"stop"}"#])
+    assert attempts.len() == 2 && t.status == "completed"
+    assert t.text == "Hello world!"
+}
+
+test "A stalled answer retries once and keeps the prefix" {
+    let t = paired_turn("stream","{}")
+    let timing = r#"{"ms":50,"received":true,"stalled":true,"streamStallTimeoutMs":50,"backoffMs":[0,0]}"#
+    assert may_call_model(mut t)
+    paired_drop(mut t,"Before stall, ",r#"{"error":"Stream stalled mid-response"}"#,timing)
+    assert may_call_model(mut t) && t.recovery.maximum == 2
+    receive(mut t,r#"{"text":"after stall."}"#,152)
+    assert t.status == "completed" && t.text == "Before stall, after stall."
+    assert !may_call_model(mut t)
+}
+
+test "Three stream drops preserve the full visible prefix once and exhaust retries" {
+    let t = paired_turn("keep dropping","{}")
+    let calls: u64 = 0
+    for i in 1..5u64 {
+        if !may_call_model(mut t) { break }
+        paired_drop(mut t,"chunk$i ",RESET,r#"{"backoffMs":[0,0]}"#)
+        calls += 1
+    }
+    assert t.status == "failed" && calls == 3
+    assert t.messages == [role_message("user","keep dropping"),role_message("assistant","chunk1 chunk2 chunk3 ")]
+}

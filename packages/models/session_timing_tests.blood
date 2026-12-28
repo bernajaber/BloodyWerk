@@ -1,0 +1,108 @@
+namespace models
+
+test "Session timing validates optional independent watchdogs and keeps probe limits separate" {
+    provide { std.sys.Clock.Test } {
+        let ordinary = turn_deadline("{}", false)?
+        let active = turn_deadline(r#"{"sessionTurn":true}"#, false)?
+        assert ordinary.budget == 120_000_000_000 && active.budget == 300_000_000_000
+        assert turn_deadline(r#"{"sessionTurn":true,"timeoutMs":800}"#, true)?.budget == 30_000_000_000
+        assert turn_deadline(r#"{"sessionTurn":true,"timeoutMs":800}"#, false)?.budget == 800_000_000
+        let defaulted = session_timing("{}", 123, true)?
+        assert defaulted.first_ms == 90_000 && defaulted.stall_ms == 120_000 && defaulted.last == 123
+        let disabled = session_timing(r#"{"firstResponseTimeoutMs":0,"streamStallTimeoutMs":0}"#, 0, true)?
+        std.sys.Clock.Test.advance(std.time.millis(250_000))
+        assert watchdog_left(disabled, 123)? == 123
+        disabled.received = true
+        assert watchdog_left(disabled, 123)? == 123
+        for field in ["firstResponseTimeoutMs", "streamStallTimeoutMs"] {
+            for bad in ["-1", "1.25", "300001", "false", "\"500\""] {
+                let input = bw.put("{}", field, bad)
+                assert (try session_timing(input, 0, true)).is_err()
+                assert session_timing(input, 0, false)?.first_ms == 0
+            }
+        }
+    }
+}
+
+test "Session timing ignores controls while private reasoning text and tool input reset the stall clock" {
+    provide { std.sys.Clock.Test } {
+        let live = Live { timing: session_timing("{}", 0, true)?, reply: Reply { session_turn: true } }
+        std.sys.Clock.Test.advance(std.time.millis(89_999))
+        chat_event(mut live.reply, r#"{"choices":[{"delta":{"role":"assistant","content":""}}]}"#)?
+        observe_parts(mut live)
+        assert !live.timing.received && watchdog_left(live.timing, 50_000_000)? == 1_000_000
+        chat_event(mut live.reply, r#"{"choices":[{"delta":{"reasoning_content":"private"}}]}"#)?
+        observe_parts(mut live)
+        assert live.timing.received && live.reply.text.is_empty()
+        std.sys.Clock.Test.advance(std.time.millis(119_999))
+        chat_event(mut live.reply, r#"{"choices":[{"delta":{"reasoning_content":"more"}}]}"#)?
+        observe_parts(mut live)
+        assert watchdog_left(live.timing, 200_000_000_000)? == 120_000_000_000
+        std.sys.Clock.Test.advance(std.time.millis(65_000))
+        chat_event(mut live.reply, r#"{"choices":[],"usage":{"completion_tokens":10}}"#)?
+        observe_parts(mut live)
+        let failure = timed_failure(problem("Connection lost"), live.timing)
+        assert bw.flag(failure.metadata, "received") && bw.num(failure.metadata, "quietMs") == 65_000
+        assert !failure.metadata.contains("private") && !failure.metadata.contains("more")
+        chat_event(mut live.reply, r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"read","arguments":""}}]}}]}"#)?
+        observe_parts(mut live)
+        assert watchdog_left(live.timing, 200_000_000_000)? == 120_000_000_000
+        std.sys.Clock.Test.advance(std.time.millis(40_000))
+        chat_event(mut live.reply, r#"{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{"}}]}}]}"#)?
+        observe_parts(mut live)
+        assert watchdog_left(live.timing, 200_000_000_000)? == 120_000_000_000
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        chat_event(mut live.reply, r#"{"choices":[{"delta":{"content":"hello"}}]}"#)?
+        observe_parts(mut live)
+        assert watchdog_left(live.timing, 200_000_000_000)? == 120_000_000_000
+        std.sys.Clock.Test.advance(std.time.millis(120_000))
+        assert (try watchdog_left(live.timing, 1)).is_err()
+    }
+}
+
+priv fn stalled_session(chunk: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks, StopRequest } fails { std.sys.IoError } {
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let req = r#"{"model":"custom/test","messages":[{"role":"user","content":"Wait"}],"stream":true,"sessionTurn":true,"firstResponseTimeoutMs":1000,"streamStallTimeoutMs":120}"#
+    let request = bw.put(req, "baseUrl", bw.q("http://127.0.0.1:$port/v1"))
+    let (result, closed) = scope {
+        let server = fork { observe_stall(listener, "/v1/chat/completions", chunk) }
+        let reply = complete(request)
+        (reply, server.join_ok())
+    }
+    assert closed && !bw.flag(result, "ok") && bw.flag(result, "isRetryable")
+    assert bw.text(result, "code") == "ETIMEDOUT"
+    result
+}
+
+test "Session timing aborts a real keepalive-only connection and reports a first response timeout" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, IgnoreSignal } {
+        let result = stalled_session(": keep-alive\n\ndata: {\"choices\":[]}\n\n")?
+        assert bw.flag(result, "timedOut") && bw.num(result, "firstResponseTimeoutMs") == 1000
+        assert bw.raw(result, "received") == "false" && bw.num(result, "quietMs") >= 1000
+        assert bw.raw(result, "streamStallTimeoutMs") == "null" && !bw.flag(result, "stalled")
+    }
+}
+
+test "Session timing aborts a reasoning-only stalled connection without leaking private text" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, IgnoreSignal } {
+        let result = stalled_session(events([r#"{"choices":[{"delta":{"reasoning":"private"}}]}"#]))?
+        assert bw.flag(result, "stalled") && bw.num(result, "streamStallTimeoutMs") == 120
+        assert bw.flag(result, "received") && bw.num(result, "quietMs") >= 120 && !result.contains("private")
+        assert bw.raw(result, "firstResponseTimeoutMs") == "null" && !bw.flag(result, "timedOut")
+    }
+}
+
+test "Session timing preserves the last real delta on an error in the same chunk" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let chunk = events([r#"{"choices":[{"delta":{"content":"hello"}}]}"#, r#"{"error":{"message":"private"}}"#])
+        let (reply, seen) = loopback_turn("custom/test", ",\"sessionTurn\":true,\"stream\":true", [fixture_reply(200, chunk)])?
+        assert seen.len() == 1 && !bw.flag(reply, "ok") && bw.flag(reply, "received")
+        assert bw.raw(reply, "quietMs") != "null" && !reply.contains("private")
+        let preflight = complete(r#"{"sessionTurn":true,"model":""}"#)
+        assert !bw.flag(preflight, "ok") && bw.raw(preflight, "received") == "false"
+        assert bw.raw(preflight, "quietMs") == "0"
+    }
+}
