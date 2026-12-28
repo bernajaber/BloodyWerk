@@ -1,0 +1,163 @@
+namespace connectors
+
+priv struct SessionCall {
+    selected: ActiveTool,
+    peer: ToolPeer,
+    id: u64,
+    tool: str,
+    info: str,
+    input: str,
+    binding: str
+}
+
+priv fn changed_tool(tool: str) -> Problem {
+    Problem { message: "The definition of $tool changed. Look it up again before calling it.", stop_stream: true }
+}
+
+priv fn select_for_call(session: ToolSession, tool: str, input: str, restricted: bool) -> SessionCall
+    needs { BoundServices } fails { Problem } {
+    if !valid_name(tool,true) { fail denied() }
+    ensure_listing(session,false)?
+    let missing = session.view.with { view =>
+        let present = false
+        for item in view.tools { if bw.text(item,"name") == tool { present = true } }
+        !present && session_status(view) == "connected"
+    }
+    if missing { ensure_listing(session,true)? }
+    let (info,peer,id) = session.view.with { mut view =>
+        if session_status(view) == "reconnecting" {
+            fail Problem { message: "MCP session reconnecting.", expired_session: true }
+        }
+        if session_status(view) != "connected" || view.dirty || view.busy || view.next_id == std.u64.MAX {
+            fail session_gone()
+        }
+        let item = if restricted { read_operation(view.tools,tool)? } else { select_native(view.tools,tool)? }
+        let number = view.next_id
+        view.next_id += 1
+        (item,view.peer.clone(),number)
+    }
+    let body = checked(input,false) catch { Problem { .. } => fail invalid_arguments(tool,info) }
+    if !is_object(body) { fail invalid_arguments(tool,info) }
+    let selected = session_selection(session,tool)?
+    if selected.access != bw.text(info,"access") { fail changed_tool(tool) }
+    let original = tool_binding(session.root,session.cwd,session.policy,tool,selected,digest(stable(body)))
+    let binding = digest("mcp/session-tool/1\0${session.instance}:${peer.generation}:$original:${digest(stable(info))}")
+    SessionCall { selected,peer,id,tool: tool.clone(),info,input: body,binding }
+}
+
+priv fn invalid_arguments(tool: str, info: str) -> Problem {
+    Problem { message: "Arguments must be an object matching $tool's input schema.\nInput schema: ${bw.raw(info,"inputSchema")}" }
+}
+
+priv layer LiveOperation(session: ToolSession, call: SessionCall): ToolCheck needs { BoundServices } {
+    fn before_call() fails { Problem } {
+        let current = session_selection(session,call.tool)?
+        if current.entry.server != call.selected.entry.server || current.entry.grant != call.selected.entry.grant ||
+            current.entry.definition != call.selected.entry.definition { fail changed_account() }
+        let valid = session.view.with { view =>
+            if view.peer.generation != call.peer.generation && !view.closed {
+                fail Problem { message: "MCP session reconnecting.", expired_session: true }
+            }
+            session_status(view) == "connected" && !view.dirty && !view.busy &&
+                view.peer.generation == call.peer.generation && view.tools.contains(call.info)
+        }
+        if !valid { fail changed_tool(call.tool) }
+        checkpoint()?
+    }
+}
+
+priv fn check_output(schema: str, data: str) fails { Problem } {
+    if schema == "null" { return }
+    if (try validate_input(schema,data)).is_ok() && data != "null" { return }
+    let detail = "does not match the output schema"
+    let properties = bw.raw(schema,"properties")
+    for field in bw.keys(data) {
+        if !has(properties,field) && bw.raw(schema,"additionalProperties") == "false" {
+            detail = "must not have additional properties"
+            break
+        }
+        let kind = bw.text(bw.raw(properties,field),"type")
+        if !kind.is_empty() && !(schema_kind(kind,bw.raw(data,field)) ?? false) {
+            detail = "must be $kind"
+            break
+        }
+    }
+    fail Problem { message: "Structured content $detail.", completed_call: true }
+}
+
+priv fn session_exchange(session: ToolSession, call: SessionCall) -> ToolResult needs { BoundServices } fails { Problem } {
+    let launch = call.selected.launch
+    let x = begin(launch.server,call.tool,call.input,digest(call.info))?
+    x.live = true
+    x.id = call.id
+    let raw = provide { LiveOperation(session,call), NoReadRetries } {
+        if launch.url.is_empty() { stdio_exchange(launch,mut x,call.selected.secrets)? }
+        else {
+            x.version = call.peer.version.clone()
+            x.phase = .Call
+            if x.version == MODERN { x.parameters = parameter_headers(bw.raw(call.info,"inputSchema"),x.input)? }
+            let token = call.peer.token.clone()
+            checked_http_exchange(launch,mut x,call.selected.secrets,mut token)?
+        }
+    }
+    if x.list_changed { mark_changed(session) }
+    let result = format_tool_result(raw)
+    result.reference_key = digest("mcp/result/1\0${session.issued}:${session.server}:${call.tool}:${stable(call.input)}")
+    if !result.ok {
+        result.output.push("\nInput schema: ${bw.raw(call.info,"inputSchema")}")
+        return result
+    }
+    check_output(bw.raw(call.info,"outputSchema"),result.structured_content)?
+    result.read_only = bw.flag(call.info,"readOnly") && call.selected.access == "read"
+    result
+}
+
+/// The caller can retain a binding for a regular preflighted operation.
+/// Interactive ask writes use the independent one-use review API.
+pub fn session_tool_identity(session: ToolSession, tool: str, input: str) -> str needs { ContentServices } {
+    provide { SystemKeyring } {
+        let call = select_for_call(session,tool,input,false) catch { Problem { message, .. } => return bw.err(message) }
+        let client = preset_for(call.selected.launch.url)
+        bw.ok("{\"binding\":${bw.q(call.binding)},\"client\":${bw.q(client)},\"access\":${bw.q(call.selected.access)}}")
+    }
+}
+
+priv fn run_session_call(session: ToolSession, tool: str, input: str, binding: str) -> ToolResult
+    needs { BoundServices } fails { Problem } {
+    let restricted = binding.is_empty()
+    for attempt in 0..2 {
+        let call = select_for_call(session,tool,input,restricted) catch {
+            error => {
+                if error.expired_session && restricted && attempt == 0 { continue }
+                fail error
+            }
+        }
+        if !restricted && call.binding != binding { fail changed_tool(tool) }
+        let result = session_exchange(session,call) catch {
+            error => {
+                if error.expired_session {
+                    expire_peer(session,call.peer.generation)
+                    if restricted && attempt == 0 { continue }
+                }
+                if error.message == auth_needed().message { session_denied(session,call.selected) }
+                if error.completed_call {
+                    // Output validation may fail after a successful write.
+                    // Refresh metadata only, never repeat that operation.
+                    let _ = ensure_listing(session,true) catch { Problem { .. } => fail error }
+                }
+                fail error
+            }
+        }
+        return result
+    }
+    fail session_gone()
+}
+
+/// With no binding the operation must be a live, unambiguous native read.
+/// A bound invocation uses the exact catalog revision and never retries.
+pub fn call_session_tool(session: ToolSession, tool: str, input: str, binding: str = "") -> ToolResult
+    needs { ContentServices } {
+    provide { SystemKeyring } {
+        run_session_call(session,tool,input,binding) catch { Problem { message, .. } => failed_tool(message) }
+    }
+}

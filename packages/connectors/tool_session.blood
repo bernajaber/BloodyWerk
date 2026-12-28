@@ -1,0 +1,250 @@
+/// A host may retain a live catalog for one preflighted server. The handle
+/// is private to the current turn. Its cached metadata is never authority.
+namespace connectors
+
+priv struct ToolPeer {
+    version: str = "",
+    token: str = "",
+    generation: u64 = 0
+}
+
+priv struct ToolView {
+    peer: ToolPeer = ToolPeer {},
+    tools: Vec<str> = [],
+    description: str = "",
+    instructions: str = "",
+    expires: u64 = 0,
+    next_id: u64 = 1,
+    busy: bool = false,
+    forced: bool = false,
+    waiters: u64 = 0,
+    dirty: bool = false,
+    closed: bool = false,
+    needs_auth: bool = false,
+    shown: bool = false
+}
+
+pub struct ToolSession {
+    priv root: str,
+    priv cwd: str,
+    priv policy: str,
+    priv server: str,
+    priv anchor: str,
+    priv issued: str,
+    priv instance: str,
+    priv view: std.sync.Mutex<ToolView>
+}
+
+/// An anchor is one of the previously discovered tools on this server.
+/// Losing its grant, assignment or receipt invalidates the entire handle.
+pub fn tool_session(root: str, cwd: str, policy: str, server: str, anchor: str) -> ToolSession
+    needs { std.sys.Fs, std.sys.Random } {
+    let issued = ""
+    if bw.local_path(root) && bw.local_path(cwd) && !root.contains("\0") && !cwd.contains("\0") {
+        if (try read_receipt(receipt_path(root,cwd,"",false))) is .Ok(receipt) { issued = receipt.issued.clone() }
+    }
+    ToolSession { root: root.clone(),cwd: cwd.clone(),policy: policy.clone(),server: server.clone(),anchor: anchor.clone(),
+        issued,instance: bw.id(),view: std.sync.Mutex.new(ToolView {}) }
+}
+
+priv fn session_gone() -> Problem { Problem { message: "The MCP connection is no longer available.", stop_stream: true } }
+
+priv fn session_selection(session: ToolSession, tool: str) -> ActiveTool needs { BoundServices } fails { Problem } {
+    checkpoint()?
+    if session.issued.is_empty() { fail session_gone() }
+    let selection = active_tool(session.root,session.cwd,"",false,session.policy,session.server,tool) catch {
+        error => {
+            if error.message == auth_needed().message { fail error }
+            fail session_gone()
+        }
+    }
+    if selection.issued != session.issued { fail session_gone() }
+    selection
+}
+
+priv fn session_status(view: ToolView) -> str {
+    if view.closed { "closed" }
+    else if view.needs_auth { "needs-auth" }
+    else if view.peer.version.is_empty() { if view.tools.is_empty() { "starting" } else { "reconnecting" } }
+    else { "connected" }
+}
+
+pub fn session_state(session: ToolSession) -> str { session.view.with { view => session_status(view) } }
+
+pub fn tool_details(session: ToolSession) -> str {
+    session.view.with { view =>
+        let state = session_status(view)
+        if state == "connected" || state == "needs-auth" { "[${std.text.join(view.tools,",")}]" } else { "[]" }
+    }
+}
+
+priv fn mark_changed(session: ToolSession) {
+    session.view.with { mut view => if !view.closed { view.dirty = true } }
+}
+
+/// For hosts that also receive notifications on a dedicated transport.
+/// A dirty edge during a refresh survives until a subsequent complete list.
+pub fn tools_changed(session: ToolSession, message: str) {
+    let data = checked(message,false) catch { Problem { .. } => return }
+    if tools_notification(data) { mark_changed(session) }
+}
+
+priv fn expire_peer(session: ToolSession, generation: u64) {
+    session.view.with { mut view =>
+        if !view.closed && view.peer.generation == generation {
+            view.peer = ToolPeer { generation: generation+1 }
+            view.dirty = true
+        }
+    }
+}
+
+priv fn session_denied(session: ToolSession, active: ActiveTool) needs { std.sys.Fs } {
+    session.view.with { mut view => view.needs_auth = true }
+    let path = receipt_path(session.root,session.cwd,"",false)
+    reject_authorization(session.root,path,session.issued,active.launch.observation) ?? ()
+}
+
+priv struct ListAttempt {
+    peer: ToolPeer,
+    id: u64
+}
+
+priv fn next_listing(session: ToolSession) -> ListAttempt fails { Problem } {
+    session.view.with { mut view =>
+        if view.closed || view.needs_auth || view.next_id > std.u64.MAX-256 { fail session_gone() }
+        view.dirty = false
+        let id = view.next_id
+        // Reserve a disjoint range for initialize and the bounded page chain.
+        view.next_id += 256
+        ListAttempt { peer: view.peer.clone(),id }
+    }
+}
+
+priv fn load_listing(session: ToolSession, selected: ActiveTool, attempt: ListAttempt) -> bool
+    needs { BoundServices } fails { Problem } {
+    let peer = attempt.peer.clone()
+    let launch = selected.launch
+    let initial = peer.version.is_empty() || launch.url.is_empty()
+    let x = begin(launch.server,"","{}")?
+    x.id = attempt.id
+    x.live = true
+    if !initial {
+        x.phase = .List
+        x.version = peer.version.clone()
+    }
+    let adopted = false
+    defer { if initial && !adopted { close_http(launch,peer.token,x.version) } }
+    if launch.url.is_empty() {
+        let _ = perform(launch,mut x,selected.secrets)?
+    } else {
+        let _ = http_exchange(launch,mut x,selected.secrets,mut peer.token)?
+    }
+    let _ = session_selection(session,session.anchor)?
+    peer.version = x.version.clone()
+    let until = deadline(300000)
+    let again = session.view.with { mut view =>
+        if view.closed || view.needs_auth { fail session_gone() }
+        if view.peer.generation != peer.generation { true }
+        else {
+            view.peer = peer.clone()
+            view.tools = x.tools.clone()
+            if initial {
+                view.description = x.description.clone()
+                view.instructions = x.instructions.clone()
+            }
+            view.expires = until
+            view.dirty = view.dirty || x.list_changed
+            adopted = true
+            view.dirty
+        }
+    }
+    again
+}
+
+priv fn refresh_owner(session: ToolSession, selected: ActiveTool) needs { BoundServices } fails { Problem } {
+    let reconnected = false
+    for _ in 0..8 {
+        let attempt = next_listing(session)?
+        let again = load_listing(session,selected,attempt) catch {
+            error => {
+                if error.expired_session && !reconnected {
+                    expire_peer(session,attempt.peer.generation)
+                    reconnected = true
+                    continue
+                }
+                if error.message == auth_needed().message { session_denied(session,selected); fail error }
+                checkpoint()?
+                // A transient page error cannot replace a complete catalog or
+                // its validators. Never use a lost connection or revoked grant.
+                let _ = session_selection(session,session.anchor)?
+                let previous = session.view.with { view => session_status(view) == "connected" }
+                if previous { return }
+                fail error
+            }
+        }
+        if !again { return }
+    }
+    fail Problem { message: "The MCP catalog kept changing. Try the lookup again." }
+}
+
+priv fn ensure_listing(session: ToolSession, force: bool) needs { BoundServices } fails { Problem } {
+    if (session.view.with { view => view.closed }) { return }
+    let selected = session_selection(session,session.anchor)?
+    let limit = deadline(selected.launch.server.timeout_ms * 2)
+    let must = force
+    let waiting = false
+    defer { if waiting { session.view.with { mut view => view.waiters -= 1 } } }
+    loop {
+        checkpoint()?
+        let now = std.sys.Clock.now()
+        let action = session.view.with { mut view =>
+            if view.closed { "done" }
+            else if view.needs_auth { "login" }
+            else if view.busy {
+                if !waiting { waiting = true; view.waiters += 1 }
+                if must && !view.forced { view.dirty = true }
+                "wait"
+            }
+            else if !must && !view.dirty && !view.peer.version.is_empty() && view.expires > now { "done" }
+            else { view.busy = true; view.forced = must; "list" }
+        }
+        if action == "done" { return }
+        if action == "login" { fail auth_needed() }
+        if action == "list" {
+            defer { session.view.with { mut view => view.busy = false } }
+            refresh_owner(session,selected)?
+            return
+        }
+        must = false
+        let _ = remaining(limit)?
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+pub fn refresh_tools(session: ToolSession, force: bool = false) -> str needs { ContentServices } {
+    provide { SystemKeyring } {
+        ensure_listing(session,force) catch { Problem { message, .. } => return bw.err(message) }
+        bw.ok(tool_details(session))
+    }
+}
+
+/// Stop is idempotent. In-flight lookups cannot reinstall a closed view.
+pub fn stop_tool_session(session: ToolSession) needs { ContentServices } {
+    let peer = session.view.with { mut view =>
+        let current = view.peer.clone()
+        view.closed = true
+        view.tools = []
+        view.peer = ToolPeer {}
+        current
+    }
+    if peer.token.is_empty() { return }
+    provide { SystemKeyring } {
+        let current = session_selection(session,session.anchor) catch { Problem { .. } => return }
+        close_http(current.launch,peer.token,peer.version,true)
+    }
+}
+
+pub fn close_tool_session(move session: ToolSession) needs { ContentServices } {
+    stop_tool_session(session)
+    let _ = std.sync.Mutex.into_inner(move session.view)
+}
