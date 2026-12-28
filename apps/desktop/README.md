@@ -44,6 +44,12 @@ Choose **Edit** in a Markdown preview to work one block at a time. Use the arrow
 
 **Source** shows the same buffer in pages of 80 lines. Use it for long blocks or documents above the block editor's limits. **Done** leaves editing mode and **Save** writes your changes after checking the original file for edits on disk. Copy your draft before reloading if a conflict occurs.
 
+## Review patches
+
+In **Code review**, open **Files** and choose **Show patches in the file list**. A wide window can show the old and new lines side by side. Select a line range to open the full file and comment on that side of the change. The list previews the first six edits per file and marks shortened excerpts.
+
+Nearby patches open first. As you stop scrolling, the review prepares more patches in the background. It keeps a file with a draft open and releases distant editors when space runs short or the view stays hidden.
+
 ## Verify a build
 
 After building the desktop, run the unit tests and the live integration fixture from the repository root.
