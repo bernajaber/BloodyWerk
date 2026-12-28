@@ -1,0 +1,283 @@
+namespace host
+
+priv service ActivityTrace {
+    fn reports() -> Vec<bool>
+    fn closes() -> u64
+}
+
+priv layer ActivityShell: HostLifecycle, ActivityTrace {
+    let messages: std.sync.Mutex<Vec<bool>> = std.sync.Mutex.new<Vec<bool>>([])
+    let closed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn schedule_mcp(_ticket: str, _delay_ms: u64) {}
+    fn cancel_mcp(_ticket: str) {}
+    fn start_mcp() {}
+    fn begin_mcp_close() {}
+    fn mcp_closed() -> bool { true }
+    fn close_storage() { let _ = closed.fetch_add(1, std.sync.Ordering.Relaxed) }
+    fn closes() -> u64 { closed.load(std.sync.Ordering.Relaxed) }
+    fn agents_working(active: bool) { messages.with { mut events => events.push(active) } }
+    fn reports() -> Vec<bool> { messages.with { events => events.clone() } }
+}
+
+priv fn agent_listener(listener: std.os.Fd, held: std.sync.Latch, release: std.sync.Latch, done: std.sync.Atomic<u32>)
+    -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let requests: Vec<str> = []
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while done.load(std.sync.Ordering.Acquire) == 0 && std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let request = read_fixture(fd, deadline)
+        if request.is_empty() { break }
+        requests.push(request_body(request))
+        let reply = fixture_reply(400, r#"{"error":{"message":"unused"}}"#)
+        if requests.len() == 1 {
+            held.count_down()
+            if !release.wait_timeout(std.time.millis(12_000)) { break }
+            reply = stream_reply([
+                r#"{"id":"t","choices":[{"delta":{"role":"assistant"}}]}"#,
+                r#"{"id":"t","choices":[{"delta":{"content":"done"}}]}"#,
+                r#"{"id":"t","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+                "[DONE]",
+            ])
+        }
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        let _ = try std.sys.Net.send(fd, reply)
+    }
+    requests
+}
+
+priv fn working_host(h: Home, port: u16, mut client: protocol.RpcPeer) -> ActivityHost
+    needs { Services, HostLifecycle } fails { BootError } {
+    let server = boot_host(portable_options(h))?
+    let connection = "{\"name\":\"fake\",\"providerId\":\"custom\",\"adapter\":\"openai-compatible\",\"baseURL\":\"http://127.0.0.1:$port/v1\"}"
+    let prefs = memory_invoke(mut server, mut client, "addCredential", "[$connection]")?
+    let credential = bw.raw(bw.at(bw.raw(prefs, "credentials"), 0), "id")
+    let model = "{\"kind\":\"custom\",\"name\":\"fake\",\"modelId\":\"fake\",\"credentialId\":$credential,\"contextWindow\":100000,\"reasoning\":[]}"
+    let saved = memory_invoke(mut server, mut client, "addModels", "[[$model]]")?
+    let chosen = bw.raw(bw.at(bw.raw(saved, "models"), 0), "id")
+    let _ = memory_invoke(mut server, mut client, "updateSettings", "[{\"defaultModelId\":$chosen,\"network\":\"off\",\"policy\":\"read-only\"}]")?
+    let src = "{\"kind\":\"folder\",\"path\":${bw.q(h.cwd)}}"
+    let _ = memory_invoke(mut server, mut client, "createProject", "[{\"name\":\"demo\",\"sources\":[$src]}]")?
+    observe_agents(move server)
+}
+
+priv fn working_scenario(mode: str) needs { Services, std.r#test.Asserts, HostLifecycle, ActivityTrace }
+    fails { BootError, std.sys.IoError, Problem } {
+    let tmp = std.r#test.TempDir.with_prefix("loop-agents-working")?
+    defer tmp.close_quiet()
+    let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = protocol.RpcPeer.new()
+    let active = working_host(h, std.sys.Net.local_port(listener)?, mut client)?
+    let frame = activity_frame(mut client, "sendMessage", r#"[{"text":"hello","attachments":[]}]"#)
+    let .Some(request) = move active.prepare_send(frame) else {
+        let _ = dispose_active_host(move active)
+        fail problem("Expected an accepted portable send.")
+    }
+    defer close_agent_request(move request)
+    assert ActivityTrace.reports().is_empty()
+    let held = std.sync.Latch.new(1)
+    let release = std.sync.Latch.new(1)
+    let done = std.sync.Atomic.new<u32>(0)
+    let (id, reply, requests) = scope {
+        let model = fork { agent_listener(listener, held, release, done) }
+        let send = fork { request.run() }
+        assert held.wait_timeout(std.time.millis(12_000))
+        let live = selected_session(h, "") ?? "null"
+        let thread = bw.text(live, "threadId")
+        assert identifier(thread) && bw.text(live, "status") == "running"
+        assert ActivityTrace.reports() == [true]
+        assert request.run().is_empty() && ActivityTrace.reports() == [true]
+        if mode == "delete" {
+            let call = activity_frame(mut client, "deleteThread", "[${bw.q(thread)}]")
+            let response = active.receive(call)
+            assert bw.text(response, "t") == "reply" && bw.raw(response, "error") == "null"
+            assert ActivityTrace.reports() == [true,false]
+        }
+        let response = if mode == "stop" {
+            assert dispose_active_host(move active, 1000)
+            assert ActivityTrace.reports() == [true,false]
+            release.count_down()
+            send.join_ok()
+        } else {
+            release.count_down()
+            let result = send.join_ok()
+            assert ActivityTrace.reports() == [true,false]
+            assert dispose_active_host(move active, 1000)
+            result
+        }
+        done.store(1, std.sync.Ordering.Release)
+        (thread, response, model.join_ok())
+    }
+    assert ActivityTrace.reports() == [true,false] && ActivityTrace.closes() == 1
+    assert !requests.is_empty() && bw.text(requests[0], "model") == "fake" && requests[0].contains("hello")
+    if mode == "delete" {
+        let view = workspace_value(h, "getWorkspace", "[]")?
+        assert app_find(bw.raw(view, "threads"), id) == "null"
+    } else {
+        let info = selected_session(h, id)?
+        assert bw.text(info, "status") == "idle"
+        let events = bw.raw(info, "events")
+        let saved = bw.items(events)
+        assert !saved.is_empty()
+        let finished = saved[saved.len() - 1]
+        assert bw.text(finished, "type") == "turn.finished"
+        if mode == "stop" {
+            assert bw.text(finished, "status") == "cancelled"
+            assert bw.text(run_summary(h, id)?, "lastTurnStatus") == "cancelled"
+            assert queue_texts(events, "turn.started") == ["hello"]
+        } else {
+            assert bw.text(reply, "t") == "reply" && bw.raw(reply, "error") == "null"
+            assert bw.text(finished, "status") == "completed"
+            assert queue_texts(events, "assistant.delta") == ["done"]
+            let usage = bw.raw(finished,"usage")
+            assert bw.num(usage,"inputTokens") == 10 && bw.num(usage,"outputTokens") == 5
+        }
+    }
+}
+
+test "The desktop hears once when a held turn starts and once when it finishes" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, ActivityShell } {
+        provide { std.sys.Env.Empty } { working_scenario("complete")? }
+    }
+}
+
+test "Host shutdown releases the desktop while the model request is still held" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, ActivityShell } {
+        provide { std.sys.Env.Empty } { working_scenario("stop")? }
+    }
+}
+
+test "Deleting a working thread releases the desktop before its model can reply" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, ActivityShell } {
+        provide { std.sys.Env.Empty } { working_scenario("delete")? }
+    }
+}
+
+priv fn activity_frame(mut client: protocol.RpcPeer, method: str, args: str) -> str {
+    match client.begin(method, args) { .Ok(raw) => raw, .Err(_) => "" }
+}
+
+test "A send handed to a worker before disposal stays inactive if the host has closed" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, ActivityShell } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-activity-closed")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let client = protocol.RpcPeer.new()
+            let active = working_host(h, std.sys.Net.local_port(listener)?, mut client)?
+            let before = bw.load("${h.root}/workspace/index.json", "")
+            let frame = activity_frame(mut client, "sendMessage", r#"[{"text":"hello","attachments":[]}]"#)
+            let .Some(request) = move active.prepare_send(frame) else {
+                let _ = dispose_active_host(move active)
+                fail problem("Could not prepare the foreground send.")
+            }
+            defer close_agent_request(move request)
+            assert dispose_active_host(move active)
+            assert request.run().is_empty() && !still_pending(listener)
+            assert !before.is_empty() && bw.load("${h.root}/workspace/index.json", "") == before
+            assert ActivityTrace.reports().is_empty() && ActivityTrace.closes() == 1
+        }
+    }
+}
+
+test "Two live sends share one active notification until their last thread stops" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, ActivityShell } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-activity-two")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let client = protocol.RpcPeer.new()
+            let active = working_host(h, std.sys.Net.local_port(listener)?, mut client)?
+            let one = new_thread(h, r#"{"id":"one"}"#) ?? ""
+            let two = new_thread(h, r#"{"id":"two"}"#) ?? ""
+            assert one == "one" && two == "two"
+            let a = activity_frame(mut client, "messageThread", r#"["one",{"text":"north","attachments":[]}]"#)
+            let b = activity_frame(mut client, "messageThread", r#"["two",{"text":"south","attachments":[]}]"#)
+            let .Some(first) = move active.prepare_send(a) else {
+                let _ = dispose_active_host(move active)
+                fail problem("Could not prepare the first send.")
+            }
+            defer close_agent_request(move first)
+            let .Some(second) = move active.prepare_send(b) else {
+                let _ = dispose_active_host(move active)
+                fail problem("Could not prepare the second send.")
+            }
+            defer close_agent_request(move second)
+            let held = std.sync.Latch.new(2)
+            let release = std.sync.Latch.new(1)
+            let done = std.sync.Atomic.new<u32>(0)
+            scope {
+                let left = fork { agent_listener(listener, held, release, done) }
+                let right = fork { agent_listener(listener, held, release, done) }
+                let north = fork { first.run() }
+                let south = fork { second.run() }
+                assert held.wait_timeout(std.time.millis(12_000))
+                assert ActivityTrace.reports() == [true]
+                let deletion = activity_frame(mut client, "deleteThread", "[\"one\"]")
+                let reply = active.receive(deletion)
+                assert bw.text(reply, "t") == "reply" && bw.raw(reply, "error") == "null"
+                assert ActivityTrace.reports() == [true]
+                release.count_down()
+                let _ = north.join_ok()
+                let last = south.join_ok()
+                done.store(1, std.sync.Ordering.Release)
+                let one = left.join_ok()
+                let two = right.join_ok()
+                assert one.len() == 1 && two.len() == 1
+                assert one[0].contains("north") != two[0].contains("north")
+                assert one[0].contains("south") != two[0].contains("south")
+                assert bw.text(last, "t") == "reply" && bw.raw(last, "error") == "null"
+            }
+            assert ActivityTrace.reports() == [true,false]
+            assert dispose_active_host(move active)
+            assert ActivityTrace.reports() == [true,false] && ActivityTrace.closes() == 1
+            assert bw.text(selected_session(h, two)?, "status") == "idle"
+            assert bw.text(run_summary(h, two)?, "lastTurnStatus") == "completed"
+        }
+    }
+}
+
+test "Observed ports retain MCP timers and reject pushes, replies and malformed sends" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, BootShell(false) } {
+        provide { std.sys.Env.Empty } {
+            let dir = std.r#test.TempDir.with_prefix("bw-activity-port")?
+            defer dir.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+            let options = portable_options(h)
+            options.start_mcp_after_ms = .Some(1000)
+            let server = boot_host(options)?
+            let port = observe_agents(move server)
+            let ticket = BootProbe.trace().ticket
+            assert !ticket.is_empty() && !port.mcp_timer("other")
+            assert port.mcp_timer(ticket) && !port.mcp_timer(ticket)
+            assert BootProbe.trace().starts == 1
+            let client = protocol.RpcPeer.new()
+            let before = bw.load("${h.root}/workspace/index.json", "")
+            for frame in [
+                client.push("sendMessage", r#"{"text":"hello","attachments":[]}"#),
+                client.reply(1, .Ok("null")),
+                r#"{"t":"call","id":1,"name":"sendMessage","name":"getSettings","args":[]}"#,
+            ] {
+                assert port.receive(frame).is_empty()
+            }
+            let invalid = activity_frame(mut client, "sendMessage", "[42]")
+            let error = port.receive(invalid)
+            let .Reply { result, .. } = client.receive(error) else {
+                let _ = dispose_active_host(move port)
+                fail problem("Missing error reply.")
+            }
+            assert result.is_err() && bw.load("${h.root}/workspace/index.json", "") == before
+            assert dispose_active_host(move port)
+            assert BootProbe.trace().canceled.is_empty() && BootProbe.trace().closes == 1
+        }
+    }
+}
