@@ -83,6 +83,9 @@ A declaration's `rpc` object maps method names to one of the following operation
 | `{"op":"session.info"}` | Read the installation's activation count. Editing settings leaves it unchanged. |
 | `{"op":"threads.events"}` | Read recent turn start and finish thread IDs in this workspace. Requires `threads.events`. |
 | `{"op":"bots.events"}` | Read recent bot change types and IDs in this workspace. Requires `bots.events`. |
+| `{"op":"channel.status","secret":"BOT_TOKEN"}` | Report setup and recent activity with `bots.events` and `threads.events`. Returns `hasToken`, `started`, `finishedThreads` and `botEvents`. |
+| `{"op":"bots.deliver"}` | Queue a reviewed local message with `botId`, `text` and an optional numeric `chatId`. Requires `bots.read` and `threads.deliver`. |
+| `{"op":"threads.reviewApproval"}` | Offer a link to the native review card for the supplied `threadId` and `requestId`. Requires `threads.approvals`. |
 | `{"op":"storage.get","key":"body","scope":"workspace"}` | Read a private key, returning null if absent |
 | `{"op":"storage.set","key":"body"}` | Store the argument payload. A declared `value` overrides the payload |
 | `{"op":"storage.delete","key":"body"}` or `{"op":"storage.all"}` | Delete a key or return the selected bucket |
@@ -105,6 +108,8 @@ Storage and prompt targets default to global scope. Workspace scope requires an 
 Each question in a sequence has a fresh request ID and its own five-minute window to answer. The mod stores partial answers only until completion, cancellation or expiry. Responding from another project or after a change of installation is rejected. This flow never writes answers to the mod's storage keys.
 
 Thread creation uses a reviewed `modsRpc` method with `threads.create`. The host chooses the ID and leaves the current conversation selected. The optional `systemPrompt` and preferred `mcpServers` add advice only to this conversation. They grant no server access. A `pageId` also requires `ui.slots` and an existing rail page. Open the new thread from the result or its rail entry. Each attachment lasts for the activation, while the thread stays in history. Deleting or moving a conversation out of the project removes it from that mod's results and guidance.
+
+Channel actions operate on the local bot queue. The host supplies the sender ID, checks the current bot and workspace, and returns a queue ID. The scheduler rechecks the mod activation and bot before processing a message in read-only mode. Pausing the mod or rotating its token invalidates older deliveries. An approval link opens the current conversation only when its decision still matches. The user decides on the original card. Channel actions never forward approvals or expose any part of the token.
 
 A top-level `startNotification` takes the fields of a `notify` effect. The desktop presents it as a dismissible banner once per activation. It can include an action that opens the usual RPC review. A navigation list checks that each thread belongs to the current workspace. Relative file offers do no filesystem lookups. The user must select the offer and approve the file read in Files. Standalone `open-file` effects resolve the file on the host and require `workspace.read`.
 
@@ -223,7 +228,7 @@ Keymaps support JSONC comments, trailing commas, strict fields, separate platfor
 
 The three appearance open calls and `modsOpenFolder` prepare paths even in headless mode and return an explicit error when desktop reveal is disabled. `BLOODYWERK_ALLOW_DESKTOP=1` enables Finder reveal on macOS or directory opening via `/usr/bin/xdg-open` on Linux, using fixed programs and structured arguments. Tests never invoke those programs. No native save or open picker is wired. Export returns its generated path. Import without base64 gives an error.
 
-Each RPC rescans current state. The call interface has no event sink, file watchers or telemetry. Refresh snapshots after changes. The host supplies a read-only inventory of configured MCP servers and public authentication status for mod review. This inventory does not contact a server or include credentials. Automatic thread creation, bot execution, MCP calls, direct network calls, executable host lifecycles and script evaluation are unavailable. Unknown operations fail.
+Each RPC rescans current state. The call interface has no event sink, file watchers or telemetry. Refresh snapshots after changes. The host supplies a read-only inventory of configured MCP servers and public authentication status for mod review. This inventory does not contact a server or include credentials. A mod cannot directly run a bot, issue network calls, execute a host file or evaluate scripts. Unknown operations fail.
 
 ## Source mapping and verification
 
