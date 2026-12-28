@@ -79,7 +79,7 @@ Choose a local PNG, JPEG, WebP or GIF, or use **Paste image** to read a PNG from
 
 **Restore icon** returns to the original image or glyph. **Remove image** keeps the underlying glyph and color. **Clear** removes the icon. Choose **Done** and **Review** to inspect the draft before saving. A changed workspace is checked again before the update. If you leave the editor with unsaved changes, **Keep editing** preserves them. Undoing all edits clears the prompt.
 
-The workspace list keeps up to twelve visible icons in memory. Scrolling away, filtering a row out or changing its image releases the old texture. An unsupported or damaged image falls back to the workspace initials.
+The workspace list and sidebar share up to twelve image slots. The list gets priority when both are open. An image stays in memory while either copy is visible and has a slot. Changing an image releases its old texture. A damaged image or a tile waiting for a slot shows the workspace initials.
 
 ## Link and page previews
 
