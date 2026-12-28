@@ -1,0 +1,136 @@
+namespace connectors
+
+priv fn retry_session(root: str, listener: std.os.Fd, policy: str) -> ToolSession
+    needs { ContentServices, std.sys.Net, std.sys.Random, std.os.Libc, std.tasks.Tasks, std.r#test.Asserts } fails { Problem } {
+    let port = std.sys.Net.local_port(listener) ?? 0
+    if port == 0 || !bw.save(global_path(root),retry_manifest(port)) { fail invalid() }
+    let provider = open_tool_provider(root,root,policy)
+    defer close_tool_provider(move provider)
+    assert provider.sessions.len() == 1 && bw.flag(provider.catalog,"ok")
+    provider.sessions.swap_remove(0) catch { std.NotFound {} => fail invalid() }
+}
+
+priv fn retry_ids_unique(calls: str, expected: u64) -> bool {
+    let ids = bw.items(bw.raw(calls,"ids"))
+    let seen = Set.new<str>()
+    for id in ids {
+        if id == "0" || !seen.insert(id.clone()) { return false }
+    }
+    ids.len() == expected
+}
+
+test "MCP live unbound reads retry transient failures while bound reads and writes use just one attempt" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, Uninterrupted } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-provider-retry")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.sync.Atomic.new<u32>(0)
+        let failed = std.sync.Atomic.new<u32>(0)
+        let calls = ""
+        scope {
+            let peer = fork { serve_retries(listener,stop,failed,true) }
+            defer { change(stop,1); calls = peer.join_ok() }
+            provide { std.sys.Env.Empty } {
+                let session = retry_session(root,listener,"yolo")?
+                defer close_tool_session(move session)
+                let direct = call_session_tool(session,"read",r#"{"key":"direct","failures":[408,504]}"#)
+                assert direct.ok && direct.output == "direct"
+                let other = call_session_tool(session,"read",r#"{"key":"other","failures":[503,502]}"#)
+                assert other.ok && other.output == "other"
+                for tool in ["read","write","unknown","conflict"] {
+                    let input = bw.put(r#"{"failures":[504]}"#,"key",bw.q(tool))
+                    let identity = session_tool_identity(session,tool,input)
+                    let binding = bw.text(bw.raw(identity,"value"),"binding")
+                    assert binding.len() == 64 && !call_session_tool(session,tool,input,binding).ok
+                }
+                assert !call_session_tool(session,"read",r#"{"key":"text","failures":["text"]}"#).ok
+                assert !call_session_tool(session,"read",r#"{"key":"rate","failures":[429]}"#).ok
+                assert !call_session_tool(session,"read",r#"{"key":"denied","failures":[403]}"#).ok
+                assert read_receipt(receipt_path(root,root,"",false))?.retries.is_none()
+            }
+        }
+        assert bw.num(calls,"direct") == 3 && bw.num(calls,"other") == 3
+        for key in ["read","write","unknown","conflict","text","rate","denied"] { assert bw.num(calls,key) == 1 }
+        assert retry_ids_unique(calls,13)
+    }
+}
+
+test "MCP concurrent live agent reads share the receipt budget and reserve disjoint request ids" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, Uninterrupted } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-provider-shared")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.sync.Atomic.new<u32>(0)
+        let failed = std.sync.Atomic.new<u32>(0)
+        let calls = ""
+        scope {
+            let peer = fork { serve_retries(listener,stop,failed,true) }
+            defer { change(stop,1); calls = peer.join_ok() }
+            provide { std.sys.Env.Empty } {
+                let session = retry_session(root,listener,"ask")?
+                defer close_tool_session(move session)
+                let first = fork { subagent_read(session,"read",r#"{"key":"A","failures":[503,503,503]}"#) }
+                let second = fork { subagent_read(session,"read",r#"{"key":"B","failures":[503,503,503]}"#) }
+                let a = first.join_ok()
+                let b = second.join_ok()
+                assert !a.ok && !b.ok && read_receipt(receipt_path(root,root,"",false))?.retries == .Some(3)
+                assert !subagent_read(session,"read",r#"{"key":"C","failures":[503]}"#).ok
+                let direct = call_session_tool(session,"read",r#"{"key":"D","failures":[503]}"#)
+                assert direct.ok && direct.output == "D"
+            }
+        }
+        let a = bw.num(calls,"A")
+        let b = bw.num(calls,"B")
+        assert a+b == 5 && a >= 2 && b >= 2
+        assert bw.num(calls,"C") == 1 && bw.num(calls,"D") == 2 && retry_ids_unique(calls,8)
+    }
+}
+
+priv fn cancel_live_read(session: ToolSession, failed: std.sync.Atomic<u32>) -> ToolResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    provide { CancelAfterFailure(failed) } {
+        call_session_tool(session,"read",r#"{"key":"cancel","failures":[503]}"#)
+    }
+}
+
+test "MCP a live read stops retrying if the caller cancels or the catalog changes during backoff" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, Uninterrupted } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-provider-stop")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.sync.Atomic.new<u32>(0)
+        let failed = std.sync.Atomic.new<u32>(0)
+        let calls = ""
+        scope {
+            let peer = fork { serve_retries(listener,stop,failed,true) }
+            defer { change(stop,1); calls = peer.join_ok() }
+            provide { std.sys.Env.Empty } {
+                let session = retry_session(root,listener,"ask")?
+                defer close_tool_session(move session)
+                let cancelled = cancel_live_read(session,failed)
+                assert !cancelled.ok && cancelled.output.contains("cancelled")
+                change(failed,0)
+                let pending = fork {
+                    call_session_tool(session,"read",r#"{"key":"retire","failures":[503],"retryAfter":"1"}"#)
+                }
+                let sent = await_request(failed)
+                tools_changed(session,CHANGED_TOOLS)
+                let stale = pending.join_ok()
+                assert sent && !stale.ok
+                let fresh = call_session_tool(session,"read",r#"{"key":"fresh","failures":[]}"#)
+                assert fresh.ok && fresh.output == "fresh"
+            }
+        }
+        assert bw.num(calls,"cancel") == 1 && bw.num(calls,"retire") == 1 && bw.num(calls,"fresh") == 1
+        assert retry_ids_unique(calls,3)
+    }
+}
