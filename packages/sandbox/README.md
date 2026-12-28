@@ -107,6 +107,48 @@ for `images` before reading line metadata. Other binary files with NULs
 produce a refusal with the file size. Raw text reads and edits still require
 valid UTF-8 without NULs.
 
+An unchanged single edit fails before it queues or reads the file. A failed
+literal match may include a nearby line to help locate stale text. The hint
+uses the first nonblank line of the old text and up to five following lines.
+It considers at most 4,096 candidate lines starting in the first 512 KiB of
+the file. Matching and replacement still use the complete original strings.
+
+### Large non-script output
+
+The host can opt into saved output for one file session. Supply an existing,
+private disposable directory outside the workspace. On macOS and Linux the
+current user must own it and group and other access must be disabled. The
+host owns cleanup of its directory. Keep the returned handle for exactly
+the session that created it.
+
+```blood
+let ctx = sandbox.FileContext { cwd, policy: "ask" }
+if sandbox.open_outputs(ctx, disposable_directory) is .Some(files) {
+    defer sandbox.close_outputs(move files)
+    let preview = sandbox.spill_large_output(files, text,
+        sandbox.OutputOptions { id: "call/1", preview: .Ends })
+    let result = sandbox.execute_with_outputs("read_file", page_request, ctx, files)
+}
+```
+
+`open_outputs` returns `.None` if the directory cannot be used. For ordinary
+calls without a handle, continue to use `execute_in_session`. Only
+`read_file` and `search` via `execute_with_outputs` may follow an exact
+registered path with the same workspace and folder selection. A directory
+descriptor anchors each lookup. The saved file's identity and metadata
+must still match. Listing, writing and command execution get no additional
+paths.
+
+`spill_large_output` keeps up to 40,000 UTF-16 units inline, minifying
+valid JSON objects and arrays when that saves space. Set `max_chars` for a
+smaller threshold or `force` to save short output. The default `.Start`
+preview keeps the first 36,000 units. `.Ends` keeps the first 9,000 and
+last 27,000. Both cuts preserve complete Unicode characters. Saved JSON is
+pretty printed when it fits. The scope allows up to 256 files, 4 MiB each,
+and 32 MiB total. A duplicate name, exhausted budget or failed save returns
+bounded text without a file reference. The API leaves existing model calls
+unchanged unless the host opts in.
+
 ### Script helpers
 
 `read_text` returns `bw.ok(bw.q(text))` with original line endings, no numbering
@@ -399,7 +441,7 @@ cannot run after a host crash or an external kill.
 | `packages/sandbox/src/{local-sandbox,env,seatbelt,bubblewrap,capped-buffer}.ts` | `paths.blood`, `files.blood`, `command.blood`, `snapshot.blood`, `launch.blood`, `linux_filter.blood` and `run_development.blood` |
 | `packages/core/src/control/policy/{approval-policy,shell-scan,approval-flow}.ts` | `policy.blood`, `development.blood`, `git_inspect.blood`, `recipes.blood` and `execute.blood` implement decisions and enforcement. The host owns consent prompts and persistence. |
 | `packages/core/src/control/capabilities/tools` | `tools.blood`, `files.blood`, `edits.blood`, `walk.blood`, `glob.blood`, `pattern.blood`, `match.blood`, `search.blood` and `script.blood` |
-| `packages/core/src/execution/{sandbox,tool-output,jobs}.ts` | Bounded synchronous calls, paginated reads and command previews in `command.blood` and `progress.blood`. The package keeps no background job registry or spill directory. |
+| `packages/core/src/execution/{sandbox,tool-output,jobs}.ts` | `command.blood` and `progress.blood` provide synchronous calls and command previews. `output.blood` saves non-script output in a host-provided directory. The host owns background jobs and directory cleanup. |
 
 The local port deliberately has one selected root, bounded text and image reads, a
 restricted command language and no elevation or unsandboxed execution.
