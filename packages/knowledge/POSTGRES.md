@@ -37,3 +37,48 @@ Pass the original legacy memory document to the upgrade with the current epoch t
 `postgres_event_search()` returns a fixed PostgreSQL statement. Resolve `events` to an existing access-controlled view through a trusted search path. Bind the query text, optional source type, inclusive start and end milliseconds, and result count as five parameters. The query ranks strict hits ahead of any fallback and requires two distinct normalized matches for fallback. The host controls the transaction, read-only role, statement timeout and visibility.
 
 These statements cover selected operations over an existing schema. The native implementation does not provision the complete Werk schema or launch a PostgreSQL server. The standalone fixture exercises a small compatible schema. The local test pairs stay partial until their complete upstream scenarios have run on the intended backend.
+
+## Reading and changing individual memories
+
+For an authorized memory search use `postgres_memory_find(query, now)`. The query has the same validation as `memoryFind`, including limits, time, scopes and visibility options. The host sets `app.account_id` and any additional visibility restrictions in its transaction. Authorize the exact scopes before passing a request. This operation can include named projects that never appear in the general SQL view. An explicit empty `visibilities` array matches no rows. Bind the returned `parameter` as the statement's single `jsonb` argument. Results have one `data` column. The query tries strict full-text matches first, then a ranked OR search when there is no negation. Empty searches list pinned entries first, then the most recently updated entries.
+
+`postgres_memory_edit(context, request, now, secrets)` plans one change with the same validation, authorship and revision logic as the local store. Use a trusted `PostgresMemoryContext` built from authorized tenant rows. Bind its identity, membership and provenance separately from the tool request. Use epoch milliseconds for `now`. The actor can be `user`, `thread:<id>` or `dream:<id>`. An omitted source defaults to the actor. The host may include a rejection reason in `context.reason`.
+
+| Request action | Request fields | Trusted rows to supply |
+| --- | --- | --- |
+| `apply` or `propose` | `scope` and `change` | Current `entry` for updates or removals |
+| `approve` or `reject` | Proposal `id` and optionally a revised `change` for approval | Pending `proposal`, current target `entry` for approval of an update or removal, current group and thread membership for named projects |
+| `undo` or `revert` | `entryId` and `version` | Current `entry` when present and the complete `history` from `memory/history.jsonl` for this id in increasing version order. Supply any other authorized historical scopes as `history_scopes` after a move |
+
+As with migration, execute only the returned fixed statement with its single bound `jsonb` parameter. Read and commit in the same tenant transaction. The returned `result` object has `applied` and `value`. A successful removal or rejection can return a null value. When `applied` is false, refresh the entry, proposal and history before deciding whether the request still applies. A stale card, conflicting insert, changed entry or inconsistent restore log leaves the database untouched. Discard unsent plans when the caller cancels. Keep plan parameters private because they can include the original memory and its history.
+
+The edit transaction exercises approval of a migrated proposal, a web-cited edit, undo, removal, restoration, proposal rejection, and retries against stale snapshots. It also checks the complete search path, including expiration at the time boundary and two distinct project scopes with the same encoded key.
+
+## Reading account records
+
+Call `postgres_memory_read(request, now)` with an authorized management request. The underlying SQL returns one column named `result`. It uses the account and visibility restrictions set by the host. An absent `scopes` filter addresses the authorized account. Supplying `scopes: []` matches nothing. Apply the host's workspace permissions before making a call. Keep this API separate from the model-facing SQL tool.
+
+| Action | Additional input | Result |
+| --- | --- | --- |
+| `get` | `id` | A stored entry or SQL null |
+| `scopes` | | Active counts by complete scope, excluding entries expired by `now` |
+| `proposal` | `id` | A stored proposal or SQL null |
+| `proposals` | Optional `status` defaults to `pending` | Matching cards in creation order |
+| `history` | Entry `id` | Revisions in log order |
+| `changes` | Optional `actor`, inclusive `since` and positive `limit` | Newest matching revisions first with a default limit of 100 |
+| `reads` | | A dictionary of counts and last-read times by entry id |
+| `snapshot` | | A version 2 memory document with entries in update order and proposals in creation order |
+
+A revision may contain two different visibility labels after a move. The host must authorize both sides of the move. The SQL visibility check covers both. The scope filter on a change uses the resulting scope, falling back to the previous scope for removals. Revisions use the `seq` column of `log_entries` to preserve order at equal timestamps.
+
+Run `postgres_memory_expire(now)` as the account owner before reading proposals and after decisions. Pending cards expire when more than seven days old. The pass keeps all other pending cards and the 200 most recently decided cards. The edit planner also checks expiry directly.
+
+Use `postgres_memory_note_reads(ids, now)` after a successful lookup. Supply only authorized ids that were actually read. The statement increments the current counters in `documents` under `memory/reads.json`, using the `versions` sequence. Missing, hidden, stale and expired entries contribute no reads. Repeated ids are counted separately. A failed telemetry write must leave a successful lookup intact.
+
+## Transferring memories
+
+Use `postgres_memory_adopt(entries, reason, now, secrets)` for validated imports. Each input is an entry JSON string. Invalid rows and rows containing a protected value are omitted. Existing ids remain untouched, and accepted entries retain their dates, versions and writers. The returned `entries` array and corresponding log records follow the order of accepted input. A retry that inserts nothing returns an empty array.
+
+Use `postgres_memory_rescope(source, target, reason, now)` to move entries and pending proposals. Authorize both scopes first. Each moved entry gains one revision and retains its text, dates and writer. The destination determines implicit visibility, and an explicit visibility remains in effect. Decided proposals stay in the old scope. The result includes separate `entries` and `proposals` counts.
+
+The marked fixture checks read counts, equal timestamps, history visibility across scope moves, expiration at the week boundary, retention of 200 decisions, idempotent imports, per-account snapshots and proposal moves in additional rolled-back transactions.

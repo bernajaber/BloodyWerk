@@ -1,0 +1,108 @@
+namespace knowledge
+
+// Accept only rows inserted by this transaction. The log and response both
+// follow the input order, even if other writers have imported some ids.
+priv fn pg_adoption_statement() -> str {
+    """
+${pg_memory_request()}
+, incoming AS MATERIALIZED (
+    SELECT q.tenant,e.item AS payload,e.item->'data' AS data,e.pos
+      FROM request q CROSS JOIN LATERAL jsonb_array_elements(q.spec->'entries') WITH ORDINALITY AS e(item,pos)
+     WHERE q.tenant IS NOT NULL
+), stored AS (
+    INSERT INTO memories(account_id,id,scope_key,topic,status,pinned,expires,updated_at,data,search_text,
+                         visibility,author_id,source_url,occurred_at,superseded_by)
+    SELECT tenant,data->>'id',payload->>'scopeKey',data->>'topic',data->>'status',
+           coalesce((data->>'pinned')::boolean,false),(data->>'expires')::bigint,(data->>'updatedAt')::bigint,
+           data::json,payload->>'searchText',payload->>'visibility',data->>'authorId',data->>'sourceUrl',
+           (data->>'occurredAt')::bigint,data->>'supersededBy'
+      FROM incoming ORDER BY data->>'id'
+    ON CONFLICT (account_id,id) DO NOTHING
+    RETURNING id
+), accepted AS MATERIALIZED (
+    SELECT i.tenant,i.pos,i.data
+      FROM incoming i JOIN stored s ON s.id=i.data->>'id'
+), revisions AS (
+    INSERT INTO log_entries(account_id,stream,entry)
+    SELECT a.tenant,'memory/history.jsonl',json_build_object(
+        'entryId',a.data->>'id','version',a.data->'version','before',NULL,'after',a.data,
+        'actor','user','at',q.spec->'now','reason',q.spec->>'reason')
+      FROM accepted a CROSS JOIN request q ORDER BY a.pos
+    RETURNING stream
+)
+SELECT coalesce(jsonb_agg(data ORDER BY pos),'[]'::jsonb) AS entries FROM accepted
+"""
+}
+
+priv fn transfer_metadata(reason: str, now: u64) -> str fails { Problem } {
+    require(now > 0 && now <= 9007199254740991 && units(reason) <= 1000, "Invalid memory transfer metadata.")?
+    check_private(reason)?
+    "{\"now\":$now,\"reason\":${bw.q(reason)}}"
+}
+
+/// Import validated entries without replacing existing ids or exposing
+/// rejected text in the plan. Preserve the original dates and writer.
+pub fn postgres_memory_adopt(entries: Vec<str>, reason: str, now: u64, secrets: Vec<str>) -> str {
+    let spec = transfer_metadata(reason, now) catch { err => return bw.err(err.message) }
+    let store = Store { secrets: secrets.clone() }
+    screen_change(store, "{}", Author { reason: reason.clone() }) catch { err => return bw.err(err.message) }
+    let rows: Vec<str> = []
+    let seen: Set<str> = []
+    for item in entries {
+        let raw = normalized_history_json(item)
+        if !object(raw) || !bw.unique_json(raw) { continue }
+        let entry = migrated_entry(store, raw) catch { Problem { .. } => continue }
+        if !seen.insert(bw.text(entry, "id")) { continue }
+        rows.push(upgrade_row(entry, true))
+    }
+    postgres_plan(pg_adoption_statement(), bw.put(spec, "entries", array(rows)))
+}
+
+// Record each scope move as a revision. Keep the original text and the
+// original timestamps so the entry's position in recency order is stable.
+priv fn pg_rescope_statement() -> str {
+    """
+${pg_memory_request()}
+, source AS MATERIALIZED (
+    SELECT m.account_id,m.id,m.data::jsonb AS previous,
+           m.data::jsonb || jsonb_build_object('scope',r.spec->'target','version',(m.data->>'version')::bigint+1) AS item
+      FROM memories m CROSS JOIN request r
+     WHERE m.account_id=r.tenant AND m.scope_key=r.spec->>'sourceKey'
+       AND (m.data->'scope')::jsonb=r.spec->'source' AND r.spec->'target'<>r.spec->'source'
+     ORDER BY m.id FOR UPDATE OF m
+), changed AS (
+    UPDATE memories m SET data=s.item::json,scope_key=r.spec->>'targetKey',
+           visibility=coalesce(s.item->>'visibility',r.spec->>'visibility')
+      FROM source s CROSS JOIN request r
+     WHERE m.account_id=s.account_id AND m.id=s.id
+    RETURNING m.id
+), moved AS (
+    UPDATE memory_proposals p SET scope_key=r.spec->>'targetKey',
+           data=jsonb_set(p.data::jsonb,'{scope}',r.spec->'target')::json
+      FROM request r
+     WHERE p.account_id=r.tenant AND p.scope_key=r.spec->>'sourceKey' AND p.status='pending'
+       AND (p.data->'scope')::jsonb=r.spec->'source' AND r.spec->'target'<>r.spec->'source'
+    RETURNING p.id
+), revisions AS (
+    INSERT INTO log_entries(account_id,stream,entry)
+    SELECT s.account_id,'memory/history.jsonl',json_build_object(
+        'entryId',s.id,'version',s.item->'version','before',s.previous,'after',s.item,
+        'actor','user','at',r.spec->'now','reason',r.spec->>'reason')
+      FROM source s JOIN changed c ON c.id=s.id CROSS JOIN request r ORDER BY s.id
+    RETURNING stream
+)
+SELECT (SELECT count(*) FROM revisions) AS entries,(SELECT count(*) FROM moved) AS proposals
+"""
+}
+
+/// Authorize both exact scopes before applying a repository or workspace move.
+pub fn postgres_memory_rescope(source: str, target: str, reason: str, now: u64) -> str {
+    let spec = transfer_metadata(reason, now) catch { err => return bw.err(err.message) }
+    if !bw.unique_json(source) || !bw.unique_json(target) { return bw.err("Invalid memory transfer scope.") }
+    let from = scope_of(source) catch { err => return bw.err(err.message) }
+    let to = scope_of(target) catch { err => return bw.err(err.message) }
+    spec = bw.put(bw.put(spec, "source", from), "target", to)
+    spec = bw.put(bw.put(spec, "sourceKey", bw.q(scope_key(from))), "targetKey", bw.q(scope_key(to)))
+    let tag = memory_visibility("{\"scope\":$to}")
+    postgres_plan(pg_rescope_statement(), bw.put(spec, "visibility", bw.q(tag)))
+}

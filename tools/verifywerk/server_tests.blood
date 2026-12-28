@@ -1,0 +1,123 @@
+namespace verifywerk
+
+/// Keep one HTTP stream open while a second client queries the same server.
+/// Drive the real loop and enforce a deadline even if a state transition fails.
+priv fn during_stream(listener: std.os.Fd, mut server: Server, mut model: Model,
+    mut poller: std.sys.Poller, mut sockets: Vec<Option<std.os.Fd>>, path: str, data: str = "") -> Http
+    needs { Loop, std.r#test.Asserts } fails { std.sys.IoError, Problem } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let accepted = server.accepted + 1
+    std.sys.Net.send(fd, request_text(server.port, path, data))?
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    while server.accepted < accepted || server.active > 1 {
+        if std.sys.Clock.now() >= deadline { fail problem("Second client did not receive its reply.") }
+        poll_once(listener, mut server, mut model, mut poller, mut sockets, 20_000_000)?
+    }
+    assert server.active == 1
+    read_reply(fd)?
+}
+
+priv fn held_stream(listener: std.os.Fd, mut server: Server, mut model: Model,
+    mut poller: std.sys.Poller, mut sockets: Vec<Option<std.os.Fd>>, reset: bool)
+    needs { Loop, std.r#test.Asserts } fails { std.sys.IoError, Problem } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let first = r#"{"model":"fake-main","stream":true,"messages":[{"role":"user","content":"hold"}]}"#
+    std.sys.Net.send(fd, request_text(server.port, "/v1/chat/completions", first))?
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    while model.requests.is_empty() {
+        if std.sys.Clock.now() >= deadline { fail problem("No stream was started.") }
+        poll_once(listener, mut server, mut model, mut poller, mut sockets, 20_000_000)?
+    }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let chunks = std.bytes.Bytes.new()
+    while std.bytes.find(chunks.view_of(), 0, chunks.len(), b"waiting") == chunks.len() {
+        if std.sys.Clock.now() >= deadline || chunks.len() >= 65_536 { fail problem("No partial stream content.") }
+        let n = std.sys.Net.recv_upto(fd, mut chunks, 4096) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                poll_once(listener, mut server, mut model, mut poller, mut sockets, 1_000_000)?
+                continue
+            }
+            e => fail e
+        }
+        if n == 0 { fail problem("Stream ended before cancellation.") }
+    }
+    let wire = chunks.to_str() catch { _ => fail problem("Malformed partial stream.") }
+    assert wire.contains("Content-Type: text/event-stream") && !wire.contains("[DONE]")
+    let state = during_stream(listener, mut server, mut model, mut poller, mut sockets, "/__fake/state")?
+    assert state.status == 200 && bw.num(state.body, "inFlight") == 1 && bw.num(state.body, "remaining") == 1
+    if reset {
+        let result = during_stream(listener, mut server, mut model, mut poller, mut sockets, "/__fake/reset", "{}")?
+        assert result.status == 200 && model.requests.is_empty()
+        let script = r#"{"script":{"turns":[{"say":"replacement"}]}}"#
+        let loaded = during_stream(listener, mut server, mut model, mut poller, mut sockets, "/__fake/script", script)?
+        assert loaded.status == 200 && bw.num(loaded.body, "remaining") == 1
+    }
+    let second = r#"{"model":"fake-main","messages":[{"role":"user","content":"next"}]}"#
+    let answer_now = during_stream(listener, mut server, mut model, mut poller, mut sockets, "/v1/chat/completions", second)?
+    assert answer(answer_now) == (if reset { "replacement" } else { "finished" })
+    let latest = during_stream(listener, mut server, mut model, mut poller, mut sockets, "/__fake/requests?last=1")?
+    let row = bw.at(bw.raw(latest.body, "requests"), 0)
+    assert bw.num(row, "n") == 2 && bw.text(row, "status") == "done"
+}
+
+test "A hanging stream permits control requests and later turns and records only the interrupted request as aborted" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        for reset in [false, true] {
+            let listener = listen(0)?
+            defer std.sys.Net.close_quiet(move listener)
+            let model = new_model([])
+            load_script(listener, mut model, r#"[{"expect":"hold","say":"waiting","hang":true},{"say":"finished"}]"#)?
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let sockets = Vec.new_linear<Option<std.os.Fd>>()
+            defer close_sockets(move sockets)
+            let server = open_server(listener, mut poller, 0)?
+            held_stream(listener, mut server, mut model, mut poller, mut sockets, reset)?
+            let deadline = std.sys.Clock.now() + 3_000_000_000
+            while server.active > 0 && std.sys.Clock.now() < deadline {
+                poll_once(listener, mut server, mut model, mut poller, mut sockets, 20_000_000)?
+            }
+            assert server.active == 0
+            if reset {
+                assert model.requests.len() == 1
+                assert model.requests[0].n == 2 && model.requests[0].status == "done"
+            } else {
+                assert model.requests.len() == 2
+                assert model.requests[0].status == "aborted" && model.requests[1].status == "done"
+            }
+        }
+    }
+}
+
+test "Delayed SSE chunks resume on the timer and close with a final usage frame" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let socket = listen(0)?
+        defer std.sys.Net.close_quiet(move socket)
+        let model = new_model([])
+        load_script(socket, mut model, r#"[{"say":"abcdefghijklmnopqrstuvwx!","firstTokenDelayMs":2,"chunkDelayMs":2}]"#)?
+        let started = std.sys.Clock.now()
+        let reply = ask(socket, mut model, "go", r#"{"stream":true}"#)?
+        // First token delay, then a pause after each of the three deltas.
+        assert std.sys.Clock.now() - started >= 8_000_000
+        let messages = reply.body.trim().split("\n\n")
+        assert messages.len() == 7
+        assert messages[1].contains("abcdefghijkl") && messages[2].contains("mnopqrstuvwx") && messages[3].contains("!")
+        assert messages[4].contains("stop") && messages[5].contains("total_tokens") && messages[6] == "data: [DONE]"
+        assert model.requests.len() == 1 && model.requests[0].status == "done"
+    }
+}
+
+test "Fragmented headers and UTF-8 bodies wait for exactly the stated byte count" {
+    let peer = Client { deadline: 0 }
+    peer.rx.push_str("POST /__fake/script HTTP/1.1\r\nHost: 127.0.0.1:9001\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r")
+    assert !complete_request(mut peer, 9001)?
+    peer.rx.push_str("\n{\"x\":\"é")
+    assert !complete_request(mut peer, 9001)?
+    peer.rx.push_str("\"}")
+    assert complete_request(mut peer, 9001)?
+    assert peer.request.body == r#"{"x":"é"}"#
+    peer.rx.push_str("x")
+    assert (try complete_request(mut peer, 9001)).is_err()
+}
