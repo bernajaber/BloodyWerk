@@ -1,6 +1,6 @@
 # Extensions
 
-This package implements the 26 Werk mod RPCs, four theme RPCs and two keymap RPCs in Blood 0.0.25. The only package dependency is `bw`. Discovery, validation, UI projection, state, encryption, ZIP framing and DEFLATE run in Blood. No plugin source is evaluated.
+This package implements the 26 Werk mod RPCs, four theme RPCs and two keymap RPCs in Blood 0.0.25. It depends on `bw` and the shared `protocol` schemas. Discovery, validation, UI projection, state, encryption, ZIP framing and DEFLATE run in Blood. No plugin source is evaluated.
 
 ## Host integration
 
@@ -113,6 +113,28 @@ An installation, RPC method or page can require a reviewed file with `"requires"
 Each activity reader registers one listener. The latest 32 changes are kept up to 64 KiB per session. The host sends turn and bot lifecycle metadata after local commits. Message text, tool responses and bot instructions are excluded. A change of access or a restart clears the history.
 
 The desktop attaches the offered `runId` to renders, commands and RPC calls. While a request is pending it checks `activeRuns` in the UI snapshot. Changing or stopping the activation cancels the wait. A render times out after five seconds, and only a report for the same active view can count toward stopping the mod. A command or RPC releases the controls after thirty seconds and may still finish. Its late reply cannot replace a newer result.
+
+### Bot triggers
+
+Use `bots.triggers` and declare up to 20 events under `triggerEvents`. Each definition follows `ModTriggerEventSpec`. A reviewed RPC can register a definition for this activation or emit one of its registered events.
+
+```json
+{
+  "id": "deploy-watch",
+  "name": "Deploy Watch",
+  "description": "Triage local deploy reports",
+  "permissions": ["bots.triggers"],
+  "triggerEvents": [{"id":"deploy.failed","label":"Deploy failed","fields":[{"key":"env","label":"Environment"}]}],
+  "rpc": {
+    "fire": {"op":"triggers.emit","event":"deploy.failed"},
+    "register": {"op":"triggers.register"}
+  }
+}
+```
+
+Pass `{"summary":"Deployment failed","fields":{"env":"prod"},"details":[{"label":"Service","value":"api"}]}` to `fire`. The host sets the source, mod ID, event ID and time. An optional `threadId` suppresses a reply to the originating bot. Each activation accepts up to 60 events per minute. The host queues matching messages locally and checks workspace access again at claim time. Dynamic registrations end with the activation. The standalone `extensions.call` interface has no delivery queue.
+
+The `werk_bots` events action lists scoped mod events without contacting connected apps. Its update action takes a replacement list of mod triggers. It preserves other subscriptions, requires interactive approval and checks the bot and previous definitions again before committing. A prompt on an existing trigger can still be edited while the mod is disabled.
 
 ### Host commands
 

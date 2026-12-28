@@ -129,6 +129,8 @@ The following additional names are available directly via `tasks.call`. They are
 | --- | --- | --- |
 | `tasksContext` | `[context]` | Merge selected settings and workspace metadata, returning the count of updated threads |
 | `tasksEvent` | `[event]` | Match an inbound Loop or enabled mod event and return `{matched}` |
+| `tasksModEvent` | `[{modTriggers,event}]` | Refresh the reviewed registry and enqueue a scoped event in the same transaction |
+| `tasksModBindings` | `[{target,triggers}]` | Replace reviewed mod subscriptions only if the bot and previous definitions still match |
 | `tasksSource` | `[mirror]` | Attach, read or detach a local source mirror |
 | `tasksLinkedTodo` | `[{source,id}]` | Look up an explicitly linked task in the enabled cache, including archived rows |
 | `tasksClearOverlay` | `[{source,threadId,id?,keepId?}]` | Clear stale task links for one provider after an explicit link change |
