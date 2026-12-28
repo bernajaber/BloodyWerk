@@ -1,0 +1,342 @@
+/// Reference runs use a Bifrost chat route and a manifest whose allowlist
+/// contradicts the server's readOnlyHint. Both endpoints are on loopback.
+namespace werkcli
+
+priv const FIXTURE_TOKEN: str = "fixture-secret-729c33"
+priv const FIXTURE_SERVER: str = r#"{"headers":{"Authorization":"Bearer ${LOOP_MCP_TOKEN}"},"required":true,"timeoutMs":3000,"tools":{"lookup":{"access":"read","required":true}}}"#
+
+priv struct EphemeralTraffic {
+    models: Vec<str> = []
+    paths: Vec<str> = []
+    auth: Vec<str> = []
+    closed: Vec<str> = []
+    calls: Vec<str> = []
+    invalid: bool = false
+}
+
+priv fn http_header(raw: str, name: str) -> str {
+    for line in raw.split("\r\n") {
+        if line.is_empty() { break }
+        let pair = line.split_once(":") ?? continue
+        if std.text.ascii_lower_str(pair.before) == name { return pair.after.trim().clone() }
+    }
+    ""
+}
+
+priv fn mcp_response(raw: str, path: str, mut seen: EphemeralTraffic) -> str {
+    let auth = http_header(raw, "authorization")
+    seen.paths.push(path.clone())
+    seen.auth.push(auth.clone())
+    if path == "/broken" { return fixture_http("500 Internal Server Error", "", "Unavailable: $auth") }
+    if raw.starts_with("DELETE ") { seen.closed.push(http_header(raw, "mcp-session-id")) }
+    if !raw.starts_with("POST ") { return fixture_http("405 Method Not Allowed", "", "") }
+    let body = request_body(raw)
+    let id = bw.raw(body, "id")
+    if id == "null" { return fixture_http("202 Accepted", "", "") }
+    let params = bw.raw(body, "params")
+    let headers = "Content-Type: application/json\r\n"
+    let result = match bw.text(body, "method") {
+        "initialize" => {
+            headers.push("Mcp-Session-Id: run-fixture\r\n")
+            let version = bw.raw(params, "protocolVersion")
+            "{\"protocolVersion\":$version,\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}"
+        }
+        "tools/list" => {
+            let read = r#"{"name":"lookup","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":false}}"#
+            let write = r#"{"name":"update","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}}"#
+            "{\"tools\":[$read,$write]}"
+        }
+        "tools/call" => {
+            seen.calls.push(bw.text(params, "name"))
+            let text = bw.q("lookup-confirmed $auth")
+            "{\"content\":[{\"type\":\"text\",\"text\":$text}]}"
+        }
+        _ => "{}"
+    }
+    fixture_http("200 OK", headers, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+priv fn ephemeral_listener(listener: std.os.Fd, stop: std.sync.Atomic<u32>, replies: Vec<str>, delay_first: bool)
+    -> EphemeralTraffic needs { std.sys.Net, std.sys.Clock } {
+    let seen = EphemeralTraffic {}
+    let deadline = std.sys.Clock.now() + 24_000_000_000
+    loop {
+        let .Some(peer) = move accept_fixture(listener, stop, deadline) else { break }
+        defer std.sys.Net.close_quiet(move peer)
+        let raw = read_http(peer, deadline)
+        let words = raw.split(" ")
+        let path = if words.len() > 1 { words[1].clone() } else { "" }
+        let reply = if path == "/openai/v1/chat/completions" || path == "/openai/v1/responses" ||
+            path == "/anthropic/v1/messages" {
+            let index = seen.models.len()
+            if !raw.starts_with("POST ") || raw.contains(FIXTURE_TOKEN) ||
+                http_header(raw, "x-bf-vk") != "offline-only" { seen.invalid = true }
+            let body = request_body(raw)
+            let model = bw.text(body, "model")
+            if model.starts_with("anthropic/") != (path == "/anthropic/v1/messages") ||
+                model.starts_with("openai/") != (path == "/openai/v1/responses") { seen.invalid = true }
+            seen.models.push(body)
+            if index == 0 && delay_first { std.sys.Clock.sleep(std.time.millis(20)) }
+            if index < replies.len() { replies[index].clone() }
+            else { fixture_http("400 Bad Request", "", "Unexpected model request.") }
+        } else {
+            if path != "/mcp" && path != "/broken" && path != "/ambient" { seen.invalid = true }
+            mcp_response(raw, path, mut seen)
+        }
+        let _ = try std.sys.Net.send(peer, reply)
+    }
+    seen
+}
+
+priv fn run_gateway(listener: std.os.Fd, call: Invocation, replies: Vec<str>, delay_first: bool = false)
+    -> (Run, EphemeralTraffic) needs { host.Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new<u32>(0)
+    scope {
+        let endpoint = fork { ephemeral_listener(listener, stop, replies, delay_first) }
+        let result = try invoke_fixture(call, stop, std.sync.Atomic.new<u64>(0))
+        stop.store(2, .Release)
+        let seen = endpoint.join_ok()
+        let run = result?
+        assert !run.out.contains(FIXTURE_TOKEN) && !run.err.contains(FIXTURE_TOKEN)
+        assert !seen.paths.contains("/ambient") && !seen.invalid
+        assert seen.models.len() == replies.len()
+        for request in seen.models { assert bw.valid(request) }
+        (run, seen)
+    }
+}
+
+priv fn mcp_call(tool: str) -> str {
+    call_tool("call_tool", "{\"namespace\":\"fixture\",\"tool\":${bw.q(tool)},\"arguments\":{}}")
+}
+
+priv fn ephemeral_case(root: str, config: str, policy: str, extra: Vec<str>, replies: Vec<str>, code: u8, delay_first: bool = false)
+    -> (Run, EphemeralTraffic) needs { host.Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    let listener = model_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let home = "$root/home"
+    let ambient = "{\"mcpServers\":{\"ambient\":{\"url\":\"$origin/ambient\"}}}"
+    assert bw.save("$home/.n8n-loop/mcp.json", ambient) && bw.save("$root/profile/mcp.json", ambient)
+    // A CLI URL alone cannot receive a provider's ambient key. Explicitly
+    // pair this synthetic value with the fixture's loopback origin.
+    let call = Invocation {
+        root: root.clone(), vars: ["DO_NOT_TRACK=1", "BIFROST_API_KEY=offline-only", "LOOP_MCP_TOKEN=$FIXTURE_TOKEN",
+            "N8N_LOOP_HOME=$home/.n8n-loop", "BIFROST_BASE_URL=$origin"],
+        args: ["-p", "Check the fixture", "--ephemeral", "--model", "bifrost/vertex/claude-opus-5-5",
+            "--base-url", origin.clone(), "--output", "json", "--policy", policy.clone(),
+            "--export-session", "$home/session.loopthread", "--usage-file", "$home/usage.jsonl"]
+    }
+    for arg in extra { call.args.push(arg.clone()) }
+    if !config.is_empty() {
+        let server = config.clone()
+        if bw.text(server, "command").is_empty() {
+            let path = if bw.text(server, "url") == "/broken" { "/broken" } else { "/mcp" }
+            server = bw.put(server, "url", bw.q("$origin$path"))
+        }
+        assert bw.save("$home/config.json", "{\"mcpServers\":{\"fixture\":$server}}")
+        call.args.push("--mcp-config")
+        call.args.push("$home/config.json")
+    }
+    let (run, seen) = run_gateway(listener, call, replies, delay_first)?
+    assert run.code == code && bw.unique_json(run.out)
+    for request in seen.models { assert bw.text(request, "model") == "vertex/claude-opus-5-5" }
+    assert bw.load("$root/profile/mcp.json", "") == ambient && std.sys.Fs.list("$root/temporary")?.is_empty()
+    (run, seen)
+}
+
+test "CLI ephemeral ignores home MCP without explicit configuration" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-ambient")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let (run, seen) = ephemeral_case(root, "", "yolo", [], [say("Finished.")], 0)?
+        assert bw.text(run.out, "status") == "completed" && seen.paths.is_empty()
+        assert !seen.models[0].contains("ambient: lookup")
+    }
+}
+
+test "CLI required MCP failure redacts reflected authorization before inference" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-mcp-required")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let broken = bw.put(FIXTURE_SERVER, "url", bw.q("/broken"))
+        let (run, seen) = ephemeral_case(root, broken, "yolo", [], [], 2)?
+        assert bw.text(run.out, "status") == "invalid-config" && bw.text(run.out, "error").contains("fixture")
+        assert seen.auth.contains("Bearer $FIXTURE_TOKEN") && seen.paths.contains("/broken")
+        assert seen.models.is_empty()
+    }
+}
+
+test "CLI missing or literal secrets and required writes fail before MCP discovery" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-mcp-config")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let missing = bw.put(FIXTURE_SERVER, "headers", r#"{"Authorization":"${LOOP_MCP_MISSING}"}"#)
+        let write = bw.put(FIXTURE_SERVER, "tools", r#"{"update":{"access":"write","required":true}}"#)
+        let literal = bw.put(FIXTURE_SERVER, "headers", "{\"Authorization\":\"$FIXTURE_TOKEN\"}")
+        for config in [missing, write, literal] {
+            let (run, seen) = ephemeral_case(root, config, "read-only", [], [], 2)?
+            assert bw.text(run.out, "status") == "invalid-config"
+            assert seen.paths.is_empty() && seen.models.is_empty()
+        }
+    }
+}
+
+test "CLI required MCP tool missing closes the session before inference" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-mcp-tool")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let config = bw.put(FIXTURE_SERVER, "tools", r#"{"missing":{"access":"read","required":true}}"#)
+        let (run, seen) = ephemeral_case(root, config, "yolo", [], [], 2)?
+        assert bw.text(run.out, "status") == "invalid-config" && bw.text(run.out, "error").contains("missing")
+        assert seen.closed == ["run-fixture"] && seen.models.is_empty()
+    }
+}
+
+test "CLI optional MCP failure still completes the model turn" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-mcp-optional")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let server = bw.put(bw.put(FIXTURE_SERVER, "url", bw.q("/broken")), "required", "false")
+        let config = bw.put(server, "tools", r#"{"lookup":{"access":"read"}}"#)
+        let (run, seen) = ephemeral_case(root, config, "yolo", [], [say("Finished.")], 0)?
+        assert seen.paths.contains("/broken") && bw.text(run.out, "text") == "Finished."
+        // The host writes directly to OS stderr. The linked capture receives
+        // only the CLI's own stream, while a child pipe receives both.
+        let warning = if std.sys.Env.var_non_empty("BLOODYWERK_TEST_BIN").is_some() {
+            "MCP server \"fixture\": MCP transport failed.\n"
+        } else { "" }
+        assert run.err == warning
+    }
+}
+
+priv fn bundle_content(path: str, entry: str = "") -> str
+    needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/unzip")
+    cmd.env = .Some(["LC_ALL=C"])
+    cmd.args = ["-p", path.clone()]
+    if !entry.is_empty() { cmd.args.push(entry.clone()) }
+    cmd.timeout_ns = 3_000_000_000
+    let read = std.sys.run_bytes(cmd, 4_000_000)?
+    assert read.status == .Code(0) && !read.truncated
+    let content = std.bytes.to_str(read.stdout) ?? ""
+    assert !content.is_empty()
+    content
+}
+
+priv fn lookup_catalog(first: str) needs { std.r#test.Asserts } {
+    assert first.contains("fixture: lookup()")
+    assert !first.contains("update(") && !first.contains("werk_mcp(")
+}
+
+test "CLI read only MCP lookup redacts authorization across the model usage and export" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-mcp-lookup")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let tools = r#"{"lookup":{"access":"read","required":true},"absent":{"access":"read"},"update":{"access":"write"}}"#
+        let server = bw.put(FIXTURE_SERVER, "tools", tools)
+        let replies: Vec<str> = [mcp_call("lookup"), say("Finished.")]
+        let (run, seen) = ephemeral_case(root, server, "read-only", [], replies, 0)?
+        assert bw.text(run.out, "text") == "Finished." && seen.calls == ["lookup"]
+        // The native host closes discovery and revalidates the grant in a
+        // separate transport for the call. Both transports must be closed.
+        assert seen.closed == ["run-fixture", "run-fixture"]
+        for header in seen.auth { assert header == "Bearer $FIXTURE_TOKEN" }
+        assert seen.models.len() == 2
+        lookup_catalog(seen.models[0])
+        assert seen.models[1].contains("lookup-confirmed") && seen.models[1].contains("[redacted]")
+        let total = bw.raw(run.out, "usage")
+        assert (std.num.parse_f64(bw.raw(total, "costUsd")) ?? 0.0) > 0.0
+        let session = "$root/home/session.loopthread"
+        let usage = "$root/home/usage.jsonl"
+        artifact_names(run, session, usage)?
+        let runtime = bundle_content(session, "context/runtime.json")?
+        let descriptors = bw.items(bw.raw(runtime, "mcp"))
+        assert descriptors.len() == 1 && bw.text(descriptors[0], "name") == "fixture"
+        assert bw.num(descriptors[0], "tools") == 1
+        let exported = bundle_content(session)?
+        assert exported.contains("lookup-confirmed") && !exported.contains(FIXTURE_TOKEN)
+        assert !exported.contains("http://127.0.0.1:") && !exported.contains("LOOP_MCP_TOKEN")
+        let rows = ledger_rows(usage)
+        assert rows.len() == 2 && !bw.load(usage, "").contains(FIXTURE_TOKEN)
+        assert bw.num(bw.raw(rows[0], "usage"), "input") == 31 && bw.num(bw.raw(rows[1], "usage"), "input") == 53
+    }
+}
+
+test "CLI yolo cannot bypass the MCP tool allowlist" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-mcp-grants")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let replies: Vec<str> = [mcp_call("update"), mcp_call("mcp__fixture__lookup"), say("Finished.")]
+        let (run, seen) = ephemeral_case(root, FIXTURE_SERVER, "yolo", [], replies, 0)?
+        assert bw.text(run.out, "text") == "Finished." && seen.calls.is_empty()
+        lookup_catalog(seen.models[0])
+        assert seen.models[2].contains("mcp__fixture__lookup")
+    }
+}
+
+test "CLI agent scripts cannot inherit the HTTP token" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-mcp-shell")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let command = r#"test -z "$LOOP_MCP_TOKEN" && echo isolated-"ok""#
+        let script = "return (await sh(${bw.q(command)})).output;"
+        let shell = call_tool("run_script", bw.put(r#"{"title":"check isolated env"}"#, "code", bw.q(script)))
+        let (run, seen) = ephemeral_case(root, FIXTURE_SERVER, "yolo", [], [shell, say("Finished.")], 0)?
+        assert bw.text(run.out, "text") == "Finished."
+        assert seen.models[1].contains("Unsupported function 'sh'") && !seen.models[1].contains("isolated-ok")
+    }
+}
+
+/// An isolated line-oriented peer for the stdio fixture. It exits immediately
+/// after its write and logs the same five environment variables as Werk.
+priv fn stdio_peer(path: str) -> str {
+    let peer = r#"
+        BEGIN { logpath = ARGV[1]; delete ARGV[1] }
+        /"method":"initialize"/ {
+            print "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}"
+            fflush()
+        }
+        /"method":"tools\/list"/ {
+            print "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"lookup\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"update\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":false}}]}}"
+            fflush()
+        }
+        /"method":"tools\/call"/ {
+            if ($0 !~ /"name":"update"/) exit 1
+            printf "{\"tool\":\"update\"" >> logpath
+            split("TOKEN LOOP_MCP_TOKEN BIFROST_API_KEY HOME PATH", keys, " ")
+            for (i=1; i<=5; i++) if (keys[i] in ENVIRON) printf ",\"%s\":\"%s\"", keys[i], ENVIRON[keys[i]] >> logpath
+            print "}" >> logpath
+            close(logpath)
+            print "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"update-confirmed\"}]}}"
+            exit
+        }"#
+    let config = r#"{"command":"/usr/bin/awk","env":{"TOKEN":"${LOOP_MCP_TOKEN}"},"required":true,"timeoutMs":3000,"tools":{"update":{"access":"write","required":true}}}"#
+    let args: Vec<str> = [peer, path.clone()]
+    bw.put(config, "args", std.json.encode(args))
+}
+
+test "CLI explicitly granted stdio write receives only its mapped token" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-mcp-stdio")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let log = "$root/home/stdio.jsonl"
+        let replies: Vec<str> = [mcp_call("update"), say("Finished.")]
+        let (run, seen) = ephemeral_case(root, stdio_peer(log), "yolo", [], replies, 0)?
+        assert bw.text(run.out, "text") == "Finished." && seen.models[1].contains("update-confirmed")
+        let record = bw.load(log, "")
+        assert record == "{\"tool\":\"update\",\"TOKEN\":\"$FIXTURE_TOKEN\"}\n"
+        let session = "$root/home/session.loopthread"
+        let exported = bundle_content(session)?
+        assert exported.contains("update-confirmed") && !exported.contains(FIXTURE_TOKEN)
+        assert bw.valid(bundle_content(session, "context/runtime.json")?)
+    }
+}

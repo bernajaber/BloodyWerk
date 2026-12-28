@@ -1,0 +1,213 @@
+/// The pinned host scenarios use a saved pair of keyless models pointing at
+/// this test's loopback listener. The CLI gets a fresh HOME and profile.
+namespace werkcli
+
+priv layer CliHost = { std.sys.Host, std.os.Libc, host.FileSystem }
+
+priv fn model_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        e => { std.sys.Net.close_quiet(move listener); fail e }
+    }
+    move listener
+}
+
+priv fn model_url(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+}
+
+priv fn local_cli(root: str, args: Vec<str>) -> Run needs { host.Services } fails { std.sys.IoError } {
+    let call = Invocation { root: root.clone(), args: args.clone() }
+    invoke_fixture(call, std.sync.Atomic.new<u32>(0), std.sync.Atomic.new<u64>(0))?
+}
+
+priv fn seed_model(root: str, listener: std.os.Fd) needs { host.Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    let spec = r#"{"name":"Fake","providerId":"custom","adapter":"openai-compatible"}"#
+    let connection = bw.put(spec, "baseURL", bw.q(model_url(listener)?))
+    let saved = desktop_fixture(root, "addCredential", "[$connection]")?
+    let id = bw.raw(lookup(bw.items(bw.raw(saved, "credentials")), "name", "Fake"), "id")
+    assert id != "null"
+    let entries: Vec<str> = []
+    for name in ["main", "small"] {
+        entries.push("{\"kind\":\"custom\",\"name\":\"Fake $name\",\"modelId\":\"fake-$name\",\"credentialId\":$id,\"contextWindow\":200000,\"reasoning\":[]}")
+    }
+    let settings = desktop_fixture(root, "addModels", "[[${std.text.join(entries, ",")}]]")?
+    let models = bw.items(bw.raw(settings, "models"))
+    let parent = bw.raw(lookup(models, "modelId", "fake-main"), "id")
+    let child = bw.raw(lookup(models, "modelId", "fake-small"), "id")
+    assert parent != "null" && child != "null" && parent != child
+    let _ = desktop_fixture(root, "selectModel", "[$parent]")?
+    let prefs = "{\"smallModelId\":$child,\"subagentModelId\":$child,\"observerModelId\":$child,\"policy\":\"auto\"}"
+    let updated = desktop_fixture(root, "updateSettings", "[$prefs]")?
+    assert bw.raw(updated, "defaultModelId") == parent && bw.raw(updated, "subagentModelId") == child
+}
+
+priv fn completion(delta: str, stop: str, input: u64, output: u64) -> str {
+    let row = "{\"index\":0,\"delta\":$delta,\"finish_reason\":${bw.q(stop)}}"
+    let body = "data: {\"choices\":[$row],\"usage\":{\"prompt_tokens\":$input,\"completion_tokens\":$output}}\n\ndata: [DONE]\n\n"
+    fixture_http("200 OK", "Content-Type: text/event-stream\r\n", body)
+}
+
+priv fn say(text: str) -> str {
+    completion("{\"content\":${bw.q(text)}}", "stop", 53, 7)
+}
+
+priv fn call_tool(name: str, args: str) -> str {
+    completion("{\"tool_calls\":[${model_tool(0, name, args)}]}", "tool_calls", 31, 4)
+}
+
+priv fn list_files_reply() -> str {
+    call_tool("run_script", r#"{"title":"List files","code":"return await fs.list();"}"#)
+}
+
+priv fn serve_model(listener: std.os.Fd, stop: std.sync.Atomic<u32>, replies: Vec<str>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock } {
+    let requests: Vec<str> = []
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    loop {
+        let .Some(peer) = move accept_fixture(listener, stop, deadline) else { break }
+        defer std.sys.Net.close_quiet(move peer)
+        let raw = read_http(peer, deadline)
+        let index = requests.len()
+        let valid = raw.starts_with("POST /v1/chat/completions ") && !raw.contains("Authorization:")
+        requests.push(if valid { request_body(raw) } else { "unexpected model request" })
+        let reply = if valid && index < replies.len() { replies[index].clone() }
+            else { fixture_http("400 Bad Request", "", "Unexpected request.") }
+        let _ = try std.sys.Net.send(peer, reply)
+    }
+    requests
+}
+
+priv fn play_model(listener: std.os.Fd, call: Invocation, replies: Vec<str>) -> (Run, Vec<str>)
+    needs { host.Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new<u32>(0)
+    scope {
+        let endpoint = fork { serve_model(listener, stop, replies) }
+        let result = try invoke_fixture(call, stop, std.sync.Atomic.new<u64>(0))
+        stop.store(2, .Release)
+        let requests = endpoint.join_ok()
+        let run = result?
+        assert requests.len() == replies.len()
+        for request in requests { assert bw.valid(request) }
+        (run, requests)
+    }
+}
+
+priv fn invalid_run(run: Run, message: str) needs { std.r#test.Asserts } {
+    assert run.code == 2 && run.err == "" && bw.unique_json(run.out)
+    assert bw.num(run.out, "schemaVersion") == 1 && bw.text(run.out, "status") == "invalid-config"
+    assert bw.keys(run.out).contains("sessionId") && bw.raw(run.out, "sessionId") == "null"
+    assert bw.raw(run.out, "events") == "[]" && bw.raw(run.out, "artifacts") == "{}"
+    assert bw.text(run.out, "error").contains(message)
+}
+
+test "CLI rejects identical export paths before opening a thread" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-invalid")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let env = Defaults { cwd: "$root/runner", root: "$root/profile" }
+        let run = disconnected_command(["-p", "hi", "--output", "json", "--usage-file", "out",
+            "--export-session", "./out"], env, true)
+        invalid_run(run, "--usage-file and --export-session need different paths.")
+        assert !std.sys.Fs.exists("$root/profile")? && !std.sys.Fs.exists("$root/runner/out")?
+    }
+}
+
+test "CLI refuses run flags without a terminal prompt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-empty")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let env = Defaults { cwd: "$root/runner", root: "$root/profile" }
+        let run = disconnected_command(["--ephemeral", "--output", "json"], env, true)
+        invalid_run(run, "Run options require -p or a piped prompt.")
+        assert !std.sys.Fs.exists("$root/profile")? && std.sys.Fs.list("$root/temporary")?.is_empty()
+    }
+}
+
+test "CLI refuses an unavailable child before contacting the model" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-extra")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let listener = model_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        seed_model(root, listener)?
+        let call = Invocation { root: root.clone(), args: ["-p", "delegate", "--ephemeral", "--model",
+            "custom/fake-main", "--enable-model", "unknown-provider/unavailable", "--output", "json"] }
+        let (run, requests) = play_model(listener, call, [])?
+        invalid_run(run, "--enable-model unknown-provider/unavailable")
+        assert requests.is_empty() && std.sys.Fs.list("$root/temporary")?.is_empty()
+    }
+}
+
+test "CLI runs an unattended turn in the invoking project" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-turn")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let listener = model_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        seed_model(root, listener)?
+        let call = Invocation { root: root.clone(), args: ["-p", "say hi"] }
+        let (run, requests) = play_model(listener, call, [say("Hello from the fake model.")])?
+        assert run.code == 0 && run.err == "" && run.out == "Hello from the fake model.\n"
+        let workspace = desktop_fixture(root, "getWorkspace", "[]")?
+        let project = project_for(bw.items(bw.raw(workspace, "projects")), "$root/runner")
+        let source = lookup(bw.items(bw.raw(project, "sources")), "kind", "folder")
+        assert bw.text(source, "path") == "$root/runner" && !bw.text(project, "id").is_empty()
+        let thread = lookup(bw.items(bw.raw(workspace, "threads")), "projectId", bw.text(project, "id"))
+        assert thread != "null" && bw.text(requests[0], "model") == "fake-main"
+        assert bw.raw(requests[0], "messages").contains("say hi")
+        assert !bw.raw(requests[0], "tools").contains("\"ask_user\"")
+    }
+}
+
+test "CLI settings shows the selected model and persists policy changes" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-settings")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let listener = model_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        seed_model(root, listener)?
+        let set = local_cli(root, ["settings", "set", "policy", "read-only"])?
+        assert set.code == 0 && set.err == ""
+        assert set.out.contains("policy          read-only") && set.out.contains("model           Fake main")
+        assert bw.text(desktop_fixture(root, "getSettings", "[]")?, "policy") == "read-only"
+        let reset = local_cli(root, ["settings", "set", "policy", "auto"])?
+        assert reset.code == 0 && reset.out.contains("policy          auto")
+        assert bw.text(desktop_fixture(root, "getSettings", "[]")?, "policy") == "auto"
+    }
+}
+
+test "CLI lists the current project threads newest first" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-threads")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let listener = model_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        seed_model(root, listener)?
+        let ids = Set.new<str>()
+        for i in 0..4 {
+            let call = Invocation { root: root.clone(), args: ["-p", "task $i", "--output", "json"] }
+            let (run, _) = play_model(listener, call, [say("Done.")])?
+            assert run.code == 0 && run.err == ""
+            let id = bw.text(run.out, "sessionId")
+            assert !id.is_empty() && ids.insert(id)
+        }
+        let listing = local_cli(root, ["threads", "--output", "json"])?
+        assert listing.code == 0 && listing.err == "" && bw.valid(listing.out)
+        let listed = bw.items(listing.out)
+        assert listed.len() == 4
+        for i in 0..listed.len() {
+            assert ids.remove(bw.text(listed[i], "id"))
+            assert bw.num(listed[i], "updatedAt") > 0
+            if i > 0 { assert bw.num(listed[i - 1], "updatedAt") >= bw.num(listed[i], "updatedAt") }
+        }
+        let text = local_cli(root, ["threads"])?
+        assert text.code == 0 && text.out.starts_with(bw.text(listed[0], "id"))
+    }
+}
