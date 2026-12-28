@@ -249,6 +249,18 @@ After explicit user approval, pass the original action and the same request to `
 
 `format_tool_result(result)` accepts the scrubbed inner MCP result. It renders text, resource links and attachment markers. `ToolResult.images` contains the decoded bytes and normalized media type of supported PNG, JPEG, GIF and WebP images only.
 
+### Foreground MCP turns
+
+When both catalog gateways are available, the host advertises `werk_mcp` in the `werk` namespace. Existing direct calls still work. Before starting a persistent foreground call, `normalize_thread_call` can resolve `mcp__server__tool` within the same trusted server and decode one JSON object supplied as a string. A literal configured name wins. All ordinary permission checks still apply to the resulting call.
+
+The provider can pass a namespace, tool names or a name pattern to `find_tools`. Searches use the verified snapshot for the current turn. A scoped lookup shows the server's instructions on its first successful match. Missing names can suggest an available tool from that namespace. The host keeps server summaries and instructions separate from grants and discovery receipts.
+
+The host can suspend a Google tool that requests a choice. Pass the same thread and call IDs to `invoke_granted_form` or `invoke_ask_form` and give each new question its own request ID. Keep the ticket private. On resume, `core.answer_tool_question` records the user's selection without finishing or authorizing the tool. The connector checks the original arguments, approval and connection again, then consumes the private continuation before sending a response. Call `discard_form` if the conversation abandons the question.
+
+For a verified interactive read that lost authorization, `read_sign_in_review` checks the failed connection and produces a sign-in card. Keep the challenge with the outstanding call. After the user signs in and approves that card, `signed_in_read` checks the original thread, checkout, policy, request, arguments and tool definition against a fresh discovery. It returns an opaque binding for the normal dispatch path. Approval alone cannot refresh access. A second authorization failure ends that call.
+
+Only successful reads with verified read metadata qualify for repeated-output references in the provider request. The original tool events retain the full output. A response body cannot mark itself as a read.
+
 ### Live tool catalogs
 
 After persistent discovery, create `tool_session(root, cwd, policy, server, anchor)` with a verified native tool on that server as `anchor`. This uses `std.sys.Fs` and `std.sys.Random`. Keep the handle in memory. The first lookup opens a separate managed connection and checks the original discovery receipt. A new preflight, reassignment, credential change or lost anchor invalidates its access.

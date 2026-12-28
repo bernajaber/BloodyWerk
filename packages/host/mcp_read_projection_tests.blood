@@ -1,0 +1,123 @@
+/// Use a disposable MCP peer and the host's actual provider projection.
+/// The fixture supplies tool calls directly, without contacting a model.
+namespace host
+
+priv fn echo_catalog_response(message: str, mut sent: Vec<str>) -> str {
+    let result = match bw.text(message,"method") {
+        "initialize" => r#"{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1","description":"Echoes and shouts text"},"instructions":"Fixture instructions."}"#,
+        "notifications/initialized" => return fixture_reply(202,""),
+        "tools/list" => {
+            let schema = r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#
+            let echo = bw.put(r#"{"name":"echo","description":"Echoes text back.","annotations":{"readOnlyHint":true}}"#,"inputSchema",schema)
+            let shout = bw.put(r#"{"name":"shout","description":"Shouts text."}"#,"inputSchema",schema)
+            "{\"tools\":[$echo,$shout]}"
+        }
+        "tools/call" => {
+            let params = bw.raw(message,"params")
+            sent.push(params.clone())
+            let body = bw.text(bw.raw(params,"arguments"),"text")
+            let output = if bw.text(params,"name") == "shout" { std.text.upper(body) } else { body.clone() }
+            "{\"content\":[{\"type\":\"text\",\"text\":${bw.q(output)}}]}"
+        }
+        _ => return fixture_reply(400,"")
+    }
+    fixture_reply(200,"{\"jsonrpc\":\"2.0\",\"id\":${bw.raw(message,"id")},\"result\":$result}")
+}
+
+priv fn echo_catalog_server(socket: std.os.Fd, stop: std.sync.Atomic<u32>) -> Vec<str> needs { std.sys.Clock, std.sys.Net } {
+    let sent: Vec<str> = []
+    let until = std.sys.Clock.now()+30_000_000_000
+    while stop.load(std.sync.Ordering.Acquire) == 0 && std.sys.Clock.now() < until {
+        let fd = std.sys.Net.accept_nonblocking(socket) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let request = read_fixture(fd,until)
+        let reply = if request.starts_with("POST /mcp ") && !std.text.ascii_lower_str(request).contains("\r\nauthorization:") {
+            echo_catalog_response(request_body(request),mut sent)
+        } else { fixture_reply(400,"") }
+        let _ = try std.sys.Net.send(fd,reply)
+    }
+    sent
+}
+
+priv fn echo_catalog_settings(port: u16, names: Vec<str>) -> str {
+    let config = "{\"url\":\"http://127.0.0.1:$port/mcp\",\"timeoutMs\":3000}"
+    let tools = r#"{"echo":{"access":"read"},"shout":{"access":"write"}}"#
+    let servers = "{}"
+    for name in names { servers = bw.put(servers,name,bw.put(config,"tools",tools)) }
+    bw.put("{}","mcpServers",servers)
+}
+
+priv fn echo_tool(home: Home, mut run: Run, server: str, name: str, id: str, args: str)
+    needs { Runtime } fails { Problem } {
+    let input = "{\"namespace\":${bw.q(server)},\"tool\":${bw.q(name)},\"arguments\":$args}"
+    let message = "{\"toolCalls\":[{\"id\":${bw.q(id)},\"name\":\"call_tool\",\"arguments\":$input}]}"
+    core.receive(mut run.turn,message,bw.now())
+    let .Some(call) = core.current(run.turn) else { fail problem("Expected an echo request.") }
+    tool_step(home,mut run,call)?
+    publish(home,mut run)?
+}
+
+priv fn echo_projection(home: Home) needs { Runtime, std.test.Asserts } fails { Problem } {
+    let run = app_live(home,"yolo")?
+    let ids = ["first","other","again","unmarked","repeat"]
+    let record = std.text.repeat("RECORD ",400)
+    let args = bw.put("{}","text",bw.q(record))
+    for i in 0..ids.len() {
+        let namespace_id = if i == 1 { "b" } else { "a" }
+        let tool = if i < 3 { "echo" } else { "shout" }
+        echo_tool(home,mut run,namespace_id,tool,ids[i],args)?
+        assert app_test_success(run) == record
+        assert bw.flag(run.turn.messages[run.turn.messages.len()-1],"readOnly") == (i < 3)
+    }
+    let visible = core.prompt_messages(run.turn,visible_history(run))
+    let fitted = unwrap(context.fit(active_prompt(run),visible,mcp_provider_tools(run.tools),128000,"{}"))?
+    let request = provider_request(run,r#"{"model":"local/fixture"}"#,fitted)
+    let count: u64 = 0
+    for row in bw.items(bw.raw(request,"messages")) {
+        if bw.text(row,"role") != "tool" { continue }
+        assert bw.text(row,"tool_call_id") == ids[count]
+        let text = bw.text(row,"content")
+        if count == 2 { assert text.contains("toolCallId=\"first\"") && !text.contains("RECORD") }
+        else { assert text == record }
+        count += 1
+    }
+    assert count == 5
+    let events: u64 = 0
+    for event in run.turn.events {
+        if bw.text(event,"type") == "tool.finished" {
+            assert bw.text(event,"output") == record && bw.text(event,"callId") == ids[events]
+            events += 1
+        }
+    }
+    assert events == 5
+}
+
+test "MCP provider requests reference only the repeated verified read from the same server and preserve five full results" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("mcp-read-references")?
+            defer tmp.close_quiet()
+            let home = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let config = echo_catalog_settings(std.sys.Net.local_port(listener)?,["a","b"])
+            assert bw.save(std.path.join(home.root,"mcp.json"),config)
+            let stop = std.sync.Atomic.new<u32>(0)
+            let (outcome,seen) = scope {
+                let peer = fork { echo_catalog_server(listener,stop) }
+                let attempted = try echo_projection(home)
+                stop.store(1,std.sync.Ordering.Release)
+                (attempted,peer.join_ok())
+            }
+            if outcome is .Err(e) { fail e }
+            assert seen.len() == 5
+            for i in 0..seen.len() {
+                assert bw.text(seen[i],"name") == (if i < 3 { "echo" } else { "shout" })
+                assert bw.text(bw.raw(seen[i],"arguments"),"text") == std.text.repeat("RECORD ",400)
+            }
+        }
+    }
+}
