@@ -26,6 +26,12 @@ All public functions have no `fails` clause. Except for the raw helpers in the l
 | `memory_calls(root)` | Recent model calls in completion order | Fs |
 | `classify_candidates(root, input)` | Ordered labels and token usage | Fs, Clock, host-provided `MemoryModel` |
 | `review_project_threads(root, input)` | Suggested facts and reversals for one batch | Fs, Clock, host-provided `MemoryModel` |
+| `watch_submit(root, settings, input)` | One decision per candidate, in caller order | Fs, Clock, Random, host-provided `MemoryModel` |
+| `watch_agent(root, settings, input)` | A single write decision or `null` when the tool retains control | Fs, Clock, Random, host-provided `MemoryModel` |
+| `watch_cleanup(root, settings)` | Counts of checked, proposed and skipped changes | Fs, Clock, Random, host-provided `MemoryModel` |
+| `watch_state(root)` | Private audit records, pending evidence, usage and per-entry tallies | Fs, Clock, Random |
+| `memory_stats(root, scopes, since)` | Revision and entry counts for scope objects since a timestamp in milliseconds (`u64`) | Fs, Clock |
+| `memory_snapshot(root)` | Numeric totals by status, scope kind and creator | Fs, Clock |
 | `methods()` | Raw `Vec<str>` of registered RPC names | None |
 | `definitions(policy)` | Raw JSON array of OpenAI chat function descriptors | None |
 | `requires_approval(name, input, policy)` and `clean_text(s)` | Raw boolean and redacted plain string, respectively | None |
@@ -37,6 +43,12 @@ The optional `MemoryModel` service lets the host supply `generate(request)`, `ca
 `memory_model` takes descriptors with `id`, `providerId` and `modelId`. Settings can supply `observerModel`, `smallModel`, `providerSmall`, `catalog` and enabled `models`. The host marks connected choices with `connected` and failed resolutions with `unavailable`. Keep credentials in the host.
 
 Classification takes `items` with scope, text and optional source in `from`, plus optional `project`, `topics` and `memory` rows with id and text. Calls run serially in batches of twelve. A malformed batch gets one retry in two halves. A failed half fails the whole operation. Review takes pre-screened `threads` with id, title and text in chronological order, `known` strings, `noted` rows with id and text, and a `max` fact count. Neither method can modify the memory store.
+
+### Model-assisted watch
+
+The host supplies trusted `settings` separately from candidate data. Supply the active `project` scope object, optional `alsoRead` project or repo scopes, `mode` (`on`, `shadow`, `off`), `memoryOn`, `agentSavesFreely`, optional saved permission `rules` and any additional `secrets` to screen. Keep this interface private to the host. A candidate specifies `source`, `threadId`, `scope`, `text`, `confidence` and `reason` and may include `projectId`, `system`, `from`, `turn`, `details`, `artifact`, `topic` and `entryId`. Pass an array to `watch_submit` or one candidate to `watch_agent`. Neither accepts a candidate-provided classifier label.
+
+The watch groups model calls by thread and releases the store lock before each batch. It rechecks pending changes, entries and budgets before admitting anything. Classification failure leaves eligible facts for review. Cancellation aborts the batch. Shadow mode records decisions and call usage without creating entries, proposals or new evidence. The optional model-assisted watch retains safe candidate text in its private ledger so a classifier can compare a later rewording. The default local observer continues to retain only digests of unconfirmed guesses. Avoid submitting the same suggestion through both paths.
 
 ### IPC methods
 
@@ -160,6 +172,8 @@ All persistent paths are below `root/knowledge`. Treat this directory as private
 | Path under `knowledge/` | Contents |
 | --- | --- |
 | `memory.json` | Entries, proposals, history, notes, thread mappings, dismissals, review evidence and feedback |
+| `watch.json` | Model-assisted watch decisions, budgets, rejections, usage and unresolved evidence |
+| `calls.jsonl` | Bounded model call records |
 | `discovery-<digest>` | Per-group discovery generation and cancellation state |
 | `skills/<project-key>/<name>/` | Learned `SKILL.md` and supporting files |
 | `skills/<project-key>/.meta/<key>/` | Version history, uses, cases and separate notes |
