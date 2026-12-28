@@ -1,0 +1,112 @@
+namespace host
+
+priv fn repeat_source() -> str { "first version\n${"line of text\n".repeat(400)}" }
+
+priv fn repeat_reply(id: str, name: str, input: str) -> str {
+    loop_model_reply(bw.put(loop_call(name,input),"id",bw.q(id)),"",10,5,0)
+}
+
+test "Both real reads execute and Script Mode can retrieve the full second result by ID" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-repeat-history")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        assert bw.save(std.path.join(h.cwd,"a"),repeat_source())
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = loop_prompt(std.sys.Net.local_port(listener)?,"Read twice.")
+        let id = new_thread(h,opts)?
+        let r = prepare(h,id,normalize_options(opts)?,bw.id())?
+        let file = r#"{"path":"a"}"#
+        let script = r#"{"title":"read history two","code":"return await history.read({toolCallId: 'two'});"}"#
+        let live = std.sync.Mutex.new<Vec<str>>([])
+        let (run,requests) = capture_run(h,mut r,listener,[
+            repeat_reply("one","read_file",file),repeat_reply("two","read_file",file),
+            repeat_reply("recall","run_script",script),text_reply("done")
+        ],live)?
+        assert bw.text(run,"status") == "completed" && requests.len() == 4
+        assert core.array(live.into_inner()) == bw.raw(run,"events")
+        let outputs = repaired_events(run,"tool.finished")
+        assert outputs.len() == 3
+        for event in outputs { assert bw.flag(event,"ok") && bw.text(event,"output").contains("first version") }
+        let request = request_body(requests[2])
+        assert request.count("first version") == 1 && request.contains("Identical to the full result")
+        assert request_body(requests[3]).count("first version") == 2
+        let history = core.array(r.turn.messages)
+        assert history.count("first version") == 3 && !history.contains("Identical to the full result")
+        assert !session_events(h,id,selected_session(h,id)?)?.contains("Identical to the full result")
+    }
+}
+
+/// Like the upstream custom read tool, fail call three with the same output
+/// bytes. Whether those bytes can be referenced depends on its success.
+priv fn lookup_step(mut r: Run, call: core.Call, count: std.sync.Atomic<u64>) needs { std.sys.Clock } fails { Problem } {
+    if call.name != "lookup" || !core.offers(r.tools,call.name) || call.invalid {
+        fail problem("Unexpected record lookup.")
+    }
+    let n = count.fetch_add(1,std.sync.Ordering.AcqRel)+1
+    core.begin_tool(mut r.turn,bw.now())
+    let summary = if n == 3 { "Failed" } else { "Record" }
+    core.tool_result_with_meta(mut r.turn,n != 3,summary,repeat_source(),r#"{"readOnly":true}"#,bw.now())
+}
+
+priv layer FixtureLookup(count: std.sync.Atomic<u64>): Foreground needs { std.sys.Clock } {
+    fn execute(_home: Home, mut r: Run, call: core.Call, _scripts: scriptkit.SessionState) fails { Problem } {
+        lookup_step(mut r,call,count)?
+    }
+}
+
+priv fn run_lookup(h: Home, listener: std.os.Fd, count: std.sync.Atomic<u64>, prompt: str, history: str,
+    replies: Vec<str>) -> (str,str) needs { Runtime, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    let opts = bw.put(turn_options(std.sys.Net.local_port(listener)?,prompt),"ephemeral","true")
+    let r = prepare(h,bw.id(),normalize_options(opts)?,bw.id())?
+    r.turn = core.start(r.turn.id,"",r.options,history,core.role_message("user",prompt),0,bw.now())
+    let schema = r#"{"id":{"type":"number"},"fields":{"type":"array","items":{"type":"string"}}}"#
+    r.tools = core.array([core.describe("lookup","Look up a record",schema,r#"["id","fields"]"#)])
+    r.system_prompt = context.system(r.options,h.cwd,"{}",r.tools)
+    let done = std.sync.Atomic.new<u32>(0)
+    let requests = scope {
+        let server = fork { serve_steps(listener,replies,done) }
+        let attempted = provide { FixtureLookup(count) } { try drive(h,mut r) }
+        done.store(1,std.sync.Ordering.Release)
+        let sent = server.join_ok()
+        if attempted is .Err(e) { fail e }
+        sent
+    }
+    let result = finalize_run(h,mut r)?
+    assert bw.text(result,"status") == "completed" && requests.len() == replies.len()
+    (core.array(r.turn.messages),request_body(requests[requests.len()-1]))
+}
+
+test "A custom read survives history restart and checks failures array order and subsequent results" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-custom-repeats")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let calls = std.sync.Atomic.new<u64>(0)
+        let record = r#"{"id":1,"fields":["a","b"]}"#
+        let (first,_) = run_lookup(h,listener,calls,"Look up the record.","[]",[
+            repeat_reply("first","lookup",record),text_reply("done")
+        ])?
+        let saved = std.json.decode<str>(std.json.encode(first))?
+        let (next,request) = run_lookup(h,listener,calls,"Check again.",saved,[
+            repeat_reply("again","lookup",r#"{"fields":["a","b"],"id":1}"#),
+            repeat_reply("error","lookup",record),repeat_reply("after","lookup",record),
+            repeat_reply("other","lookup",r#"{"id":1,"fields":["b","a"]}"#),text_reply("done")
+        ])?
+        assert calls.load(std.sync.Ordering.Acquire) == 5
+        let ids: Vec<str> = []
+        for row in bw.items(bw.raw(request,"messages")) {
+            if bw.text(row,"role") != "tool" { continue }
+            let id = bw.text(row,"tool_call_id")
+            ids.push(id.clone())
+            assert bw.raw(row,"content").starts_with("\"") && bw.raw(row,"readOnly") == "null"
+            if id == "again" { assert bw.text(row,"content").contains("toolCallId=\"first\"") }
+            else { assert bw.text(row,"content") == repeat_source() }
+        }
+        assert ids == ["first","again","error","after","other"]
+        assert next.count("first version") == 5 && !next.contains("Identical to the full result")
+    }
+}
