@@ -90,6 +90,8 @@ For creation, supply a new `branch` with optional `from`, an `existing` local or
 
 `checkoutLocal` can track an origin-only branch. Passing `true` as the fifth argument cuts a new branch and rejects collisions with either local or origin branches. Reordering a subset keeps unlisted worktrees in their existing slots. After moving the main folder on the same filesystem and running Git's worktree repair, registrations follow the Git common directory's filesystem identity. Moving a repository across volumes or replacing it with another clone requires rebinding.
 
+An old app data path may be a symlink to the current data directory. A saved path under that alias resolves to a live managed worktree only when its ID, canonical location and Git repository identity agree. A symlink replacing one checkout or its worktrees folder does not qualify.
+
 The host resolves the account's worktree copy patterns (default `.env*`) and the project's add or replace setting before creation. Only ignored files listed by Git inside the project are eligible. A pattern without a slash matches at any depth. The last matching pattern wins, and `!` excludes a match. Ignored folders that Git reports as directories stay closed. Copies use private permissions, preserve existing files and reject redirected paths. Failures are warnings. Direct RPC callers and adopted worktrees get no copies. Move any ignored files you want to keep before removing a managed tree.
 
 The local host helper `create_for_new_thread` checks for a Git checkout before requesting an optional branch suggestion. It picks a free `werk/` name from the suggestion, message or worktree ID, checking both local and cached origin branches. The caller owns the suggestion and thread assignment.
@@ -175,6 +177,7 @@ The protocol reference is Werk's `packages/protocol/src/host-api/{ipc-channels,i
 | `diff_tests`, `history_tests`, `transfer_tests`, `remote_tests` | `src/git/thread-git/local.ts`, `test/file-diffs.test.ts`, `test/branch-log.test.ts` |
 | `index_tests`, `shared_tests`, `thread_commit_tests` | `src/git/thread-commit.ts`, `test/thread-commit.test.ts` |
 | `worktrees_tests`, `integrate_tests`, `conflicts_tests` | `src/worktrees/worktrees.ts`, `src/worktrees/worktree-service.ts`, `src/git/conflicts.ts`, `test/worktrees.test.ts`, `test/worktree-service.test.ts`, and the stale-ID guard in `build/upstream/werk.patch` |
+| `management_tests` | `test/worktrees.test.ts` and the local worktree removal case in `test/host-bindings.test.ts` |
 | `jobs_tests`, `git_waiting_tests` | `src/git/git-queue.ts`, `test/git-queue.test.ts` |
 | `git_locks_tests`, `git_status_tests`, `slots_tests` | `test/git-locks.test.ts`, `test/worktree-service.test.ts`, `test/git-host.test.ts` |
 | `git_attribution_tests` | `test/commit-attribution.test.ts`, `src/handlers/thread-handlers.ts` |
