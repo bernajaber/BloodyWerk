@@ -1,0 +1,186 @@
+/// A single profile may use several worktrees. Only the three fixed slot
+/// names below ever reach the filesystem. The catalog supplies no filenames.
+namespace files
+
+priv struct IndexLimits {
+    roots: u64 = 3,
+    files: u64 = 150_000,
+    idle_ms: u64 = 120_000,
+    ttl_ms: u64 = 15_000,
+    pre_lower: u64 = 50_000,
+}
+
+@derive(std.Json)
+priv struct IndexSlot {
+    slot: u64,
+    cwd: str,
+    scope: str,
+    digest: str,
+    touched: u64,
+    count: u64,
+}
+
+priv struct IndexView {
+    index: Index,
+    revision: str = "",
+}
+
+priv fn slot_name(slot: u64) -> str {
+    if slot == 0 { "index.json" } else { "index-$slot.json" }
+}
+
+priv fn index_catalog(root: str) -> Vec<IndexSlot> needs { std.sys.Fs, std.os.Libc } {
+    let raw = load_state(root, "index-roots.json", "[]") ?? "[]"
+    if raw.len() > 200_000 { return [] }
+    let slots = std.json.decode<Vec<IndexSlot>>(raw) ?? []
+    let seen: Set<u64> = Set.new()
+    for item in slots {
+        if item.slot > 2 || !seen.insert(item.slot) || item.count > MAX_ENTRIES ||
+            item.digest.len() != 64 || !std.enc.is_lower_hex(item.digest) { return [] }
+    }
+    slots
+}
+
+priv fn prune_indexes(root: str, mut slots: Vec<IndexSlot>, now: u64, limits: IndexLimits)
+    needs { std.os.Libc } fails { Error } {
+    let dir = directory(root, "files", false)?
+    defer dir.close_quiet()
+    let i = slots.len()
+    let count: u64 = 0
+    let kept: u64 = 0
+    while i > 0 {
+        i -= 1
+        let row = slots[i]
+        if row.touched > now || now - row.touched > limits.idle_ms ||
+            kept >= limits.roots || count + row.count > limits.files {
+            let _ = remove_temp(dir, slot_name(row.slot))
+            let _ = slots.remove(i) catch { NotFound => fail problem("Invalid file index slot.") }
+        } else {
+            count += row.count
+            kept += 1
+        }
+    }
+}
+
+priv fn index_slot_for(slots: Vec<IndexSlot>, cwd: str, scope: str) -> u64 {
+    let used: Set<u64> = Set.new()
+    for record in slots {
+        if record.cwd == cwd && record.scope == scope { return record.slot }
+        let _ = used.insert(record.slot)
+    }
+    for i in 0..3 {
+        if !used.contains(i) { return i }
+    }
+    slots[0].slot
+}
+
+/// A parent may omit a child because of ignored or hidden directories.
+/// Reuse it only if the walk really visited this folder with the same
+/// dotfile policy. A slash boundary keeps packages/api apart from api-docs.
+priv fn index_subtree(mut index: Index, scope: str) -> bool needs { std.os.Libc } {
+    if scope == index.scope { return true }
+    let .Some(info) = (inspect(index.cwd, scope) ?? .None) else { return false }
+    if !(info.kind is .Dir) { return false }
+    let covered = false
+    for entry in index.stamps {
+        if entry.path == scope { covered = true; break }
+    }
+    if !covered || (has_repo(index.cwd, scope) ?? false) != (has_repo(index.cwd, index.scope) ?? false) {
+        return false
+    }
+    let begin = if index.scope.is_empty() { 0 } else { index.scope.len() + 1 }
+    let prefix = "${scope[begin..]}/"
+    let files: Vec<str> = []
+    let lower: Vec<str> = []
+    for path in index.paths {
+        if !path.starts_with(prefix) { continue }
+        let local = path[prefix.len()..].clone()
+        if !index.lower.is_empty() { lower.push(std.text.lower(local)) }
+        files.push(local)
+    }
+    index.paths = files
+    index.lower = lower
+    index.scope = scope.clone()
+    true
+}
+
+priv fn read_cached_index(root: str, slot: IndexSlot, scope: str, limits: IndexLimits) -> Option<IndexView>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let raw = load_state(root, slot_name(slot.slot), "") ?? ""
+    if raw.is_empty() || std.enc.hex_32(std.crypto.sha256(raw)) != slot.digest { return .None }
+    let index = std.json.decode<Index>(raw) catch { _ => return .None }
+    if slot.count != index.paths.len() || !cache_valid(slot.cwd, slot.scope, index, limits.ttl_ms) ||
+        !index_subtree(mut index, scope) { return .None }
+    .Some(IndexView { index, revision: "${slot.digest}/$scope" })
+}
+
+priv fn publish_index(root: str, mut slots: Vec<IndexSlot>, mut index: Index, limits: IndexLimits) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Error } {
+    if limits.roots == 0 || index.paths.len() > limits.files { return "" }
+    if index.paths.len() <= limits.pre_lower {
+        for path in index.paths { index.lower.push(std.text.lower(path)) }
+    }
+    let raw = std.json.encode(index)
+    if raw.len() > STATE_LIMIT && !index.lower.is_empty() {
+        index.lower.clear()
+        raw = std.json.encode(index)
+    }
+    if raw.len() > STATE_LIMIT { return "" }
+    let slot = index_slot_for(slots, index.cwd, index.scope)
+    let now = bw.now()
+    let digest = std.enc.hex_32(std.crypto.sha256(raw))
+    let record = IndexSlot { slot, cwd: index.cwd.clone(), scope: index.scope.clone(),
+        touched: now, count: index.paths.len(), digest: digest.clone() }
+    // Publish data before its descriptor. A crash or an interrupted write
+    // can only invalidate this slot. A mismatched digest is always a miss.
+    save_state(root, slot_name(slot), raw)?
+    slots.retain { item => item.slot != slot }
+    slots.push(record)
+    prune_indexes(root, mut slots, now, limits)?
+    save_state(root, "index-roots.json", std.json.encode(slots))?
+    "$digest/${index.scope}"
+}
+
+priv fn index_view(root: str, cwd: str, scope: str, warm: bool, limits: IndexLimits) -> IndexView
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Error } {
+    if std.tasks.scope_cancelled() { fail problem("File search cancelled.") }
+    // The edit lock is for initialization only. An expensive recursive scan
+    // shares a separate gate with other searches and warmups of this profile.
+    let state = state_lock(root)?
+    state.release()
+    let lock = std.sys.Fs.lock_path_within("$root/files/index.lock", std.time.millis(30_000)) catch {
+        std.sys.IoError { .. } => fail problem("Could not lock the file index.")
+    }
+    defer lock.release()
+    let now = bw.now()
+    let slots = index_catalog(root)
+    let before = slots.len()
+    prune_indexes(root, mut slots, now, limits)?
+    let i = slots.len()
+    while i > 0 {
+        i -= 1
+        let row = slots[i]
+        if row.cwd != cwd || (row.scope != scope && (warm || (!row.scope.is_empty() && !scope.starts_with("${row.scope}/")))) {
+            continue
+        }
+        let .Some(view) = read_cached_index(root, row, scope, limits) else { continue }
+        if before != slots.len() || i + 1 != slots.len() || now - row.touched >= 1_000 {
+            let touched = slots.remove(i) catch { NotFound => fail problem("Invalid file index slot.") }
+            touched.touched = now
+            slots.push(touched)
+            save_state(root, "index-roots.json", std.json.encode(slots))?
+        }
+        return view
+    }
+    let index = scan_tree(cwd, scope, .IndexFiles)?
+    // Rules and directory stamps were collected before descending. Retry
+    // once when the disk changed during enumeration. Never cache a moving
+    // target or a partial scan after cancellation.
+    if !cache_valid(cwd, scope, index, std.u64.MAX) {
+        index = scan_tree(cwd, scope, .IndexFiles)?
+        if !cache_valid(cwd, scope, index, std.u64.MAX) { return IndexView { index } }
+    }
+    if std.tasks.scope_cancelled() { fail problem("File search cancelled.") }
+    let revision = publish_index(root, mut slots, mut index, limits)?
+    IndexView { index, revision }
+}
