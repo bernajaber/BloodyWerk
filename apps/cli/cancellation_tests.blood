@@ -1,0 +1,76 @@
+namespace werkcli
+
+/// Abort on a real streamed fragment, while the provider is still waiting
+/// to send the rest of its response. Only the test's signal queue is used.
+priv layer OnDelta: host.Progress needs { host.Progress, std.sys.Signals.TestControl } {
+    fn event(json: str) {
+        host.Progress.event(json)
+        if bw.text(json, "type") == "assistant.delta" { std.sys.Signals.Test.inject(.Int) }
+    }
+    ..
+}
+
+priv layer CancelDuringText: Rpc needs { host.Services, std.sys.Stdio, std.sys.Signals, std.sys.Signals.TestControl } {
+    fn call(name: str, args: str, root: str, cwd: str) -> str {
+        host.call(name, args, root, cwd)
+    }
+
+    fn stream(args: str, root: str, cwd: str, format: str, state: std.sync.Mutex<StreamState>) -> str {
+        let watch = open_watcher()
+        defer close_watcher(move watch)
+        provide { Live(format, state, watch) } {
+            provide { OnDelta } { host.stream_turn(args, root, cwd) }
+        }
+    }
+}
+
+priv fn pending_reply(listener: std.os.Fd, stop: std.sync.Atomic<u32>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    let .Some(peer) = move accept_fixture(listener, stop, deadline) else { return false }
+    defer std.sys.Net.close_quiet(move peer)
+    let request = read_post(peer, deadline)
+    if bw.text(request, "model") != "fake-main" || !bw.raw(request, "messages").contains("cancel") { return false }
+    let first = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"This is a longer \"},\"finish_reason\":null}]}\n\n"
+    let last = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"streaming response that will be interrupted.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${first.len() + last.len()}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(peer, "$head$first") catch { std.sys.IoError { .. } => return false }
+    peer_closed(peer, deadline)
+}
+
+test "CLI cancellation after the first delta still writes the aborted call" {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-cancel")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let listener = model_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        seed_model(root, listener)?
+        let usage = "$root/profile/cancelled.jsonl"
+        let env = Defaults { cwd: "$root/runner", root: "$root/profile" }
+        let stop = std.sync.Atomic.new<u32>(0)
+        let run = provide { std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", "$root/home")
+            std.sys.Env.Test.set("TMPDIR", "$root/temporary")
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Stdio.Capture.set_tty(true)
+            scope {
+                let endpoint = fork { pending_reply(listener, stop) }
+                let code = provide { CancelDuringText, NoTerminal } {
+                    execute(["-p", "cancel", "--one-shot", "--output", "json", "--usage-file", usage.clone()], env)
+                }
+                stop.store(2, .Release)
+                assert endpoint.join_ok()
+                Run { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+            }
+        }
+        assert run.code == 130 && run.err == "" && bw.unique_json(run.out)
+        assert bw.text(run.out, "status") == "cancelled"
+        artifact_names(run, "", usage)?
+        let rows = ledger_rows(usage)
+        assert rows.len() == 1 && bw.text(rows[0], "status") == "aborted"
+        let events = bw.items(bw.raw(run.out, "events"))
+        assert bw.text(lookup(events, "type", "assistant.delta"), "text") == "This is a longer "
+        assert bw.text(events[events.len() - 1], "type") == "turn.finished"
+        assert bw.text(events[events.len() - 1], "status") == "cancelled"
+    }
+}

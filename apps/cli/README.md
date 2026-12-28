@@ -51,7 +51,9 @@ printf '%s\n' 'Summarize README.md' | ./werk \
 ```
 
 - Explicit `--data-dir` wins, followed by `BLOODYWERK_HOME`, `WERK_DATA_DIR`, `LOOP_DATA_DIR` and `~/.bloodywerk`. New profile directories use mode 0700 on POSIX. There is no automatic migration of earlier CLI data.
+- A pre-existing `telemetry-disabled` marker sets the preference to false when the CLI creates native settings. A later explicit preference takes precedence. The native CLI has no telemetry sender.
 - `--model` overrides `WERK_MODEL` and its legacy alias `LOOP_MODEL`. With no override the host can use the selected model. A custom `--base-url` requires a qualified `provider/model` name.
+- On macOS and Linux, a local print run with `--model custom/name --base-url URL` reuses the matching Werk or Loop endpoint in Settings or creates a keyless connection. It registers the model once and keeps any existing default selected. Use `--ephemeral` to leave the saved profile untouched. A supplied URL never inherits a saved API key.
 - Relative CLI paths resolve from the invoking directory. `--cwd` selects the project and leaves the destinations of `--usage-file` and `--export-session` unchanged.
 - `--review-profile` requires `--ephemeral --policy read-only`. Run-scoped `--skills-dir`, `--skills`, `--mcp-config` and repeated `--enable-model` require an ephemeral run. Use trusted configuration outside untrusted projects. For staged skills, omitted or blank selection means all and `[]` means none. An example selection is `'[{"name":"review","required":true}]'`.
 - `--output text` prints assistant text to stdout and errors to stderr. `json` emits one v1 result containing the transcript in `events`. `stream-json` emits one JSON object per event followed by a v1 `cli.result` line without the repeated transcript. Use `status`, `error` and `artifacts` from the result to detect export failures after `turn.finished`.
@@ -102,7 +104,7 @@ blood build werkcli.main --release -o ./werk
 blood build server.main --release -o ./bloodywerk-server
 BLOOD_NO_VERDICT_CACHE=1 BLOODYWERK_TEST_BIN="$PWD/werk" \
   BLOODYWERK_SERVER_TEST_BIN="$PWD/bloodywerk-server" \
-  blood test werkcli -k 'CLI end to end' --timeout 45
+  ./scripts/test-native.sh apps/cli --timeout 120
 ```
 
 The first command exercises the parser, in-memory command fixtures, renderer, approvals, output formatting, signal handling and linked host. The last command launches the specified executables in isolated temporary directories. Set `BLOODYWERK_TEST_BIN` to an absolute path to test a packaged CLI and its detached worker. Supplying both binary paths also tests conversation history and provider cancellation through a real server. All fixture traffic stays on loopback.
@@ -110,6 +112,14 @@ The first command exercises the parser, in-memory command fixtures, renderer, ap
 The provider withholds its response until the CLI emits `turn.started`, then withholds the final text until the CLI emits the first assistant fragment. Other cases cover a real SIGINT, independent export failure, a project file read at the step limit, the desktop RPC transcript, carrying an unanswered question across EOF and two CLI invocations, staged skills, MCP grants and redaction, upstream search, saved display artifacts, side questions, server authentication and redirect refusal.
 
 The import test delegates to a second model, verifies the three usage rows in order, closes the temporary profile and stages the exported bundle for the desktop picker. It then imports through RPC and verifies that a follow-up provider request contains the prior answer with the synthetic secret removed.
+
+### Pinned Werk tests
+
+[The CLI pairs](../../parity/pairs/cli.tsv) map test registrations at [the pinned revision](../../upstream/werk.rev) to Blood titles. Each row describes the assertions it covers. A full row compares every upstream assertion. Partial and divergent rows identify differences in the two hosts. The fixtures use temporary profiles, local listeners, synthetic markers and the system Git, awk, curl and unzip executables. The Bifrost fixture explicitly pairs its dummy key with its own loopback origin. Interactive prompts and cancellation after a delta use the linked host even during a packaged run.
+
+Node 24.22.3 ran seven parser cases, four render cases and both first-run cases from the unmodified archive with an isolated home. The permission model allowed reads under the archive and writes only in the temporary directory for file tests. The renderer needed the workspace protocol package and the locked Zod dependency. The source version and subscription tests import the host, which uses TypeScript parameter properties unsupported by type stripping and extensionless imports that Node cannot resolve directly. The remaining upstream suites require the host stack or launch servers and child processes. Their Blood counterparts run independently.
+
+The native port keeps its own profile location and first-run notice. It reads workspace revisions directly and uses local context fitting. The suite leaves out the upstream account session and browser login, stale and incompatible Electron socket holders, the analytics client, the Electron shell interface and Chromium automation.
 
 ## Upstream correspondence
 
@@ -119,6 +129,6 @@ The import test delegates to a second model, verifies the three usage rows in or
 | `commands/chat.ts`, `host/cards.ts`, `host/notify.ts` | `chat.blood`, `cards.blood`, `line.blood`, `terminal.blood`, `btw.blood` and terminal notifications |
 | `commands/info.ts`, `commands/login.ts`, `host/oauth.ts` | `info.blood`, `settings.blood`, `login.blood`, `chatgpt.blood`, `mcp.blood` |
 | `commands/print.ts`, `output.ts`, `render.ts`, `artifacts.ts` | `output.blood`, `progress.blood`, `render.blood`, `artifacts.blood` |
-| `host/connect.ts`, `host/turn.ts`, `host/run-model.ts`, `run-artifacts.ts` | `rpc.blood` and the shared `host`, `models`, `bundles` and `ledger` packages |
+| `host/connect.ts`, `host/turn.ts`, `host/run-model.ts`, `run-artifacts.ts` | `rpc.blood`, `proxy.blood` and the shared `host`, `models`, `bundles` and `ledger` packages |
 
 BloodyWerk uses direct local host calls and profile-backed persistence. It does not attach to upstream's Electron host socket. The CLI uses the terminal bell for approvals and long turns. Native desktop notifications are outside this CLI implementation. The first-run notice describes BloodyWerk's local storage and provider access. `server.blood` and `transport.blood` implement the optional BloodyWerk HTTP turn client.
