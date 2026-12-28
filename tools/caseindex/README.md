@@ -52,6 +52,24 @@ Review the whole test file, including the setup, imports, cleanup, possible chan
 
 The ordinary verify command checks every opt-in against the scenario table. Supplying the source directory also checks the expression against the pinned bytes. Rerun that check after changing the list. A changed title, line or blob requires review. During an upstream refresh, regenerate the scenario table first, list the new candidates, then remove or replace stale approvals before running the stamp command. A measured match still requires the exact reference and native tests to pass.
 
+## Review a literal loop
+
+A `dynamic` declaration always retains its original ID and contributes one scenario per platform. The scanner can list concrete children for a limited subset of top-level `for (const … of […])` loops. It accepts literal strings or pairs of a decimal status code and a regular expression. The test must be the loop's only statement, with one direct interpolation and a block callback. The scanner never evaluates JavaScript. Unsupported loops, nested registrations, skip options, repeated values and transformed titles stay outside this candidate list.
+
+~~~sh
+build/bin/caseindex expansions .local/werk > build/expansion-candidates.tsv
+~~~
+
+Review the entire file, fixtures and assertions. For each approved registration, copy all of its candidate rows, in order, to [expansions.tsv](../caseguard/expansions.tsv). Each row carries the original seven fields, the one-based child ordinal, the total number of children and the exact runtime title. Complete the four remaining fields with the eligible platforms (`linux`, `macos` or `linux,macos`), a repository-relative native source file, a unique literal Blood test name and a short description of the assertions. Each upstream file also needs its exact blob in [reference.tsv](../../parity/reference.tsv). Keep these mappings out of the ordinary pair files.
+
+~~~sh
+build/bin/caseindex expansion-stamp .local/werk > build/expansions.sha256
+mv build/expansions.sha256 tools/caseguard/expansions.sha256
+build/bin/caseindex verify .local/werk
+~~~
+
+The expansion stamp binds the reviewed rows to the pin. Offline verification checks the stamp and inventory. A source check or a new stamp also compares every approved title, ordinal and count with the verified loop. Changing an assertion, platform or child binding requires review of the updated stamp. On a pin change, review both platform conditions and loops before regenerating the two stamps. A candidate alone cannot select or credit a case.
+
 ## Review a candidate before accepting it
 
 First run `./scripts/upstream.sh review` for the desired candidate. Keep the old pin and scenario table in place. The following commands use the reviewed commit in the existing local mirror and a fresh directory. Keep the archive and extraction outside the tracked source tree.
@@ -76,6 +94,11 @@ Only after reviewing and accepting that exact revision through the upstream work
 ```sh
 build/bin/caseindex generate "$dir" > build/scenarios.tsv
 mv build/scenarios.tsv parity/scenarios.tsv
+build/bin/caseindex guards "$dir" > build/platform-guards.tsv
+build/bin/caseindex expansions "$dir" > build/expansion-candidates.tsv
+# Review and update both opt-in tables before continuing.
+build/bin/caseindex expansion-stamp "$dir" > build/expansions.sha256
+mv build/expansions.sha256 tools/caseguard/expansions.sha256
 build/bin/caseindex stamp "$dir" > build/caseindex-snapshot.tsv
 mv build/caseindex-snapshot.tsv tools/caseindex/snapshot.tsv
 build/bin/caseindex verify "$dir"
