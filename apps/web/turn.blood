@@ -4,8 +4,14 @@ namespace web
 
 priv struct Turn {
     active: bool = false
+    issued: bool = false
     stopping: bool = false
     observed: bool = false
+    status: str = ""
+    requested_thread: str = ""
+    attempt: u64 = 0
+    max_attempts: u64 = 0
+    context: u64 = 0
     stream: bool = false
     prompt: str = ""
     project: str = ""
@@ -27,11 +33,13 @@ priv fn requested_turn(state: State, req: Request, now: u64) -> Turn fails { Err
     require_fields(req, ["run","prompt","thread","project"])?
     if state.turn.active { fail problem("A turn is already in progress.", 409) }
     check_number(state, req)?
-    let prompt = field(req, "prompt").replace("\r\n", "\n").replace("\r", "\n")
+    make_turn(field(req,"prompt"),field(req,"thread"),field(req,"project"),now)?
+}
+
+priv fn make_turn(raw: str, thread: str, project: str, now: u64) -> Turn fails { Error } {
+    let prompt = raw.replace("\r\n", "\n").replace("\r", "\n")
     if prompt.trim().is_empty() || prompt.contains("\0") { fail problem("Enter a message before sending.") }
     if prompt.len() > MAX_PROMPT { fail problem("Shorten this message to 32 KiB or less.", 413) }
-    let thread = field(req, "thread")
-    let project = field(req, "project")
     let body = "{\"prompt\":${bw.q(prompt)}}"
     if !thread.is_empty() {
         if !identifier(thread) { fail malformed() }
@@ -42,15 +50,40 @@ priv fn requested_turn(state: State, req: Request, now: u64) -> Turn fails { Err
         body = bw.put(body, "projectId", bw.q(project))
     }
     if body.len() > MAX_TURN { fail problem("This message is too large when encoded.", 413) }
-    Turn { active: true, prompt, thread, project, body, start: now }
+    Turn { active: true, prompt, thread: thread.clone(), requested_thread: thread.clone(), project: project.clone(), body, start: now }
 }
 
 priv fn start_turn(cfg: Config, mut state: State, req: Request, now: u64) -> Response
     needs { std.sys.Process } fails { Error }
 {
     let turn = requested_turn(state, req, now)?
+    submit_turn(cfg,mut state,move turn)?
+}
+
+/// Resolve the destination again for every send, including automatic
+/// continuations. A saved thread can be moved, archived or blocked by a
+/// desktop decision after its composer was opened.
+priv fn check_destination(cfg: Config, info: Workspace, turn: Turn) needs { std.sys.Process } fails { Error } {
+    if info.conflict { fail changed() }
+    if !turn.project.is_empty() && find_project(info,turn.project).is_none() { fail changed() }
+    if turn.thread.is_empty() { return }
+    let target = Request {}
+    target.fields.insert("t",turn.thread.clone())
+    let thread = one_thread(cfg,info,target) catch {
+        e => { if e.code == 404 { fail changed() }; fail e }
+    }
+    if thread.archived || thread.status != "idle" || find_project(info,thread.project).is_none()
+        || !turn.project.is_empty() && thread.project != turn.project {
+        fail problem("The conversation is busy or no longer available in this project. Check its current status before sending.",409)
+    }
+}
+
+priv fn submit_turn(cfg: Config, mut state: State, move turn: Turn) -> Response needs { std.sys.Process } fails { Error } {
+    if state.turn.active { fail problem("A turn is already in progress.",409) }
+    protect_prompt(cfg,turn.prompt)?
     let info = exchange(cfg, .Capabilities, "")?
     if !bw.flag(info, "serverTurns") { fail problem("This server has not enabled text turns.", 409) }
+    check_destination(cfg,current_workspace(cfg,info)?,turn)?
     state.turn = move turn
     state.number += 1
     redirect("/live")
@@ -62,6 +95,12 @@ priv fn stop_turn(cfg: Config, mut state: State, req: Request) -> Response
     require_fields(req, ["run"])?
     check_number(state, req)?
     if !state.turn.active || state.turn.stopping { return redirect("/live") }
+    pause_queue(mut state.session.outbox)
+    if !state.turn.issued {
+        fail_turn(mut state.turn,problem("The turn was stopped before sending.",409))
+        finish_queue(cfg,mut state,state.turn.start)
+        return redirect("/live?updates=off")
+    }
     let result = exchange(cfg, .Cancel, "{}")?
     if result == "true" { state.turn.stopping = true }
     else if result == "false" { state.turn.notice = "The server has no matching active turn. Waiting for its response." }
@@ -72,13 +111,17 @@ priv fn stop_turn(cfg: Config, mut state: State, req: Request) -> Response
 priv fn complete(mut turn: Turn, move result: str) fails { Error } {
     let value = unwrap_reply(result)?
     let id = bw.text(value, "threadId")
-    if !identifier(id) || (!turn.thread.is_empty() && turn.thread != id) { fail empty_result() }
+    let project = bw.text(value,"projectId")
+    if !identifier(id) || (!turn.thread.is_empty() && turn.thread != id) || !turn.requested_thread.is_empty() && turn.requested_thread != id
+        || !project.is_empty() && !turn.project.is_empty() && project != turn.project
+        || bw.text(value,"status") == "completed" && !bw.raw(value,"text").starts_with("\"") { fail empty_result() }
     turn.thread = id.clone()
     turn.model = bw.text(value, "model")
     turn.answer = bw.text(value, "text")
     let usage = bw.raw(value, "usage")
     turn.tokens = bw.num(usage, "inputTokens").saturating_add(bw.num(usage, "outputTokens"))
-    turn.notice = match bw.text(value, "status") {
+    turn.status = bw.text(value,"status")
+    turn.notice = match turn.status {
         "cancelled" | "interrupted" => "The turn was stopped."
         "completed" => ""
         "awaiting-approval" => "A decision is required. Continue in the desktop app."
@@ -123,6 +166,16 @@ priv fn observe(mut turn: Turn, data: str) {
         turn.model = bw.text(bw.raw(bw.raw(row, "runtime"), "model"), "id")
     } else if seq <= turn.last_seq { return }
     turn.last_seq = seq
+    if kind == "model.status" {
+        let limit = bw.num(row,"maxAttempts")
+        let attempt = bw.num(row,"attempt")
+        if attempt > 0 && attempt <= limit && limit <= 100 {
+            turn.attempt = attempt
+            turn.max_attempts = limit
+        }
+    }
+    if kind == "context.updated" { turn.context = bw.num(row,"contextTokens") }
+    if kind == "assistant.delta" || kind == "assistant.message" { turn.attempt = 0 }
     if turn.answer.len() >= MIB { return }
     if kind == "assistant.delta" { turn.answer.push(bw.text(row, "text")) }
     if kind == "assistant.message" { turn.answer = bw.text(row, "text") }

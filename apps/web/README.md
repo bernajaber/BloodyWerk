@@ -1,53 +1,47 @@
 # BloodyWerk web
 
-`web.main` serves a workspace UI for **one operator on a trusted computer**. Open the printed `http://127.0.0.1:<port>` address in a local browser. The UI is server-rendered in Blood using semantic HTML, CSS, native forms and ordinary links. It needs no JavaScript, Node, package bundler, CDN or static asset directory.
+`web.main` provides a local browser interface for **one operator on a trusted computer**. It renders HTML, CSS, links and forms in Blood. The workspace supplies `bw`, and `html` and `md` ship with Blood. There is no client script, bundler, asset server or third-party UI library.
 
-The browser contacts the local web app. The web app talks to a fixed [BloodyWerk API server](../server/API.md) with an operator-provided bearer. The browser sees an independent local session cookie and form token. This is a separate process from `server.main`. Leave the API server’s `WEB_DIR` unset for this setup.
+Start the [API server](../server/README.md) separately. Leave its `WEB_DIR` unset. The browser connects to `web.main` on IPv4 loopback. The web process talks to one configured API origin, keeps the API bearer in memory and gives the browser its own HttpOnly session cookie and form token.
 
 ## Build and test
 
-On macOS and Linux, run these commands from the workspace root with Blood 0.0.25 and `/usr/bin/curl` installed. Workspace package `bw` supplies JSON helpers. The `md` and `html` packages ship with Blood.
+From the repository root on macOS or Linux, install the pinned Blood 0.0.25 toolchain and use the system `/usr/bin/curl` for HTTP transport. Run the commands sequentially.
 
 ```sh
-blood check apps/web
-blood lint apps/web
-BLOOD_NO_VERDICT_CACHE=1 blood test apps/web --engine native
-mkdir -p apps/web/dist
-blood build web.main -o ./apps/web/dist/web
+./scripts/bootstrap.sh
+nice -n 10 .local/toolchain/blood --frozen check apps/web
+nice -n 10 .local/toolchain/blood --frozen lint apps/web
+BLOOD_NO_VERDICT_CACHE=1 nice -n 10 .local/toolchain/blood --frozen test apps/web --engine native --timeout 150
+mkdir -p .local/testbin
+nice -n 10 .local/toolchain/blood --frozen build web.main -o ./.local/testbin/web
 ```
 
-To test both packaged executables together on Unix, also build the API server. Use absolute paths to trusted local binaries.
+To include packaged integration, also build the server and supply absolute paths to the two trusted executables.
 
 ```sh
-mkdir -p apps/server/dist
-blood build server.main -o ./apps/server/dist/server
+nice -n 10 .local/toolchain/blood --frozen build server.main -o ./.local/testbin/server
 BLOOD_NO_VERDICT_CACHE=1 \
-BLOODYWERK_SERVER_TEST_BIN="$PWD/apps/server/dist/server" \
-BLOODYWERK_WEB_TEST_BIN="$PWD/apps/web/dist/web" \
-blood test apps/web/packaged_tests.blood --engine native
+BLOODYWERK_SERVER_TEST_BIN="$PWD/.local/testbin/server" \
+BLOODYWERK_WEB_TEST_BIN="$PWD/.local/testbin/web" \
+nice -n 10 .local/toolchain/blood --frozen test apps/web --engine native --timeout 150
 ```
 
-The regular tests cover HTTP framing and form validation, session rotation and expiry, escaped views, Markdown, event parsing, an idle preconnect, large-workspace archive retrieval, expired API access and cancellation after a streamed delta. The optional executable test runs when `BLOODYWERK_WEB_TEST_BIN` is set. It requires `BLOODYWERK_SERVER_TEST_BIN` too. It launches both programs with a temporary home and fresh keys, creates an isolated project and thread, changes preferences, opens the workspace tools, creates and edits a temporary note, rejects a stale update, sends a question, checks saved history, cancels a second turn, archives and restores the thread, signs out and checks clean SIGTERM exits. Its model endpoint is an ephemeral loopback fixture. The tests exercise actual HTTP requests and generated markup. They do not launch a graphical browser, connect to a live model or inspect personal credentials.
+The Blood tests use synthetic data. They exercise HTTP framing, origin checks, session isolation, escaped markup, access revocation, stale changes, approval decisions, streamed deltas, cancellation and queue ordering. The optional executable scenario uses temporary homes, random keys, OS-assigned loopback ports and a fixture model endpoint. It runs the real HTTP services, checks the returned forms, follows changes across requests and checks clean shutdown. It also pairs a client and signs into an isolated local test account. It does not start a graphical browser or use a live identity or model provider.
 
-### Windows client
-
-Blood's Windows targets are experimental. The client expects the Windows system curl at `C:\Windows\System32\curl.exe`. Use a native Windows x64 Blood 0.0.25 toolchain and run these commands in PowerShell from the workspace root.
+Blood's Windows targets are experimental. Use a native Windows x64 Blood 0.0.25 toolchain, the system curl at `C:\Windows\System32\curl.exe`, and the direct environment variables for both secrets. Unix secret files and the two-executable scenario require Unix. Leave `BLOODYWERK_WEB_TEST_BIN` unset on Windows.
 
 ```powershell
-blood check apps/web
-blood lint apps/web
-blood test apps/web --engine native
+blood --frozen check apps/web
+blood --frozen lint apps/web
+blood --frozen test apps/web --engine native
 New-Item -ItemType Directory -Path .\apps\web\dist -Force | Out-Null
-blood build web.main -o .\apps\web\dist\web.exe
+blood --frozen build web.main -o .\apps\web\dist\web.exe
 ```
 
-Use a trusted launcher or local secret manager to provide the process environment variables `BLOODYWERK_WEB_TOKEN` and `BLOODYWERK_WEB_ACCESS_KEY` separately. Windows cannot verify Unix file permissions, so the client refuses the `_FILE` options there. Set `BLOODYWERK_WEB_ENDPOINT` to the HTTPS origin of your API server and run `.\apps\web\dist\web.exe`. Use Ctrl+C in the console to stop it. The optional two-executable test requires a Unix API server, private files and SIGTERM. Leave `BLOODYWERK_WEB_TEST_BIN` unset on Windows.
+## Connect
 
-## Run
-
-Start the [API server](../server/README.md) first. Supply an already-authorized bearer for its workspace. In pairing mode prefer a dedicated device bearer. An operator bearer also works for a local pairing setup. Account modes require the issued account session. The web app does not perform OAuth, pair devices, store login tokens in browser storage or manage the server’s keys.
-
-Use a separate, random local **web access key**. Keep both secret files outside repositories, server data and all served or shared folders. The following Unix example uses the operator file from the API server’s local setup. It creates the browser key once without printing it.
+Keep both secrets outside the repository, server data and shared or served folders. The following example assumes an existing authorized API bearer in a private Unix file. It creates a separate browser key once without printing it.
 
 ```sh
 umask 077
@@ -58,52 +52,74 @@ export BLOODYWERK_WEB_ACCESS_KEY_FILE="$service_dir/browser.key"
 if ! test -e "$BLOODYWERK_WEB_ACCESS_KEY_FILE"; then
     (set -C; openssl rand -hex 32 > "$BLOODYWERK_WEB_ACCESS_KEY_FILE") || exit 1
 fi
-apps/web/dist/web
+.local/testbin/web
 ```
 
-Enter the contents of `browser.key` in the local sign-in form using a trusted method. Never enter the API bearer in the browser or put secrets in links. A password manager can supply the web key. Use the exact numeric host and port printed on startup. Close the app with SIGINT or SIGTERM and restart it whenever changing configuration.
+Open the exact `http://127.0.0.1:<port>` address printed on startup. Use the contents of `browser.key` as the **web access key**. A password manager can supply it. Keep the API bearer out of the browser, command arguments and links. Restart the web app to change its configuration.
 
-| Environment variable | Meaning |
+| Setting | Purpose |
 | --- | --- |
-| `BLOODYWERK_WEB_ENDPOINT` | API origin. Defaults to `http://127.0.0.1:4317`. HTTPS origins with system-trusted certificates are accepted. HTTP is limited to `127.0.0.1`, `localhost` or `[::1]`. No user information, base path, query or fragment. |
-| `BLOODYWERK_WEB_PORT` | Local IPv4 loopback port, default `4318`. Use `0` for an OS-assigned port or `1024` through `65535` for a fixed port. |
-| `BLOODYWERK_WEB_TOKEN_FILE` or `BLOODYWERK_WEB_TOKEN` | Required API bearer. This authorizes the outgoing API calls. |
-| `BLOODYWERK_WEB_ACCESS_KEY_FILE` or `BLOODYWERK_WEB_ACCESS_KEY` | Required local sign-in key. It must differ from the bearer. |
+| `BLOODYWERK_WEB_ENDPOINT` | Fixed API origin. Defaults to `http://127.0.0.1:4317`. HTTPS uses the system trust store. Plain HTTP accepts only `127.0.0.1`, `localhost` or `[::1]`. User information, base paths, queries and fragments are refused. |
+| `BLOODYWERK_WEB_PORT` | Browser listener port. Defaults to `4318`. Choose `0` for an OS-assigned port or `1024` through `65535`. |
+| `BLOODYWERK_WEB_TOKEN_FILE` or `BLOODYWERK_WEB_TOKEN` | Required starting API bearer. Its role depends on the connection mode below. |
+| `BLOODYWERK_WEB_ACCESS_KEY_FILE` or `BLOODYWERK_WEB_ACCESS_KEY` | Required local access key, distinct from the API bearer. |
+| `BLOODYWERK_WEB_AUTH` | One of `provisioned` (default), `pair` or `local`. All three require the local access key. |
+| `BLOODYWERK_WEB_LOCAL_ACCOUNT` | Required only in `local` mode. Set one synthetic email address for the isolated test server. Leave unset in other modes. |
 
-Each secret accepts exactly one source. Use random 32–512 character bearer strings. On Unix, prefer private regular files of at most 1 KiB, mode 0400 or 0600 with one link. The file reader refuses symlinks. Direct environment values may be readable by other processes with sufficient privileges. The web app reads configuration at startup and keeps the upstream bearer in memory. Its HTTP adapter passes a fixed curl configuration over stdin. The child receives a minimal environment, verified TLS, no curl startup file, no proxies and no redirect following.
+Choose exactly one source per secret. Use random bearer strings of 32–512 characters. On Unix, prefer regular files of at most 1 KiB, mode 0400 or 0600, with one link. The reader refuses symlinks. Environment values can be visible to other processes with sufficient privileges.
+
+### Connection modes
+
+- **Provisioned** uses the starting bearer for the workspace. Prefer a dedicated device bearer on a pairing server. A pairing operator bearer also works. In account modes supply an issued account session, including for Google accounts. Signing out ends local access and clears drafts. The configured bearer stays valid.
+- **Pair** requires a bearer authorized by the pairing server and a one-use six-digit code supplied by the host. Enter a device name and confirm the temporary pairing. The browser never receives the issued device bearer. A pairing code alone cannot authorize an API call.
+- **Local** is for an isolated loopback HTTP test server with local sign-in and its operator bearer. Enter the configured test address and confirm. The server accepts the address without proving ownership. The web process uses PKCE, checks the return state and verifies the returned account and session. Keep this mode away from real accounts.
+
+Pair and local sign-in rotate the provisional cookie and form token before workspace access. Sign-out, replacement sign-in, idle expiry and orderly shutdown request revocation of the temporary grant. If a connection fails or the process is killed, revocation may need to be completed from another authorized client.
+
+Use **Settings → Connection** to check the API version, sign-in mode, storage and turn availability. Open the device or account session list explicitly to review and revoke access. The client rechecks the selected record and refuses to remove a known current connection from this list. The server cannot identify the current device for a provisioned pairing bearer, so revoking a device can disconnect you. An API 401 clears local access.
 
 ## Working in the browser
 
-- Navigate projects, pinned and recent threads, search results and archived conversations. Thread history is read in pages of 200 events. Reading a thread leaves the desktop’s selection unchanged. Project pages retain cursors to reach older archived threads outside the recent workspace feed.
-- Add a project from an HTTPS repository address, or a relative subfolder if the server has a dedicated `FOLDERS` root. The server controls directory creation. Create a thread, rename it, pin it, mark it read or unread, archive it or restore it.
-- Tasks and Bots show workspace summaries and link to known conversations. Memory searches active user or project records. These views are read-only. They skip external task URLs, bot prompts and memory evidence.
-- Scratchpad lists temporary pads and searches the 20 most recent matching entries. Supply a new lowercase pad ID when adding the first note. Plain text edits on general pads include the current version. A rejected concurrent edit returns a copyable draft. The server owns expiration, with a maximum of seven days. Avoid using these notes for permanent records or secrets.
-- Usage groups recorded calls, input, output, cached reads and known costs by server day or UTC hour. Missing prices stay unknown. Estimates and subscription rates are labeled. The current hour and prior 72 hourly buckets are available. No usage data leaves the local app for analytics.
-- Use Settings for session-local light, dark or system color schemes and spacing. Workspace preferences cover prompt suggestions, handling messages during desktop turns and the default place for desktop threads.
-- Text turns require the API server’s `serverTurns:true` capability. The host chooses the model. The sender provides only text and optional project or thread IDs. Previous conversation text may be sent to a real model by the configured server and may incur charges. This client offers no file, attachment or tool grants.
-- The separate live page updates every two seconds. Pause updates and use **Refresh once** to read at your own pace. **Stop** requests cancellation. Automatic refresh never targets an editable composer. With an unavailable event stream the client waits for the final turn response. Navigate back to saved history after an interruption before resubmitting.
-- Markdown supports tables, task lists, code fences, lists, blockquotes and simple formatting. Raw HTML stays inert. Images become alt text. Only explicit HTTPS links with a qualifying DNS hostname and no credentials, ports, query strings or fragments become clickable. Review external destinations before following links. Tool rows show names and status. Raw input, output, debug payloads and private reasoning are omitted.
+### Projects and conversations
 
-## Boundaries
+- Choose a project in the home composer or open a project to browse all its threads. The sidebar links to drafts, pins and recent conversations. A project status marker opens its highest-priority waiting, failed, interrupted or unread thread. The inbox orders each category oldest first and can mark finished replies on the displayed page read.
+- Create a project from an HTTPS repository address or a relative subfolder of the configured server `FOLDERS` root. The server can create missing subfolders. Edit a project's name, memory preference, icon, color, order or sources. Existing source paths and repository bindings stay in the web process. Some host-only source configurations can only be edited on the desktop.
+- Create and reorder groups, edit descriptions, assign threads or existing worktrees, and start a conversation in a group, worktree or parent thread. Group deletion requires an impact review. **Unpin empty threads you want to keep**, including renamed ones. The server can delete idle, empty pinned threads with the group.
+- Rename, pin, mark read or unread, switch, fork, archive, restore or permanently delete an archived thread. Project selection supports bulk read, unread, restore and archive. Archive review includes same-checkout descendants and blocks running or waiting threads. Host queues and pending decisions can be discarded. Group deletion and archive previews require a complete visible project listing of up to 5,000 threads.
+- Find conversations by title, project or worktree. **Find** inside a conversation searches user and assistant message text on one page of up to 200 events at a time. Search phrases for this view travel in form bodies. Thread and project navigation leaves desktop selection alone. Creating, forking and archiving can change the host's active selection.
 
-The listener is fixed to `127.0.0.1`. Do not expose it through a public reverse proxy, port forwarding or a shared-host deployment. The browser connection is plain HTTP loopback. Cookies are host-scoped across ports, so local processes and other services on this host must be trusted. One sign-in rotates the prior session. The HttpOnly, SameSite=Strict cookie expires after eight hours, with a server-side idle limit of 30 minutes. Eight failed sign-ins within a minute trigger a temporary block. The app checks Host and Origin, verifies per-session form tokens and uses a restrictive content security policy and no-store responses.
+### Timeline, review and chat
 
-Sign out ends the local session. It does not revoke the provisioned API bearer or request a turn cancellation. Stop a turn first if necessary. An API 401 clears the local session. Use a dedicated server bearer per client since the cancellation endpoint scopes requests to the submitting bearer.
+- Follow turn links, browse earlier history, inspect usage, retries, durations and context, or expand grouped activity. Tool inputs, outputs, commands, private reasoning and answers to questions are omitted. **Activity** also shows thread routines and learned memories. **Watch** follows a running conversation started elsewhere.
+- Use **Reuse message** or **Quote or copy Markdown** to select original text or prepare a new message. For formatted code, open **Copy individual code blocks**, focus a block, select all and copy. Save an exact passage and comment in the shared thread review. Prepare a reply from one or all saved message comments and check its contents before sending. Forking copies available history through a finished turn and does not invoke a model.
+- Text turns require the server's `serverTurns:true` capability. **Send** and **Continue** can share conversation text with the operator-selected model and incur charges. A web turn has no file, attachment or tool grants. It accepts a prompt and optional thread and project IDs.
+- The live response updates every two seconds. Pause and refresh once to read at your own pace. Editable composers never auto-refresh. Without a usable event stream, wait for the separate turn result. **Stop** requests cancellation. Stop before signing out if necessary. After a lost result, check saved history before trying again.
+- **Save draft** keeps text in the current web session. Review, edit, reorder, discard or explicitly send the saved version in **Message queue**. You can also move the saved text to a new conversation in a chosen project. This leaves the original history behind and requires a separate send. You can keep up to 12 messages. Signing out, rotating or expiring the session, or closing the web process clears the queue.
+- **Queue a follow-up** during a turn requires separate consent for automatic delivery. A completed authenticated response binds follow-ups to its thread. The client rechecks the destination before each send. A stop, pause, failed reply or uncertain result holds remaining items as drafts. Event previews cannot trigger a send. Desktop queue status is available separately for the active desktop thread. Its contents and controls stay on the desktop.
 
-The single event loop accepts 16 local connections, one request each. Short API calls run serially with a ten-second timeout per call. A separate pair of nonblocking child pipes handles turn results and server-sent events. Only one turn runs at once. The task, bot, memory, usage and scratchpad pages pause during a turn. Limits include 16 KiB request headers, 128 KiB form bodies, 32 KiB UTF-8 prompts, 16,000-byte plain text notes, 16 MiB API responses, 100 KiB per message preview and 4 MiB rendered pages. Event previews are bounded and may stop early on large streams. This UI does not provide desktop-level tabs, checkout management, a terminal, file editing, embedded interactive artifacts, model administration or background notifications.
+### Requests and workspace tools
 
-## Upstream mapping
+- **Inbox → Review requests** separates threads awaiting desktop input from pending user, project and group memory suggestions. Open a suggestion, review the scope and current text, edit the proposed text if appropriate, then confirm approval or rejection. Unsupported or stale changes cannot be approved. The host handles tool grants and answers to questions on the desktop.
+- **Memory** searches active entries. Add, edit, pin or remove a memory, inspect earlier versions and reuse earlier text. The server retains authorship and history. Evidence and embedded artifacts stay out of the browser.
+- **Tasks** filters by project, source, status and title, with planned dates and checklist counts. **Bots** shows routines, actions and response-time summaries. **Artifacts** lists project pages and code guides with links to their conversations. These views omit external task links, bot instructions and executable previews.
+- **Scratchpad** searches the 20 most recent matching notes. Edits on general pads carry a version. Rejected stale edits return copyable text. The server owns expiry, up to seven days.
+- **Usage** groups recorded calls by server day, UTC hour, project, conversation, model or call type. Filter by project or call type. Missing prices remain unknown. Subscription rates and estimates are labeled. The hourly report covers the current hour and 72 previous buckets.
+- **Settings** controls the session's theme, spacing, text size, live updates and activity disclosure. Workspace preferences affect desktop prompt suggestions, handling of messages during a turn and default thread placement.
 
-Werk’s `apps/desktop/src/renderer/src/web.tsx`, `lib/remote-host.ts`, `lib/web-session.ts` and shared `app/` renderer including `app-rail.tsx` inform this client. The port uses a local Blood HTTP process for session state and form actions. The API wire contract follows `packages/protocol/src/host-api/ipc.ts` and the [Blood server](../server/API.md), with `X-N8N-Loop-API: 2` and bearer authorization.
+## Trust and limits
 
-| Operation | Wire request |
-| --- | --- |
-| Capabilities and events | `GET /api/capabilities` and `GET /api/events` |
-| Workspace and settings | `POST /api/call` with `{name,args}` for `getWorkspace`, `getSettings`, `updateSettings` |
-| Thread reads | `listProjectThreads [projectId,{offset,limit}]`, `searchThreads [query,{limit}]`, `getEarlierThreadEvents [threadId,beforeSeq,200]` |
-| Edits | `createProject [input]`, `newThread [projectId]`, `renameThread [id,title]`, `pinThread [id,bool]`, `archiveThreads [[id],bool]` and `markThreadsRead [[id],bool]` |
-| Workspace tools | `todosSnapshot []`, `listBots []`, `memoryFind [{scopes,text,limit}]`, `getUsage []` and `getUsageHourly []` |
-| Scratchpad | `listScratchpadPads []`, `getScratchpadPad [id]`, `readScratchpadEntries [query]` and `upsertScratchpadEntry [{padId,key,content,expectedVersion}]` |
-| Turns | `POST /api/turn` with `{prompt,threadId?,projectId?}` and `POST /api/turn/cancel` with `{}` |
+The listener is fixed to `127.0.0.1`. Keep it off public proxies, forwarded ports and shared hosts. Browser traffic uses plain HTTP loopback and cookies are host-scoped across ports. Trust the local machine and its other services. The app checks Host, Origin, fetch metadata and per-session form tokens. It uses SameSite=Strict, a restrictive content security policy, no-store responses and no referrers. One sign-in replaces the prior session. Sessions expire after eight hours or 30 minutes idle. Automatic refresh does not extend the idle limit. Eight failed sign-ins in one minute trigger a temporary block.
 
-There is no general-purpose RPC forwarder. Add a route, validate its fields, define the exact request tuple, render only the necessary result fields and cover it with a loopback test before expanding the allowlist.
+The HTTP adapter sends fixed curl configuration over stdin with a minimal environment, system TLS verification, no startup file, no proxies and no redirect following. Raw Markdown HTML stays inert, images become alt text and only qualifying HTTPS links without credentials, ports, queries or fragments become clickable. Avoid entering credentials or private data in workspace content. The client cannot identify every secret in free text.
+
+The client re-reads relevant snapshots before sensitive changes. The server enforces group impact revisions, scratchpad versions and proposal state. Other read-before-write checks cannot prevent a concurrent edit in the interval between requests. Resolve a reported workspace sync conflict on the host before editing.
+
+The listener accepts 16 local connections, one request each. Short API calls run serially with a ten-second timeout per call. Separate nonblocking pipes receive turn events and results. One web turn runs at once. Some tools pause during a turn. Limits include 16 KiB request headers, 128 KiB form bodies, 32 KiB UTF-8 prompts, 16,000-byte notes, 16 MiB API replies, 100 KiB message previews and 4 MiB rendered pages.
+
+The current remote API does not provide a complete board read workflow, desktop queue mutation or remote tool and question decisions under its default policy. The Google callback needs an authorized gateway, so use a provisioned account session. This client also leaves terminal and file access, worktree lifecycle, model administration, interactive artifact execution and background notifications to other clients.
+
+## Upstream and wire contract
+
+At [Werk revision b678bef](https://github.com/n8n-io/werk/tree/b678bef8cee6051903340b90faf44b5fdae07e7e/apps/desktop/src/renderer/src), the web entry is `apps/desktop/src/renderer/src/web.tsx` with `lib/remote-host.ts`, `lib/web-session.ts` and shared renderer features. The port uses a native Blood process for rendering and local state. The [Blood server API](../server/API.md) supplies the wire contract.
+
+The client sends `X-N8N-Loop-API: 2` and bearer authorization. [client.blood](client.blood) fixes the HTTP routes and explicitly lists permitted `POST /api/call` methods. No browser route forwards arbitrary RPCs. A new workflow needs validated fields, an exact request tuple, a narrow result projection and a synthetic regression test.
