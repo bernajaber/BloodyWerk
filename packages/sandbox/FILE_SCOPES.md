@@ -246,3 +246,25 @@ share nor treats a reparse point as permission to follow it.
 The drive and suffix parser has portable tests. Native drive lookups and
 directory replacement checks run only on Windows. The existing POSIX
 link test does not establish Windows junction behavior.
+
+## Ordered local inspections
+
+`run_local_inspection` accepts one to eight separate inspection commands
+and uses `BoxListener` for progress and cancellation. Each command is
+validated before the first launch. Only the fixed utilities `pwd`, `ls`,
+`head`, `cat`, `grep`, `printf`, `echo`, `true`, `false` and `sleep` can be
+selected. A step requiring a separate approval cannot run in a group.
+Each launch rechecks the mounts and uses the same mandatory OS isolation
+as an individual utility.
+
+The first failure stops the group. All steps share one deadline. The
+final report keeps up to 64 KiB by default. A host can request a smaller
+or larger report up to 1 MiB. The total data sent to the listener also
+stops at 1 MiB. A silent process is polled every 50 ms at most. The
+cancellation result preserves previously delivered output and reports
+exit status 137. A deadline instead reports a timeout with no status.
+
+The native tests exercise separate `head`, `cat` and `grep` processes for
+the parallel output case. They also distinguish cancellation on the ready
+line from cancellation during the subsequent silent process. There is no
+shell that interprets or chains those inputs.
