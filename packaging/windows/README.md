@@ -35,6 +35,11 @@ and makes no permanent PATH changes.
   filename indexing, change polling and the find bar. Agent edits use the
   same replacement mechanism and respect the selected approval policy.
   Read-only and review modes block writes even after approval.
+- The CLI supports thread comments, project artifact and edit history,
+  attachment text and image reads, and staged HTML, PDF and media previews.
+  `readPreview` returns bytes and headers. A viewer must preserve the
+  sandbox policy and call `clearPendingPreviews` on teardown. This archive
+  includes no embedded browser or system thumbnail generator.
 - Existing files must have ordinary attributes, a single link and data
   stream, and the same owner, group and access permissions as a new file in
   the same folder. A failed check leaves the file untouched. File saves

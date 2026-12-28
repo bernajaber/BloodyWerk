@@ -117,7 +117,10 @@ try {
     if (!(Invoke-Fixture $cli @('--help')).Contains('werk rpc methods')) { throw 'Missing CLI help.' }
     $methods = @(Invoke-WerkRpc methods)
     foreach ($name in 'createProject', 'newThread', 'getSettings', 'readFile', 'listDir', 'searchCode', 'runTurn',
-                       'saveFile', 'saveFileAsset', 'createEntry', 'searchFiles', 'watchFiles') {
+                       'saveFile', 'saveFileAsset', 'createEntry', 'searchFiles', 'watchFiles',
+                       'listUserEdits', 'attachmentText', 'attachmentImage', 'listProjectArtifacts',
+                       'stagePendingPage', 'stagePendingFile', 'readPreview', 'clearPendingPreviews',
+                       'listComments', 'editComments') {
         if ($name -cnotin $methods) { throw "Missing Windows method $name." }
     }
     foreach ($name in 'deletePath', 'renamePath', 'openTerminalTab', 'terminalWrite', 'commitChanges', 'addCredential') {
@@ -191,6 +194,38 @@ try {
     if ("$mount/src/新規.txt" -cnotin @(Invoke-WerkRpc searchFiles @('', '新規'))) {
         throw 'The filename index missed a saved file.'
     }
+
+    if (@(Invoke-WerkRpc listProjectArtifacts @($project.id, $thread.id)).Count) {
+        throw 'The excluded thread unexpectedly contributed project artifacts.'
+    }
+    Write-Host 'Checking pending preview bytes, stale URLs and comment persistence'
+    $url = Invoke-WerkRpc stagePendingFile @('clip.pdf', @{ '$bytes' = 'JVBERi0xLjQ=' })
+    $part = Invoke-WerkRpc readPreview @($url, 'bytes=0-3')
+    if ($part.status -ne 206 -or $part.body['$bytes'] -cne 'JVBERg==') {
+        throw 'The preview loader returned the wrong byte range.'
+    }
+    $page = Invoke-WerkRpc stagePendingPage @('<p>Résumé</p>')
+    $snapshot = Invoke-WerkRpc readPreview @($page)
+    if ($snapshot.status -ne 200 -or !$snapshot.headers['content-security-policy'].Contains('sandbox') -or
+        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($snapshot.body['$bytes'])) -cne '<p>Résumé</p>') {
+        throw 'Staged HTML lost its content or sandbox policy.'
+    }
+    $null = Invoke-WerkRpc clearPendingPreviews
+    if ((Invoke-WerkRpc readPreview @($page)).status -ne 404) { throw 'An expired preview was still readable.' }
+    $add = @{
+        op = 'add'
+        group = 'test'
+        page = 'index.html'
+        version = 1
+        anchor = @{ kind = 'point'; x = 1; y = 2 }
+        text = 'Review this.'
+    }
+    $pins = @(Invoke-WerkRpc editComments @($thread.id, $add))
+    $null = Invoke-WerkRpc editComments @($thread.id, @{ op = 'status'; id = $pins[0].id; status = 'resolved' })
+    if (@(Invoke-WerkRpc listComments @($thread.id))[0].status -cne 'resolved') {
+        throw 'Could not reopen the updated comment.'
+    }
+
     $denial = Invoke-WerkRpc deletePath @('hello.txt') -Refused
     if (!$denial.Contains('unavailable on Windows') -or [IO.File]::ReadAllText($file) -cne 'updated') {
         throw 'An unsupported deletion was not rejected safely.'
