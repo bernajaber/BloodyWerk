@@ -152,6 +152,27 @@ test -x build/bin/werk
 install_reference() {
     env -i HOME="$tmp/home" TMPDIR="$tmp/tmp" CI=true PATH="$PATH" "$@"
 }
+# pnpm skips lifecycle scripts. The pinned Linux archive ships its shared
+# libraries without links. Prepare those links before the reference is
+# mounted read-only, using only the reviewed names from pg-symlinks.json.
+prepare_linux_postgres() (
+    cd "$1"
+    [ "$(pwd -P)" = "$1" ] && [ ! -L lib ] && [ ! -L pg-symlinks.json ] || exit 1
+    printf '%s  pg-symlinks.json\n' 4d6f8c95e9e50784db1a50339a33202f6908c7f1dd71636e9315c16ed33a88ba | shasum -a 256 -c -
+    cd lib
+    for source in libecpg.so.6.17 libecpg_compat.so.3.17 libicudata.so.60.2 libicui18n.so.60.2 \
+        libicuuc.so.60.2 libpgtypes.so.3.17 libpq.so.5.17; do
+        [ -f "$source" ] && [ ! -L "$source" ] || exit 1
+        for target in "${source%.*}" "${source%.*.*}"; do
+            if [ -L "$target" ]; then
+                [ "$(readlink "$target")" = "$source" ] || exit 1
+            else
+                [ ! -e "$target" ] || exit 1
+                ln -s "$source" "$target"
+            fi
+        done
+    done
+)
 if [ -s "$scheduled" ]; then (
     cd "$tmp"
     install_reference npm install --prefix "$tmp/pm" --ignore-scripts --no-audit --no-fund pnpm@12.4.2
@@ -159,6 +180,9 @@ if [ -s "$scheduled" ]; then (
     install_reference "$tmp/pm/node_modules/.bin/pnpm" install --frozen-lockfile --ignore-scripts
 ); fi
 if [ "$platform" = linux ]; then
+    if [ -s "$scheduled" ] && [ "$(uname -m)" = x86_64 ]; then
+        prepare_linux_postgres "$tmp/ref/node_modules/.pnpm/@embedded-postgres+linux-x64@17.12.0-beta.19/node_modules/@embedded-postgres/linux-x64/native"
+    fi
     # initdb and Git resolve the unprivileged namespace user by ID. Do
     # not expose host accounts or any other account database.
     printf 'test:x:%s:%s:Fixture:/tmp/h:/bin/sh\n' "$(id -u)" "$(id -g)" > "$tmp/passwd"
