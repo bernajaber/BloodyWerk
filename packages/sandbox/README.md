@@ -107,6 +107,42 @@ for `images` before reading line metadata. Other binary files with NULs
 produce a refusal with the file size. Raw text reads and edits still require
 valid UTF-8 without NULs.
 
+### Large non-script output
+
+The host can opt into saved output for one file session. Supply an existing,
+private disposable directory outside the workspace. On macOS and Linux the
+current user must own it and group and other access must be disabled. The
+host owns cleanup of its directory. Keep the returned handle for exactly
+the session that created it.
+
+```blood
+let ctx = sandbox.FileContext { cwd, policy: "ask" }
+if sandbox.open_outputs(ctx, disposable_directory) is .Some(files) {
+    defer sandbox.close_outputs(move files)
+    let preview = sandbox.spill_large_output(files, text,
+        sandbox.OutputOptions { id: "call/1", preview: .Ends })
+    let result = sandbox.execute_with_outputs("read_file", page_request, ctx, files)
+}
+```
+
+`open_outputs` returns `.None` if the directory cannot be used. For ordinary
+calls without a handle, continue to use `execute_in_session`. Only
+`read_file` and `search` via `execute_with_outputs` may follow an exact
+registered path with the same workspace and folder selection. A directory
+descriptor anchors each lookup. The saved file's identity and metadata
+must still match. Listing, writing and command execution get no additional
+paths.
+
+`spill_large_output` keeps up to 40,000 UTF-16 units inline, minifying
+valid JSON objects and arrays when that saves space. Set `max_chars` for a
+smaller threshold or `force` to save short output. The default `.Start`
+preview keeps the first 36,000 units. `.Ends` keeps the first 9,000 and
+last 27,000. Both cuts preserve complete Unicode characters. Saved JSON is
+pretty printed when it fits. The scope allows up to 256 files, 4 MiB each,
+and 32 MiB total. A duplicate name, exhausted budget or failed save returns
+bounded text without a file reference. The API leaves existing model calls
+unchanged unless the host opts in.
+
 ### Script helpers
 
 `read_text` returns `bw.ok(bw.q(text))` with original line endings, no numbering
