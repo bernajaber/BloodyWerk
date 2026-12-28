@@ -258,7 +258,7 @@ run_reference() (
     fi
 )
 run_module() {
-    local module=$1 key source pattern profile test_isolation
+    local module=$1 key source pattern profile test_isolation started=$SECONDS count=0
     printf 'Starting %s reference fixtures\n' "$module"
     while IFS=$'\t' read -r key source pattern; do
         profile=$(mktemp -d "$tmp/p.XXXXXXXX")
@@ -309,18 +309,21 @@ run_module() {
             printf '%s\n' "$result" > "$tmp/run/$key.exit"
             printf 'Reference exit %s  %s\n' "$result" "$source"
         )
+        count=$((count + 1))
     done < "$tmp/run/$module.tsv"
+    printf 'Completed %s reference fixtures (%s files, %s seconds)\n' "$module" "$count" "$((SECONDS - started))"
 }
-# Two workers per hosted VM. Both run the same immutable snapshot. The
-# profiles, TAP files and child processes are disjoint across modules.
-run_module desktop &
-worker=$!
-run_module core
-wait "$worker"
-run_module host &
-worker=$!
-run_module protocol
-wait "$worker"
+# Start the long host suite immediately. Both workers read the same
+# immutable snapshot and own disjoint profiles and TAP files. Reap both
+# before verifying or cleaning up the shared reference checkout.
+(run_module host; run_module protocol) &
+host_worker=$!
+(run_module core; run_module desktop) &
+core_worker=$!
+failed=0
+wait "$host_worker" || failed=1
+wait "$core_worker" || failed=1
+if [ "$failed" != 0 ]; then exit 1; fi
 verify_reference
 if [ "$mode" = incremental ]; then
     "$tmp/pairwerk" cache-store "$platform" "$tmp/run" "$cache"
