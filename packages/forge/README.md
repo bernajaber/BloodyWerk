@@ -108,7 +108,8 @@ For Todo views, `forge.project_task_snapshot(root, cwd)` joins the current task 
 
 ## Host integration and limits
 
-- Direct Blood dependencies are `bw`, `workspace`, `gitops`, `tasks`, `settings`, `models` and `connectors`. Workspace also depends on `knowledge`. Forge adds no native FFI.
+- Direct Blood dependencies are `bw`, `workspace`, `gitops`, `tasks`, `settings`, `models`, `ledger` and `connectors`. Workspace also depends on `knowledge`. Forge adds no native FFI.
+- The local ledger counts successful picker, link, unlink and PR creation actions only with prior consent. Background polling emits nothing. The ledger persists aggregate counts without issue IDs, repository names or other event properties.
 - The host supplies local checkout routing. Direct cloud checks return the upstream unavailable reason. Cloud PR reads are empty and cloud mutations are rejected. No cloud execution, GitHub Enterprise or cross-fork PR creation is implemented. Checks read the first 50 review threads, 50 comments per thread and 50 top-level comments. A branch PR cache lasts one minute and may supply a stale sidebar result on transient lookup errors for up to a day.
 - `suggestPullRequest` sends up to 60,000 UTF-16 units of committed changes and up to 30 commit subjects of 512 units each to the configured small, thread or default model on request. It never creates a PR. Missing model access or a failed comparison returns an error.
 - Workspace owns threads and tasks owns Todo items. Their current public APIs lack generic setters for thread issue metadata and existing Todo-to-workspace-thread attachments. Forge persists associations atomically under `root/forge/links`. Merge `getProjectIssues.threadLinks[threadId]` into the corresponding thread's `issue` and `links` display fields. The host implements task-owned mutations and broadcasts through `IssueHost`. Forge excludes stale links when their threads disappear but does not garbage collect these files.
