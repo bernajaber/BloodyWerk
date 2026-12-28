@@ -68,6 +68,39 @@ priv struct Month {
     cutoff: u64,
     entries: Vec<Entry>,
     hourly_entries: Vec<Entry>,
+    spends: Vec<Spend>,
+}
+
+/// The cache is disposable. The log service owns the only authoritative
+/// append and rebuild operations, including when a storage adapter fails.
+priv service UsageStreams {
+    fn append(path: str, line: str) -> bool
+    fn read(path: str, version: str, cutoff: u64) -> Option<Month> from {}
+}
+
+priv layer LocalStreams: UsageStreams needs { std.sys.Fs, std.sys.Clock } {
+    fn append(path: str, line: str) -> bool { (try append_stream(path, line)).is_ok() }
+
+    fn read(path: str, version: str, cutoff: u64) -> Option<Month> {
+        let daily: Map<Scope, Entry> = Map.new()
+        let hourly: Map<Scope, Entry> = Map.new()
+        let totals: Map<str, Spend> = Map.new()
+        scan_stream(path, { r =>
+            merge_entry(mut daily, from_call(r, .Some(day_key(r.at)), .None))
+            if r.at >= cutoff {
+                merge_entry(mut hourly, from_call(r, .None, .Some(hour_of(r.at))))
+            }
+            if r.thread_id is .Some(id) {
+                let _ = totals.update_or_insert(id.clone(), { =>
+                    let first = Spend { thread_id: id.clone(), usage: Step {} }
+                    add_spend(mut first, r)
+                    first
+                }, { dst => add_spend(mut dst, r) })
+            }
+        }) catch { std.sys.IoError { .. } => return .None }
+        .Some(Month { v: 1, revision: version.clone(), cutoff, entries: daily.values(),
+            hourly_entries: hourly.values(), spends: totals.values() })
+    }
 }
 
 priv fn revision(path: str, now: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
@@ -90,10 +123,15 @@ priv fn cached_month(path: str, version: str, cutoff: u64) -> Option<Month> need
     for e in cache.hourly_entries {
         if e.scope.hour_start_ms.is_none() || e.scope.day.is_some() || e.calls == 0 { return .None }
     }
+    for value in cache.spends {
+        if value.thread_id.is_empty() || value.calls == 0 || value.cost < 0.0 || (value.plan_cost ?? 0.0) < 0.0 ||
+           value.unpriced > value.calls || value.unreported > value.calls - value.unpriced { return .None }
+    }
     .Some(cache)
 }
 
-priv fn load_month(root: str, name: str, now: u64, cutoff: u64) -> Option<Month> needs { std.sys.Fs, std.sys.Clock } {
+priv fn load_month(root: str, name: str, now: u64, cutoff: u64) -> Option<Month>
+    needs { std.sys.Fs, std.sys.Clock, UsageStreams } {
     let path = std.path.join(std.path.join(root, "usage"), name)
     let cache_dir = std.path.join(root, "usage-cache")
     let cache_path = std.path.join(cache_dir, "${name[0..7]}.json")
@@ -101,33 +139,54 @@ priv fn load_month(root: str, name: str, now: u64, cutoff: u64) -> Option<Month>
     if plain_dir(cache_dir) {
         if cached_month(cache_path, version, cutoff) is .Some(cache) { return .Some(cache) }
     }
-    let daily: Map<Scope, Entry> = Map.new()
-    let hourly: Map<Scope, Entry> = Map.new()
-    scan_stream(path, { r =>
-        merge_entry(mut daily, from_call(r, .Some(day_key(r.at)), .None))
-        if r.at >= cutoff {
-            merge_entry(mut hourly, from_call(r, .None, .Some(hour_of(r.at))))
-        }
-    }) catch { std.sys.IoError { .. } => return .None }
-    let result = Month { v: 1, revision: version.clone(), cutoff, entries: daily.values(), hourly_entries: hourly.values() }
+    let result = UsageStreams.read(path, version, cutoff)?
     if !version.is_empty() && version == revision(path, now) && make_dir(cache_dir) {
         let _ = bw.save(cache_path, std.json.encode(result))
     }
     .Some(result)
 }
 
-priv fn report_at(root: str, hourly: bool, now: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn spend_at(root: str, thread_id: str, now: u64) -> str needs { std.sys.Fs, std.sys.Clock, UsageStreams } {
+    if thread_id.is_empty() { return "null" }
+    let cutoff = std.u64.saturating_sub(hour_of(now), RETENTION_HOURS * HOUR_MS)
+    let sum = Spend { thread_id: thread_id.clone(), usage: Step {} }
+    for name in streams(root) {
+        let .Some(month) = load_month(root, name, now, cutoff) else { continue }
+        for part in month.spends {
+            if part.thread_id == thread_id { combine_spend(mut sum, part) }
+        }
+    }
+    if sum.calls == 0 { "null" } else { std.json.encode(sum) }
+}
+
+/// A session only needs its spend, so reuse the same monthly summaries as
+/// the Usage page. Full call records remain available through rows.
+pub fn spend(root: str, thread_id: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    provide { LocalStreams } { spend_at(root, thread_id, bw.now()) }
+}
+
+priv fn report_from(root: str, hourly: bool, now: u64, owners: Ownership) -> str
+    needs { std.sys.Fs, std.sys.Clock, UsageStreams } {
     let cutoff = std.u64.saturating_sub(hour_of(now), RETENTION_HOURS * HOUR_MS)
     let entries: Map<Scope, Entry> = Map.new()
     for name in streams(root) {
         let .Some(month) = load_month(root, name, now, cutoff) else { continue }
-        if hourly {
-            for entry in month.hourly_entries {
-                if (entry.scope.hour_start_ms ?? 0) >= cutoff { merge_entry(mut entries, entry) }
+        let selected = if hourly { move month.hourly_entries } else { move month.entries }
+        for entry in mut selected {
+            if hourly && (entry.scope.hour_start_ms ?? 0) < cutoff { continue }
+            if entry.scope.bot_id.is_none() {
+                entry.scope.bot_id = owner_of(owners, entry.scope.project_id, entry.scope.thread_id)
             }
-        } else {
-            for entry in month.entries { merge_entry(mut entries, entry) }
+            merge_entry(mut entries, entry)
         }
     }
     "{\"entries\":${std.json.encode(entries.values())}}"
+}
+
+pub fn usage_report(root: str, hourly: bool, now: u64, owners: Ownership) -> str needs { std.sys.Fs, std.sys.Clock } {
+    provide { LocalStreams } { report_from(root, hourly, now, owners) }
+}
+
+priv fn report_at(root: str, hourly: bool, now: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    usage_report(root, hourly, now, ownership("[]", "[]"))
 }
