@@ -268,3 +268,18 @@ The native tests exercise separate `head`, `cat` and `grep` processes for
 the parallel output case. They also distinguish cancellation on the ready
 line from cancellation during the subsequent silent process. There is no
 shell that interprets or chains those inputs.
+
+## Reading a selected spill or log as text
+
+A host can use `borrow_outputs` to select saved paths for a reader. Its
+`read_output_text` operation returns the original UTF-8 in a success
+envelope, including line endings and long lines. The operation verifies
+the workspace, folder selection and exact file snapshot. It cannot open
+a different output or fall back to the workspace. The file limit is
+4 MiB. Offsets start at one. A zero limit requests the remaining text,
+subject to the 200-line review cap.
+
+The detached job fixture calls `save_job_log` explicitly when the command
+finishes. It checks the registration beside an existing large spill and
+a separate model turn's failed read. The host still chooses which
+completed logs to save. This exercise does not enable automatic logging.
