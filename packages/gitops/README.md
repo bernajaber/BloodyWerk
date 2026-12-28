@@ -49,6 +49,8 @@ The host ignores paths outside the project when grouping `stagePaths` and `unsta
 
 Selective commits build a private index from HEAD and refresh only the selected paths in the real index. A subfolder's staged commit uses a private copy that excludes other folders. Final changes in that copy carry back to the real index only for files that still match the planned version. Independently staged changes stay intact. Repository hooks remain disabled.
 
+For a local commit preview, pass authorized `CommitFolder` entries to `staged_diff`. The result contains the staged stat and patch plus up to fifteen recent commit subjects. The default limit is 60,000 UTF-16 units. A trailing notice counts omitted units. This helper reads only the requested folders and never sends patches to a model. The `suggestCommitMessage` RPC still returns a local subject based on file names.
+
 Thread diffs resolve successful tool edits by file and replay them against the same pinned Git blobs used to display each diff. Batches contain up to 32 paths. Each blob is read by byte length and checked for binary data before decoding. A missing HEAD entry stays distinct from a tracked empty file.
 
 Whole-checkout status uses porcelain v2 to read the branch, revision, upstream distances, changed paths and conflict counts together. On Git 2.37 or newer the status command can refresh the index's untracked directory cache. Project-scoped path queries retain NUL-delimited output and leave optional index writes off.
@@ -93,6 +95,9 @@ A sync input has `strategy` set to `merge` or `rebase` and a boolean `commit`. A
 These functions take the caller's current data and return display decisions. The caller owns selection, rendering, prompts and dispatch.
 
 - Pass a branch log to `source_state`, then set the staged, unstaged, committable and request flags. `source_control_action` and `source_control_menu` use tracking counts independently of the selected comparison base.
+- Use `branches_to_record` to identify missing thread branch associations and `rehome_threads` to plan moves after branch switches. An omitted thread stays in place. A returned thread with no worktree target moves to Local.
+- `worktree_finished` reports whether a worktree appears deleted, merged or closed. It uses the registered base and status plus any review state the caller already has.
+- `TabDiffCache` keeps the most recently viewed `FileDiff` values. Use `tab_diff_key` to separate stages, files and checkouts. A cache holds up to 40 tabs and 16 MiB of UTF-16 text by default.
 - `stale_branch` reads worktree status, the auto-pull preference, an optional integration kind (empty when unknown) and the current time in milliseconds. `show_stale_branch`, `active_pull_error` and `pull_action_label` take the resulting view.
 - `parse_conflicts` keeps raw text, labels and an optional common ancestor for each merge or diff3 block. `choose_conflict` replaces one block by zero-based index. Its choices refer to file order. Use the returned text in a reviewed text resolution.
 - `summarize_git_error` and `fix_git_error_prompt` only format caller-supplied text. Review diagnostics for private information before sharing. `parse_git_error_fix_prompt` recovers the supported action and message.
@@ -144,4 +149,5 @@ The protocol reference is Werk's `packages/protocol/src/host-api/{ipc-channels,i
 | `index_tests`, `shared_tests`, `thread_commit_tests` | `src/git/thread-commit.ts`, `test/thread-commit.test.ts` |
 | `worktrees_tests`, `integrate_tests`, `conflicts_tests` | `src/worktrees/worktrees.ts`, `src/worktrees/worktree-service.ts`, `src/git/conflicts.ts`, `test/worktrees.test.ts`, `test/worktree-service.test.ts`, and the stale-ID guard in `build/upstream/werk.patch` |
 | `jobs_tests` | `src/git/git-queue.ts`, `test/git-queue.test.ts` |
-| `branch_controls_tests`, `error_summary_tests`, `marker_tests` | Desktop tests under `apps/desktop/test` for source-control-action, stale-branch, git-error and conflicts |
+| `staged_diff_tests`, `thread_branches_tests` | `test/commit-message-handlers.test.ts`, `test/thread-branches.test.ts` |
+| `branch_controls_tests`, `error_summary_tests`, `marker_tests`, `tab_diffs_tests`, `finished_tests` | Desktop tests under `apps/desktop/test` for source-control-action, stale-branch, git-error, conflicts, tab-diffs and worktree-finished |
