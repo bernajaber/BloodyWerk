@@ -1,0 +1,183 @@
+/// One-shot CLI processes, the desktop and host calls all observe the
+/// same durable queue. A job ID alone never authorizes the caller's cwd.
+namespace host
+
+priv fn authenticated_job(home: Home, args: str) -> str needs { Services } fails { Problem } {
+    let id = bw.unquote(bw.at(args, 0))
+    if !identifier(id) { fail problem("Invalid Git job ID.") }
+    let data = workspace_value(home, "getWorkspace", "[]")?
+    let result = ""
+    for job in bw.items(bw.raw(data, "gitJobs")) {
+        if bw.text(job, "id") != id { continue }
+        if result != "" || bw.text(job, "placement") != "local" || !identifier(bw.text(job, "projectId")) {
+            fail problem("The Git job does not identify one local checkout.")
+        }
+        result = job.clone()
+    }
+    if result == "" { fail problem("Git job not found.") }
+    result
+}
+
+priv fn git_job_home(base: Home, args: str) -> Home needs { Services } fails { Problem } {
+    let job = authenticated_job(base, args)?
+    let ref = place(bw.text(job, "projectId"), "")
+    at_home(base.root, folder_for(base, ref)?)
+}
+
+priv fn same_git_places(a: str, b: str) -> bool {
+    if bw.text(a, "projectId") != bw.text(b, "projectId") { return false }
+    if touches_tree(a, bw.text(b, "worktreeId")) { return true }
+    for extra in bw.items(bw.raw(b, "also")) { if touches_tree(a, bw.unquote(extra)) { return true } }
+    false
+}
+
+priv fn waiting_job(where: GitPlace, row: str, run: bool) -> str needs { Services } fails { Problem } {
+    let id = bw.text(row, "id")
+    for job in git_jobs(where)? {
+        if bw.text(job, "id") == id {
+            if bw.flag(job, "running") { fail problem("That Git job has already started.") }
+            if bw.text(job, "worktreeId") != where.tree || bw.text(job, "placement") != "local" ||
+                bw.text(job, "kind") != bw.text(row, "kind") || bw.raw(job, "also") != bw.raw(row, "also") {
+                fail problem("The Git job changed while waiting for the repository.")
+            }
+            return job.clone()
+        }
+        if run && same_git_places(job, row) {
+            fail problem("An earlier Git job for this checkout must finish first.")
+        }
+    }
+    fail problem("Git job not found.")
+}
+
+priv fn record_git_result(home: Home, job: str, result: str, error: str) needs { Services } {
+    let reply = gitops.record_outcome(home.root, job, gitops.Completion { result: result.clone(), error: error.clone() })
+    if !bw.flag(reply, "ok") { git_notice(home, "gitJobFinished", bw.text(reply, "error")) }
+}
+
+priv fn retire_tree_jobs(where: GitPlace) needs { Services } fails { Problem } {
+    for job in git_jobs(where)? {
+        if !touches_tree(job, where.tree) || bw.flag(job, "running") { continue }
+        let _ = git_value(where.local, "gitJob", "[${bw.raw(job,"id")},\"remove\"]")?
+        record_git_result(where.local, job, "null", "An earlier merge closed this worktree.")
+    }
+}
+
+priv fn job_blockers(view: GitView, job: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    if touches_tree(job, "") { for id in view.local_busy { ids.push(id.clone()) } }
+    if bw.text(job, "worktreeId") != "" { for id in view.tree_busy { ids.push(id.clone()) } }
+    ids
+}
+
+/// Only an explicit Run can request cancellation. A pending approval may
+/// finish synchronously. Live turns keep the job waiting for their finish
+/// callback. Never invent a turn.finished event to hurry Git along.
+priv fn stop_git_blockers(home: Home, view: GitView, ids: Vec<str>) needs { Services } fails { Problem } {
+    for id in ids {
+        if view.neighbors.contains(id) { fail problem("A thread in another project is using this checkout.") }
+        if !active_marker(home, id)? && !(std.sys.Fs.exists(pause_file(home, id)) ?? false) {
+            fail problem("Stop the active turns before running this job.")
+        }
+    }
+    provide { Quiet } {
+        for id in ids { let _ = cancel_turn(home, id)? }
+    }
+}
+
+priv fn run_git_job(where: GitPlace, row: str, manual: bool) -> bool needs { Services } fails { Problem } {
+    let job = waiting_job(where, row, true)?
+    let view = git_view(where, false)?
+    let blockers = job_blockers(view, job)
+    if !blockers.is_empty() {
+        if !manual { return false }
+        stop_git_blockers(where.local, view, blockers)?
+        view = git_view(where, false)?
+        if !job_blockers(view, job).is_empty() { return false }
+    }
+    let local = where.local
+    let args = "[${bw.raw(job,"id")},\"run\"]"
+    let marker = bw.unquote(unwrap(gitops.job_marker(git_location(local)))?)
+    let claim = std.sys.Fs.lock_path_within(marker, std.time.millis(100)) catch {
+        std.sys.IoError { .. } => fail problem("Another Git job owns this checkout.")
+    }
+    defer std.sys.Fs.Lock.release(move claim)
+    defer discard_file(marker)
+    let value = gitops.host_operation("gitJob", args, git_location(local))
+    if !bw.flag(value, "ok") {
+        let error = bw.text(value, "error")
+        for pending in git_jobs(where)? {
+            if !bw.flag(pending, "running") && bw.text(pending, "id") == bw.text(job, "id") { fail problem(error) }
+        }
+        record_git_result(local, job, "null", error)
+        fail problem(error)
+    }
+    let finished = finish_landing(where, view, bw.raw(value, "value"))
+    record_git_result(local, job, finished, "")
+    if manual && (bw.raw(finished, "blocked") != "null" || bw.raw(finished, "conflicts") != "[]") {
+        fail problem(bw.text(finished, "message"))
+    }
+    true
+}
+
+// Walk a finite snapshot in request order. A waiting merge ties the two
+// checkouts together. Unrelated worktrees may still make progress. The
+// package rechecks ordering and busy evidence under its writer lock.
+priv fn drain_git(where: GitPlace) needs { Services } fails { Problem } {
+    let waiting = git_jobs(where)?
+    if waiting.is_empty() { return }
+    verify_main(where)?
+    let blocked: Vec<str> = []
+    for row in waiting {
+        let behind = for earlier in blocked { if same_git_places(earlier, row) { break true } } else { false }
+        if behind || bw.flag(row, "running") { blocked.push(row.clone()); continue }
+        let target = where.clone()
+        target.tree = bw.text(row, "worktreeId")
+        let ran = run_git_job(target, row, false) catch {
+            Problem { message } => {
+                // Claimed failures already have an outcome. An unavailable
+                // checkout remains removable and cannot stall other places.
+                for pending in git_jobs(where)? {
+                    if bw.text(pending, "id") == bw.text(row, "id") {
+                        blocked.push(row.clone())
+                        git_notice(where.local, "gitJob", message)
+                    }
+                }
+                continue
+            }
+        }
+        if !ran { blocked.push(row.clone()) }
+    }
+    refresh_git(where)?
+}
+
+priv fn git_control(where: GitPlace, job: str, args: str) -> str needs { Services } fails { Problem } {
+    if bw.unquote(bw.at(args, 1)) == "remove" {
+        let _ = waiting_job(where, job, false)?
+        // A missing checkout or broken log must never make a queued job
+        // impossible to cancel. No Git changes are made by this action.
+        if (try git_view(where, true)) is .Err(Problem { message }) { git_notice(where.local, "gitJob", message) }
+        let _ = git_value(where.local, "gitJob", args)?
+    } else {
+        verify_main(where)?
+        let ran = run_git_job(where, job, true) catch {
+            Problem { message } => {
+                // Only a claimed failure releases following work. A rejected
+                // attempt must never advance a still-waiting queue.
+                let pending = git_jobs(where) catch { Problem { .. } => fail problem(message) }
+                let still_waiting = for row in pending {
+                    if bw.text(row, "id") == bw.text(job, "id") { break true }
+                } else { false }
+                if !still_waiting { settle_git_queue(where) }
+                fail problem(message)
+            }
+        }
+        if !ran { return "null" }
+    }
+    settle_git_queue(where)
+    "null"
+}
+
+priv fn settle_git_queue(where: GitPlace) needs { Services } {
+    drain_git(where) catch { Problem { message } => git_notice(where.local, "gitJob", message) }
+    refresh_git(where) catch { Problem { message } => git_notice(where.local, "gitJob", message) }
+}

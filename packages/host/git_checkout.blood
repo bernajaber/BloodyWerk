@@ -1,0 +1,146 @@
+/// A project gate covers obtaining fresh workspace evidence, running Git,
+/// and publishing the result. Git's own lock is always inside this gate.
+/// Never hold the workspace index lock while waiting on hooks or a remote.
+namespace host
+
+priv struct GitPlace {
+    local: Home
+    project: str
+    tree: str
+    gate: str
+}
+
+priv struct GitView {
+    linked: str
+    tree_root: str
+    adopted: bool
+    folders: Vec<str>
+    local_busy: Vec<str> = []
+    tree_busy: Vec<str> = []
+    neighbors: Vec<str> = []
+}
+
+priv fn bound_git(home: Home, ref: str) -> GitPlace needs { Services } fails { Problem } {
+    let value = unwrap(workspace.git_binding(home.root, ref))?
+    let project = bw.text(value, "projectId")
+    let tree = bw.text(value, "worktreeId")
+    let key = bw.text(value, "gate")
+    let base = bw.text(value, "folder")
+    if !identifier(project) || (tree != "" && !identifier(tree)) || !identifier(key) || !bw.local_path(base) {
+        fail problem("Invalid project checkout.")
+    }
+    GitPlace { local: at_home(home.root, base), project, tree, gate: std.path.join(home.root, "workspace/git-$key") }
+}
+
+priv fn git_lock(where: GitPlace, timeout: i64) -> std.sys.Fs.Lock needs { Services } fails { Problem } {
+    std.sys.Fs.lock_path_within(where.gate, std.time.millis(timeout)) catch {
+        std.sys.IoError { .. } => fail problem("Another Git operation is in progress. Try again when it finishes.")
+    }
+}
+
+priv fn verify_binding(where: GitPlace, ref: str) needs { Services } fails { Problem } {
+    let current = bound_git(where.local, ref)?
+    if current.project != where.project || current.tree != where.tree ||
+        current.local.cwd != where.local.cwd || current.gate != where.gate {
+        fail problem("The checkout changed while waiting for Git. Reopen the checkout and try again.")
+    }
+}
+
+// A host turn has a short interval with a run marker and no published
+// turn.started yet. A dead process cannot keep the marker's lock held.
+priv fn active_marker(home: Home, id: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    if !identifier(id) { fail problem("Invalid Git thread identifier.") }
+    let active = std.sys.Fs.exists(turn_path(home.root, id, "active")) catch {
+        std.sys.IoError { .. } => fail problem("Cannot verify the active turns in this checkout.")
+    }
+    if !active { return false }
+    let probe = std.sys.Fs.try_lock_path(turn_path(home.root, id, "run")) catch {
+        std.sys.IoError { .. } => fail problem("Cannot verify the active turns in this checkout.")
+    }
+    if move probe is .Some(lock) {
+        std.sys.Fs.Lock.release(move lock)
+        return false
+    }
+    true
+}
+
+priv fn git_location(home: Home) -> gitops.Location {
+    gitops.Location { root: home.root.clone(), cwd: home.cwd.clone() }
+}
+
+priv fn git_value(home: Home, name: str, args: str) -> str needs { Services } fails { Problem } {
+    unwrap(gitops.call(name, args, home.root, home.cwd))?
+}
+
+priv fn git_view(where: GitPlace, allow_missing: bool) -> GitView needs { Services } fails { Problem } {
+    let local = where.local
+    let data = unwrap(workspace.git_snapshot(local.root, where.project, where.tree, allow_missing))?
+    if bw.text(data, "main") != local.cwd { fail problem("The project folder changed during the Git operation.") }
+    let folders = std.json.decode<Vec<str>>(bw.raw(data, "folders")) catch {
+        std.json.Bad { .. } => fail problem("Cannot verify project folder ownership.")
+    }
+    let view = GitView {
+        linked: bw.text(data, "linked"), tree_root: bw.text(data, "treeRoot"),
+        adopted: bw.flag(data, "adopted"), folders
+    }
+    let main: Vec<str> = []
+    let named: Vec<str> = []
+    for row in bw.items(bw.raw(data, "rows")) {
+        let id = bw.text(row, "id")
+        let linked = bw.flag(row, "linked")
+        let busy = bw.flag(row, "busy") || active_marker(local, id)?
+        if busy {
+            if linked { view.tree_busy.push(id.clone()) }
+            else { view.local_busy.push(id.clone()) }
+            if bw.text(row, "projectId") != where.project { view.neighbors.push(id.clone()) }
+        }
+        if !busy && bw.raw(row, "events") == "[]" { continue }
+        let item = bw.put(row, "busy", std.json.encode(busy))
+        if linked { named.push(move item) } else { main.push(move item) }
+    }
+    // Empty arrays explicitly retire stale edits and busy flags on disk.
+    let _ = git_value(local, "setGitThreads", "[${core.array(main)}]")?
+    if view.linked != "" {
+        let checkout = at_home(local.root, view.linked)
+        let _ = git_value(checkout, "setGitThreads", "[${core.array(named)}]")?
+    }
+    view
+}
+
+priv fn git_jobs(where: GitPlace) -> Vec<str> needs { Services } fails { Problem } {
+    bw.items(git_value(where.local, "listGitJobs", "[${bw.q(where.project)}]")?)
+}
+
+priv fn touches_tree(job: str, tree: str) -> bool {
+    if bw.text(job, "worktreeId") == tree { return true }
+    for extra in bw.items(bw.raw(job, "also")) { if bw.unquote(extra) == tree { return true } }
+    false
+}
+
+priv fn require_released(where: GitPlace) needs { Services } fails { Problem } {
+    for job in git_jobs(where)? {
+        if touches_tree(job, where.tree) { fail problem("Finish or remove the queued Git job for this checkout first.") }
+    }
+}
+
+priv fn verify_main(where: GitPlace) needs { Services } fails { Problem } {
+    let _ = unwrap(gitops.primary_folder(where.local.cwd))?
+}
+
+priv fn protect_project_folders(view: GitView, target: str) fails { Problem } {
+    for folder in view.folders {
+        if folder == target || bw.inside(target, folder) {
+            fail problem("That worktree contains a workspace project folder. Move or detach the project first.")
+        }
+    }
+}
+
+priv fn refresh_git(where: GitPlace) needs { Services } fails { Problem } {
+    let change = workspace.GitChange { project: where.project.clone(), folder: where.local.cwd.clone(), action: "refresh" }
+    let _ = unwrap(workspace.git_change(where.local.root, change))?
+}
+
+priv fn git_notice(home: Home, event: str, message: str) needs { Services } {
+    let path = std.path.join(home.root, "workspace/last-git-error.json")
+    let _ = bw.save(path, "{\"event\":${bw.q(event)},\"error\":${bw.q(message)},\"at\":${bw.now()}}")
+}

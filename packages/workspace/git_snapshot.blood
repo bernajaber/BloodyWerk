@@ -1,0 +1,202 @@
+/// Host-only views. Do not derive checkout ownership from the truncated
+/// sidebar, a cached session, or a client-supplied list of thread IDs.
+namespace workspace
+
+// Subfolders and duplicate projects in a single working tree share a gate.
+// Reading this hint never launches Git during normal non-Git turns.
+priv fn folder_gate(path: str) -> str needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) ?? path.clone()
+    let dir = resolved.clone()
+    loop {
+        if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false { return dir }
+        let up = std.path.parent(dir) ?? break
+        if up == dir || up == "" { break }
+        dir = up
+    }
+    resolved
+}
+
+// A linked checkout can also be attached as another project's folder. Use
+// the same gate for both views without spawning Git while starting a turn.
+priv fn project_gate(db: Store, folder: str) -> str needs { std.sys.Fs } {
+    let top = folder_gate(folder)
+    for p in db.projects {
+        for wt in p.worktrees {
+            for r in wt.repos { if r.path == top { return digest(r.repo_root) } }
+        }
+    }
+    digest(top)
+}
+
+priv fn git_peers(root: str, folder: str) -> Vec<str> needs { StateIO } fails { Error, std.sys.IoError } {
+    let dir = store_dir(root)?
+    let lock = lock_store(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = load_store(dir)?
+    let gate = project_gate(db, folder)
+    let ids: Vec<str> = []
+    for p in db.projects {
+        let path = first_folder(p) ?? continue
+        if is_dir(path) && project_gate(db, path) == gate { ids.push(p.id.clone()) }
+    }
+    ids
+}
+
+/// A turn in a second view of the same repository can unblock another
+/// project's Git jobs. Do not run a queue belonging to another repository.
+pub fn git_projects(root: str, folder: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ids = git_peers(root, folder) catch {
+        Error { message } => return bw.err(message),
+        std.sys.IoError { .. } => return bw.err("Cannot determine which Git jobs are waiting."),
+    }
+    bw.ok(std.json.encode(ids))
+}
+
+priv fn binding(root: str, ref: str) -> str needs { StateIO } fails { Error, std.sys.IoError } {
+    let dir = store_dir(root)?
+    let lock = lock_store(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = load_store(dir)?
+    let project = ""
+    let tree: Option<str> = .None
+    if ref.starts_with("\"") {
+        let i = thread_index(db, identifier(ref)?)?
+        let m = db.threads[i].meta
+        project = m.project_id.clone()
+        tree = m.worktree_id.clone()
+    } else {
+        require_object(ref, ["projectId", "worktreeId", "placement"])?
+        local_placement(bw.raw(ref, "placement"))?
+        project = identifier(bw.raw(ref, "projectId"))?
+        tree = optional_id(bw.raw(ref, "worktreeId"))?
+    }
+    let index = project_index(db, project)?
+    let main = first_folder(db.projects[index])?
+    if !is_dir(main) { fail problem("Project folder not found.") }
+    let gate = project_gate(db, main)
+    "{\"projectId\":${bw.q(project)},\"worktreeId\":${std.json.encode(tree)},\"folder\":${bw.q(main)},\"gate\":${bw.q(gate)}}"
+}
+
+pub fn git_binding(root: str, ref: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let result = binding(root, ref) catch {
+        Error { message } => return bw.err(message),
+        std.sys.IoError { .. } => return bw.err("Cannot read the Git checkout binding."),
+    }
+    bw.ok(result)
+}
+
+// Only finished tools can own an edit. Pair by occurrence so that a model
+// reusing an ID in a later turn cannot revive an earlier failed operation.
+// Never copy a prompt, command output, or write_file body into Git storage.
+priv fn git_edits(dir: str, t: Thread) -> str needs { std.sys.Fs } fails { Error } {
+    let rows: Vec<str> = []
+    let pending: Map<str, str> = Map.new()
+    for block in t.log {
+        for event in read_segment(dir, t.meta.id, block)? {
+            let kind = bw.text(event, "type")
+            if kind == "turn.started" || kind == "turn.finished" { pending.clear(); continue }
+            if kind != "tool.started" && kind != "tool.finished" { continue }
+            let key = bw.text(event, "callId")
+            if kind == "tool.started" {
+                let _ = pending.remove(key)
+                let name = bw.text(event, "tool")
+                if key == "" || (name != "edit_file" && name != "write_file" && name != "multi_edit") { continue }
+                let input = bw.raw(event, "input")
+                if name == "write_file" { input = "{\"path\":${bw.raw(input, "path")}}" }
+                pending.insert(key.clone(), "{\"type\":\"tool.started\",\"callId\":${bw.q(key)},\"tool\":${bw.q(name)},\"input\":$input}")
+                continue
+            }
+            let started = pending.remove(key)
+            if !bw.flag(event, "ok") { continue }
+            let edits = bw.raw(event, "fileEdits")
+            if edits != "null" && edits != "[]" {
+                rows.push("{\"type\":\"tool.finished\",\"ok\":true,\"fileEdits\":$edits}")
+            } else if started is .Some(row) {
+                rows.push(row.clone())
+                rows.push("{\"type\":\"tool.finished\",\"ok\":true,\"callId\":${bw.q(key)}}")
+            }
+        }
+    }
+    array(rows)
+}
+
+priv fn collect_git_snapshot(root: str, project: str, tree: str, allow_missing: bool) -> str
+    needs { Access } fails { Error, std.sys.IoError } {
+    let dir = store_dir(root)?
+    let lock = lock_store(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = load_store(dir)?
+    let pi = project_index(db, project)?
+    let p = db.projects[pi]
+    let main = checkout(root, p, .None)?
+    let local = std.sys.Fs.resolve(main)?
+    let top = folder_gate(local)
+    let linked = ""
+    let tree_root = ""
+    let adopted = false
+    if tree != "" {
+        let ref = "{\"projectId\":${bw.q(project)},\"worktreeId\":${bw.q(tree)}}"
+        let scope = GitScope { root: root.clone(), folder: main.clone() }
+        let all = decode<Vec<Tree>>(git_value("listGitWorktrees", bw.q(project), scope)?, "worktrees")?
+        let found = false
+        for wt in all {
+            if wt.id != tree { continue }
+            if wt.repos.len() != 1 || wt.placement != "local" { fail problem("Expected a single local worktree.") }
+            found = true
+            tree_root = wt.repos[0].path.clone()
+            adopted = wt.adopted == .Some(true)
+            if wt.problem.is_none() || !allow_missing {
+                linked = decode<str>(git_value("resolveGitCheckout", ref, scope)?, "worktree path")?
+            }
+            break
+        }
+        if !found { fail problem("Worktree not found.") }
+    }
+    let folders: Vec<str> = []
+    let share_main: Set<str> = Set.new()
+    let busy_main: Set<str> = Set.new()
+    let busy_linked: Set<str> = Set.new()
+    let share_linked: Set<str> = Set.new()
+    for other in db.projects {
+        let primary = first_folder(other) ?? ""
+        for s in other.sources {
+            if s.kind != "folder" { continue }
+            let .Some(path) = s.path else { continue }
+            let actual = std.sys.Fs.resolve(path) ?? path.clone()
+            folders.push(actual.clone())
+            if other.id == project || primary != path { continue }
+            if actual == local { let _ = share_main.insert(other.id.clone()) }
+            else if linked != "" && actual == linked { let _ = share_linked.insert(other.id.clone()) }
+            else if (actual == top || bw.inside(top, actual)) && folder_gate(actual) == top {
+                let _ = busy_main.insert(other.id.clone())
+            } else if tree_root != "" && (actual == tree_root || bw.inside(tree_root, actual)) && folder_gate(actual) == tree_root {
+                let _ = busy_linked.insert(other.id.clone())
+            }
+        }
+    }
+    let rows: Vec<str> = []
+    for t in db.threads {
+        let m = t.meta
+        let named = m.worktree_id.is_some()
+        if named && (m.project_id != project || m.worktree_id != .Some(tree.clone())) { continue }
+        let neighbor = m.project_id != project && !share_main.contains(m.project_id) && !share_linked.contains(m.project_id)
+        if neighbor && !busy_main.contains(m.project_id) && !busy_linked.contains(m.project_id) { continue }
+        if share_linked.contains(m.project_id) || busy_linked.contains(m.project_id) { named = true }
+        let events = if neighbor || m.archived_at.is_some() { "[]" } else { git_edits(dir, t)? }
+        let row = "{\"id\":${bw.q(m.id)},\"title\":${bw.q(m.title)},\"busy\":${m.status != "idle"},\"linked\":$named"
+        row.push(",\"projectId\":${bw.q(m.project_id)},\"events\":$events}")
+        rows.push(move row)
+    }
+    let out = "{\"main\":${bw.q(main)},\"linked\":${bw.q(linked)},\"treeRoot\":${bw.q(tree_root)},\"adopted\":$adopted"
+    out.push(",\"folders\":${std.json.encode(folders)},\"rows\":${array(rows)}}")
+    out
+}
+
+pub fn git_snapshot(root: str, project: str, tree: str, allow_missing: bool)
+    -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = collect_git_snapshot(root, project, tree, allow_missing) catch {
+        Error { message } => return bw.err(message),
+        std.sys.IoError { .. } => return bw.err("Cannot read the Git thread snapshot."),
+    }
+    bw.ok(raw)
+}

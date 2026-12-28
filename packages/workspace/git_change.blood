@@ -1,0 +1,179 @@
+/// Atomic workspace side of local Git lifecycle changes. A checkout move
+/// updates every thread, the selected draft, group links and the change feed
+/// in one index replacement. No RPC can submit one of these changes directly.
+namespace workspace
+
+pub struct GitChange {
+    pub project: str
+    pub folder: str
+    pub action: str
+    pub tree: str = ""
+    pub archive: bool = false
+    pub removal: Option<gitops.Removal> = .None
+    pub outside: Vec<str> = []
+}
+
+priv fn move_checkout_threads(mut db: Store, dir: str, change: GitChange) needs { StateIO } fails { Error } {
+    let swap = change.action == "swap"
+    let selected: Option<str> = .Some(change.tree.clone())
+    let now = bw.now()
+    let clear = false
+    for t in mut db.threads {
+        if t.meta.project_id != change.project || t.meta.placement != "local" { continue }
+        let named = t.meta.worktree_id == selected
+        if !named && (!swap || t.meta.worktree_id.is_some()) { continue }
+        if t.meta.status != "idle" || !t.approvals.is_empty() {
+            fail problem("A thread is still working in this checkout.")
+        }
+        if named {
+            t.meta.worktree_id = .None
+        } else {
+            // A worktree already determines the group of all its threads.
+            t.meta.workspace_group_id = .None
+            t.meta.worktree_id = selected.clone()
+        }
+        if !swap && change.archive {
+            if db.active_thread == .Some(t.meta.id.clone()) { clear = true }
+            let queued = !t.queue.items.is_empty()
+            t.queue = Queue {}
+            queue_summary(mut t)
+            if queued { discard_blobs(mut t, dir)? }
+            t.meta.archived_at = .Some(now)
+        }
+    }
+    if !swap && db.active_project == .Some(change.project.clone()) {
+        if clear { select_project(mut db, .Some(change.project.clone()), .None, "") }
+        else if db.draft_tree == selected { db.draft_tree = .None }
+    }
+}
+
+priv fn project_jobs(mut db: Store, root: str, change: GitChange) needs { Access } fails { Error } {
+    let scope = GitScope { root: root.clone(), folder: change.folder.clone() }
+    let raw = git_value("listGitJobs", bw.q(change.project), scope)?
+    let jobs = decode<Vec<std.json.Value>>(raw, "Git jobs")?
+    db.git_jobs.retain { j => bw.text(j.encode(), "projectId") != change.project }
+    for job in move jobs { db.git_jobs.push(job) }
+}
+
+// This check runs under the index lock immediately before the filesystem
+// mutation, including after an archive hook has had a chance to add a project.
+priv fn protect_sources(db: Store, path: str) needs { std.sys.Fs } fails { Error } {
+    if !bw.local_path(path) { fail problem("Invalid worktree folder.") }
+    for p in db.projects {
+        for s in p.sources {
+            if s.kind != "folder" { continue }
+            let .Some(folder) = s.path else { continue }
+            let actual = std.sys.Fs.resolve(folder) ?? folder.clone()
+            if path == actual || bw.inside(path, actual) {
+                fail problem("That worktree contains a workspace project folder. Move or detach the project first.")
+            }
+        }
+    }
+}
+
+// Allocate and flush the complete next index before deleting any folder.
+// Normal workspace recovery consults the surviving index after interruptions.
+priv fn remove_checkout(root: str, dir: str, db: Store, previous: Set<str>, removal: gitops.Removal)
+    -> str needs { Access } fails { Error, std.sys.IoError } {
+    check_index(db)?
+    let next = std.json.encode(db)
+    if !bw.unique_json(next) { fail problem("Workspace data exceeds the supported JSON depth.") }
+    let kept = file_keys(db)
+    let cleanup = prepare_cleanup(Journal { dir: dir.clone() }, previous, kept)?
+    let index = std.path.join(dir, "index.json")
+    let stage = "$index.pending"
+    save_synced(stage, next)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    let result = gitops.host_remove(root, removal)
+    if !bw.flag(result, "ok") {
+        let _ = unlink_file(stage)
+        recover_files(dir, previous, cleanup)
+        fail problem(bw.text(result, "error"))
+    }
+    std.sys.Fs.rename(stage, index)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    recover_files(dir, kept, cleanup)
+    bw.raw(result, "value")
+}
+
+priv fn checkout_change(root: str, change: GitChange) -> str needs { Access } fails { Error, std.sys.IoError } {
+    let dir = store_dir(root)?
+    let lock = lock_store(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = load_store(dir)?
+    let pi = project_index(db, change.project)?
+    if first_folder(db.projects[pi])? != change.folder || !is_dir(change.folder) {
+        fail problem("The project folder changed during the Git operation.")
+    }
+    if change.action == "outside" {
+        for path in change.outside { protect_sources(db, path)? }
+        let scope = GitScope { root: root.clone(), folder: change.folder.clone() }
+        return git_value("deleteOutsideWorktrees", "${bw.q(change.project)},${std.json.encode(change.outside)}", scope)?
+    }
+    let previous = file_keys(db)
+    let before = workspace_view(db)
+    let seq = db.seq
+    project_jobs(mut db, root, change)?
+    let out = "null"
+    if change.action == "refresh" || change.action == "activate" {
+        refresh_trees(mut db.projects[pi], root)?
+        if change.action == "activate" {
+            let _ = tree_index(db.projects[pi], change.tree)?
+            select_project(mut db, .Some(change.project.clone()), .Some(change.tree.clone()), "")
+        }
+    } else {
+        if change.action != "swap" && change.action != "remove" { fail problem("Unknown checkout change.") }
+        if change.tree == "" || seq >= 9007199254740991 { fail problem("Cannot change the worktree selection.") }
+        refresh_trees(mut db.projects[pi], root)?
+        let ti = tree_index(db.projects[pi], change.tree)?
+        let wt = db.projects[pi].worktrees[ti]
+        if wt.repos.len() != 1 { fail problem("Expected a single worktree.") }
+        if change.action == "swap" || wt.adopted != .Some(true) { protect_sources(db, wt.repos[0].path)? }
+        // Precompute all queue and attachment edits while the worktree still
+        // exists. A failed Git operation simply drops the in-memory changes.
+        move_checkout_threads(mut db, dir, change)?
+        check_index(db)?
+        if change.action == "swap" {
+            // Exercise the same serialization and staging path as the final
+            // commit while the branches are still untouched.
+            let stage = std.path.join(dir, "index.json.pending")
+            save_synced(stage, std.json.encode(db))?
+            defer { let _ = unlink_file(stage) }
+            let scope = GitScope { root: root.clone(), folder: change.folder.clone() }
+            out = git_value("swapWithLocal", "${bw.q(change.project)},${bw.q(change.tree)}", scope)?
+            // A metadata refresh failure must not undo the thread swap.
+            refresh_trees(mut db.projects[pi], root) catch {
+                Error { message } => {
+                    db.projects[pi].worktrees[ti].problem = .Some(message.clone())
+                    let notes = bw.items(bw.raw(out, "warnings"))
+                    notes.push(bw.q("Branches swapped. Could not refresh worktree details. $message"))
+                    out = bw.put(out, "warnings", array(notes))
+                }
+            }
+        } else {
+            let .Some(removal) = change.removal else { fail problem("Missing worktree removal details.") }
+            if removal.project != change.project || removal.tree != change.tree || removal.folder != change.folder ||
+                removal.expected.is_empty() || bw.text(removal.expected, "root") != wt.repos[0].path {
+                fail problem("The worktree removal details changed.")
+            }
+            db.projects[pi].worktrees.retain { tree => tree.id != change.tree }
+            for group in mut db.projects[pi].groups {
+                group.worktree_ids.retain { id => id != change.tree }
+            }
+            advance(mut db, before)?
+            return remove_checkout(root, dir, db, previous, removal)?
+        }
+    }
+    advance(mut db, before)?
+    if seq != db.seq { commit(db, Journal { dir }, previous)? }
+    out
+}
+
+pub fn git_change(root: str, change: GitChange)
+    -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = checkout_change(root, change) catch {
+        Error { message } => return bw.err(message),
+        std.sys.IoError { .. } => return bw.err("Cannot store the worktree changes. Check Git and the workspace before retrying."),
+    }
+    bw.ok(raw)
+}

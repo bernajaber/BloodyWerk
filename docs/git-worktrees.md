@@ -1,0 +1,44 @@
+# Git and worktrees
+
+BloodyWerk uses the local Git executable on macOS and Linux. Add a folder from the repository's primary checkout to the workspace and keep the application profile outside that checkout. Operations use the first attached folder. A subfolder keeps its relative position in a linked worktree. A project pointing directly at a linked checkout cannot use project-level operations to change the repository's primary checkout. Windows does not advertise these methods.
+
+## Choosing a checkout
+
+A thread ID identifies its current checkout. A Place contains `projectId` and `worktreeId`. Use `null` for Local or a registered worktree ID for a named checkout. An optional `placement` must be `local`. A closed or unknown ID fails, including when a caller's working directory happens to be a valid repository.
+
+The following examples show the JSON argument array passed to each method. Replace the example strings with IDs from `getWorkspace`.
+
+| Method | Arguments | Effect |
+| --- | --- | --- |
+| `createWorktree` | `["project",{"branch":"feature","from":"main"}]` | Create a linked checkout and select its draft. The result includes `worktreeId`. |
+| `resolveGitCheckout` | `[{"projectId":"project","worktreeId":"tree"}]` | Resolve the checked project folder in that worktree. |
+| `syncWorktree` | `["project","tree",{"strategy":"merge","commit":false}]` | Bring in the base branch. `rebase` is also supported. |
+| `swapWithLocal` | `["project","tree"]` | Switch both branches, transfer dirty changes using Git stashes and move each branch's threads with it. |
+| `mergeWorktree` | `["project","tree",{"commit":false,"switchMain":false}]` | Merge into the local base or default branch, then attempt to close the source. |
+| `removeWorktree` | `["project","tree",{"threads":"local","force":false}]` | Detach the checkout and move its threads to Local. `archive` also clears queued messages and releases their unused attachments. |
+
+Creation also accepts an existing local or remote branch, an empty input for an automatically named branch, or `adopt` with an existing linked checkout path. Background worktree creation preserves the current selection. `listOutsideWorktrees`, `importWorktrees` and `deleteOutsideWorktrees` manage independent linked checkouts. Removing an adopted worktree only forgets its registration. Its folder and branch stay on disk.
+
+**Check the entire result before retrying.** A `blocked` result describes a required commit or Local branch switch. Reissue the operation with `commit` or `switchMain` enabled only after confirming that choice. `commit:true` permits a work-in-progress commit of outstanding changes. `conflicts` identifies unresolved paths. Use `getConflicts`, `resolveConflict`, `finishConflicts` or `abortConflicts` in the affected Place. Check `warnings` for retained stashes, unmerged branches, or a merged source that could not be closed.
+
+## Busy turns and Git jobs
+
+Running turns and pending approvals hold their checkouts. A sync waits for its own checkout, a pull waits for Local, and a named merge holds both. Operations sharing a checkout run in request order. An unrelated worktree can proceed. Repeated waiting pulls share a job ID. Swap and removal fail if a required checkout is busy or has earlier work.
+
+- A queued response includes `queued.jobId` and `queued.busy`. The count can be zero if an earlier job is holding the place.
+- `getWorkspace` exposes `gitJobs`. `listGitJobs(["project"])` also reports running claims. A named merge includes `also:[null]`. Messages for an affected checkout remain queued while any job holds it.
+- `gitJob(["job","run"])` looks up the ID in the authenticated workspace. It can request cancellation of a real host turn or pending approval. It waits for live turns to finish and cannot bypass an earlier job or cancel another project's turns. `gitJob(["job","remove"])` cancels a waiting job.
+- Finishing a persistent host turn or canceling an approval checks the queue. Execution is synchronous in the processing host. There is no separate scheduler. After an interruption, inspect the repository and remaining jobs before requesting another run. A claimed operation is dequeued before execution to avoid automatic replay.
+- `listGitJobOutcomes(["project"])` returns recent `{job,result,error}` rows, oldest first. Check both `error` and the result's `blocked`, `conflicts` and `warnings` fields. Each project keeps up to 100 rows and about 4 MiB, retaining at least the latest outcome. This is a polling interface.
+
+## Changes and safety
+
+The host refreshes busy and edit evidence from the workspace log, including threads outside the sidebar page. It separates Local and named histories, ignores archived edits, and uses successful file-tool calls. `setGitThreads` is internal. Read `getSharedChanges` before selective staging or committing. The default `own` choice separates edits only when replay explains the entire file. An inseparable file is included whole. Choose `skip` to omit it. Discard skips known shared files.
+
+`checkDefaultBranch` mirrors only `autoPullDefaultBranch` from settings. Automatic fast-forward requires an idle, clean default branch with no earlier Local job. Explicit fetch, pull, push and some branch operations can contact configured Git remotes. Use trusted repositories, remotes, Git configuration and saved scripts. Git runs without interactive prompting or native repository hooks.
+
+A managed removal checks ownership, active turns, tracked, untracked and ignored files, and project folders. **Force can destroy local work in a managed checkout.** An archive hook runs before deletion. The host rechecks the checkout and project bindings afterward. A successful merge also requires the merged source tip to remain reachable from its destination before closing. A successful close moves or archives the threads, updates group membership and selection, and publishes one workspace index replacement. Terminal retirement follows that commit. The Git repository and workspace are separate stores. A system crash or storage failure between writes can require manual inspection.
+
+Optional application hooks include `worktree:create` for new managed checkouts, `worktree:archive` before managed removal, `worktree:land` in Local after a successful merge, and `git:commit` after an explicit commit. Commit metadata is passed as `WERK_COMMIT_HASH`, `WERK_COMMIT_BRANCH`, `WERK_COMMIT_SUBJECT` and, when available, `WERK_THREAD_ID`. The corresponding `LOOP_` aliases are also available.
+
+The local path supports one repository per operation. It does not aggregate multi-root repositories, provision cloud worktrees, check out pull requests by number, copy ignored files into new worktrees, or generate commit subjects with a model. Independent Git clients can change files and refs outside the host's locks. The [Git provider reference](../packages/gitops/README.md) describes checkout diffs, staging, logs, conflict choices and path limits.
