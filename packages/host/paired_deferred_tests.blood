@@ -1,0 +1,280 @@
+/// Werk session/tool-concurrency.test.ts (Apache-2.0). The first accepted
+/// tools/call socket stays open while the listener services discovery and
+/// the other call. The order is observed at the peer, not inferred from
+/// tool.started events or wall-clock duration.
+namespace host
+
+priv struct ReadTrace {
+    order: Vec<str> = []
+    peak: u64 = 0
+    listed: u64 = 0
+}
+
+priv fn deferred_response(message: str, value: str) -> str {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":${bw.raw(message,"id")},\"result\":$value}"
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn deferred_rpc(peer: std.os.Fd, message: str, tool: str, mut trace: ReadTrace)
+    -> str needs { std.sys.Net, std.sys.Clock } {
+    let method = bw.text(message,"method")
+    let reply = ""
+    if method == "tools/list" {
+        trace.listed += 1
+        if tool == "read" && trace.listed == 2 { std.sys.Clock.sleep(std.time.millis(30)) }
+        let schema = r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#
+        let spec = "{\"name\":\"$tool\",\"description\":\"Read\",\"inputSchema\":$schema,\"annotations\":{\"readOnlyHint\":true}}"
+        reply = deferred_response(message,"{\"tools\":[$spec]}")
+    } else if method == "tools/call" {
+        let params = bw.raw(message,"params")
+        let input = bw.raw(params,"arguments")
+        if bw.text(params,"name") == tool && bw.keys(input) == ["id"] {
+            let id = bw.text(input,"id")
+            trace.order.push("start:$id")
+            return id
+        }
+        reply = fixture_reply(400,"{}")
+    } else {
+        let unused: Vec<str> = []
+        reply = workflow_response(message,mut unused)
+    }
+    let _ = try std.sys.Net.send(peer,reply)
+    ""
+}
+
+priv fn answer_read(peer: std.os.Fd, message: str, id: str, tool: str, mut trace: ReadTrace) needs { std.sys.Net } {
+    let text = if tool == "read" { id.clone() } else { "issue:$id" }
+    let reply = deferred_response(message,"{\"content\":[{\"type\":\"text\",\"text\":${bw.q(text)}}]}")
+    let _ = try std.sys.Net.send(peer,reply)
+    trace.order.push("end:$id")
+}
+
+priv fn deferred_peer(socket: std.os.Fd, stop: std.sync.Atomic<u32>, tool: str, overlap: bool) -> ReadTrace
+    needs { std.sys.Clock, std.sys.Net } {
+    let trace = ReadTrace {}
+    let end = std.sys.Clock.now()+30_000_000_000
+    while stop.load(std.sync.Ordering.Acquire) == 0 && std.sys.Clock.now() < end {
+        let first = std.sys.Net.accept_nonblocking(socket) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move first)
+        let question = workflow_message(first)
+        let one = deferred_rpc(first,question,tool,mut trace)
+        if one.is_empty() { continue }
+        trace.peak = std.num.max(trace.peak,1)
+        let timeout: u64 = if overlap { 1800 } else { 25 }
+        let deadline = std.sys.Clock.now()+timeout*1_000_000
+        while stop.load(std.sync.Ordering.Acquire) == 0 && std.sys.Clock.now() < deadline {
+            let second = std.sys.Net.accept_nonblocking(socket) catch {
+                std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+            }
+            defer std.sys.Net.close_quiet(move second)
+            let other = workflow_message(second)
+            let two = deferred_rpc(second,other,tool,mut trace)
+            if two.is_empty() { continue }
+            trace.peak = 2
+            answer_read(second,other,two,tool,mut trace)
+            break
+        }
+        answer_read(first,question,one,tool,mut trace)
+    }
+    trace
+}
+
+priv fn deferred_call(id: str, name: str, tool: str) -> str {
+    let input = "{\"namespace\":\"$name\",\"tool\":\"$tool\",\"arguments\":{\"id\":\"$id\"}}"
+    batch_call("c$id","call_tool",input)
+}
+
+priv fn deferred_turn(h: Home, model: std.os.Fd, options: str, loading: bool)
+    -> (str,Vec<str>) needs { Runtime, std.r#test.Asserts } fails { Problem } {
+    let id = if bw.flag(options,"ephemeral") { bw.id() } else { new_thread(h,options)? }
+    let r = prepare(h,id,normalize_options(options)?,bw.id())?
+    let grants = bw.items(r.grants)
+    assert grants.len() == 1 && bw.text(grants[0],"access") == "read"
+    let name = bw.text(grants[0],"namespace")
+    let tool = bw.text(grants[0],"tool")
+    if loading {
+        // The embedding can see the name before the namespace is ready.
+        // The normal serial invocation still waits for the live tool list.
+        r.grants = core.array([bw.put(grants[0],"loading","true")])
+    }
+    let calls: Vec<str> = [deferred_call("1",name,tool),deferred_call("2",name,tool)]
+    let replies: Vec<str> = [batch_reply(calls),text_reply("done")]
+    let stop = std.sync.Atomic.new<u32>(0)
+    let (outcome,wire) = scope {
+        let server = fork { serve_steps(model,replies,stop) }
+        let result = try { work(h,mut r)?; finalize_run(h,mut r)? }
+        stop.store(1,std.sync.Ordering.Release)
+        (result,server.join_ok())
+    }
+    let done = match outcome { .Ok(value) => value, .Err(e) => fail e }
+    (done,wire)
+}
+
+priv fn checked_deferred(h: Home, policy: str, loading: bool, ephemeral: bool = false) -> ReadTrace
+    needs { Runtime, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    let model = fixture_listener()?
+    defer std.sys.Net.close_quiet(move model)
+    let peer = fixture_listener()?
+    defer std.sys.Net.close_quiet(move peer)
+    let name = if loading { "slow" } else { "tracker" }
+    let tool = if loading { "read" } else { "get_issue" }
+    let prompt = if loading { "call slow" } else { "fetch issues" }
+    let options = bw.put(loop_prompt(std.sys.Net.local_port(model)?,prompt),"policy",bw.q(policy))
+    let path = std.path.join(if ephemeral { h.cwd.clone() } else { h.root.clone() },"mcp.json")
+    if ephemeral {
+        options = bw.put(options,"interactive","false")
+        options = bw.put(bw.put(options,"ephemeral","true"),"mcpConfig",bw.q(path))
+    }
+    let port = std.sys.Net.local_port(peer)?
+    let config = "{\"url\":\"http://127.0.0.1:$port/linear\",\"required\":true,\"timeoutMs\":5000,\"tools\":{\"$tool\":{\"access\":\"read\"}}}"
+    assert bw.save(path,"{\"mcpServers\":{\"$name\":$config}}")
+    let stop = std.sync.Atomic.new<u32>(0)
+    let overlap = policy == "auto" && !loading
+    let (run,trace) = scope {
+        let service = fork { deferred_peer(peer,stop,tool,overlap) }
+        let result = try deferred_turn(h,model,options,loading)
+        stop.store(1,std.sync.Ordering.Release)
+        (result,service.join_ok())
+    }
+    let (done,wire) = match run { .Ok(value) => value, .Err(e) => fail e }
+    std.r#test.assert_msg(bw.text(done,"status") == "completed" && bw.text(done,"text") == "done",done)
+    assert wire.len() == 2 && trace.listed >= 1 && trace.order.len() == 4
+    if loading { assert trace.listed >= 2 }
+    let prompt2 = request_body(wire[1])
+    assert !prompt2.contains("gitHubBinding") && !prompt2.contains("mcp-verified-")
+    if ephemeral { assert !prompt2.contains(path) }
+    let finished: Vec<str> = []
+    for event in bw.items(bw.raw(done,"events")) {
+        assert bw.text(event,"type") != "approval.request"
+        if bw.text(event,"type") == "tool.finished" {
+            std.r#test.assert_msg(bw.flag(event,"ok"),event)
+            finished.push(bw.text(event,"callId"))
+        }
+    }
+    assert finished == ["c1","c2"]
+    let ids: Vec<str> = []
+    for row in bw.items(bw.raw(prompt2,"messages")) {
+        if bw.text(row,"role") != "tool" { continue }
+        let id = bw.text(row,"tool_call_id")
+        ids.push(id.clone())
+        let expected = if id == "c1" { "1" } else { "2" }
+        let body = bw.text(row,"content")
+        assert body.contains(if loading { expected.clone() } else { "issue:$expected" })
+    }
+    assert ids == ["c1","c2"]
+    trace
+}
+
+test "Deferred MCP reads overlap under auto and finish one by one under read only policy" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        for policy in ["auto","read-only"] {
+            provide { std.sys.Env.Empty } {
+                let tmp = std.r#test.TempDir.with_prefix("bw-mcp-reads")?
+                defer tmp.close_quiet()
+                let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+                let trace = checked_deferred(h,policy,false)?
+                if policy == "auto" {
+                    assert trace.peak == 2 && trace.order[0].starts_with("start:") && trace.order[1].starts_with("start:")
+                } else {
+                    assert trace.peak == 1 && trace.order == ["start:1","end:1","start:2","end:2"]
+                }
+            }
+        }
+    }
+}
+
+test "A loading namespace keeps the first and second deferred read serial until resolution" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-mcp-loading")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let trace = checked_deferred(h,"auto",true)?
+            assert trace.peak == 1 && trace.order == ["start:1","end:1","start:2","end:2"]
+        }
+    }
+}
+
+test "An ephemeral pair of deferred reads keeps the approved config path out of tool arguments" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-run-mcp-reads")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let trace = checked_deferred(h,"auto",false,true)?
+            assert trace.peak == 2
+        }
+    }
+}
+
+priv layer DenyReadAfterPublish(home: Home): Progress needs { Services } {
+    fn cancelled() -> bool { false }
+    fn event(row: str) {
+        if bw.text(row,"type") == "tool.started" && bw.text(row,"callId") == "c2" {
+            let rule = r#"[{"type":"settings.addRule","rule":{"decision":"deny","match":{"kind":"mcp","server":"tracker","tool":"get_issue"}}}]"#
+            let _ = settings.call("settings",rule,home.root,home.cwd)
+        }
+    }
+}
+
+priv fn blocked_deferred(h: Home, stop_at_start: bool)
+    needs { Runtime, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    let model = fixture_listener()?
+    defer std.sys.Net.close_quiet(move model)
+    let peer = fixture_listener()?
+    defer std.sys.Net.close_quiet(move peer)
+    let options = bw.put(loop_prompt(std.sys.Net.local_port(model)?,"fetch issues"),"policy",bw.q("auto"))
+    let port = std.sys.Net.local_port(peer)?
+    let path = std.path.join(h.root,"mcp.json")
+    let config = "{\"url\":\"http://127.0.0.1:$port/linear\",\"required\":true,\"timeoutMs\":5000,\"tools\":{\"get_issue\":{\"access\":\"read\"}}}"
+    assert bw.save(path,"{\"mcpServers\":{\"tracker\":$config}}")
+    let stop = std.sync.Atomic.new<u32>(0)
+    let (run,trace) = scope {
+        let service = fork { deferred_peer(peer,stop,"get_issue",true) }
+        let result = try deferred_turn(h,model,options,false)
+        stop.store(1,std.sync.Ordering.Release)
+        (result,service.join_ok())
+    }
+    let (done,wire) = match run { .Ok(value) => value, .Err(e) => fail e }
+    let starts = repaired_events(done,"tool.started")
+    let ends = repaired_events(done,"tool.finished")
+    assert trace.listed == 1 && trace.peak == 0 && trace.order.is_empty()
+    assert starts.len() == 2 && ends.len() == 2 && bw.num(starts[1],"seq") < bw.num(ends[0],"seq")
+    for i in 0..2u64 {
+        assert bw.text(starts[i],"callId") == bw.text(ends[i],"callId") && !bw.flag(ends[i],"ok")
+        assert bw.raw(ends[i],"startedAt") == "null" && bw.raw(ends[i],"finishedAt") == "null"
+        if stop_at_start { assert bw.text(ends[i],"output").contains("Cancelled") }
+        else { assert bw.flag(ends[i],"denied") && bw.text(ends[i],"summary") == "Access denied" }
+    }
+    if stop_at_start {
+        assert wire.len() == 1 && bw.text(done,"status") == "cancelled"
+    } else {
+        assert wire.len() == 2 && bw.text(done,"status") == "completed" && bw.text(done,"text") == "done"
+        let rows = bw.items(bw.raw(request_body(wire[1]),"messages"))
+        assert rows.len() >= 2 && bw.text(rows[rows.len()-1],"content").contains("saved permissions")
+    }
+}
+
+test "A late MCP denial after publication prevents both deferred reads from reaching the peer" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-mcp-read-denied")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            provide { DenyReadAfterPublish(h) } { blocked_deferred(h,false)? }
+        }
+    }
+}
+
+test "Cancellation on publication resolves both deferred reads without sending either request" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, StopAtBatch } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-mcp-read-cancelled")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            blocked_deferred(h,true)?
+        }
+    }
+}

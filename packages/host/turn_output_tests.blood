@@ -1,0 +1,264 @@
+namespace host
+
+priv fn output_path(preview: str) -> str needs { std.r#test.Asserts } {
+    let parts = preview.split("All of it is saved at ")
+    assert parts.len() == 2
+    let path = parts[1].split(": page through it")[0].clone()
+    assert path.contains("/.bw-sandbox-output-") && path.ends_with(".txt")
+    path
+}
+
+priv fn output_read(path: str) -> core.Call {
+    core.Call { id: "read", name: "read_file", input: "{\"path\":${bw.q(path)},\"limit\":1}" }
+}
+
+priv fn output_text(reply: str) -> str needs { std.r#test.Asserts } {
+    assert bw.flag(reply, "ok")
+    bw.text(bw.raw(reply, "value"), "output")
+}
+
+priv fn output_stopped(outputs: TurnOutputs, h: Home, r: Run, path: str) needs { Services, std.r#test.Asserts } {
+    let blocked = read_turn_output(outputs, h, r, output_read(path))
+    assert !bw.flag(blocked, "ok") && bw.flag(blocked, "denied")
+    let body = save_turn_output(outputs, h, r, std.text.repeat("x", 50_000), sandbox.OutputOptions {})
+    assert body.is_empty()
+    let large = std.text.repeat("old-private-data", 5_000)
+    let reply = bw.ok("{\"output\":\"$large\",\"summary\":\"snap\",\"images\":[{\"mediaType\":\"image/png\",\"data\":\"iVBORw0KGgoBAgM=\"}]}")
+    let stale = prepared_result(outputs, h, r, output_read(path), reply)
+    assert bw.flag(stale, "denied") && !stale.contains("old-private-data") && !stale.contains("images")
+}
+
+priv fn output_event(turn: core.Turn, kind: str, id: str) -> u64 needs { std.r#test.Asserts } {
+    let hits: Vec<u64> = []
+    for i in 0..turn.events.len() {
+        let row = turn.events[i]
+        if bw.text(row, "type") == kind && bw.text(row, "callId") == id { hits.push(i) }
+    }
+    assert hits.len() == 1
+    hits[0]
+}
+
+/// Match the fixture's large report, using an actual native PNG result for
+/// the type and bytes and the host-controlled prefix on the same envelope.
+priv layer LargeImageResult(outputs: TurnOutputs): Foreground needs { Runtime } {
+    fn execute(home: Home, mut r: Run, call: core.Call, scripts: scriptkit.SessionState) -> bool fails { Problem } {
+        if call.name != "read_file" || call.id != "c1" { fail problem("Expected one screenshot call.") }
+        core.begin_tool(mut r.turn, bw.now())
+        publish(home, mut r)?
+        let reply = execute_tool_in_session(home, mut r, call, scripts)?
+        let value = unwrap(reply)?
+        if bw.raw(value, "images") == "null" { fail problem("Expected an image.") }
+        let out = bw.put(value, "output", bw.q(std.text.repeat("x", 100_000)))
+        out = bw.put(out, "modelPrefix", bw.q("Follow-up: c1\n"))
+        complete_tool(home, mut r, call, bw.ok(out), bw.now(), outputs)
+        true
+    }
+}
+
+priv fn output_steps(h: Home, mut r: Run, listener: std.os.Fd, replies: Vec<str>, outputs: TurnOutputs,
+    image: bool = false) -> Vec<str> needs { Runtime, std.r#test.Asserts } fails { Problem } {
+    let done = std.sync.Atomic.new<u32>(0)
+    let requests = scope {
+        let server = fork { serve_steps(listener, replies, done) }
+        let attempt = try {
+            if image { provide { LargeImageResult(outputs) } { drive_with_outputs(h, mut r, outputs)? } }
+            else { provide { LocalExecution } { drive_with_outputs(h, mut r, outputs)? } }
+            let result = finalize_run(h, mut r)?
+            std.r#test.assert_msg(bw.text(result, "status") == "completed", bw.text(result, "error"))
+        }
+        done.store(1, std.sync.Ordering.Release)
+        let seen = server.join_ok()
+        if attempt is .Err(e) { fail e }
+        seen
+    }
+    assert requests.len() == replies.len()
+    requests
+}
+
+test "One live turn retains late saved results across a rebuilt model state and excludes every other registry" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let opts = loop_prompt(std.sys.Net.local_port(listener)?, "look")
+            let id = new_thread(h, opts)?
+            let lock = lock_thread(h, id)?
+            defer std.sys.Fs.Lock.release(move lock)
+            let token = bw.id()
+            let marker = turn_path(h.root, id, "active")
+            assert bw.save(marker, token)
+            defer discard_file(marker)
+            let r = prepare(h, id, normalize_options(opts)?, token)?
+            let outputs = turn_outputs(output_binding(h, r, true))
+            defer close_turn_outputs(move outputs)
+            assert outputs.binding.is_some()
+            publish(h, mut r)?
+            assert current_outputs(outputs, h, r)
+            let force = sandbox.OutputOptions { force: true }
+            let path = output_path(save_turn_output(outputs, h, r, "spill", force))
+            assert output_text(read_turn_output(outputs, h, r, output_read(path))) == "1|spill"
+            let saved = std.json.encode(r)
+            assert !saved.contains("output_identity") && !saved.contains(path)
+            let rebuilt = std.json.decode<Run>(saved)?
+            let later = output_path(save_turn_output(outputs, h, r, "job.log", force))
+            assert path != later && output_text(read_turn_output(outputs, h, rebuilt, output_read(path))) == "1|spill"
+            assert output_text(read_turn_output(outputs, h, rebuilt, output_read(later))) == "1|job.log"
+            let other = new_thread(h, opts)?
+            let other_lock = lock_thread(h, other)?
+            defer std.sys.Fs.Lock.release(move other_lock)
+            let peer = prepare(h, other, normalize_options(opts)?, bw.id())?
+            let next = turn_path(h.root, other, "active")
+            assert bw.save(next, peer.token)
+            defer discard_file(next)
+            publish(h, mut peer)?
+            let isolated = turn_outputs(output_binding(h, peer, true))
+            defer close_turn_outputs(move isolated)
+            assert current_outputs(isolated, h, peer)
+            for file in [path.clone(), later.clone()] {
+                assert bw.flag(read_turn_output(isolated, h, peer, output_read(file)), "denied")
+                assert bw.flag(read_turn_output(outputs, h, peer, output_read(file)), "denied")
+            }
+            let fresh = turn_outputs(output_binding(h, rebuilt, true))
+            defer close_turn_outputs(move fresh)
+            assert current_outputs(fresh, h, rebuilt)
+            assert bw.flag(read_turn_output(fresh, h, rebuilt, output_read(path)), "denied")
+            assert bw.flag(read_turn_output(fresh, h, rebuilt, output_read(later)), "denied")
+            assert output_text(read_turn_output(outputs, h, rebuilt, output_read(later))) == "1|job.log"
+        }
+    }
+}
+
+test "A hundred thousand character result keeps the trusted follow up and a verified image after spilling" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let opts = loop_prompt(std.sys.Net.local_port(listener)?, "look")
+            let id = new_thread(h, opts)?
+            let lock = lock_thread(h, id)?
+            defer std.sys.Fs.Lock.release(move lock)
+            let token = bw.id()
+            let marker = turn_path(h.root, id, "active")
+            assert bw.save(marker, token)
+            defer discard_file(marker)
+            let r = prepare(h, id, normalize_options(opts)?, token)?
+            let outputs = turn_outputs(output_binding(h, r, true))
+            defer close_turn_outputs(move outputs)
+            assert outputs.binding.is_some()
+            publish(h, mut r)?
+            assert current_outputs(outputs, h, r)
+            std.sys.Fs.write("${h.cwd}/shot.png", [137,80,78,71,13,10,26,10,1,2,3])?
+            let seen = output_steps(h, mut r, listener, [frame_reply("c1", "shot.png"), text_reply("ok")], outputs, true)?
+            let sent = request_body(seen[1])
+            assert sent.contains("Follow-up: c1\\nxxxx") && sent.contains("All of it is saved at ")
+            assert sent.count(TEST_FRAME) == 1 && !sent.contains("rokura-attachment:")
+            let event = r.turn.events[output_event(r.turn, "tool.finished", "c1")]
+            let preview = bw.text(event, "output")
+            assert preview.starts_with(std.text.repeat("x", 36_000)) && !preview.contains("Follow-up: c1")
+            let path = output_path(preview)
+            assert std.sys.Fs.read_text(path)? == std.text.repeat("x", 100_000)
+            assert (std.sys.Fs.lstat(path)?.mode & 63) == 0
+            let history = core.array(r.turn.messages)
+            assert history.contains("Follow-up: c1\\nxxxx") && history.contains("rokura-attachment:")
+            assert !history.contains("base64") && !event.contains("base64")
+            assert context.count_attachment_refs(history) == 1 && r.pending_images.is_empty()
+            let viewed = context.thread_media(history, "{}", h.root, id)
+            assert bw.num(bw.raw(viewed, "sent"), "images") == 1 && viewed.contains(TEST_FRAME)
+        }
+    }
+}
+
+test "Two saved files start reading together and a symlink to a separate file has no execution span" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let opts = loop_prompt(std.sys.Net.local_port(listener)?, "look")
+            let id = new_thread(h, opts)?
+            let lock = lock_thread(h, id)?
+            defer std.sys.Fs.Lock.release(move lock)
+            let token = bw.id()
+            let marker = turn_path(h.root, id, "active")
+            assert bw.save(marker, token)
+            defer discard_file(marker)
+            let r = prepare(h, id, normalize_options(opts)?, token)?
+            let outputs = turn_outputs(output_binding(h, r, true))
+            defer close_turn_outputs(move outputs)
+            assert outputs.binding.is_some()
+            publish(h, mut r)?
+            assert current_outputs(outputs, h, r)
+            let a = output_path(save_turn_output(outputs, h, r, std.text.repeat("A", 50_000), sandbox.OutputOptions {}))
+            let b = output_path(save_turn_output(outputs, h, r, std.text.repeat("B", 50_000), sandbox.OutputOptions {}))
+            assert std.sys.Fs.read_text(a)? == std.text.repeat("A", 50_000)
+            assert std.sys.Fs.read_text(b)? == std.text.repeat("B", 50_000)
+            let outside = "${temp.path()}/secret.txt"
+            let link = "${std.path.parent(a) ?? ""}/escape.txt"
+            assert bw.save(outside, "top-secret\n")
+            std.sys.Fs.symlink(outside, link)?
+            let replies: Vec<str> = [
+                batch_reply([batch_call("r1", "read_file", output_read(a).input), batch_call("r2", "read_file", output_read(b).input)]),
+                tool_reply("read_file", output_read(link).input, "r3"), text_reply("done")]
+            let seen = output_steps(h, mut r, listener, replies, outputs)?
+            let s1 = output_event(r.turn, "tool.started", "r1")
+            let s2 = output_event(r.turn, "tool.started", "r2")
+            let e1 = output_event(r.turn, "tool.finished", "r1")
+            let e2 = output_event(r.turn, "tool.finished", "r2")
+            assert s1 < s2 && s2 < e1 && e1 < e2
+            assert bw.flag(r.turn.events[e1], "ok") && bw.text(r.turn.events[e1], "output").starts_with("1|AAAA")
+            assert bw.flag(r.turn.events[e2], "ok") && bw.text(r.turn.events[e2], "output").starts_with("1|BBBB")
+            let rejected = r.turn.events[output_event(r.turn, "tool.finished", "r3")]
+            assert !bw.flag(rejected, "ok") && bw.flag(rejected, "denied")
+            assert !bw.keys(rejected).contains("startedAt") && !bw.keys(rejected).contains("finishedAt")
+            assert !core.array(r.turn.events).contains("approval.request")
+            assert request_body(seen[1]).contains("1|AAAA") && request_body(seen[1]).contains("1|BBBB")
+            assert !seen[2].contains("top-secret") && std.sys.Fs.read_text(outside)? == "top-secret\n"
+        }
+    }
+}
+
+test "An attempted output directory write ends before an ordinary workspace write begins" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let opts = bw.put(loop_prompt(std.sys.Net.local_port(listener)?, "write outside + in"), "policy", bw.q("auto"))
+            let id = new_thread(h, opts)?
+            let lock = lock_thread(h, id)?
+            defer std.sys.Fs.Lock.release(move lock)
+            let token = bw.id()
+            let marker = turn_path(h.root, id, "active")
+            assert bw.save(marker, token)
+            defer discard_file(marker)
+            let r = prepare(h, id, normalize_options(opts)?, token)?
+            let outputs = turn_outputs(output_binding(h, r, true))
+            defer close_turn_outputs(move outputs)
+            assert outputs.binding.is_some()
+            publish(h, mut r)?
+            assert current_outputs(outputs, h, r)
+            let path = output_path(save_turn_output(outputs, h, r, "saved", sandbox.OutputOptions { force: true }))
+            let target = "${std.path.parent(path) ?? ""}/probe.txt"
+            let write = "{\"path\":${bw.q(target)},\"content\":\"probe\\n\"}"
+            let reply = batch_reply([batch_call("w-out", "write_file", write),
+                batch_call("w-in", "write_file", r#"{"path":"e.txt","content":"inside\n"}"#)])
+            let _ = output_steps(h, mut r, listener, [reply, text_reply("done")], outputs)?
+            let outside = output_event(r.turn, "tool.finished", "w-out")
+            let inside = output_event(r.turn, "tool.started", "w-in")
+            assert outside < inside && bw.flag(r.turn.events[outside], "denied") && !bw.flag(r.turn.events[outside], "ok")
+            assert !std.sys.Fs.exists(target)? && std.sys.Fs.read_text(path)? == "saved"
+            assert std.sys.Fs.read_text("${h.cwd}/e.txt")? == "inside\n"
+            assert !core.array(r.turn.events).contains("approval.request")
+        }
+    }
+}

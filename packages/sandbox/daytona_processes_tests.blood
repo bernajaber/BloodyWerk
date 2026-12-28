@@ -1,0 +1,152 @@
+namespace sandbox
+
+priv fn launch_daytona_stream(cmd: str) needs { DaytonaFixture } {
+    DaytonaFixture.response(DaytonaReply { body: "{\"ok\":true}" })
+    DaytonaFixture.response(DaytonaReply { body: "{\"cmdId\":${bw.q(cmd)}}" })
+}
+
+priv fn daytona_run() -> BoxRun {
+    let request = BoxRun { invocation: .Command("echo hi"), cwd: "/home/daytona/workspace", shell: .Zsh }
+    request.env.insert("FOO", "bar")
+    request.env.insert("BAZ", "1")
+    request
+}
+
+test "A Daytona capture calls the selected toolbox, splits stdout from stderr and keeps exit two" {
+    let settings = daytona_test_options()?
+    provide { FakeDaytona("b1"), DaytonaBoxes(settings), DaytonaProcesses(.Capture) } {
+        let response = "out\n\n<marker>\nerr\n"
+        DaytonaFixture.response(DaytonaReply { body: "{\"exitCode\":2,\"result\":${bw.q(response)}}" })
+        let result = local_box_run("b1", BoxRun { invocation: .Command("thing") })?
+        assert result.exit_code == .Some(2) && result.stdout == "out\n" && result.stderr == "err\n"
+        let trace = DaytonaFixture.trace()
+        let sent = trace.requests[trace.requests.len() - 1]
+        assert sent.method is .Post && sent.url == "https://tb.test/b1/process/execute"
+        let .Execute { run, marker } = sent.body else { assert false; return }
+        assert marker.starts_with("__loop_stderr_") && marker.ends_with("__")
+        assert run.invocation is .Command("thing") && sent.timeout_ms == 135000
+        assert BoxProvider.stat("b1", "$DAYTONA_WORKDIR/missing")?.is_none()
+    }
+}
+
+test "Daytona streaming sends structured environment and shell options, flushes the tail once and stops on repeated failures" {
+    let settings = daytona_test_options()?
+    provide { FakeDaytona("b-stream"), DaytonaBoxes(settings), DaytonaProcesses(.Streaming) } {
+        launch_daytona_stream("cmd-1")
+        DaytonaFixture.response(DaytonaReply { body: "hello " })
+        DaytonaFixture.response(DaytonaReply { body: "{\"exitCode\":0}" })
+        DaytonaFixture.response(DaytonaReply { body: "hello world" })
+        DaytonaFixture.response(DaytonaReply { body: "{\"ok\":true}" })
+        let result = local_box_run("b-stream", daytona_run())?
+        assert result.exit_code == .Some(0) && result.stdout == "hello world" && result.stderr.is_empty()
+        let trace = DaytonaFixture.trace()
+        assert trace.chunks == ["hello ", "world"] && trace.queued.is_empty()
+        let .Session(id) = trace.requests[3].body else { assert false; return }
+        let session = "https://tb.test/b-stream/process/session/$id"
+        let .Stream(call) = trace.requests[4].body else { assert false; return }
+        assert trace.requests[4].url == "$session/exec" && trace.requests[4].method is .Post
+        assert call.cwd == "/home/daytona/workspace" && call.shell is .Zsh && call.invocation is .Command("echo hi")
+        assert call.env.get("FOO")? == "bar" && call.env.get("BAZ")? == "1" && call.env.len() == 2
+        let command = "$session/command/cmd-1"
+        assert trace.requests.len() == 9
+        assert trace.requests[5].url == "$command/logs" && trace.requests[6].url == command
+        assert trace.requests[7].url == "$command/logs" && trace.requests[8].url == session
+        assert trace.requests[8].method is .Delete
+    }
+    provide { FakeDaytona("b-fail"), DaytonaBoxes(settings), DaytonaProcesses(.Streaming) } {
+        launch_daytona_stream("cmd-2")
+        for _ in 0..10 { DaytonaFixture.response(DaytonaReply { status: 503, body: "box stopped" }) }
+        let .Err(error) = try local_box_run("b-fail", daytona_run()) else { assert false; return }
+        assert error.status == 503 && error.message.contains("503") && error.kind is .InFlight
+        let trace = DaytonaFixture.trace()
+        assert trace.queued.is_empty() && trace.now == 1000 && trace.chunks.is_empty()
+        assert trace.requests.len() == 16 && trace.requests[15].method is .Delete
+        for i in 0..5 {
+            assert trace.requests[5 + i * 2].url.ends_with("/command/cmd-2/logs")
+            assert trace.requests[6 + i * 2].url.ends_with("/command/cmd-2")
+        }
+    }
+}
+
+test "The last complete separator wins and absent markers leave all captured output on stdout" {
+    let settings = daytona_test_options()?
+    provide { FakeDaytona("b-cut"), DaytonaBoxes(settings), DaytonaProcesses(.Capture) } {
+        let reply = "a\n<marker>\nb\n<marker>\nc"
+        DaytonaFixture.response(DaytonaReply { body: "{\"code\":9,\"result\":${bw.q(reply)}}" })
+        let result = local_box_run("b-cut", daytona_run())?
+        assert result.stdout.starts_with("a\n__loop_stderr_") && result.stdout.ends_with("__\nb")
+        assert result.stderr == "c" && result.exit_code == .Some(9)
+        DaytonaFixture.response(DaytonaReply { body: "{\"result\":\"intact\"}" })
+        let intact = local_box_run("b-cut", daytona_run())?
+        assert intact.stdout == "intact" && intact.stderr.is_empty() && intact.exit_code == .Some(0)
+        DaytonaFixture.response(DaytonaReply { status: 408 })
+        let timed = local_box_run("b-cut", daytona_run())?
+        assert timed.timed_out && timed.exit_code.is_none()
+    }
+}
+
+test "A streaming command that misses its deadline preserves partial output and releases the session once" {
+    let settings = daytona_test_options()?
+    provide { FakeDaytona("b-time"), DaytonaBoxes(settings), DaytonaProcesses(.Streaming) } {
+        launch_daytona_stream("cmd-3")
+        DaytonaFixture.response(DaytonaReply { body: "first" })
+        DaytonaFixture.response(DaytonaReply { body: "{}" })
+        let request = daytona_run()
+        request.timeout_ms = 125
+        let timed = local_box_run("b-time", request)?
+        assert timed.timed_out && timed.stdout == "first" && timed.exit_code.is_none()
+        let trace = DaytonaFixture.trace()
+        assert trace.now == 125 && trace.delays == [50, 50, 25] && trace.chunks == ["first"]
+        assert trace.requests.len() == 8 && trace.requests[7].method is .Delete
+    }
+}
+
+test "An unacknowledged streaming start cleans up its session without replaying the request" {
+    let settings = daytona_test_options()?
+    provide { FakeDaytona("b-uncertain"), DaytonaBoxes(settings), DaytonaProcesses(.Streaming) } {
+        DaytonaFixture.response(DaytonaReply { body: "{}" })
+        DaytonaFixture.response(DaytonaReply { status: 503 })
+        let .Err(error) = try local_box_run("b-uncertain", daytona_run()) else { assert false; return }
+        assert error.kind is .InFlight && error.status == 503
+        let trace = DaytonaFixture.trace()
+        assert trace.requests.len() == 6 && trace.requests[5].method is .Delete && trace.delays.is_empty()
+    }
+}
+
+test "A completed process keeps its status and initial log if the final log and cleanup are unavailable" {
+    let settings = daytona_test_options()?
+    provide { FakeDaytona("b-late"), DaytonaBoxes(settings), DaytonaProcesses(.Streaming) } {
+        launch_daytona_stream("cmd-4")
+        DaytonaFixture.response(DaytonaReply { body: "visible" })
+        DaytonaFixture.response(DaytonaReply { body: "{\"exitCode\":6}" })
+        DaytonaFixture.response(DaytonaReply { status: 503 })
+        DaytonaFixture.response(DaytonaReply { status: 503 })
+        let result = local_box_run("b-late", daytona_run())?
+        assert result.exit_code == .Some(6) && result.stdout == "visible"
+        let log = DaytonaFixture.trace()
+        assert log.queued.is_empty() && log.chunks == ["visible"] && log.requests[8].method is .Delete
+        launch_daytona_stream("cmd-quiet")
+        DaytonaFixture.response(DaytonaReply { body: "" })
+        DaytonaFixture.response(DaytonaReply { body: "{\"exitCode\":8}" })
+        DaytonaFixture.response(DaytonaReply { status: 503 })
+        let quiet = local_box_run("b-late", daytona_run())?
+        assert quiet.exit_code == .Some(8) && quiet.stdout.is_empty() && DaytonaFixture.trace().chunks == ["visible"]
+    }
+}
+
+test "A successful Daytona poll resets the error count and prevents replaying a cumulative log" {
+    let settings = daytona_test_options()?
+    provide { FakeDaytona("b-recover"), DaytonaBoxes(settings), DaytonaProcesses(.Streaming) } {
+        launch_daytona_stream("cmd-5")
+        for i in 0..2 {
+            for _ in 0..8 { DaytonaFixture.response(DaytonaReply { status: 503 }) }
+            DaytonaFixture.response(DaytonaReply { body: "first" })
+            DaytonaFixture.response(DaytonaReply { body: if i == 0 { "{}" } else { "{\"exitCode\":0}" } })
+        }
+        DaytonaFixture.response(DaytonaReply { body: "first and last" })
+        let completed = local_box_run("b-recover", daytona_run())?
+        assert completed.exit_code == .Some(0) && completed.stdout == "first and last"
+        let log = DaytonaFixture.trace()
+        assert log.queued.is_empty() && log.chunks == ["first", " and last"] && log.now == 2250
+    }
+}

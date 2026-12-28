@@ -1,0 +1,248 @@
+/// A local OpenAI-compatible scripted provider for repeatable verification.
+/// Scripts supply data. A tool call only describes a requested action.
+namespace verifywerk
+
+priv const BACKGROUND: str = r#"{"title":"Fake title","facts":[],"labels":[],"steps":[],"name":"Ledger","job":"You keep my receipts in Drive. Ask me before deleting anything.","apps":[],"routines":[{"prompt":"Tell me what I spent this month","schedule":{"kind":"weekly","day":1,"time":"09:00"}}]}"#
+
+@derive(std.Json)
+priv struct RequestLog {
+    n: u64
+    at: str
+    model: str
+    stream: bool
+    messages: u64
+    system: str
+    last: Input
+    tools: Vec<str>
+    @std.Json(omit_empty) responseFormat: str = ""
+    @std.Json(omit_empty) effort: str = ""
+    images: u64 = 0
+    imagesInText: u64 = 0
+    leftOut: u64 = 0
+    chars: u64 = 0
+    turn: Option<u64> = .None
+    @std.Json(omit_empty) reordered: Option<u64> = .None
+    flags: Vec<str> = []
+    status: str = "streaming"
+}
+
+priv struct Model {
+    models: Vec<str> = ["fake-main", "fake-small"]
+    turns: Vec<str> = []
+    cursor: u64 = 0
+    sequence: u64 = 0
+    requests: Vec<RequestLog> = []
+}
+
+priv fn new_model(extra: [str]) -> Model {
+    let model = Model {}
+    for id in extra {
+        if id != "" && !model.models.contains(id) { model.models.push(id.clone()) }
+    }
+    model
+}
+
+priv struct Response {
+    status: u64 = 200
+    body: str = ""
+    events: Vec<str> = []
+    first_delay: u64 = 0
+    chunk_delay: u64 = 0
+    hang: bool = false
+}
+
+priv fn error_response(status: u64, message: str) -> Response {
+    Response { status, body: "{\"error\":{\"message\":${bw.q(message)}}}" }
+}
+
+priv fn control(mut model: Model, req: Request, path: str, query: str) -> Response {
+    let method = req.method
+    let body = req.body
+    let total = model.turns.len()
+    let remaining = total - model.cursor
+    if path == "/__fake/health" { return Response { body: "{\"ok\":true,\"remaining\":$remaining}" } }
+    if path == "/__fake/state" {
+        let active: u64 = 0
+        let flagged: u64 = 0
+        for item in model.requests {
+            if item.status == "streaming" { active += 1 }
+            if !item.flags.is_empty() { flagged += 1 }
+        }
+        return Response { body: "{\"ok\":true,\"cursor\":${model.cursor},\"total\":$total,\"remaining\":$remaining,\"inFlight\":$active,\"flagged\":$flagged}" }
+    }
+    if path == "/__fake/reset" && method == "POST" {
+        model.cursor = 0
+        model.turns.clear()
+        model.requests.clear()
+        return Response { body: r#"{"ok":true}"# }
+    }
+    if path == "/__fake/script" && method == "POST" {
+        let script = bw.raw(body, "script")
+        let problems = validate_script(script)
+        if !problems.is_empty() {
+            return Response { status: 400, body: "{\"ok\":false,\"problems\":${std.json.encode(problems)}}" }
+        }
+        let next = bw.items(bw.raw(script, "turns"))
+        let append = bw.flag(body, "append")
+        let count = next.len() + (if append { total } else { 0 })
+        let size = script.len()
+        if append { for turn in model.turns { size += turn.len() } }
+        if count > 4096 || size > 4_194_304 { return error_response(413, "Script is too large.") }
+        if !append { model.turns.clear(); model.cursor = 0 }
+        model.turns.append_move(move next)
+        return Response { body: "{\"ok\":true,\"total\":$count,\"remaining\":${count - model.cursor}}" }
+    }
+    if path == "/__fake/requests" {
+        let last = std.num.parse_u64(std.url.query_param(query, "last") ?? "") ?? 0
+        let start = if last == 0 { 0 } else { model.requests.len().saturating_sub(last) }
+        let records: Vec<str> = []
+        for i in start..model.requests.len() { records.push(std.json.encode(model.requests[i])) }
+        return Response { body: "{\"ok\":true,\"requests\":[${std.text.join(records, ",")}]}" }
+    }
+    error_response(404, "no control endpoint $path")
+}
+
+priv fn small_answer(body: str) -> str fails { Problem } {
+    let format = bw.raw(body, "response_format")
+    let kind = bw.text(format, "type")
+    if kind == "json_schema" {
+        let schema = bw.raw(bw.raw(format, "json_schema"), "schema")
+        return value_for(if schema == "null" { "{}" } else { schema })?
+    }
+    if kind == "json_object" { return BACKGROUND.clone() }
+    let messages = bw.items(bw.raw(body, "messages"))
+    if messages.is_empty() { return "Fake title" }
+    let system = content_text(bw.raw(messages[0], "content"))
+    let asked = content_text(bw.raw(messages[messages.len() - 1], "content"))
+    if asked.contains("NO_PREDICTION") { return "Add a test for that change" }
+    if system.contains("what an assistant is about to do") { return "Fake summary: do this in the app?" }
+    if system.contains("under an assistant") {
+        let days: Vec<str> = []
+        for day in ["Friday", "Monday", "Tuesday"] { if asked.lower().contains(day.lower()) { days.push(day.clone()) } }
+        if days.len() <= 1 { return "Checking Friday's work" }
+        let last = days.pop() ?? ""
+        return "Checking ${std.text.join(days, ", ")} and $last"
+    }
+    if system.contains("in the middle of some work") {
+        let start = asked.find("<message>\n") catch { std.NotFound { .. } => return "SKIP" }
+        let end = asked.find_from("\n</message>", start + 10) catch { std.NotFound { .. } => return "SKIP" }
+        let message = asked[start + 10..end].trim()
+        if message == "" { return "SKIP" }
+        return "On it, adding \"$message\" too."
+    }
+    "Fake title"
+}
+
+/// Match concurrent threads against later turns without losing the first
+/// pending turn. A mismatched request consumes one turn and records why.
+priv fn take_turn(mut model: Model, input: Input, mut log: RequestLog) -> str fails { Problem } {
+    let i = model.cursor
+    if i >= model.turns.len() {
+        log.flags.push("out-of-turns")
+        return r#"{"say":"(fake model: no scripted turn left)"}"#
+    }
+    let want = bw.text(model.turns[i], "expect")
+    if want != "" && !matches_expect(want, input.text)? {
+        for j in i + 1..model.turns.len() {
+            let later = bw.text(model.turns[j], "expect")
+            if later != "" && matches_expect(later, input.text)? {
+                let pos = j
+                while pos > i { model.turns.swap(pos - 1, pos); pos -= 1 }
+                log.reordered = .Some(j)
+                break
+            }
+        }
+    }
+    let turn = model.turns[i].clone()
+    let expect = bw.text(turn, "expect")
+    let mismatch = expect != "" && !matches_expect(expect, input.text)?
+    model.cursor += 1
+    log.turn = .Some(i)
+    if mismatch {
+        log.flags.push("expect-mismatch: turn $i wanted ${bw.q(clip(expect, 500))}")
+        let message = "(fake model: turn $i expected ${bw.q(expect)} but got ${bw.q(clip(input.text, 200, ""))})"
+        return "{\"say\":${bw.q(message)}}"
+    }
+    for tool in bw.items(bw.raw(turn, "tools")) {
+        let name = bw.text(tool, "name")
+        if !log.tools.contains(name) {
+            if log.flags.len() >= 32 { log.flags.push("additional unknown tools omitted"); break }
+            log.flags.push("unknown-tool: ${clip(name, 100)} isn't offered")
+        }
+    }
+    turn
+}
+
+priv fn images_in_text(text: str) -> u64 {
+    let n: u64 = 0
+    for needle in ["data:image/", "iVBORw0KGgo", "/9j/4"] { n += std.text.count(text, needle) }
+    let parts = text.split("\"mediaType\":\"image/")
+    for i in 1..parts.len() {
+        let fragment = parts[i]
+        let j: u64 = 0
+        while j < fragment.len() && std.text.is_ascii_lower(fragment.byte(j)) { j += 1 }
+        if j > 0 && fragment[j..].starts_with("\",\"data\":{\"type\":\"data\"") { n += 1 }
+    }
+    n
+}
+
+priv fn request_log(body: str, input: Input, sequence: u64, at: std.time.Timestamp) -> RequestLog fails { Problem } {
+    let offered: Vec<str> = []
+    for tool in bw.items(bw.raw(body, "tools")) {
+        let name = bw.text(bw.raw(tool, "function"), "name")
+        offered.push(if name == "" { bw.text(tool, "name") } else { name })
+    }
+    let raw = bw.raw(body, "messages")
+    let parsed = std.json.Value.parse(raw) catch { _ => fail problem("Invalid messages.") }
+    let messages = if array(raw) { parsed.encode() } else { "[]" }
+    let rows = bw.items(messages)
+    let log = RequestLog {
+        n: sequence, at: std.time.format_rfc3339(at), model: bw.text(body, "model"),
+        stream: bw.flag(body, "stream"), messages: rows.len(), system: "",
+        last: Input { role: input.role.clone(), text: clip(input.text, 500, "") }, tools: offered,
+        responseFormat: bw.text(bw.raw(body, "response_format"), "type"), effort: bw.text(body, "reasoning_effort"),
+        chars: units(messages), leftOut: std.text.count(messages, "is left out to save room")
+    }
+    if log.effort == "" { log.effort = bw.text(bw.raw(body, "reasoning"), "effort") }
+    for msg in rows {
+        let content = bw.raw(msg, "content")
+        if log.system == "" && bw.text(msg, "role") == "system" { log.system = clip(content_text(content), 200, "") }
+        if array(content) {
+            for part in bw.items(content) {
+                if bw.text(part, "type") == "image_url" { log.images += 1 }
+                else { log.imagesInText += images_in_text(if string(part) { bw.unquote(part) } else { bw.text(part, "text") }) }
+            }
+        } else { log.imagesInText += images_in_text(content_text(content)) }
+    }
+    if log.model.len() > 256 || std.json.encode(log).len() > 32_768 { fail problem("Request metadata is too large.") }
+    log
+}
+
+priv fn respond(mut model: Model, req: Request, at: std.time.Timestamp) -> Response fails { Problem } {
+    let method = req.method
+    let body = req.body
+    let parts = req.target.split("?")
+    let end = parts[0].len()
+    while end > 0 && parts[0].byte(end - 1) == '/' { end -= 1 }
+    let path = parts[0][0..end]
+    let query = if parts.len() > 1 { parts[1].clone() } else { "" }
+    if method == "POST" && (!bw.unique_json(body) || !object(body.trim())) {
+        return error_response(400, "Expected a JSON object.")
+    }
+    if path.starts_with("/__fake/") { return control(mut model, req, path, query) }
+    if path.ends_with("/models") {
+        let data: Vec<str> = []
+        for id in model.models { data.push("{\"id\":${bw.q(id)},\"object\":\"model\",\"owned_by\":\"fake\"}") }
+        return Response { body: "{\"object\":\"list\",\"data\":[${std.text.join(data, ",")}]}" }
+    }
+    if !path.ends_with("/chat/completions") || method != "POST" { return error_response(404, "fake model: no route $path") }
+    let input = last_input(bw.raw(body, "messages"))
+    model.sequence += 1
+    let log = request_log(body, input, model.sequence, at)?
+    let turn = if log.model == "fake-small" { "{\"say\":${bw.q(small_answer(body)?)}}" }
+        else { take_turn(mut model, input, mut log)? }
+    let reply = completion(log, turn, at)?
+    if model.requests.len() == 500 { let _ = model.requests.remove(0) catch { _ => fail problem("Missing request history.") } }
+    model.requests.push(move log)
+    reply
+}

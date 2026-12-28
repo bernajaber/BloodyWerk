@@ -1,0 +1,225 @@
+namespace workspace
+
+priv fn saved_delta(root: str, project: str, id: str, text: str) needs { Access, std.r#test.Asserts } {
+    let _ = invoke(root, "newThreadWithId", "[$project,${bw.q(id)}]")
+    let delta = "{\"type\":\"assistant.delta\",\"seq\":0,\"text\":${bw.q(text)}}"
+    let _ = append(root, bw.q(id), "[$delta]")
+}
+
+/// Observe only physical segment reads, leaving the real RPC and its index
+/// checks and metadata probes in place on every call.
+priv layer SavedLogReads(reads: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let raw = std.sys.Fs.read_text(path)?
+        let name = std.path.file_name(path) ?? ""
+        if name.starts_with("events-") && name.ends_with(".json") {
+            let id = bw.text(bw.at(raw, 0), "sessionId")
+            let _ = std.sync.Shared.with_mutex<Vec<str>, u64>(reads, |mut order: Vec<str>| {
+                order.push(id.clone())
+                order.len()
+            })
+        }
+        raw
+    }
+    ..
+}
+
+priv fn recorded_page(cache: ThreadEventCache, root: str, id: str, mut loads: Vec<str>)
+    -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let reads = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move reads)
+    let result = provide { SavedLogReads(reads) } {
+        paired_thread_events(cache, root, "[${bw.q(id)},-1]")
+    }
+    let .Some(page) = result else { fail problem("Expected a complete local thread.") }
+    let seen = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(reads, |mut order: Vec<str>| { order.clone() })
+    for item in move seen { loads.push(item) }
+    bw.raw(bw.raw(page, "value"), "events")
+}
+
+test "Pairing reads retain sixteen recent local logs and reload evicted events exactly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("loop-evict")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let project = add_project(root, "p")
+        let ids: Vec<str> = []
+        for i in 0..18 {
+            let id = "t$i"
+            saved_delta(root, project, id, "hello $i")
+            ids.push(id)
+        }
+        let cache = thread_event_cache()
+        defer close_thread_event_cache(move cache)
+        let loads: Vec<str> = []
+        for id in ids { let _ = recorded_page(cache, root, id, mut loads)? }
+        assert loads == ids
+        assert cache.recent.with { recent => recent.pages.len() } == 16
+        let _ = recorded_page(cache, root, "t17", mut loads)?
+        assert loads == ids
+        let first = recorded_page(cache, root, "t0", mut loads)?
+        let restored = bw.at(first, 0)
+        assert bw.items(first).len() == 1 && bw.keys(restored).len() == 4
+        assert bw.text(restored, "type") == "assistant.delta" && bw.text(restored, "sessionId") == "t0"
+        assert bw.raw(restored, "seq") == "0" && bw.text(restored, "text") == "hello 0"
+        assert loads.len() == 19 && loads[18] == "t0"
+        // A hit on the oldest entry renews it. The next miss drops t4.
+        let _ = recorded_page(cache, root, "t3", mut loads)?
+        let _ = recorded_page(cache, root, "t1", mut loads)?
+        let _ = recorded_page(cache, root, "t3", mut loads)?
+        assert loads.len() == 20 && loads[19] == "t1"
+        let _ = recorded_page(cache, root, "t4", mut loads)?
+        assert loads.len() == 21 && loads[20] == "t4"
+    }
+}
+
+test "Repeated thread IDs never reuse data from another workspace or a prior log revision" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("loop-log-roots")?
+        defer tmp.close_quiet()
+        let a = "${tmp.path()}/a"
+        let b = "${tmp.path()}/b"
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        saved_delta(a, add_project(a, "p"), "shared", "first")
+        saved_delta(b, add_project(b, "p"), "shared", "other")
+        let cache = thread_event_cache()
+        defer close_thread_event_cache(move cache)
+        let loads: Vec<str> = []
+        for root in [a.clone(), b.clone(), a.clone()] {
+            let events = recorded_page(cache, root, "shared", mut loads)?
+            assert bw.text(bw.at(events, 0), "text") == (if root == a { "first" } else { "other" })
+            assert recorded_page(cache, root, "shared", mut loads)? == events
+        }
+        assert loads.len() == 3
+        let id = bw.q("shared")
+        // Rewrite the segment without changing ID, count, seq or byte size.
+        {
+            let dir = store_dir(a)?
+            let lock = lock_store(dir)?
+            defer std.sys.Fs.close_quiet(move lock)
+            let db = load_store(dir)?
+            let previous = file_keys(db)
+            let journal = Journal { dir: dir.clone() }
+            let rows = read_from(dir, db.threads[0], 0)?
+            db.threads[0].log.clear()
+            stage_log(mut journal, mut db.threads[0].log, [rows[0].replace("first", "again")])?
+            commit(db, journal, previous)?
+        }
+        let replacement = recorded_page(cache, a, "shared", mut loads)?
+        assert bw.text(bw.at(replacement, 0), "text") == "again" && loads.len() == 4
+        add_turn(a, id, "new question", "current answer")
+        let changed = recorded_page(cache, a, "shared", mut loads)?
+        assert changed.contains("current answer") && loads.len() > 4
+        let before_rewind = loads.len()
+        assert changed == bw.raw(invoke(a, "threadEventsSince", "[$id,-1]"), "events")
+        let _ = invoke(a, "rewindThread", "[$id,0,\"replacement\"]")
+        let rewound = recorded_page(cache, a, "shared", mut loads)?
+        // Rewinding to zero discards all segments and queues the edit.
+        assert rewound == "[]" && loads.len() == before_rewind
+        assert rewound == bw.raw(invoke(a, "threadEventsSince", "[$id,-1]"), "events")
+        let _ = invoke(a, "deleteThread", "[$id]")
+        assert paired_thread_events(cache, a, "[$id,-1]").is_none()
+        assert cache.recent.with { recent => recent.pages.is_empty() && recent.bytes == 0 }
+        assert rejected(a, "threadEventsSince", "[$id,-1]") == "Thread not found."
+    }
+}
+
+test "An idle paired reader sees the first event another local copy saved" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("loop-shared")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let project = add_project(root, "p")
+        let dev = thread_event_cache()
+        defer close_thread_event_cache(move dev)
+        let _ = invoke(root, "newThreadWithId", "[$project,\"s\"]")
+        let _ = invoke(root, "renameThread", r#"["s","chat"]"#)
+        let loads: Vec<str> = []
+        assert recorded_page(dev, root, "s", mut loads)? == "[]"
+        assert dev.recent.with { recent => recent.pages.len() == 1 }
+        let events = r#"[{"type":"assistant.delta","sessionId":"s","seq":0,"text":"from stable"}]"#
+        let _ = append(root, bw.q("s"), events)
+        assert recorded_page(dev, root, "s", mut loads)? == events
+        assert recorded_page(dev, root, "s", mut loads)? == events
+        assert loads == ["s"]
+    }
+}
+
+test "A new workspace epoch clears matching IDs even when their saved segments are unchanged" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("loop-log-epoch")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        saved_delta(root, add_project(root, "p"), "same", "saved")
+        let cache = thread_event_cache()
+        defer close_thread_event_cache(move cache)
+        let loads: Vec<str> = []
+        let first = recorded_page(cache, root, "same", mut loads)?
+        assert recorded_page(cache, root, "same", mut loads)? == first && loads == ["same"]
+        let dir = store_dir(root)?
+        {
+            let lock = lock_store(dir)?
+            defer std.sys.Fs.close_quiet(move lock)
+            let db = load_store(dir)?
+            db.epoch = uuid()?
+            db.changes.clear()
+            commit(db, Journal { dir: dir.clone() }, file_keys(db))?
+        }
+        assert recorded_page(cache, root, "same", mut loads)? == first && loads == ["same", "same"]
+    }
+}
+
+test "A replaced same-size or missing segment cannot be hidden by a cached pairing reply" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("loop-log-revision")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        saved_delta(root, add_project(root, "p"), "thread", "hello")
+        let cache = thread_event_cache()
+        defer close_thread_event_cache(move cache)
+        let args = r#"["thread",-1]"#
+        let reply = call("threadEventsSince", args, root, root)
+        assert paired_thread_events(cache, root, args) == .Some(reply.clone())
+        let dir = store_dir(root)?
+        let db = load_store(dir)?
+        let path = segment_path(dir, db.threads[0].log[0].key)
+        let raw = std.sys.Fs.read_text(path)?
+        let damaged = raw.replace("hello", "other")
+        assert damaged != raw && damaged.len() == raw.len()
+        assert bw.save(path, damaged)
+        assert paired_thread_events(cache, root, args).is_none()
+        assert rejected(root, "threadEventsSince", args) == "Corrupt thread log data."
+        assert bw.save(path, raw)
+        assert paired_thread_events(cache, root, args) == .Some(reply)
+        std.sys.Fs.remove(path)?
+        assert paired_thread_events(cache, root, args).is_none()
+        assert cache.recent.with { recent => recent.pages.is_empty() && recent.bytes == 0 }
+        assert rejected(root, "threadEventsSince", args) == "A thread log file is missing."
+        let copy = "$root/other"
+        std.sys.write_text(copy, raw)?
+        std.sys.Fs.symlink(copy, path)?
+        assert paired_thread_events(cache, root, args).is_none()
+        assert std.sys.Fs.read_text(copy)? == raw
+    }
+}
+
+test "The pairing event budget counts UTF-8 bytes, evicts old pages and skips an oversized reply" {
+    let recent = RecentEvents { owner: "p" }
+    let first = SavedEvents { thread: "one", revision: "a", page: "é".repeat(8) }
+    let second = SavedEvents { thread: "two", revision: "b", page: "🎉".repeat(4) }
+    let third = SavedEvents { thread: "new", revision: "c", page: "x".repeat(17) }
+    assert RECENT_EVENT_BYTES == 48*1024*1024
+    retain_events(mut recent, "p", first, 40)
+    retain_events(mut recent, "p", second, 40)
+    assert recent.bytes == 40 && recent.pages.len() == 2
+    retain_events(mut recent, "p", third, 40)
+    assert recent.bytes == 21 && recent.pages.len() == 1 && recent.pages[0].thread == "new"
+    let over = SavedEvents { thread: "bad", revision: "d", page: "x".repeat(37) }
+    retain_events(mut recent, "p", over, 40)
+    assert recent.bytes == 21 && recent.pages.len() == 1
+    assert reusable_events(mut recent, "p", "new", .Some("c")) == .Some(third.page.clone())
+    assert recent.bytes == 21
+    assert reusable_events(mut recent, "p", "new", .Some("changed")).is_none()
+    assert recent.bytes == 0 && recent.pages.is_empty()
+}

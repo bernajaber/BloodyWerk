@@ -1,13 +1,13 @@
 # Extensions
 
-This package implements the 26 Werk mod RPCs, four theme RPCs and two keymap RPCs in Blood 0.0.25. The only package dependency is `bw`. Discovery, validation, UI projection, state, encryption, ZIP framing and DEFLATE run in Blood. No plugin source is evaluated.
+This package implements the 26 Werk mod RPCs, four theme RPCs and two keymap RPCs in Blood 0.0.25. It depends on `bw` and the shared `protocol` schemas. Discovery, validation, UI projection, state, encryption, ZIP framing and DEFLATE run in Blood. No plugin source is evaluated.
 
 ## Host integration
 
-Add `Dep { name: "extensions" }` to the dispatcher's dependencies and route the names in `extensions.methods()` to this entry point.
+The host routes the names in `extensions.methods()` to this entry point. It checks the user's `featureFlags.mods` opt-in before discovering mods, including mod artifacts in pane navigation. Appearance calls remain available independently.
 
 ```blood
-pub fn call(name: str, args: str, root: str, cwd: str) -> str
+pub fn call(name: str, args: str, root: str, cwd: str, servers: Map<str, str> = Map.new(), workspaces: WorkspaceIndex = WorkspaceIndex {}) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random }
 ```
 
@@ -25,7 +25,7 @@ Mods and themes stay under the two supplied directories. The keymap has a separa
 | `root/themes/` and `root/icon-themes/` | Theme CSS and file-icon packs. |
 | `keymap.json` and `keymap.schema.json` | User keymap and completion schema in the selected config directory. |
 
-This call boundary exposes one project. Its workspace ID is `project-` followed by the first 20 hex digits of SHA-256 over the normalized `cwd`. Use the returned `workspaces[0].id` in UI context and scoped calls. The store accepts other explicit workspace IDs for caller-managed projects. The caller must authorize the active project and the supplied ID. There is no project or bot registry in this package.
+The desktop host supplies a `WorkspaceIndex` built from project and bot records. The current project ID is used for the active checkout. Each bot appears as a workspace with its project ID and `isBot:true`. The standalone API falls back to `project-` followed by the first 20 hex digits of SHA-256 over the normalized `cwd`. The caller must authorize the active project and any supplied ID. The host calls `forget_workspace` after deleting a project to remove its overrides, stored values and grants.
 
 ## Call shapes
 
@@ -72,22 +72,158 @@ A declaration's `rpc` object maps method names to one of the following operation
 | Declaration | Behavior |
 | --- | --- |
 | `{"op":"value","value":"pong"}` | Return static JSON |
+| `{"op":"value","file":"data/greeting.json"}` | Return a JSON value from a reviewed local data file. Use `"field":"version"` to return a single property. Up to 64 KiB per file and 256 KiB of imported declarations per mod. |
+| `{"op":"value","file":"helper.json","field":"val","follow":true}` | Follow a reference such as `{"fromFile":"leaf.json","field":"leaf","prefix":"helper:"}` in `val`. File names are relative to the mod root. A prefix requires a string value. The resolver accepts up to eight files and rejects cycles. |
+| `{"op":"payload","into":"echoed"}` | Wrap a caller's JSON as `echoed`. Use `"fields":["summary"]` in place of `into` to copy selected fields into an optional object template in `value`. |
+| `{"op":"payload","publish":"latest","fields":["summary"]}` | Return the summary and make the submitted JSON available within this workspace for the mod session. |
+| `{"op":"published","key":"latest"}` | Read `{"latest":...}`, with null for a missing publication. These documents are separate from storage and cleared when access changes or the mod restarts. |
 | `{"op":"settings.get","key":"heading"}` | Resolve workspace override, global override, manifest default, then null |
+| `{"op":"settings.all"}` | Return all defined settings with the same fallback rules |
+| `{"op":"settings.changes"}` | Read this session's global and current workspace setting changes, including reset values |
+| `{"op":"workspace.list"}` or `{"op":"workspace.changes"}` | List project and bot workspace labels or this mod's recent access lists. Requires `workspace.read`. |
+| `{"op":"workspace.unsubscribe"}` | Stop recording further workspace access changes until the mod restarts. Existing changes remain readable. Requires `workspace.read`. |
+| `{"op":"storage.forWorkspace"}` | Read this mod's storage for the workspace ID in the payload. Deleted or disabled workspaces return an empty object. Requires `workspace.read`. |
+| `{"op":"mcp.servers"}` or `{"op":"mcp.status","server":"calendar"}` | Show the state and permitted tools for all declared servers or one server. All MCP methods require `mcp.read`. |
+| `{"op":"mcp.slot","slot":"workflow-engine"}` | Resolve the named `mcpSlots` declaration and return the matching server names and compact tool lists. |
+| `{"op":"mcp.changes"}` or `{"op":"mcp.unsubscribe"}` | Read the change count for this workspace since activation, or stop counting changes until the next activation. |
+| `{"op":"mcp.call","slot":"workflow-engine","tool":"list_workflows"}` | Pass the payload as tool arguments. A fixed `server` can replace the slot. Writes require `mcp.write`, a writable slot when used, and approval for this specific call. |
+| `{"op":"mcp.listResources","server":"docs"}` or `{"op":"mcp.readResource","server":"docs"}` | List granted resources or supply `{"uri":"docs://context"}` as the read payload. `mcp.resources` lists resources and reads the first entry. |
+| `{"op":"session.info"}` | Read the installation's activation count. Editing settings leaves it unchanged. |
+| `{"op":"threads.events"}` | Read recent turn start and finish thread IDs in this workspace. Requires `threads.events`. |
+| `{"op":"bots.events"}` | Read recent bot change types and IDs in this workspace. Requires `bots.events`. |
+| `{"op":"channel.status","secret":"BOT_TOKEN"}` | Report setup and recent activity with `bots.events` and `threads.events`. Returns `hasToken`, `started`, `finishedThreads` and `botEvents`. |
+| `{"op":"bots.deliver"}` | Queue a reviewed local message with `botId`, `text` and an optional numeric `chatId`. Requires `bots.read` and `threads.deliver`. |
+| `{"op":"threads.reviewApproval"}` | Offer a link to the native review card for the supplied `threadId` and `requestId`. Requires `threads.approvals`. |
 | `{"op":"storage.get","key":"body","scope":"workspace"}` | Read a private key, returning null if absent |
 | `{"op":"storage.set","key":"body"}` | Store the argument payload. A declared `value` overrides the payload |
 | `{"op":"storage.delete","key":"body"}` or `{"op":"storage.all"}` | Delete a key or return the selected bucket |
 | `{"op":"effect","effect":{"kind":"open-panel","panelId":"note"}}` | Return a checked renderer request |
+| `{"op":"openExternal"}` | Review the HTTP(S) address in the incoming `url` field. The desktop verifies the address again before offering to open it. |
+| `{"op":"navigate","effects":[{"kind":"open-thread","threadId":"t1"},{"kind":"open-file","path":"src/index.ts","line":42}],"value":"ready"}` | Offer up to 12 destinations for the user to choose from and return the declared value with the offers. |
+| `{"op":"threads.draft"}` | Review a prompt for a new thread. Requires the `threads.draft` permission |
+| `{"op":"threads.create","pageId":"hub","systemPrompt":"Debug this workflow.","mcpServers":["n8n"]}` | Review and create an empty background conversation in the selected local project. Pass an optional `title` and `groupKey` as the payload. |
+| `{"op":"threads.listMine"}` | List this installation's local threads by latest activity, optionally filtering by `groupKey`. Requires `threads.create` or `workspace.read`. |
+| `{"op":"threads.rail","pageId":"hub"}` | Attach a thread by `threadId` to the named rail page. An omitted or null ID clears the attachment. |
+| `{"op":"ui.context"}` | Return the invoking control's context, normalizing both workspace and project ids. A declared `value` returns `[value, context]`. |
+| `{"op":"ui.update","ui":{"statusPills":[{"id":"env","slot":"windowbar","label":"Ready"}]}}` | Update the mod's status pills, composer banners or thread badges. Return a single `modsUiChanged` notification to the caller. |
+| `{"op":"ui.toggle","key":"running","on":{"statusPills":[{"id":"run","slot":"windowbar","label":"Running"}]},"off":{"statusPills":[]},"event":"state"}` | Flip a display flag and apply the selected set of UI updates. The optional event carries the new value. |
+| `{"op":"ui.emit","events":[{"event":"updated","data":{"n":1}}]}` | Publish local JSON display events. Invalid entries produce a warning and leave the other entries available. |
 | `{"op":"prompt","key":"body","scope":"workspace","prompt":{"kind":"prompt","title":"Edit"}}` | Return a one-shot request. A successful answer writes to the given key |
+| `{"op":"prompts","steps":[{"key":"ok","kind":"confirm","title":"Continue?"},{"key":"note","kind":"prompt","title":"Release note"}]}` | Ask up to 12 questions in order. Each `modsPromptRespond` returns the next question or the completed answer object. Cancelling discards all answers. |
 
 Storage and prompt targets default to global scope. Workspace scope requires an explicit allowed ID. Keys are fixed by the declaration. Storage is bounded to 64 KiB per value, 256 keys and 512 KiB per bucket, 200 workspace buckets, and 16 MiB for the entire state document. Prompts expire after five minutes and are tied to the installation, content hash, active project and workspace. Switching projects leaves the prompt open. Respond from its original project. Plain prompt answers are ordinary data and must never be used for secrets.
+
+Each question in a sequence has a fresh request ID and its own five-minute window to answer. The mod stores partial answers only until completion, cancellation or expiry. Responding from another project or after a change of installation is rejected. This flow never writes answers to the mod's storage keys.
+
+Thread creation uses a reviewed `modsRpc` method with `threads.create`. The host chooses the ID and leaves the current conversation selected. The optional `systemPrompt` and preferred `mcpServers` add advice only to this conversation. They grant no server access. A `pageId` also requires `ui.slots` and an existing rail page. Open the new thread from the result or its rail entry. Each attachment lasts for the activation, while the thread stays in history. Deleting or moving a conversation out of the project removes it from that mod's results and guidance.
+
+Channel actions operate on the local bot queue. The host supplies the sender ID, checks the current bot and workspace, and returns a queue ID. The scheduler rechecks the mod activation and bot before processing a message in read-only mode. Pausing the mod or rotating its token invalidates older deliveries. An approval link opens the current conversation only when its decision still matches. The user decides on the original card. Channel actions never forward approvals or expose any part of the token.
+
+A top-level `startNotification` takes the fields of a `notify` effect. The desktop presents it as a dismissible banner once per activation. It can include an action that opens the usual RPC review. A navigation list checks that each thread belongs to the current workspace. Relative file offers do no filesystem lookups. The user must select the offer and approve the file read in Files. Standalone `open-file` effects resolve the file on the host and require `workspace.read`.
+
+Use `bind: {"state":"running","on":"Stop","off":"Start"}` on a button element to follow a display flag. The desktop refreshes the current card after a reviewed toggle. It can display the latest matching event from `modsUiList.windowEvents`, a local journal limited to 32 entries and 64 KiB per mod. Events cannot open links or run commands. A panel can show the current branch with `metaField: "branch"` when its mod has `workspace.read`.
+
+An `effect` declaration can include `sidebar: {"pageId":"overview","nav":{...}}` to replace an existing rail's navigation when the action runs. For `open-artifact`, `instanceParam: "executionId"` takes an ID from the payload and passes it to the artifact as its instance key and a render parameter. `titlePrefix` can prefix the ID in the title.
 
 `ui.slots` is required for UI declarations, prompts and effects. `ui` uses the snapshot array names `panels`, `railPages`, `artifacts`, `commands`, `threadBadges`, `threadMenus`, `workspaceMenus`, `sourceControlMenus`, `statusPills` and `composerBanners`. Each entry has an `id`. Commands and menus use `rpcMethod` and optional `rpcPayload` in place of a callback. A page declares `view` with a Werk `title` and `spec: {root,elements}`. Rail sidebars accept a native navigation tree or a view. Render kinds are `panel`, `rail`, `rail-sidebar` and `artifact`. Action kinds are `command`, `thread-menu`, `workspace-menu` and `source-control-menu`.
 
 The view validator checks the Werk component vocabulary, properties, bounded tree structure, child references, tab counts and local `on.press` RPC links. A `Text` or `Headline` may add `bind: {"setting":"heading"}` or `bind: {"storage":"body","scope":"workspace"}`. Resolved values become display text. The original text is the fallback. Active HTML, browser links, dynamic expressions and reply actions are excluded.
 
-Supported effect kinds are `notify`, `open-panel`, `close-panel`, `open-rail`, `open-artifact` and `open-file`. Navigation names must refer to this mod's registered slots. `open-file` requires `workspace.read` and an existing regular, non-linked file under `cwd`. No editor, network connection or process is started by a mod. The caller receives JSON data. Treat arbitrary RPC values as untrusted data and never automatically dispatch a result based only on a `kind` field.
+Supported effect kinds are `notify`, `open-panel`, `close-panel`, `open-rail`, `open-artifact`, `open-file`, `open-link` and `open-browser-tab`. Navigation names must refer to this mod's registered slots. `open-file` requires `workspace.read` and an existing regular, non-linked file under `cwd`. The caller receives JSON data. Treat arbitrary RPC values as untrusted data and never automatically dispatch a result based only on a `kind` field.
+
+For a web link, declare `{"op":"effect","effect":{"kind":"open-link","url":"https://example.com/"}}`. The desktop compares the returned address with the reviewed declaration, shows the normalized URL and waits for an explicit press. Users can choose the system browser, a tab or a side-by-side view for the window. A local tool uses `open-browser-tab`, requires `browser.open` and accepts only HTTP(S) on localhost, 127.0.0.1 or [::1]. The desktop asks for the current workspace grant on each press and passes `loopbackOnly` to the browser host. Neither effect accepts credentials in the URL.
+
+The desktop shows the highest-priority eligible composer banner and the most urgent thread badge. A banner action returns to the mod review screen and checks the latest contribution before asking for consent. The slot map lists each active mod once per contribution or declared permission.
+
+Register items in display order. An update replaces the matching id, or the matching thread and id for a badge. To remove a pill or banner use `{"id":"env","clear":true}`. For badges, include `threadId`, and omit the id to clear the entire thread. The desktop requests a snapshot immediately after a confirmed batch. During a burst it requests at most one snapshot per 100 ms, keeping later changes pending until the previous read finishes. Reloading a mod, changing its workspace scope, disabling it or pausing mods discards the live updates. Invalid display items and malformed page views are omitted with a warning in review. Unsupported operations and missing capabilities prevent activation. Panels default to the thread surface. Use `"surfaces":["thread","bot"]` to also show one for bot chats. A panel with `"when":"thread"` requires a thread ID to render.
+
+### Static mod documents
+
+The `werk_mods` check accepts `"theme":"dark"`, `"light"` or `"both"`, with up to 20 steps such as `{"click":"#go"}`. Each selector must name an actual button in the document's `controls`. Each theme gets an independent local endpoint. Checks can run only pure `value` and `payload` operations. They return a per-theme text preview and step results without running page scripts or opening a listener.
+
+On Apple Silicon macOS, the packaged offline WebKit helper can also render a PNG for each theme. Panel captures are 420 pixels wide and other pages are 1200 pixels wide. The document includes only reviewed linked stylesheets. A check includes available PNGs in its tool message unless you pass `"capture":false`. The event log contains text only. If capture is unavailable, the text checks still work. In the desktop, **Preview page** requests an image for the current view. Its native controls remain interactive and **Hide preview** releases the image.
+
+For a formatted RPC reply, a `payload` declaration can use the same input schema and result templates as a mod tool. For example, `{"op":"payload","inputSchema":{"properties":{"name":{"type":"string","default":"world"}}},"result":{"greeting":"hello {{input.name}}"}}` returns a greeting using the supplied name or the default.
+
+A panel, rail page or artifact may declare `html` or a relative `htmlFile` in place of `view`. The parser accepts static headings, lists, text, buttons and `werk-icon` names. The desktop uses the generated native card. A button named `go` may call a reviewed method via `"controls":{"go":{"rpcMethod":"load","rpcPayload":{"name":"werk"}}}`. A document with `"param":"executionId","fallback":"none"` can display `Exec #{{executionId}}` as text. Parameter values never supply markup.
+
+The host also stages a sandboxed, scriptless preview. Files under the document's sibling `assets/` folder are public to anyone with that preview URL. Put only public CSS and JSON in this folder. The host captures up to 50 resources within 64 KiB of metadata, with a limit of 48 KiB per asset. It excludes hidden files, links, external requests, imports and CSS functions. Ordinary previews have a separate 30-item queue. Mod pages retain four renders per slot, workspace and thread, with a combined limit of 256 staged mod pages. Clearing pending previews removes both sets.
+
+### Runtime health
+
+An installation, RPC method or page can require a reviewed file with `"requires":{"file":"data/ready.json","message":"Data unavailable"}`. A method or page can also depend on a boolean storage flag with `"requires":{"storage":"down","equals":false,"message":"Offline"}`. A failed startup stops the installation immediately. Three consecutive failures of the same method, event handler or view do so as well. A success clears that operation's count. Caller mistakes and diagnostic checks leave it unchanged. Retry starts once and checks approval again. Explicitly disabled mods stay off.
+
+Each activity reader registers one listener. The latest 32 changes are kept up to 64 KiB per session. The host sends turn and bot lifecycle metadata after local commits. Message text, tool responses and bot instructions are excluded. A change of access or a restart clears the history.
+
+The desktop attaches the offered `runId` to renders, commands and RPC calls. While a request is pending it checks `activeRuns` in the UI snapshot. Changing or stopping the activation cancels the wait. A render times out after five seconds, and only a report for the same active view can count toward stopping the mod. A command or RPC releases the controls after thirty seconds and may still finish. The desktop checks the deadline again when a reply arrives. Late replies and failures from a previous activation cannot replace a newer result or count against the replacement.
+
+### Bot triggers
+
+Use `bots.triggers` and declare up to 20 events under `triggerEvents`. Each definition follows `ModTriggerEventSpec`. A reviewed RPC can register a definition for this activation or emit one of its registered events.
+
+```json
+{
+  "id": "deploy-watch",
+  "name": "Deploy Watch",
+  "description": "Triage local deploy reports",
+  "permissions": ["bots.triggers"],
+  "triggerEvents": [{"id":"deploy.failed","label":"Deploy failed","fields":[{"key":"env","label":"Environment"}]}],
+  "rpc": {
+    "fire": {"op":"triggers.emit","event":"deploy.failed"},
+    "register": {"op":"triggers.register"}
+  }
+}
+```
+
+Pass `{"summary":"Deployment failed","fields":{"env":"prod"},"details":[{"label":"Service","value":"api"}]}` to `fire`. The host sets the source, mod ID, event ID and time. An optional `threadId` suppresses a reply to the originating bot. Each activation accepts up to 60 events per minute. The host queues matching messages locally and checks workspace access again at claim time. Dynamic registrations end with the activation. The standalone `extensions.call` interface has no delivery queue.
+
+The `werk_bots` events action lists scoped mod events without contacting connected apps. Its update action takes a replacement list of mod triggers. It preserves other subscriptions, requires interactive approval and checks the bot and previous definitions again before committing. A prompt on an existing trigger can still be edited while the mod is disabled.
+
+### Conversation tools and guidance
+
+An enabled mod with `agent.tools` can declare up to 25 local tools. They appear through `find_tools` in the `mod:<id>` namespace. The host handles those requests locally. They do not create connector grants.
+
+```json
+{
+  "id": "release-helper",
+  "name": "Release Helper",
+  "description": "Inspect local releases",
+  "permissions": ["agent.tools", "threads.prompt"],
+  "threadPrompt": "Active branch: {{branch}} (project {{projectId}})",
+  "agentTools": [{
+    "name": "current_version",
+    "description": "Return the release version.",
+    "readOnly": true,
+    "inputSchema": {
+      "type": "object",
+      "properties": {"prefix": {"type": "string", "default": "v"}}
+    },
+    "result": {"version": "{{input.prefix}}2.4.0", "threadId": "{{threadId}}"}
+  }]
+}
+```
+
+Inputs accept declared string, integer, number and boolean fields, with optional defaults, choices and a required list. A whole-field substitution keeps its JSON type. A substitution within text is inserted once. A result template has access to its arguments and the host's thread, project, workspace, branch and bot context. A non-read-only tool can use `store` to write its result to one key in that workspace's mod storage. Mutating tools respect the read-only policy, require approval under ask and auto, and can run directly under yolo. Saved deny rules apply to read and write calls. The host checks access and the selected activation again on use.
+
+The `threads.prompt` permission enables `threadPrompt` guidance. With `bots.prompt`, a mod can supply a `botPrompt` string or an object with `text`, an optional exact `botName` filter and an optional `externalChannel` flag. A reviewed `tools.register` RPC can activate its `tool` declaration for the current run. A `threads.extend` RPC can similarly register a `prompt`. A reload clears these registrations.
+
+Both registration methods can set `"onDenied":"message"` to return the permission error as text and leave the catalog unchanged. The host observes each conversation's tool catalog during discovery and clears obsolete entries when tools are added, removed or reloaded. A prompt edit alone does not trigger a tool notification.
+
+### Host commands
+
+Pass `{"namespace":"werk","tools":["werk_mods"]}` to `find_tools` for the schema available to this conversation. To search one mod’s tools, use a filter such as `{"namespace":"mod:dashboard","query":"briefing"}`. Explicit tool names take precedence over the query and preserve the requested order. The `loop` namespace and `loop_mods` name still resolve to the same tool for older callers.
+
+With Mods enabled, the local host offers `werk_mods` directly and through `call_tool` in the `werk` namespace. Bot calls are limited to `list` and `rpc`. Only declared `value`, `payload`, `published` and `session.info` operations are callable here. The host derives the workspace and thread from the active turn. A reply above 64,000 UTF-16 code units becomes a JSON preview with its original length. Never publish secrets in mod data or send them as tool inputs.
+
+Ordinary conversations can also read recent `logs`, `check` a declared view or `open` a view. A check uses an empty record and cannot read private state. An open request appears as a desktop offer for up to five minutes. Clicking it verifies the current registration before rendering. The read-only policy blocks `reload`, `enable`, `disable` and clearing logs. The ask policy binds approval to the exact requested action. Enabling an unreviewed workspace mod still requires user approval in Settings.
+
+For a draft, pass `{"prompt":"Review PR 1","threadId":"t1"}` as the RPC payload. Both `threadId` and `projectId` are optional. The trimmed prompt must contain 1 to 50,000 UTF-16 code units. The desktop resolves the named thread's worktree within the chosen project, or defaults to the most recently used non-bot workspace. A separate press opens an unsent draft in a local checkout. Existing drafts are preserved. Cloud destinations need a cloud client.
 
 ## Review, storage and distribution
+
+The host supplies an index of project IDs, display names and thread ownership. The current checkout comes first in the desktop list. A bot project has `isBot: true`. With no registered project the package falls back to a checkout-derived ID. When that checkout becomes a project, its earlier scope and overrides migrate to the project ID. The host calls `forget_workspace` after deleting a project to remove its access, settings, private storage and pending prompts. An empty allowlist continues to block all workspaces.
+
+Declaring a change reader opts into a private history for that installation. Each history is limited to the most recent 32 entries and 64 KiB. Larger individual changes still apply without a history entry. Disabling or reloading the mod ends that session. Secret updates never enter these histories.
 
 - Workspace approval binds to the folder and SHA-256 over sorted relative paths, byte lengths and contents. Changes to distributed files, including nested assets, require a new review. Hidden files, dependency directories, symlinks and multi-linked files are excluded. An invalid manifest or native declaration remains inactive with an explanatory error and readable review files where available.
 - The review list prioritizes `mod.json` and `ui.json` up to their 256 KiB limit. It shows up to 12 files including other text files of at most 64 KiB each. Approval rejects a change since the most recent view of that installation. The upstream approval request carries only an ID and an optional boolean, so this comparison is shared between windows. Call `modsList` before approval to establish the initial review snapshot.
@@ -110,7 +246,11 @@ A cloud-only host returns no path and refuses editing. In Vim mode or on the Key
 
 The three appearance open calls and `modsOpenFolder` prepare paths even in headless mode and return an explicit error when desktop reveal is disabled. `BLOODYWERK_ALLOW_DESKTOP=1` enables Finder reveal on macOS or directory opening via `/usr/bin/xdg-open` on Linux, using fixed programs and structured arguments. For a keymap, the desktop first tries the text editor on macOS or the file association on Linux, then reveals the file if opening fails. Tests use a recording desktop service. No native save or open picker is wired. Export returns its generated path. Import without base64 gives an error.
 
-Each RPC rescans current state. The two-function interface has no event sink, file watchers, telemetry or native prompt presenter. Refresh snapshots after changes. The host must present prompts and handle any approved UI interaction itself. Browser access, thread/bot APIs, agent tool registration, MCP calls, network calls, executable host lifecycles, script evaluation and sandboxed HTML are deliberately unavailable. Capability declarations remain review metadata. MCP declarations do not establish real bindings. Unknown operations fail.
+The desktop's **Share** tab can open a local `.werkmod` archive and sends its base64 contents for review. To export, select the mods and optionally choose **Choose where to save a copy**. The dialog opens after review. It creates a new private file outside application data and keeps the original in local exports, including if you cancel. Direct `modsExport` calls still return the generated path and count. Direct imports require base64 data.
+
+Each RPC rescans current state. Refresh snapshots after changes. The inventory for MCP review uses trusted local configuration and public authentication status. It shows configured servers as idle and includes only permitted tools. Listing it never contacts a server or returns credentials.
+
+MCP requests go through the host connector. A mod's declarations narrow the connector's grants. They cannot add tools or resources, bypass a saved deny rule or override a read-only policy. The host checks the current connector configuration and live tool schema before calling a tool. The desktop asks for each write separately and shows the exact arguments. Approval expires after five minutes and is tied to the installation, activation, workspace, server and tool. A connection change invalidates outstanding requests. Pausing the mod stops in-flight work. Mods cannot open their own sockets, execute host files or evaluate scripts.
 
 ## Source mapping and verification
 

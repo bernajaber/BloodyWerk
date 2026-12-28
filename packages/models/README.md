@@ -8,19 +8,24 @@ The host supplies the services. Blood 0.0.25 restricts `std.sys.Host` to the exe
 
 ```blood
 pub fn complete(request: str) -> str
-    needs { std.sys.Env, std.sys.Clock, std.sys.Process }
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random }
 
 pub service Cancellation { fn cancelled() -> bool }
 pub service Deltas { fn text(value: str) }
 
 pub fn complete_cancellable(request: str) -> str
-    needs { std.sys.Env, std.sys.Clock, std.sys.Process, Cancellation }
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, Cancellation }
 
 pub fn complete_streaming(request: str) -> str
-    needs { std.sys.Env, std.sys.Clock, std.sys.Process, Cancellation, Deltas }
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, Cancellation, Deltas }
+
+pub fn stream_side_question(request: str) -> str
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, Cancellation, Deltas }
 ```
 
-All three take one JSON object encoded as a string. A minimal turn with an optional function tool looks like this.
+These calls take one JSON object encoded as a string. The side-question worker uses `stream_side_question` with `oneShot:true`, `stream:true`, no session turn and an empty tools list. It selects minimal reasoning and can finish without text when the provider explicitly reports a normal stop. An empty reply without that finish, a refusal or an unexpected tool call still fails.
+
+A minimal turn with an optional function tool looks like this.
 
 ```json
 {
@@ -50,7 +55,7 @@ All three take one JSON object encoded as a string. A minimal turn with an optio
 - Optional `effort` accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `off` and `on`. A resolved model can supply its catalog `reasoning` control with `via`, `levels` and optional `budgets`. With that control the adapter selects a supported default if the requested effort is unavailable and translates budgets or toggles to native fields. `maxTokens` is an integer from 1 through 1,048,576. Anthropic defaults to 4,096. ChatGPT plan requests omit the wire limit.
 - An optional numeric `temperature` from 0 to 2 is passed to eligible models, including an explicit zero. Gemini uses `generationConfig` and Ollama uses `options`. Messages caps it at 1. The adapter omits temperature for ChatGPT subscriptions and incompatible reasoning modes.
 - `responseFormat` or `response_format` accepts the Chat Completions `text`, `json_object` and `json_schema` shapes. Each adapter translates to its native format. Anthropic JSON object mode uses a prompt instruction. Schema support still depends on the selected model, and the caller should validate the result.
-- Optional `cacheKey` is a nonsecret conversation identifier. Responses uses `prompt_cache_key`, OpenRouter uses `user` and OpenCode Go uses `x-opencode-session`. OpenCode Go also accepts nonsecret `tags.threadId`, `tags.botId` or `tags.agentId` in that order before `cacheKey`, and generates a per-turn identifier when none is present. It identifies the client as `bloodywerk`. Long or unsafe identifiers are hashed. OpenRouter Gemini requests preserve plain tool text by wrapping it as a JSON result.
+- Optional `cacheKey` is a nonsecret conversation identifier. Responses uses `prompt_cache_key`, OpenRouter uses `user` and OpenCode Go uses `x-opencode-session`. OpenCode Go also accepts nonsecret `tags.threadId`, `tags.botId` or `tags.agentId` in that order before `cacheKey`, and generates a random UUID v4 once per turn when none is present, reusing it across retries. It identifies the client as `bloodywerk`. Long or unsafe identifiers are hashed. OpenRouter Gemini requests preserve plain tool text by wrapping it as a JSON result.
 - Direct Anthropic adaptive thinking requests pair `block_binding.prefix_mismatch_behavior` with the required beta header. Budgets, disabled thinking and gateways omit both. Anthropic uses ephemeral caching unless `oneShot:true`. DeepSeek schema requests use JSON object mode and include the schema in a system instruction.
 - A nonsecret `workspaceKey` lets GPT-5.6+ Responses models on OpenAI and Bifrost share a cache. On OpenRouter it selects `session_id` for the same OpenAI models and for Claude, Gemini and DeepSeek. Explicit `promptCacheKey` or OpenRouter `user` values take precedence. Routing fields are bounded and never alter the private replay binding, which stays specific to the thread. Subscription requests keep their thread key. With a cache key present, a trusted caller can supply `session-id`, `thread-id` or `x-client-request-id` in `headers` as bounded routing hints. No other caller header reaches a plan request.
 - For eligible models the first user message can carry `contextState` with `workspace:true` and `prefixBytes` naming the end of the trusted workspace prefix in its first text part. One-shot calls, unmarked markup, malformed boundaries and older turns are left alone. This metadata is never forwarded to a provider.
@@ -144,7 +149,7 @@ OpenRouter Gemini tool calls can use the same private `responseState` mechanism 
 ```blood
 pub fn methods() -> Vec<str>
 pub fn call(name: str, args: str, root: str, cwd: str) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random }
 pub fn catalog(root: str) -> str needs { std.sys.Fs }
 pub fn rates(root: str, model: str, named: bool = false) -> str needs { std.sys.Fs }
 ```
@@ -171,7 +176,7 @@ pub fn rates(root: str, model: str, named: bool = false) -> str needs { std.sys.
 
 - The HTTP child receives a fixed argument vector and a minimal environment. Its URL, auth headers and JSON body travel down stdin as quoted curl configuration. Redirects, curl configuration files and proxy inheritance are disabled. System TLS verifies HTTPS. Plain HTTP is restricted to recognized local names and private or loopback IP ranges. Use HTTPS for sensitive traffic even on a local network.
 - Standalone generation defaults to a 120-second budget. Optional `timeoutMs` accepts integers from 1 to 300,000. Preparation, authentication helpers, transfer, up to two transient retries and backoff share the budget. Retry delays honor short integer `Retry-After` values. A compatible Chat endpoint explicitly requesting `max_completion_tokens` on HTTP 400 gets one request with the field renamed. Invalid, interrupted or timed-out responses are never replayed.
-- The host sets `sessionTurn:true` to handle retries and interrupted turns in core. The adapter preserves empty terminal replies and allowlisted finish tags, withholds tools on abnormal finishes, and reports missing usage as `null`. Failed session requests include `received`, `quietMs` and available status or retry information without provider error bodies. The overall default is 300 seconds. `firstResponseTimeoutMs` defaults to 90,000 and `streamStallTimeoutMs` to 120,000. Each accepts integers from 0 through 300,000. Zero disables that timer. Only text, reasoning and tool input advance the inactivity clock. A streamed tool input exceeding 2,000 consecutive whitespace characters or 2,000,000 UTF-16 units stops the session transfer and sets `degenerateTool` and `interruptedTool` without exposing partial arguments. Keepalives and usage alone cannot delay a timeout.
+- The host sets `sessionTurn:true` to handle retries and interrupted turns in core. The adapter preserves empty terminal replies and allowlisted finish tags, withholds tools on abnormal finishes, and reports missing usage as `null`. Failed session requests include `received`, `quietMs` and available status or retry information without provider error bodies. A streamed session includes `firstTokenAt` in Unix milliseconds when text, reasoning, tool input or a completed tool call first arrives. The timestamp appears on the result value or interrupted attempt. Requests without `stream:true` omit it, including when the provider always uses SSE. The overall default is 300 seconds. `firstResponseTimeoutMs` defaults to 90,000 and `streamStallTimeoutMs` to 120,000. Each accepts integers from 0 through 300,000. Zero disables that timer. Only text, reasoning and tool input advance the inactivity clock. A streamed tool input exceeding 2,000 consecutive whitespace characters or 2,000,000 UTF-16 units stops the session transfer and sets `degenerateTool` and `interruptedTool` without exposing partial arguments. Keepalives and usage alone cannot delay a timeout.
 - Limits include a 64 MiB request, 32 MiB response, 128 KiB headers, 8,192 messages or parts per list, 256 tools or calls, 4 MiB per argument object, and 500,000 stream lines. The response is retained in memory within that bound while live text is delivered.
 - Discovery handles native Gemini and Anthropic pagination within 16 pages, 8,192 entries and the request budget. Compatible endpoints can add LiteLLM metadata from `/model/info`. Ollama uses `/api/tags`, `/api/ps` and up to 64 time-bounded `/api/show` requests. LM Studio uses `/api/v0/models`. Older local servers can fall back to `/v1/models`. When a known remote provider denies or lacks listing with HTTP 403, 404, 405 or 501, catalog models can be offered. This is separate from testing a key. Bifrost and local discovery require a server response.
 - Each private `responseState` is capped at 4 MiB. Hosted tools, token-by-token tool dispatch, audio, video, uploads and arbitrary file access are outside this package. The application owns credential storage, model settings, tool execution, event persistence and the usage ledger.

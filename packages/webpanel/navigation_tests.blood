@@ -1,0 +1,376 @@
+/// A pair of anonymous local sockets carries each real RPC reply. Supply
+/// only the external inputs to the loader, including DNS and WebKit events.
+/// No process, GUI, browser session, network origin or physical timer runs.
+namespace webpanel
+
+priv const TEST_URL: str = "http://localhost:3000/"
+priv const TEST_LANDED: str = "http://127.0.0.1:3000/dashboard"
+
+priv struct HttpScript {
+    wires: Vec<str> = []
+    requests: Vec<str> = []
+}
+
+priv service HttpTrace {
+    fn script(wires: Vec<str>)
+    fn requests() -> Vec<str>
+}
+
+priv layer SimulatedHttp: PageTransport, HttpTrace {
+    let trace: std.sync.Mutex<HttpScript> = std.sync.Mutex.new(HttpScript {})
+
+    fn script(wires: Vec<str>) { trace.with { t => t = HttpScript { wires: wires.clone() } } }
+    fn requests() -> Vec<str> { trace.with { t => t.requests.clone() } }
+    fn get(config: str, _asset: bool) -> std.bytes.Bytes fails { Invalid } {
+        let next = trace.with { t =>
+            let i = t.requests.len()
+            t.requests.push(config.clone())
+            t.wires.get_cloned(i)
+        }
+        let .Some(wire) = move next else { fail Invalid {} }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(wire)
+        bytes
+    }
+}
+
+priv struct FrameTrace {
+    stalled: bool = false
+    status: str = "ready"
+    title: str = "Page"
+    launches: u64 = 0
+    width: u64 = 0
+    created: u64 = 0
+    gone: Vec<u64> = []
+    reads: u64 = 0
+}
+
+priv service NavigationProbe {
+    fn stall(stalled: bool)
+    fn event(status: str, title: str)
+    fn trace() -> FrameTrace
+}
+
+priv layer SimulatedPages: FetchWorker, PageFrames, NavigationProbe needs { PageTransport, std.sys.Dns, std.sys.Clock } {
+    let log: std.sync.Mutex<FrameTrace> = std.sync.Mutex.new(FrameTrace {})
+
+    fn stall(stalled: bool) { log.with { t => t.stalled = stalled } }
+    fn event(status: str, title: str) { log.with { t => t.status = status.clone(); t.title = title.clone() } }
+    fn trace() -> FrameTrace { log.with { t => t.clone() } }
+
+    fn launch(_request: Request) -> Option<std.sys.IoChild> fails { Invalid } {
+        log.with { t => t.launches += 1 }
+        .None
+    }
+    fn receive(mut work: Fetch) -> bool fails { Invalid } {
+        if (log.with { t => t.stalled }) { return false }
+        let loaded = fetch(work.request)?
+        work.bytes.push_str(std.json.encode(loaded))
+        true
+    }
+
+    fn load(_engine: Engine, doc: Document, width: u64) -> View fails { Invalid } {
+        if !doc.html.starts_with(PROLOGUE) { fail Invalid {} }
+        let id = log.with { t => t.width = width; t.created += 1; t.created }
+        View { web: id, delegate: id }
+    }
+    fn state(_content: View) -> str { log.with { t => t.status.clone() } }
+    fn title(_content: View) -> str { log.with { t => t.reads += 1; t.title.clone() } }
+    fn present(mut _content: View, _bounds: Bounds, _host: str) fails { Invalid } { fail Invalid {} }
+    fn discard(move content: View) { if content.web != 0 { log.with { t => t.gone.push(content.web) } } }
+}
+
+priv layer TestNavigation = {
+    std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Dns.Memory,
+    std.sys.Net.Live, std.sys.Unix.Live, SimulatedHttp, SimulatedPages
+}
+
+priv fn fixture_browser() -> Tabs needs { std.sys.Random, std.r#test.Asserts } {
+    let rt = Runtime { app: 0, mode: 0, descriptor: 0 }
+    let tabs = Tabs { engine: Engine { rt, filters: 0, delegate: 0 } }
+    let result = open_tab(mut tabs, "thread")
+    assert bw.flag(result, "ok") && tabs.all.len() == 1
+    assert bw.text(bw.raw(result, "value"), "id") == tabs.all[0].id
+    assert tabs.all[0].thread == "thread"
+    tabs
+}
+
+priv fn start_navigation(mut jobs: Vec<Job>, mut tab: Tab, input: str = TEST_URL, local: bool = false)
+    -> std.os.Fd needs { Loads, std.sys.Unix, std.r#test.Asserts } fails { std.sys.IoError } {
+    let args: Vec<str> = [bw.q(tab.id), bw.q(input)]
+    if local { args.push(r#"{"loopbackOnly":true}"#) }
+    assert platform.web.accepts("browserNavigate", args)
+    let (reader, writer) = std.sys.Unix.pair()?
+    navigate(mut jobs, mut tab, args, move writer)
+    move reader
+}
+
+priv fn tab_response(reader: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock, std.r#test.Asserts }
+    fails { Invalid, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(reader, true)?
+    let response = receive_packet(reader, MAX_PACKET, 100_000_000)?
+    assert bw.flag(response, "ok")
+    bw.raw(response, "value")
+}
+
+priv fn after(mut tabs: Tabs, mut jobs: Vec<Job>, millis: i64 = 0)
+    needs { Loads, std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.millis(millis))
+    advance_jobs(mut tabs, mut jobs, std.sys.Clock.now())
+}
+
+priv fn wire_ok(ip: str = "127.0.0.1", doc: str = "<title>Page</title>") -> str {
+    "$doc\n{\"http_code\":200,\"content_type\":\"text/html\",\"remote_ip\":${bw.q(ip)}}"
+}
+
+priv fn wire_redirect(url: str, ip: str = "127.0.0.1") -> str {
+    "\n{\"http_code\":302,\"redirect_url\":${bw.q(url)},\"remote_ip\":${bw.q(ip)}}"
+}
+
+test "A caller stops waiting at thirty seconds while the page can still finish or fail" {
+    provide { TestNavigation } {
+        let tabs = fixture_browser()
+        let jobs = Vec.new_linear<Job>()
+        defer stop_jobs(move jobs)
+        NavigationProbe.stall(true)
+        let slow = start_navigation(mut jobs, mut tabs.all[0])?
+        defer std.sys.Net.close_quiet(move slow)
+        after(mut tabs, mut jobs, 29_999)
+        assert jobs.len() == 1 && jobs[0].client.is_some() && tabs.all[0].loading
+        after(mut tabs, mut jobs, 1)
+        let waiting = tab_response(slow)?
+        assert bw.flag(waiting, "loading") && bw.raw(waiting, "loadFailed") == "null"
+        assert jobs.len() == 1 && jobs[0].client.is_none()
+        HttpTrace.script([wire_ok()])
+        NavigationProbe.stall(false)
+        after(mut tabs, mut jobs, 1)
+        let listed = bw.at(list_tabs(tabs, false), 0)
+        assert jobs.is_empty() && bw.text(listed, "url") == TEST_URL && !bw.flag(listed, "loading")
+        assert NavigationProbe.trace().width == 1280
+        // An unavailable main response models ERR_CONNECTION_REFUSED.
+        HttpTrace.script([])
+        let broken = start_navigation(mut jobs, mut tabs.all[0])?
+        defer std.sys.Net.close_quiet(move broken)
+        after(mut tabs, mut jobs)
+        assert bw.flag(tab_response(broken)?, "loadFailed")
+        assert list_tabs(tabs, false) == "[$listed]" && HttpTrace.requests().len() == 1
+    }
+}
+
+test "Loopback-only loads reject direct public targets and external redirects and permit a local dashboard" {
+    provide { TestNavigation } {
+        let tabs = fixture_browser()
+        let jobs = Vec.new_linear<Job>()
+        defer stop_jobs(move jobs)
+        let direct = start_navigation(mut jobs, mut tabs.all[0], "https://example.com/", true)?
+        defer std.sys.Net.close_quiet(move direct)
+        assert bw.flag(tab_response(direct)?, "loadFailed") && jobs.is_empty()
+        assert NavigationProbe.trace().launches == 0 && HttpTrace.requests().is_empty()
+        std.sys.DnsTable.set("example.com.", ["8.8.8.8"])
+        HttpTrace.script([wire_redirect("https://example.com/steal"), wire_ok("8.8.8.8")])
+        let external = start_navigation(mut jobs, mut tabs.all[0], TEST_URL, true)?
+        defer std.sys.Net.close_quiet(move external)
+        after(mut tabs, mut jobs)
+        assert bw.flag(tab_response(external)?, "loadFailed") && !tabs.all[0].loading
+        assert HttpTrace.requests().len() == 1 && HttpTrace.requests()[0].contains(TEST_URL)
+        assert tabs.all[0].history.is_empty() && NavigationProbe.trace().created == 0
+        let iframe = r#"<iframe src="https://cdn.example.com/widget"></iframe><title>Local</title>"#
+        HttpTrace.script([wire_redirect(TEST_LANDED), wire_ok("127.0.0.1", iframe)])
+        let local = start_navigation(mut jobs, mut tabs.all[0], TEST_URL, true)?
+        defer std.sys.Net.close_quiet(move local)
+        after(mut tabs, mut jobs)
+        let ok = tab_response(local)?
+        assert bw.raw(ok, "loadFailed") == "null" && bw.flag(ok, "redirected") && bw.text(ok, "url") == TEST_LANDED
+        assert HttpTrace.requests().len() == 2 && HttpTrace.requests()[1].contains(TEST_LANDED)
+        assert !tabs.all[0].doc.html.contains("widget") && !tabs.all[0].doc.html.contains("iframe")
+        assert bw.raw(bw.at(list_tabs(tabs, false), 0), "redirected") == "null"
+    }
+}
+
+test "A renderer lost while settling finishes with failure and receives no later metadata reads" {
+    provide { TestNavigation } {
+        let tabs = fixture_browser()
+        let jobs = Vec.new_linear<Job>()
+        defer stop_jobs(move jobs)
+        HttpTrace.script([wire_ok()])
+        NavigationProbe.event("ready", "")
+        let reader = start_navigation(mut jobs, mut tabs.all[0])?
+        defer std.sys.Net.close_quiet(move reader)
+        after(mut tabs, mut jobs)
+        assert jobs.len() == 1 && jobs[0].frame.settle > 0 && NavigationProbe.trace().reads == 1
+        NavigationProbe.event("failed", "Destroyed")
+        after(mut tabs, mut jobs, 500)
+        assert bw.flag(tab_response(reader)?, "loadFailed") && jobs.is_empty()
+        let trace = NavigationProbe.trace()
+        assert trace.reads == 1 && trace.gone == [1] && tabs.all[0].history.is_empty()
+    }
+}
+
+test "A timed out local navigation leaves ordinary public redirects independent" {
+    provide { TestNavigation } {
+        let tabs = fixture_browser()
+        let jobs = Vec.new_linear<Job>()
+        defer stop_jobs(move jobs)
+        NavigationProbe.stall(true)
+        let slow = start_navigation(mut jobs, mut tabs.all[0], TEST_URL, true)?
+        defer std.sys.Net.close_quiet(move slow)
+        after(mut tabs, mut jobs, 30_000)
+        assert bw.raw(tab_response(slow)?, "loadFailed") == "null" && jobs[0].work.request.local
+        NavigationProbe.stall(false)
+        std.sys.DnsTable.set("example.com.", ["8.8.8.8"])
+        let landed = "https://example.com/"
+        HttpTrace.script([wire_redirect(landed, "8.8.8.8"), wire_ok("8.8.8.8")])
+        let normal = start_navigation(mut jobs, mut tabs.all[0], "http://example.com/")?
+        defer std.sys.Net.close_quiet(move normal)
+        assert jobs.len() == 1 && !jobs[0].work.request.local
+        after(mut tabs, mut jobs)
+        let result = tab_response(normal)?
+        assert bw.raw(result, "loadFailed") == "null" && bw.flag(result, "redirected") && bw.text(result, "url") == landed
+        let sent = HttpTrace.requests()
+        assert sent.len() == 2 && sent[0].contains("http://example.com/") && sent[1].contains(landed)
+    }
+}
+
+test "Closing a loading tab fails its pending navigation and never recreates its view" {
+    provide { TestNavigation } {
+        let tabs = fixture_browser()
+        let jobs = Vec.new_linear<Job>()
+        defer stop_jobs(move jobs)
+        let before = NavigationProbe.trace().created
+        HttpTrace.script([wire_ok()])
+        NavigationProbe.event("loading", "")
+        let reader = start_navigation(mut jobs, mut tabs.all[0])?
+        defer std.sys.Net.close_quiet(move reader)
+        after(mut tabs, mut jobs)
+        assert NavigationProbe.trace().created == before + 1 && tabs.all[0].loading
+        close_tab(mut tabs, mut jobs, 0)
+        let result = tab_response(reader)?
+        assert bw.flag(result, "loadFailed") && !bw.flag(result, "loading")
+        assert NavigationProbe.trace().created == before + 1 && NavigationProbe.trace().gone == [1]
+        NavigationProbe.event("ready", "Too late")
+        after(mut tabs, mut jobs, 500)
+        assert jobs.is_empty() && tabs.all.is_empty() && NavigationProbe.trace().created == before + 1
+    }
+}
+
+test "Stopping a pending render restores the previous page and closes its provisional frame exactly once" {
+    provide { TestNavigation } {
+        let tabs = fixture_browser()
+        let jobs = Vec.new_linear<Job>()
+        defer stop_jobs(move jobs)
+        HttpTrace.script([wire_ok(), wire_ok()])
+        let first = start_navigation(mut jobs, mut tabs.all[0])?
+        defer std.sys.Net.close_quiet(move first)
+        after(mut tabs, mut jobs)
+        let committed = tab_response(first)?
+        NavigationProbe.event("loading", "")
+        let pending = start_navigation(mut jobs, mut tabs.all[0], TEST_LANDED)?
+        defer std.sys.Net.close_quiet(move pending)
+        after(mut tabs, mut jobs)
+        assert tabs.all[0].loading && tabs.all[0].content.web == 1 && jobs[0].frame.content.web == 2
+        let (reader, writer) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move reader)
+        go(mut jobs, mut tabs.all[0], "stop", move writer)
+        assert tab_response(reader)? == committed && tab_response(pending)? == committed
+        assert NavigationProbe.trace().gone == [2] && jobs.is_empty()
+        after(mut tabs, mut jobs, 1000)
+        assert list_tabs(tabs, false) == "[$committed]" && tabs.all[0].history == [TEST_URL]
+        close_tab(mut tabs, mut jobs, 0)
+        assert NavigationProbe.trace().gone == [2, 1]
+    }
+}
+
+test "An expired caller leaves a bounded transfer and the hard limit cannot publish a late page" {
+    provide { TestNavigation } {
+        let tabs = fixture_browser()
+        let jobs = Vec.new_linear<Job>()
+        defer stop_jobs(move jobs)
+        HttpTrace.script([wire_ok()])
+        NavigationProbe.stall(true)
+        let reader = start_navigation(mut jobs, mut tabs.all[0])?
+        defer std.sys.Net.close_quiet(move reader)
+        after(mut tabs, mut jobs, 30_000)
+        assert bw.flag(tab_response(reader)?, "loading")
+        after(mut tabs, mut jobs, 14_999)
+        assert jobs.len() == 1 && jobs[0].client.is_none() && tabs.all[0].loading
+        NavigationProbe.stall(false)
+        after(mut tabs, mut jobs, 1)
+        assert jobs.is_empty() && !tabs.all[0].loading && tabs.all[0].history.is_empty()
+        assert HttpTrace.requests().is_empty() && NavigationProbe.trace().created == 0
+        let cmd = get_command()
+        assert cmd.timeout_ns > WAIT_NS && cmd.timeout_ns < FETCH_NS && cmd.args.contains("40")
+        assert get_command(true).timeout_ns == 2_000_000_000
+    }
+}
+
+test "Close during transfer never builds a view and failed redirects preserve the last working page" {
+    provide { TestNavigation } {
+        let tabs = fixture_browser()
+        let jobs = Vec.new_linear<Job>()
+        defer stop_jobs(move jobs)
+        std.sys.DnsTable.set("example.com.", ["8.8.8.8"])
+        HttpTrace.script([wire_ok()])
+        let first = start_navigation(mut jobs, mut tabs.all[0])?
+        defer std.sys.Net.close_quiet(move first)
+        after(mut tabs, mut jobs)
+        let committed = tab_response(first)?
+        HttpTrace.script([wire_redirect("http://example.com/", "8.8.8.8"), wire_ok("8.8.8.8")])
+        let rejected = start_navigation(mut jobs, mut tabs.all[0], "https://example.com/")?
+        defer std.sys.Net.close_quiet(move rejected)
+        after(mut tabs, mut jobs)
+        assert bw.flag(tab_response(rejected)?, "loadFailed") && HttpTrace.requests().len() == 1
+        assert list_tabs(tabs, false) == "[$committed]"
+        NavigationProbe.stall(true)
+        let waiting = start_navigation(mut jobs, mut tabs.all[0], TEST_LANDED)?
+        defer std.sys.Net.close_quiet(move waiting)
+        close_tab(mut tabs, mut jobs, 0)
+        let response = tab_response(waiting)?
+        assert bw.flag(response, "loadFailed") && bw.text(response, "url") == TEST_URL
+        assert jobs.is_empty() && tabs.all.is_empty() && NavigationProbe.trace().created == 1
+        assert NavigationProbe.trace().gone == [1]
+    }
+}
+
+test "A missing title settles once and an unresponsive frame cannot replace the last commit" {
+    provide { TestNavigation } {
+        let tabs = fixture_browser()
+        let jobs = Vec.new_linear<Job>()
+        defer stop_jobs(move jobs)
+        HttpTrace.script([wire_ok(), wire_ok()])
+        NavigationProbe.event("ready", "")
+        let first = start_navigation(mut jobs, mut tabs.all[0])?
+        defer std.sys.Net.close_quiet(move first)
+        after(mut tabs, mut jobs)
+        after(mut tabs, mut jobs, 199)
+        assert jobs.len() == 1 && tabs.all[0].history.is_empty()
+        after(mut tabs, mut jobs, 1)
+        let committed = tab_response(first)?
+        assert bw.text(committed, "title") == "localhost" && !bw.flag(committed, "loading")
+        NavigationProbe.event("loading", "")
+        let slow = start_navigation(mut jobs, mut tabs.all[0], TEST_LANDED)?
+        defer std.sys.Net.close_quiet(move slow)
+        after(mut tabs, mut jobs)
+        after(mut tabs, mut jobs, 5000)
+        assert bw.flag(tab_response(slow)?, "loadFailed") && jobs.is_empty()
+        assert list_tabs(tabs, false) == "[$committed]" && tabs.all[0].content.web == 1
+        assert NavigationProbe.trace().gone == [2]
+    }
+}
+
+test "Reviewed mod preview widths reach the renderer and each view is released once" {
+    provide { TestNavigation } {
+        let tabs = fixture_browser()
+        let page = bw.ModCapture { html: "<title>Card</title>", width: 640 }
+        assert !bw.valid_mod_capture(page)
+        for width in [420u64, 1200u64] {
+            page.width = width
+            assert bw.valid_mod_capture(page)
+            let doc = document(page.html, "")?
+            let frame = start_frame(tabs.engine, doc, std.sys.Clock.now(), page.width)?
+            assert NavigationProbe.trace().width == width
+            assert frame_ready(mut frame, std.sys.Clock.now())?
+            PageFrames.discard(move frame.content)
+        }
+        assert NavigationProbe.trace().gone == [1, 2]
+    }
+}

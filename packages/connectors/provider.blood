@@ -23,11 +23,15 @@ priv fn assigned_server(assigned: Option<Vec<str>>, name: str) -> bool {
 priv fn persistent(root: str, cwd: str, writes: bool, assigned: Option<Vec<str>> = .None,
     renewing: str = "") -> Sources
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Keyring } fails { Problem } {
-    let files = files_for(root, [std.path.normalize(cwd)])
+    // A trust decision rebuilds every persistent session on its next turn.
+    // Use the same snapshot for selection and for invalidating older handles,
+    // including those opened from another checkout of the same project.
+    let trust = trust_store(root) ?? "{}"
+    let files = files_with_trust(root, [std.path.normalize(cwd)], trust)
     let index = credential_index(root)?
     let seen: Vec<str> = []
     let launches: Vec<Launch> = []
-    let fingerprint = ""
+    let fingerprint = if trust == "{}" { "" } else { digest("mcp/trust\0$trust") }
     if assigned.is_some() { fingerprint.push(digest(std.json.encode(assigned))) }
     for file in files {
         if file.trusted { fingerprint.push("${digest(file.path)}${file.hash}") }
@@ -96,6 +100,7 @@ priv struct Verified {
     server: str,
     grant: str,
     definition: str,
+    @std.Json(omit_empty: true) read_only: Option<bool> = .None,
     @std.Json(omit_empty: true) renewal: str = ""
 }
 
@@ -186,53 +191,58 @@ priv layer StartupSignal(stop: std.sync.Atomic<u32>): Cancellation {
     fn cancelled() -> bool { stop.load(std.sync.Ordering.Acquire) != 0 }
 }
 
-priv fn discover_tools(launch: Launch, secrets: Vec<str>) -> str needs { std.sys.Clock, std.sys.Process, Cancellation } fails { Problem } {
+priv fn discover_tools(launch: Launch, secrets: Vec<str>, guide: bool) -> str
+    needs { std.sys.Clock, std.sys.Process, Cancellation } fails { Problem } {
     checkpoint()?
     if !ready(launch,secrets) { fail Problem { message: "Configuration unavailable." } }
     let x = begin(launch.server,"","{}")?
-    perform(launch,mut x,secrets)?
+    x.guide = guide
+    let tools = perform(launch,mut x,secrets)?
+    if guide && tools != "[]" { return bw.put(bw.ok(tools),"guide",turn_guide(x)) }
+    bw.ok(tools)
 }
 
-priv fn discover(launch: Launch, secrets: Vec<str>, stop: std.sync.Atomic<u32>) -> str needs { std.sys.Clock, std.sys.Process } {
+priv fn discover(launch: Launch, secrets: Vec<str>, stop: std.sync.Atomic<u32>, guide: bool) -> str
+    needs { std.sys.Clock, std.sys.Process } {
     if !launch.startup_error.is_empty() { return bw.err(scrub(launch.startup_error,secrets)) }
     provide { StartupSignal(stop) } {
-        let value = discover_tools(launch,secrets) catch {
+        discover_tools(launch,secrets,guide) catch {
             Problem { message, .. } => return bw.err(scrub("MCP server \"${launch.server.name}\": $message", secrets))
         }
-        bw.ok(value)
     }
 }
 
-priv fn discover_all(launches: Vec<Launch>, secrets: Vec<str>, stop: std.sync.Atomic<u32>) -> Vec<str>
+priv fn discover_all(launches: Vec<Launch>, secrets: Vec<str>, stop: std.sync.Atomic<u32>, guide: bool) -> Vec<str>
     needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     if launches.is_empty() { return [] }
-    if launches.len() == 1 { return [discover(launches[0], secrets, stop)] }
+    if launches.len() == 1 { return [discover(launches[0], secrets, stop,guide)] }
     std.tasks.for_n_bounded<str>(launches.len(), 32, |i: u64| -> str {
-        discover(launches[i], secrets, stop)
+        discover(launches[i], secrets, stop,guide)
     })
 }
 
 priv fn preflight(root: str, cwd: str, path: str, ephemeral: bool, policy: str, assigned: Option<Vec<str>> = .None) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks, Keyring } fails { Problem } {
     let stop = std.sync.Atomic.new<u32>(0)
-    startup(root,cwd,path,ephemeral,policy,assigned,stop)?
+    startup(root,cwd,path,ephemeral,policy,assigned,stop)?.tools
 }
 
-priv fn startup(root: str, cwd: str, path: str, ephemeral: bool, policy: str, assigned: Option<Vec<str>>, stop: std.sync.Atomic<u32>) -> str
+priv fn startup(root: str, cwd: str, path: str, ephemeral: bool, policy: str, assigned: Option<Vec<str>>, stop: std.sync.Atomic<u32>,
+    guide: bool = false) -> PreparedCatalog
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks, Keyring } fails { Problem } {
-    if ephemeral && path.is_empty() { return "[]" }
+    if ephemeral && path.is_empty() { return PreparedCatalog {} }
     if !bw.local_path(root) || !bw.local_path(cwd) { fail invalid() }
     let file = receipt_path(root, cwd, path, ephemeral)
     if !ephemeral && path.is_empty() && !(std.sys.Fs.exists(file) ?? false) &&
         !(std.sys.Fs.exists(global_path(root)) ?? false) && !(std.sys.Fs.exists(std.path.join(cwd, ".mcp.json")) ?? false) {
-        return "[]"
+        return PreparedCatalog {}
     }
     let issued = bw.id()
     publish_receipt(root, file, Receipt { issued: issued.clone(), entries: [], assigned: assigned.clone() }, true)?
     provide { StartupSignal(stop) } { checkpoint()? }
     if assigned is .Some(ids) {
         if ephemeral || !path.is_empty() { fail invalid() }
-        if ids.is_empty() { return "[]" }
+        if ids.is_empty() { return PreparedCatalog {} }
     }
     if !ephemeral && path.is_empty() { renew_for_start(root, cwd, policy == "yolo", assigned)? }
     let source = sources(root, cwd, path, ephemeral, policy, assigned)?
@@ -240,11 +250,13 @@ priv fn startup(root: str, cwd: str, path: str, ephemeral: bool, policy: str, as
     for launch in source.launches {
         if launch.server.required && !ready(launch, secrets) { fail invalid() }
     }
-    let replies = discover_all(source.launches, secrets, stop)
+    let replies = discover_all(source.launches, secrets, stop,guide)
     provide { StartupSignal(stop) } { checkpoint()? }
     let tools: Vec<str> = []
     let entries: Vec<Verified> = []
     let reports: Vec<Observation> = []
+    let guides: Vec<str> = []
+    let guide_bytes: u64 = 2
     let bytes: u64 = 2
     for i in 0..replies.len() {
         let reply = replies[i]
@@ -256,13 +268,22 @@ priv fn startup(root: str, cwd: str, path: str, ephemeral: bool, policy: str, as
             std.os.eprint("$message\n") catch { std.os.Errno { .. } => continue }
             continue
         }
+        if guide {
+            let text = bw.raw(reply,"guide")
+            let row = "${bw.q(server.name)}:$text"
+            if text != "null" && guide_bytes + row.len() + 1 <= 65536 {
+                guide_bytes += row.len() + 1
+                guides.push(move row)
+            }
+        }
         let id = server_id(source, policy, source.launches[i])
         for item in bw.items(bw.raw(reply, "value")) {
             bytes += item.len() + 1
             if bytes > MAX_MESSAGE { fail Problem { message: "MCP tool catalog too large." } }
             let grant = grant_id(id, bw.text(item, "tool"), bw.text(item, "access"))
             let renewal = read_renewal(source,policy,source.launches[i],bw.text(item,"tool"),bw.text(item,"access"))
-            entries.push(Verified { server: id.clone(), grant, definition: digest(item), renewal })
+            let read_only: Option<bool> = if bw.flag(item,"readOnly") { .Some(true) } else { .None }
+            entries.push(Verified { server: id.clone(), grant, definition: digest(item), renewal, read_only })
             tools.push(item.clone())
         }
     }
@@ -271,7 +292,7 @@ priv fn startup(root: str, cwd: str, path: str, ephemeral: bool, policy: str, as
     if !entries.is_empty() || !reports.is_empty() || !ask_source.is_empty() {
         publish_receipt(root, file, Receipt { issued, entries, reports, ask_source, assigned: assigned.clone() }, false)?
     }
-    "[${std.text.join(tools, ",")}]"
+    PreparedCatalog { tools: "[${std.text.join(tools, ",")}]", guides: "{${std.text.join(guides,",")}}" }
 }
 
 /// Run discovery shares one host-owned cancellation flag across all probes.
@@ -280,8 +301,8 @@ pub fn prepare_run(root: str, cwd: str, config_path: str, policy: str, stop: std
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks } {
     let path = run_path(cwd,config_path)
     provide { SystemKeyring } {
-        let tools = startup(root,cwd,path,true,policy,.None,stop) catch { Problem { message, .. } => return bw.err(message) }
-        bw.ok(tools)
+        let catalog = startup(root,cwd,path,true,policy,.None,stop) catch { Problem { message, .. } => return bw.err(message) }
+        bw.ok(catalog.tools)
     }
 }
 

@@ -1,0 +1,110 @@
+/// Deferred MCP reads can overlap only after the foreground has resolved
+/// the exact tools and permissions. Preserve a separate, ordered lane for
+/// pending approvals, loading namespaces and calls with thread side effects.
+/// Adapted from Werk control/loop/tool-runner.ts (Apache-2.0).
+namespace host
+
+priv struct DeferredRead {
+    binding: str
+    thread: str
+    server: str
+    tool: str
+    arguments: str
+    config: str
+}
+
+/// Require exactly one ready read grant. Never infer access from a model
+/// argument, a namespace name or a discovered tool's annotation alone.
+priv fn granted_read(r: Run, call: core.Call) -> bool {
+    if call.name != "call_tool" || r.turn.policy != "auto" || r.turn.id != r.owner ||
+        r.turn.approved || r.turn.action != "null" || r.mcp_question.is_some() ||
+        bw.num(r.options,"agentDepth") != 0 || bw.flag(r.options,"serverTurn") ||
+        bw.flag(r.options,"reviewProfile") || bw.flag(r.options,"unattended") ||
+        !bw.text(r.options,"dispatchId").is_empty() || !bw.text(r.options,"taskRoute").is_empty() ||
+        app_bot_turn(r.options) || bot_event_intent(r.options,r.prior_events) != "null" ||
+        mod_registered_call(call) || app_call(call) || mcp_app_call(call).is_some() ||
+        bw.keys(call.input).len() != 3 || !bw.unique_json(call.input) || !core.mcp_arguments(call.input).starts_with("{") {
+        return false
+    }
+    let server = bw.text(call.input,"namespace")
+    let tool = bw.text(call.input,"tool")
+    if server.is_empty() || tool.is_empty() || one_of(["werk","loop"],server) { return false }
+    let found = false
+    for grant in bw.items(r.grants) {
+        if bw.text(grant,"namespace") != server || bw.text(grant,"tool") != tool { continue }
+        if found || bw.text(grant,"access") != "read" || bw.flag(grant,"loading") ||
+            bw.raw(grant,"ready") == "false" || bw.raw(grant,"readOnly") == "false" { return false }
+        found = true
+    }
+    found
+}
+
+priv fn ready_read(home: Home, r: Run, call: core.Call) -> Option<DeferredRead> needs { Services } {
+    if !granted_read(r,call) { return .None }
+    let server = bw.text(call.input,"namespace")
+    let tool = bw.text(call.input,"tool")
+    let arguments = core.mcp_arguments(call.input)
+    let target = forge_mcp_binding(home,r,server,tool,arguments) catch { Problem { .. } => return .None }
+    if target.action != "null" || target.google { return .None }
+    let ephemeral = bw.flag(r.options,"ephemeral")
+    let config = if ephemeral { bw.text(r.options,"mcpConfig") } else { "" }
+    // A worker cannot borrow the foreground environment. If re-resolving
+    // without it changes the receipt, take the ordinary foreground path.
+    let identity = provide { std.sys.Env.Empty } {
+        connectors.tool_identity(home.root,home.cwd,r.turn.policy,server,tool,arguments,config,ephemeral)
+    }
+    let verified = bw.raw(identity,"value")
+    if !bw.flag(identity,"ok") || bw.text(verified,"access") != "read" ||
+        bw.text(verified,"binding") != target.binding { return .None }
+    .Some(DeferredRead { binding:target.binding.clone(),thread:r.owner.clone(),server,tool,arguments,config })
+}
+
+/// The thread connector still checks follow handles and literal item IDs.
+/// A background read has no right to reply to, deliver or mutate a follow.
+priv layer ReadOnlyFollow: connectors.FollowSink {
+    fn allowed(thread: str, input: str) -> bool { false }
+    fn idle(thread: str) -> bool { false }
+    fn deliver(thread: str, update: str) -> bool { false }
+}
+
+priv layer DeferredStop(stop: std.sync.Atomic<u32>): connectors.Cancellation {
+    fn cancelled() -> bool { stop.load(std.sync.Ordering.Acquire) != 0 }
+}
+
+priv fn send_deferred(job: ToolJob, stop: std.sync.Atomic<u32>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(read) = job.deferred else { return bw.err("No verified read available.") }
+    if job.policy != "auto" || stop.load(std.sync.Ordering.Acquire) != 0 { return bw.err("Cancelled") }
+    provide { std.sys.Env.Empty, DeferredStop(stop), ReadOnlyFollow } {
+        if job.ephemeral {
+            return connectors.invoke_bound(job.root,job.cwd,job.policy,read.server,read.tool,read.arguments,
+                read.binding,read.config,true)
+        }
+        connectors.invoke_in_thread(job.root,job.cwd,job.policy,read.thread,read.server,read.tool,read.arguments,
+            "","null",read.binding)
+    }
+}
+
+priv fn read_group(jobs: Vec<ToolJob>, stop: std.sync.Atomic<u32>, done: std.sync.Atomic<u32>)
+    -> Vec<JobResult> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    defer { done.store(1,std.sync.Ordering.Release) }
+    std.tasks.par_map(jobs.view_of(), |job: ToolJob| -> JobResult {
+        if !job.blocked.is_empty() { return JobResult { response:job.blocked.clone(),start:0,end:0 } }
+        let start = std.num.max(bw.now(),1)
+        let response = send_deferred(job,stop)
+        JobResult { response,start,end:std.num.max(start,bw.now()) }
+    })
+}
+
+priv fn deferred_jobs(home: Home, r: Run, jobs: Vec<ToolJob>) -> Vec<JobResult> needs { Runtime } {
+    let stop = std.sync.Atomic.new<u32>(0)
+    let done = std.sync.Atomic.new<u32>(0)
+    scope {
+        let task = fork { read_group(jobs,stop,done) }
+        while done.load(std.sync.Ordering.Acquire) == 0 {
+            if cancelled(home.root,r.owner,r.token) { stop.store(1,std.sync.Ordering.Release); break }
+            std.sys.Clock.sleep(std.time.millis(3))
+        }
+        task.join_ok()
+    }
+}

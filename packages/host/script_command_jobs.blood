@@ -1,0 +1,174 @@
+namespace host
+
+/// A job id is data. Never treat it as a process id or an arbitrary path.
+priv fn script_job_id(id: str) -> bool {
+    let suffix = id.strip_prefix("job_") ?? ""
+    if suffix.len() != 32 { return false }
+    for i in 0..suffix.len() {
+        let c = suffix.byte(i)
+        if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn stop_script_job(home: Home, thread: str, id: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let absent = "There is no active background command for that job."
+    if !identifier(thread) || !script_job_id(id) { fail problem(absent) }
+    let token = bw.load(turn_path(home.root,thread,"active"),"")
+    let marker = turn_path(home.root,thread,id)
+    if token.is_empty() || bw.load(marker,"") != token { fail problem(absent) }
+    let path = turn_path(home.root,thread,"stop-$id")
+    if !bw.save(path,token) { fail problem("Could not deliver the stop request.") }
+    if bw.load(marker,"") != token { discard_file(path) }
+    "null"
+}
+
+priv fn script_user_stops(home: Home, r: Run, scripts: scriptkit.SessionState) needs { Runtime } {
+    if !persistent(r) || r.token.is_empty() { return }
+    let rows = bw.raw(scriptkit.command_job(scripts,"list",""),"value")
+    for row in bw.items(rows) {
+        let id = bw.text(row,"id")
+        if !script_job_id(id) { continue }
+        let path = turn_path(home.root,r.turn.id,"stop-$id")
+        if bw.load(path,"") == r.token {
+            let _ = scriptkit.command_job(scripts,"stop",id,"",.User)
+            discard_file(path)
+        }
+    }
+}
+
+priv fn script_job_events(home: Home, mut r: Run, scripts: scriptkit.SessionState) needs { Runtime } {
+    let events = scriptkit.command_updates(scripts)
+    if events.is_empty() { return }
+    // A pending card must stay the final event. It has not yet been
+    // published. Put any shutdown notices immediately before it.
+    let pending = ""
+    if r.turn.status == "awaiting-approval" && r.turn.events.len() > r.turn.persistence_offset &&
+        bw.text(r.turn.events[r.turn.events.len()-1],"type") == "approval.request" {
+        pending = r.turn.events.pop() ?? ""
+        if !pending.is_empty() { r.turn.sequence -= 1 }
+    }
+    let i: u64 = 0
+    while i < events.len() {
+        let item = events[i].clone()
+        i += 1
+        if bw.raw(item,"chunk").starts_with("\"") {
+            core.emit(mut r.turn,"tool.output",item[1..item.len()-1].clone())
+            continue
+        }
+        let id = bw.text(item,"jobId")
+        if !script_job_id(id) { continue }
+        let marker = turn_path(home.root,r.turn.id,id)
+        if bw.text(item,"state") == "running" {
+            if r.token.is_empty() || !bw.save(marker,r.token) {
+                let _ = scriptkit.command_job(scripts,"stop",id)
+                for ended in scriptkit.command_updates(scripts) { events.push(ended.clone()) }
+            }
+        } else {
+            discard_file(marker)
+            discard_file(turn_path(home.root,r.turn.id,"stop-$id"))
+        }
+        core.emit(mut r.turn,"job.updated",item[1..item.len()-1].clone())
+    }
+    if !pending.is_empty() {
+        r.turn.events.push(bw.put(pending,"seq","${r.turn.sequence}"))
+        r.turn.sequence += 1
+    }
+}
+
+priv fn finish_script_jobs(home: Home, mut r: Run, scripts: scriptkit.SessionState) needs { Runtime } {
+    script_user_stops(home,r,scripts)
+    scriptkit.close_background(scripts)
+    scriptkit.release_commands(scripts)
+    script_job_events(home,mut r,scripts)
+}
+
+// Publish while a script still has a foreground operation in progress.
+// Otherwise an earlier handoff in a group cannot be stopped by the user
+// until every other member of the group has returned.
+priv fn flush_script_jobs(home: Home, mut r: Run, scripts: scriptkit.SessionState) -> bool needs { Runtime } {
+    if r.turn.status != "running" { return false }
+    script_job_events(home,mut r,scripts)
+    if r.turn.persistence_offset < r.turn.events.len() {
+        publish(home,mut r) catch {
+            Problem { message } => {
+                core.terminate(mut r.turn,"failed",message)
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn script_wait_command(home: Home, mut r: Run, scripts: scriptkit.SessionState, id: str) -> str needs { Runtime } {
+    let next_signal: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= next_signal {
+            if check_cancel(home,mut r) {
+                scriptkit.release_commands(scripts,id)
+                return bw.err("The command was cancelled.")
+            }
+            script_user_stops(home,r,scripts)
+            advance_job_scripts(home,mut r,scripts)
+            if !flush_script_jobs(home,mut r,scripts) {
+                scriptkit.release_commands(scripts,id)
+                return bw.err("Failed to publish command progress.")
+            }
+            next_signal = now.saturating_add(50_000_000)
+        }
+        let result = scriptkit.poll_command(scripts,id)
+        if !result.is_empty() {
+            script_job_events(home,mut r,scripts)
+            return result
+        }
+        std.sys.Clock.sleep(std.time.millis(8))
+    }
+}
+
+priv fn script_bg_request(home: Home, mut r: Run, scripts: scriptkit.SessionState,
+    item: scriptkit.CatalogCall, mut access: ScriptAccess) -> scriptkit.CatalogReply needs { Runtime } {
+    if !script_job_access(home,r) || !access.pending.is_empty() {
+        return scriptkit.CatalogReply { error:"This turn has no background command access.", denied:true }
+    }
+    let method = item.tool
+    if method == "timer" {
+        let stop_at = std.num.min(item.deadline_ns,std.sys.Clock.now().saturating_add(bw.num(item.arguments,"ms") * 1_000_000))
+        loop {
+            if check_cancel(home,mut r) { return scriptkit.CatalogReply { stop:true } }
+            script_user_stops(home,r,scripts)
+            advance_job_scripts(home,mut r,scripts)
+            if !flush_script_jobs(home,mut r,scripts) { return scriptkit.CatalogReply { stop:true } }
+            let now = std.sys.Clock.now()
+            if now >= stop_at { break }
+            let ms = std.num.min<u64>(50,(stop_at-now+999999)/1_000_000)
+            std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        }
+        return scriptkit.CatalogReply { value:"null",read_only:true }
+    }
+    access.changed = true
+    let id = bw.text(item.arguments,"id")
+    let stop_at = std.num.min(item.deadline_ns,std.sys.Clock.now().saturating_add(bw.num(item.arguments,"ms") * 1_000_000))
+    let next_signal: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        let note = if now >= stop_at { "timeout" } else { "" }
+        if now >= next_signal {
+            if check_cancel(home,mut r) { return scriptkit.CatalogReply { stop:true } }
+            script_user_stops(home,r,scripts)
+            if method != "stop" { advance_job_scripts(home,mut r,scripts) }
+            if method == "wait" && !access.steered && workspace.delivery(home.root,r.turn.id).steer != "null" {
+                access.steered = true
+                note = "Stopped waiting because the user sent a message. Reply to them before waiting again."
+            }
+            next_signal = now.saturating_add(50_000_000)
+        }
+        let result = scriptkit.background_result(scripts,method,id,note)
+        if !flush_script_jobs(home,mut r,scripts) { return scriptkit.CatalogReply { stop:true } }
+        if !result.is_empty() {
+            if !bw.flag(result,"ok") { return scriptkit.CatalogReply { error:bw.text(result,"error") } }
+            return scriptkit.CatalogReply { value:bw.raw(result,"value") }
+        }
+        std.sys.Clock.sleep(std.time.millis(8))
+    }
+}

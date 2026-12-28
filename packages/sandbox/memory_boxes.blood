@@ -1,0 +1,190 @@
+/// A local stand-in for provider-backed workspaces. Each provided instance
+/// owns an independent, bounded set of POSIX volumes with no host path.
+namespace sandbox
+
+priv const MEMORY_WORKDIR: str = "/workspace"
+priv const VOLUME_ENTRIES: u64 = 2048
+priv const VOLUME_BYTES: u64 = 8 * 1024 * 1024
+
+priv struct VolumeEntry {
+    data: str = ""
+    stat: BoxStat
+}
+
+priv struct BoxVolume {
+    id: str
+    running: bool = true
+    clock: u64 = 0
+    bytes: u64 = 0
+    files: Map<str, VolumeEntry> = Map.new<str, VolumeEntry>()
+}
+
+priv fn box_path(root: str, path: str) -> bool {
+    if path.len() > MAX_PATH || !is_inside(root, path) { return false }
+    if path == root { return true }
+    let suffix = path[root.len() + 1..].clone()
+    let parts = suffix.split("/")
+    if parts.is_empty() || parts.len() > MAX_DEPTH { return false }
+    for part in parts {
+        if part == "" || part == "." || part == ".." || part.len() > 255 || part.contains("\\") || !printable(part) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn live_volume(boxes: Vec<BoxVolume>, id: str, path: str) -> u64 fails { BoxError } {
+    if !box_path(MEMORY_WORKDIR, path) { fail invalid_box("Path is outside the box workspace") }
+    for i in 0..boxes.len() {
+        if boxes[i].id == id {
+            if !boxes[i].running { fail BoxError { kind: .Stopped, message: "Box $id is not running" } }
+            return i
+        }
+    }
+    fail BoxError { kind: .Gone, status: 404, message: "No box $id" }
+}
+
+priv fn volume_stat(volume: BoxVolume, path: str) -> Option<BoxStat> {
+    let .Some(row) = volume.files.get_view(path) else { return .None }
+    .Some(row.stat)
+}
+
+priv fn directory_item(at: u64) -> VolumeEntry {
+    VolumeEntry { stat: BoxStat { directory: true, size: 0, mtime_ms: at } }
+}
+
+priv fn save_volume(mut volume: BoxVolume, path: str, body: Option<str>) fails { BoxError } {
+    let size = if body is .Some(data) { data.len() } else { 0 }
+    if size > MAX_FILE { fail box_limit() }
+    let previous = volume_stat(volume, path)
+    let old_size: u64 = 0
+    if previous is .Some(item) {
+        if item.directory != body.is_none() { fail invalid_box("Box path has a different file type") }
+        if item.directory { return }
+        old_size = item.size
+    }
+    let missing: Vec<str> = []
+    let parts = path[MEMORY_WORKDIR.len() + 1..].clone().split("/")
+    let parent = MEMORY_WORKDIR.clone()
+    for i in 0..parts.len() - 1 {
+        parent.push("/${parts[i]}")
+        if volume_stat(volume, parent) is .Some(item) {
+            if !item.directory { fail invalid_box("Expected a box directory") }
+        } else { missing.push(parent.clone()) }
+    }
+    let extra: u64 = if previous.is_some() { 0 } else { 1 }
+    if volume.files.len() + missing.len() + extra > VOLUME_ENTRIES || volume.bytes - old_size + size > VOLUME_BYTES {
+        fail box_limit()
+    }
+    // No mutation until the entire parent chain and the byte budget fit.
+    volume.clock += 1
+    for ancestor in missing { volume.files.insert(ancestor.clone(), directory_item(volume.clock)) }
+    let row = if body is .Some(text) {
+        VolumeEntry { data: text.clone(), stat: BoxStat { directory: false, size, mtime_ms: volume.clock } }
+    } else { directory_item(volume.clock) }
+    volume.files.insert(path.clone(), move row)
+    volume.bytes = volume.bytes - old_size + size
+}
+
+priv fn list_volume(volume: BoxVolume, path: str) -> Vec<BoxEntry> fails { BoxError } {
+    let .Some(parent) = volume_stat(volume, path) else { fail no_file(path) }
+    if !parent.directory { fail invalid_box("Expected a box directory") }
+    let entries: Vec<BoxEntry> = []
+    let prefix = "$path/"
+    volume.files.for_each { key, value =>
+        if key.starts_with(prefix) {
+            let name = key[prefix.len()..]
+            if !name.contains("/") { entries.push(BoxEntry { name: name.clone(), directory: value.stat.directory }) }
+        }
+    }
+    entries.sort_by_key { entry => entry.name.clone() }
+    entries
+}
+
+priv fn close_volumes(move pool: std.sync.Mutex<Vec<BoxVolume>>) {
+    let _ = std.sync.Mutex.into_inner(move pool)
+}
+
+pub layer MemoryBoxes: BoxProvider {
+    let pool: std.sync.Mutex<Vec<BoxVolume>> = std.sync.Mutex.new<Vec<BoxVolume>>([])
+    defer close_volumes(move pool)
+
+    fn info() -> BoxProviderInfo { BoxProviderInfo { name: "local", workdir: MEMORY_WORKDIR } }
+
+    fn create(_options: BoxCreate) -> str fails { BoxError } {
+        pool.with { mut boxes =>
+            if boxes.len() >= 8 { fail box_limit() }
+            let id = "local-${std.sync.next_unique_id()}"
+            let volume = BoxVolume { id: id.clone() }
+            volume.files.insert(MEMORY_WORKDIR.clone(), directory_item(0))
+            boxes.push(move volume)
+            id
+        }
+    }
+
+    fn start(id: str) fails { BoxError } {
+        pool.with { mut boxes =>
+            let at = for i in 0..boxes.len() {
+                if boxes[i].id == id { break i }
+            } else { fail BoxError { kind: .Gone, status: 404, message: "No box $id" } }
+            boxes[at].running = true
+        }
+    }
+
+    fn stop(id: str) fails { BoxError } {
+        pool.with { mut boxes =>
+            for i in 0..boxes.len() {
+                if boxes[i].id == id { boxes[i].running = false; break }
+            }
+        }
+    }
+
+    fn destroy(id: str) fails { BoxError } {
+        pool.with { mut boxes =>
+            for i in 0..boxes.len() {
+                if boxes[i].id == id {
+                    let _ = boxes.remove(i) catch { NotFound {} => break }
+                    break
+                }
+            }
+        }
+    }
+
+    fn mkdir(id: str, path: str) fails { BoxError } {
+        pool.with { mut boxes =>
+            let at = live_volume(boxes, id, path)?
+            save_volume(mut boxes[at], path, .None)?
+        }
+    }
+
+    fn write_file(id: str, path: str, text: str) fails { BoxError } {
+        if text.len() > MAX_FILE { fail box_limit() }
+        pool.with { mut boxes =>
+            let at = live_volume(boxes, id, path)?
+            save_volume(mut boxes[at], path, .Some(text.clone()))?
+        }
+    }
+
+    fn read_bytes(id: str, path: str) -> Vec<u8> fails { BoxError } {
+        pool.with { boxes =>
+            let at = live_volume(boxes, id, path)?
+            let .Some(file) = boxes[at].files.get_view(path) else { fail no_file(path) }
+            if file.stat.directory { fail invalid_box("Expected a box file") }
+            std.bytes.of_str(file.data)
+        }
+    }
+
+    fn stat(id: str, path: str) -> Option<BoxStat> fails { BoxError } {
+        pool.with { boxes =>
+            let at = live_volume(boxes, id, path)?
+            volume_stat(boxes[at], path)
+        }
+    }
+
+    fn list(id: str, path: str) -> Vec<BoxEntry> fails { BoxError } {
+        pool.with { boxes =>
+            let at = live_volume(boxes, id, path)?
+            list_volume(boxes[at], path)?
+        }
+    }
+}

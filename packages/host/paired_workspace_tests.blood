@@ -1,0 +1,284 @@
+/// SDK session tests adapted from Werk context/system-prompt.test.ts
+/// (Apache-2.0). Only the local Responses fixture receives a request.
+/// There is no configured account or environment credential.
+namespace host
+
+priv struct PromptExchange {
+    history: Vec<str>
+    body: str
+    first: Vec<str>
+    key: str
+    system: str
+}
+
+priv fn cached_exchange(listener: std.os.Fd, source: context.WorkspaceSource, id: str, prompt: str,
+    history: Vec<str>, reply: str = "ok", model: str = "openai/gpt-6") -> PromptExchange
+    needs { Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    let opts = bw.put(bw.put(source.options,"prompt",bw.q(prompt)),"model",bw.q(model))
+    let turn = core.start(id,source.workspace_key,opts,core.array(history),core.role_message("user",prompt),0,bw.now())
+    assert core.watch_history(mut turn)
+    assert context.announce_workspace(mut turn,source).is_some()
+    send_cached_exchange(listener,source,mut turn,history,reply,model)?
+}
+
+priv fn send_cached_exchange(listener: std.os.Fd, source: context.WorkspaceSource, mut turn: core.Turn,
+    history: Vec<str>, reply: str, model: str) -> PromptExchange
+    needs { Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    let marked = turn.messages.clone()
+    assert core.may_call_model(mut turn)
+    let system = context.build_system_prompt(source.extra,.None,bw.raw(source.options,"namespaces") != "null")
+    let port = std.sys.Net.local_port(listener)?
+    let connection = "{\"model\":${bw.q(model)},\"baseUrl\":\"http://127.0.0.1:$port/v1\",\"apiKey\":\"local-prompt-fixture\",\"stream\":true,\"tools\":[]}"
+    let request = context.workspace_request(turn,system,connection)
+    let response = stream_reply(["{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output_text\":${bw.q(reply)},\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}"])
+    let stop = std.sync.Atomic.new<u32>(0)
+    let (received,wire) = scope {
+        let server = fork { serve_steps(listener,[response.clone()],stop) }
+        let received = models.complete(request)
+        stop.store(1,std.sync.Ordering.Release)
+        (received,server.join_ok())
+    }
+    std.r#test.assert_msg(bw.flag(received,"ok"),bw.text(received,"error"))
+    assert wire.len() == 1 && wire[0].starts_with("POST /v1/responses ")
+    assert turn.messages == marked
+    core.receive(mut turn,bw.raw(received,"value"),bw.now())
+    core.finish(mut turn,"{}",1)
+    assert turn.status == "completed" && turn.text == reply
+    assert bw.text(turn.messages[turn.messages.len()-1],"role") == "assistant"
+    assert !core.array(turn.events).contains("contextPrefixChars") && !core.array(turn.events).contains("<context>")
+    let saved = history.clone()
+    for edit in core.take_checkpoints(mut turn) { assert core.apply_checkpoint(mut saved,edit) }
+    assert saved == turn.messages
+    let body = request_body(wire[0])
+    assert !body.contains("contextWorkspaceKey") && !body.contains("contextPrefixChars") && !body.contains("contextFull")
+    assert !body.contains("local-prompt-fixture") && !body.contains("providerOptions")
+    let rows = bw.items(bw.raw(body,"input"))
+    assert rows.len() >= 2 && bw.text(rows[0],"role") == "system" && bw.text(rows[1],"role") == "user"
+    PromptExchange { history:saved,body:body.clone(),first:bw.items(bw.raw(rows[1],"content")),
+        key:bw.text(body,"prompt_cache_key"),system:rows[0].clone() }
+}
+
+priv fn workspace_source(h: Home, cwd: str, sections: Vec<context.PromptSection>, key: str,
+    ephemeral: bool = false) -> context.WorkspaceSource needs { Services, std.r#test.Asserts } {
+    let session = verified(knowledge.session_context(h.root,cwd,"","","",true,"{}"))
+    let settings = r#"{"policy":"ask","namespaces":[]}"#
+    if ephemeral { settings = bw.put(settings,"policy",bw.q("read-only")) }
+    let opts = workspace_context_options(at_home(h.root,cwd),settings,"")
+    context.WorkspaceSource { options:opts,cwd:cwd.clone(),extra:sections.clone(),workspace_key:key.clone(),
+        rules:bw.text(session,"rules"),ephemeral }
+}
+
+test "A session without a mounted folder refreshes its live project facts and sends one request without checkout or shell" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Empty } {
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let sections: Vec<context.PromptSection> = [context.PromptSection { slot:"app",title:"Project status" }]
+            context.refresh_context(mut sections) { item =>
+                if item.title == "Project status" { .Some("Child running") } else { .None }
+            }
+            let input = r#"{"policy":"ask","topLevel":["invented"],"gitStatus":"invented"}"#
+            let rows = context.build_context(input,"",sections,true)
+            assert rows.len() == 2 && rows[0].title == "Environment" && rows[1].title == "Project status"
+            assert !rows[0].body.contains("Workspace root") && !rows[0].body.contains("shell commands")
+            assert rows[1].body == "Child running"
+            let source = context.WorkspaceSource { options:input,extra:sections }
+            let response = cached_exchange(listener,source,"progress","Check progress",[])?
+            assert response.history.len() == 2 && bw.text(response.history[1],"role") == "assistant"
+            assert !response.body.contains("Workspace root") && !response.body.contains("shell commands")
+            assert !response.body.contains("invented") && response.body.contains("Child running")
+        }
+    }
+}
+
+test "A full context is followed by typed text a single changed skill and a quiet restart with identical system guidance" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-context-reload")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let skills = context.PromptSection { slot:"skills",title:"Skills",body:"Skills guidance.",facts:"- deploy: Ships it." }
+            let source = workspace_source(h,h.cwd,[skills],"")
+            let a = cached_exchange(listener,source,"session","first",[],"a")?
+            let shared = "<context>\n# Skills\n- deploy: Ships it.\n\n# Tool catalog\nNo deferred tools are available."
+            let parts = bw.items(bw.raw(a.history[0],"content"))
+            let block = bw.text(parts[0],"text")
+            assert parts.len() == 2 && block.starts_with("$shared\n\n# Environment\n")
+            assert block.ends_with("\n\n# Top-level entries\n(empty)\n</context>") && bw.text(parts[1],"text") == "first"
+            let state = bw.raw(bw.raw(a.history[0],"providerOptions"),"rokura")
+            assert bw.num(state,"contextPrefixChars") == shared.len() && bw.flag(state,"contextFull")
+            assert bw.raw(state,"contextWorkspaceKey") == "null"
+            let b = cached_exchange(listener,source,"session","second",a.history,"b")?
+            assert bw.text(b.history[2],"content") == "second"
+            context.refresh_context(mut source.extra) { item => .Some("${item.facts}\n- review: Reviews code.") }
+            let c = cached_exchange(listener,source,"session","third",b.history,"c")?
+            let changes = bw.items(bw.raw(c.history[4],"content"))
+            assert changes.len() == 2 && bw.text(changes[1],"text") == "third"
+            let note = bw.text(changes[0],"text")
+            assert note.starts_with("<system_reminder>\n") && note.ends_with("replaces what was said before.\n\n# Skills (changes only)\n- added: review: Reviews code.\n</system_reminder>")
+            for omitted in ["deploy","Environment","Top-level","Tool catalog"] { assert !note.contains(omitted) }
+            let reopened = bw.items(core.array(c.history))
+            let d = cached_exchange(listener,source,"session","fourth",reopened,"d")?
+            assert d.history.len() == 8 && bw.text(d.history[6],"content") == "fourth"
+            assert a.system == b.system && a.system == c.system && a.system == d.system
+            assert !a.system.contains("deploy") && !a.system.contains("Workspace root")
+        }
+    }
+}
+
+test "Independent ephemeral checkouts share a marked rules prefix and cache key before checkout and task data" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-context-ephemeral")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let keys: Vec<str> = []
+            let prefixes: Vec<str> = []
+            for task in ["finder","verifier"] {
+                let dir = std.path.join(h.cwd,task)
+                assert bw.save(std.path.join(dir,"AGENTS.md"),"shared rule") && bw.save(std.path.join(dir,task),"")
+                let source = workspace_source(h,dir,[],"ephemeral-project-$task",true)
+                let run = cached_exchange(listener,source,task,task,[],"ok","openai/gpt-5.6")?
+                assert run.first.len() == 3 && bw.text(run.first[0],"type") == "input_text"
+                assert bw.text(run.first[0],"text").contains("shared rule")
+                assert bw.raw(run.first[0],"prompt_cache_breakpoint") == r#"{"mode":"explicit"}"#
+                assert !run.key.is_empty() && !run.key.contains(task) && !run.first[0].contains(dir)
+                assert bw.text(run.first[1],"text").contains(dir) && bw.text(run.first[2],"text") == task
+                keys.push(run.key.clone())
+                prefixes.push(run.first[0].clone())
+            }
+            assert keys.len() == 2 && keys[0] == keys[1] && prefixes[0] == prefixes[1]
+        }
+    }
+}
+
+priv fn workspace_exchange(h: Home, listener: std.os.Fd, id: str, file: str, key: str,
+    history: Vec<str> = []) -> PromptExchange needs { Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    let dir = std.path.join(h.cwd,bw.id())
+    assert bw.save(std.path.join(dir,"AGENTS.md"),"Use the project tools.") && bw.save(std.path.join(dir,file),"")
+    let source = workspace_source(h,dir,[
+        context.PromptSection { slot:"skills",title:"Skills",facts:"- deploy: Ships it." },
+        context.PromptSection { slot:"app",title:"Pages",facts:"This thread's pages folder: pages/$id/",own:true },
+        context.PromptSection { slot:"memory",title:"Long-term memory",facts:"- Deploys go out on Tuesdays." }
+    ],key)
+    let result = cached_exchange(listener,source,id,"task of $id",history)?
+    if history.is_empty() {
+        assert result.first.len() == 3 && bw.text(result.first[1],"text").contains(dir)
+        assert bw.text(result.first[1],"text").contains("# Top-level entries\nAGENTS.md\n$file\n")
+    }
+    result
+}
+
+test "Marked input prefixes share one project key and saved history retains its initial key after copying or moving" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-context-project")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let one = workspace_exchange(h,listener,"thread-1","a.ts","project-1")?
+            let other = workspace_exchange(h,listener,"thread-2","b.ts","project-1")?
+            let shared = bw.text(one.first[0],"text")
+            let own = bw.text(one.first[1],"text")
+            for part in one.first { assert bw.text(part,"type") == "input_text" }
+            assert bw.raw(one.first[0],"prompt_cache_breakpoint") == r#"{"mode":"explicit"}"#
+            assert bw.raw(one.first[1],"prompt_cache_breakpoint") == "null" && bw.raw(one.first[2],"prompt_cache_breakpoint") == "null"
+            assert shared == "<context>\n# Skills\n- deploy: Ships it.\n\n# Long-term memory\n- Deploys go out on Tuesdays.\n\n# Tool catalog\nNo deferred tools are available."
+            assert own.starts_with("\n\n# Environment\n- Workspace root: ")
+            assert own.contains("\n# Top-level entries\nAGENTS.md\na.ts\n\n# Pages\nThis thread's pages folder: pages/thread-1/\n\n# Project instructions\n")
+            assert own.ends_with("\nUse the project tools.\n</context>")
+            assert bw.text(one.first[2],"text") == "task of thread-1"
+            assert other.first[0] == one.first[0] && bw.text(other.first[1],"text").contains("\n# Top-level entries\nAGENTS.md\nb.ts\n")
+            let first_dir = own.split("\n")[3].clone()
+            assert first_dir.starts_with("- Workspace root: ") && !bw.text(other.first[1],"text").contains(first_dir)
+            assert one.key == "project-1" && other.key == "project-1"
+            let original = one.history[0].clone()
+            let parts = bw.items(bw.raw(original,"content"))
+            assert bw.text(original,"role") == "user" && parts.len() == 2
+            assert bw.text(parts[0],"text") == "$shared$own" && bw.text(parts[1],"text") == "task of thread-1"
+            for part in parts { assert bw.text(part,"type") == "text" && bw.raw(part,"providerOptions") == "null" }
+            let alone = workspace_exchange(h,listener,"thread-3","c.ts","")?
+            assert alone.key == "thread-3"
+            let copy = workspace_exchange(h,listener,"thread-5","a.ts","project-1",one.history)?
+            assert copy.key == "project-1"
+            let moved = workspace_exchange(h,listener,"thread-1","a.ts","project-2",one.history)?
+            assert moved.key == "project-1" && moved.history[0] == original
+            let older = workspace_exchange(h,listener,"thread-3","c.ts","project-1",alone.history)?
+            assert older.key == "thread-3"
+        }
+    }
+}
+
+test "A preparation failure leaves the first context and its project key for the next model request" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-context-retry")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let first = core.start("thread-1","project-1",r#"{"prompt":"first"}"#,"[]",core.role_message("user","first"),0,bw.now())
+            core.terminate(mut first,"failed","no tools yet")
+            core.finish(mut first,"{}",1)
+            assert first.steps == 0 && first.status == "failed" && first.messages.len() == 1
+            assert context.announced_context(first.messages).is_none() && context.workspace_key(first.messages).is_empty()
+            let result = cached_exchange(listener,workspace_source(h,h.cwd,[],"project-1"),"thread-1","second",first.messages)?
+            let roles: Vec<str> = []
+            for message in result.history { roles.push(bw.text(message,"role")) }
+            assert roles == ["user","user","assistant"]
+            assert result.key == "project-1" && result.body.contains("first") && result.body.contains("second")
+        }
+    }
+}
+
+test "Thread facts and running jobs follow the shared skills memory catalog and folder snapshot" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-context-own")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            assert bw.save(std.path.join(h.cwd,"AGENTS.md"),"Use tabs.")
+            let source = workspace_source(h,h.cwd,[
+                context.PromptSection { slot:"skills",title:"Skills",facts:"- deploy" },
+                context.PromptSection { slot:"app",title:"Pages",facts:"pages/t1/",own:true },
+                context.PromptSection { slot:"memory",title:"Long-term memory",facts:"- Ships on Tuesdays." }
+            ],"")
+            let input = bw.put(source.options,"jobs",bw.q("job_1 pnpm dev"))
+            let rows = context.build_context(input,h.cwd,source.extra,true,source.rules)
+            let titles: Vec<str> = []
+            for row in rows {
+                titles.push(row.title.clone())
+                assert row.own == (row.title == "Pages") && row.snapshot == (row.title == "Top-level entries")
+            }
+            assert titles == ["Environment","Top-level entries","Skills","Pages","Long-term memory","Tool catalog","Project instructions","Background commands"]
+            let rendered = context.render_workspace(rows)
+            let shared = rendered.text[..rendered.prefix_bytes].clone()
+            let own = rendered.text[rendered.prefix_bytes..].clone()
+            assert shared == "<context>\n# Skills\n- deploy\n\n# Long-term memory\n- Ships on Tuesdays.\n\n# Tool catalog\nNo deferred tools are available."
+            assert own.starts_with("\n\n# Environment\n")
+            assert own.contains("\n\n# Top-level entries\nAGENTS.md\n\n# Pages\npages/t1/\n\n# Project instructions\n")
+            assert own.contains("they win.\n## AGENTS.md\nUse tabs.\n\n# Background commands\n") && own.contains("job_1")
+            assert own.ends_with("\n</context>")
+        }
+    }
+}
+
+test "An empty directory outside a repository has no Git status section" {
+    provide { GitTestHost, gitops.LocalWorkspaceScans, gitops.SharedWorkspaceScans } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-context-no-repo")?
+        defer tmp.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+        let source = workspace_source(h,h.cwd,[],"")
+        let watch = one_folder(h.cwd)
+        let turn = new_workspace_turn("hello")
+        let rows = announce_watched_workspace(mut turn,source,mut watch,bw.now()) ?? []
+        assert rows[1].title == "Top-level entries" && rows[1].body == "(empty)"
+        for row in rows { assert row.title != "Git status" }
+        assert !context.render_context(rows).contains("Git status")
+    }
+}

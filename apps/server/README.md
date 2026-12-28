@@ -8,7 +8,7 @@ See [API.md](API.md) for HTTP examples, sync formats, storage operations and com
 
 ## Build and verify
 
-Use Blood 0.0.25 from the workspace root. The build uses the workspace members `apps/server`, `packages/bw`, `packages/cloudproject`, `packages/cloudstore`, `packages/protocol`, `packages/tasks`, `packages/workspace`, `packages/host` and the host’s transitive workspace dependencies.
+Use Blood 0.0.25 from the workspace root. The build uses the workspace members `apps/server`, `packages/bw`, `packages/cloudproject`, `packages/cloudstore`, `packages/files`, `packages/protocol`, `packages/tasks`, `packages/workspace`, `packages/host` and the host’s transitive workspace dependencies.
 
 ```sh
 blood check apps/server
@@ -21,7 +21,7 @@ apps/server/scripts/smoke-headless.sh "$PWD/apps/server/dist/server"
 
 The smoke script accepts `BLOOD=/path/to/blood`. By default it prefers the repository’s local toolchain if present. It runs a Blood client against the specified executable, using a temporary home, a random test bearer and an OS-assigned IPv4 loopback port. It tests public readiness, bearer auth, local PKCE login, authenticated host and sync calls, revocation, the exclusive state lock and SIGTERM shutdown. A loopback Chat Completions fixture checks a new conversation, resume, SSE, account isolation and cancellation. A loopback GCS fixture verifies that a second run of the packaged binary can restore a session, workspace, private scratchpad and binary object with an empty local cache. It resumes the same conversation and confirms that both answers persist in the restored thread. The native test suite also exercises conflicting writes, storage loss and an isolated OAuth transport. No live credentials or provider access are needed. The tests require `/usr/bin/curl` with support for `%header{}` in `--write-out`.
 
-The package declares `ffi: Ffi {}` and grants its `host` dependency `allow_ffi: true`. The server adds no global workspace grants. Keep the root `package.lock` available for dependencies of the host such as the `files` package’s Blood `regex` dependency. The executable provides `std.sys.Host`, `std.os.Libc`, pooled tasks and then `std.sys.Env.Snapshot` for workers. The listener needs networking, polling, clock, randomness, filesystem access, signal handling and standard I/O. Preview reads use the standard library’s descriptor-relative filesystem APIs. The host also needs DNS, subprocesses, environment and tasks. The cloud adapter uses the standard library’s filesystem and subprocess services. Run as a dedicated unprivileged OS user, with a minimal service environment and a private home.
+The package declares `ffi: Ffi {}` and grants its `host` and `files` dependencies `allow_ffi: true`. The server adds no global workspace grants. Keep the root `package.lock` available for dependencies of the host such as the `files` package’s Blood `regex` dependency. The executable provides `std.sys.Host`, `std.os.Libc`, pooled tasks and then `std.sys.Env.Snapshot` for workers. The listener needs networking, polling, clock, randomness, filesystem access, signal handling and standard I/O. Preview reads use the standard library’s descriptor-relative filesystem APIs. The host also needs DNS, subprocesses, environment and tasks. The cloud adapter uses the standard library’s filesystem and subprocess services. Run as a dedicated unprivileged OS user, with a minimal service environment and a private home.
 
 ## Start on loopback
 
@@ -77,6 +77,11 @@ The table gives suffixes for `BLOODYWERK_`. Empty values fall through to `N8N_WE
 
 Keep `WEB_DIR`, `FOLDERS` and `DATA_DIR` separate. The server rejects overlap and bearer files under web content, workspace folders or `DATA_DIR/server`. Keep secret files outside all three trees, readable only by the service account. Use a fresh service home with no personal CLI credentials or project configuration. The service cannot isolate untrusted tenants from the privileges of its OS user.
 
+Two optional settings require the exact names below and default to off.
+
+- `BLOODYWERK_TRUST_PROXY_CLIENT_IP=1` gives each client a separate rolling MCP OAuth rate limit. Only enable it behind the explicitly configured private TLS proxy when the proxy appends the direct client's numeric address to `X-Forwarded-For` on every request and no client can reach the listener directly. The server considers only the final address. Missing or malformed entries share one limit. The server keeps short-lived address hashes in memory and never accepts a forwarded identity.
+- `BLOODYWERK_CACHE_PREVIEW_ASSETS=1` allows private client caching of verified, content-addressed preview assets for a year. A client cache may retain downloaded assets after sign-out. Leave this off on shared devices, when a gateway injects authentication or when a preview can change at the same URL. HTML and staged attachments always use `no-store`.
+
 ## Authentication and TLS
 
 **Pairing** gives authorized devices the same owner workspace and privileges on files under `FOLDERS`. An authorized client requests and redeems a short-lived pairing code with its bearer. A trusted operator can do both steps locally and provision the returned device token over a secure channel. A six-digit code alone grants no access. Only share a folder dedicated to this service. Creating a project can create missing subdirectories beneath it. A change to the canonical shared folder selects a separate owner profile. Headless file deletion is permanent.
@@ -109,13 +114,16 @@ This feature requires Google sign-in, an HTTPS public origin and no shared folde
 | `BLOODYWERK_CLOUD_ACCOUNTS` | Comma-separated 16-character lowercase hex account IDs from authenticated `GET /api/me` replies. Wildcards are rejected. |
 | `BLOODYWERK_DAYTONA_API_KEY_FILE` | Absolute canonical path to a single-link regular file with mode 0400 or 0600, outside the state and web directories. Use a dedicated credential, distinct from operator, login and Google credentials. |
 | `BLOODYWERK_DAYTONA_TOOLBOX_URLS` | Comma-separated exact HTTPS toolbox base URLs approved by the operator, including any service prefix and excluding a trailing slash. No arbitrary ports, userinfo, query parameters or wildcards. |
-| `BLOODYWERK_ENABLE_CLOUD_EXEC` | Optional `1` for buffered commands on directly created guest machines. Defaults to `0`. The project workflow works with this disabled. |
+| `BLOODYWERK_ENABLE_CLOUD_EXEC` | Optional `1` for buffered and streaming commands on directly created guest machines. Defaults to `0`. The project workflow works with this disabled. |
+| `BLOODYWERK_CLOUD_STOP_ON_EXIT` | Optional `1` to stop project machines this process prepared or used when the server shuts down gracefully. Defaults to `0`. |
 
 Access is account-specific. Check `GET /api/capabilities` with an account session. Upload or create a project with a public GitHub URL and invoke `setupCloud` with an empty file list. Desktop folder bindings and Git transfers require a separate opt-in on the [desktop](../../packages/remote/README.md#cloud-host-requirements). The service never reads a desktop file or invokes a project command on the server host.
 
-Setup reserves and records a private machine before preparing repositories. Retry an interrupted setup to reuse that machine. `ready` describes the prepared Git checkouts. There is no automated dependency installer or model setup thread. Use `resetCloud` before replacing a project's repositories or deleting the project. It destroys the machine and its linked checkouts, including changes that stayed in the cloud. Remove unused direct machines with the provider's `delete` operation. Disabling the feature alone does not delete provider resources.
+Setup reserves and records a private machine before preparing repositories or explicitly requested empty scratch folders. Retry an interrupted setup to reuse that machine. `ready` describes the prepared folders. There is no automated dependency installer or model setup thread. Use `resetCloud` before replacing a project's sources or deleting the project. It destroys the machine and its linked checkouts, including changes that stayed in the cloud. Remove unused direct machines with the provider's `delete` operation. Disabling the feature alone does not delete provider resources.
 
-Only ownership and checkout metadata live in the account's private storage index. Client sync records cannot assign machines, set ownership labels or replace an active project's repository identities. Provider keys stay in the configured file. Keep private storage backups protected. A failed provider or storage call can require inspection before retrying an operation. See [API limits](API.md#managed-cloud-projects) and the [provider implementation](../../packages/cloudproject/README.md).
+The private storage index holds machine ownership, checkout metadata and the account's cloud switch. Client sync records cannot assign machines, set ownership labels or replace an active project's repository identities. Provider keys stay in the configured file. Keep private storage backups protected. A failed provider or storage call can require inspection before retrying an operation. See [API limits](API.md#managed-cloud-projects) and the [provider implementation](../../packages/cloudproject/README.md).
+
+[Managed conversations](API.md#managed-conversations) use an explicit guest checkout for file and Git requests. The account's cloud switch can pause access and request that its project machines stop. The shared server leaves machines running on shutdown by default. With stop on exit enabled it spends up to eight seconds requesting stops and checking ownership. It skips direct machines and never deletes resources. After a crash, an interrupted stop or a provider failure, check machine state before removing accounts or disabling credentials. A restart or workspace read alone never starts a machine.
 
 ## Data and deployment
 

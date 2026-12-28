@@ -58,8 +58,7 @@ priv fn resume(home: Home, id: str, approval: str, token: str) -> Run needs { Se
         reviewed_rules = bw.raw(prefs,"rules")
         reviewed_path = reviewed_write(home,run,approval,info,reviewed_rules)?
     }
-    let response = app_review_response(mut run,approval)?
-    if !core.answer(mut run.turn,response,bw.now()) {
+    if !answer_reviewed_turn(home,mut run,approval)? {
         fail problem("This response does not match the outstanding approval.")
     }
     if !run.turn.approved { run.script_review = "" }
@@ -78,47 +77,80 @@ priv fn resume(home: Home, id: str, approval: str, token: str) -> Run needs { Se
 }
 
 priv fn work(base: Home, mut r: Run) needs { Runtime } fails { Problem } {
-    provide { WorkspaceTools } { work_with_tools(base,mut r)? }
+    work_with_tools(base,mut r)?
 }
 
 priv fn work_with_tools(base: Home, mut r: Run) needs { Runtime, IndependentTools } fails { Problem } {
     provide { LocalExecution } { drive(base,mut r)? }
 }
 
-/// Only this foreground owner can mutate the turn or publish progress.
-/// Workers receive separate, already-authorized jobs, never this service.
+/// A trusted embedding can supply its own tools. The default leaves
+/// every call to the normal policy, approval and execution path.
 priv service Foreground {
-    fn execute(home: Home, mut r: Run, call: core.Call, scripts: scriptkit.SessionState) fails { Problem }
+    fn execute(home: Home, mut r: Run, call: core.Call, scripts: scriptkit.SessionState) -> bool fails { Problem }
 }
 
-priv layer LocalExecution: Foreground needs { Runtime, IndependentTools } {
-    fn execute(home: Home, mut r: Run, call: core.Call, scripts: scriptkit.SessionState) fails { Problem } {
-        if !independent_step(home,mut r)? { tool_step_with_state(home,mut r,call,scripts)? }
+priv layer LocalExecution: Foreground {
+    fn execute(_home: Home, mut _r: Run, _call: core.Call, _scripts: scriptkit.SessionState) -> bool fails { Problem } {
+        false
+    }
+}
+
+/// Keep parallel dispatch a direct call. A service wrapping the parallel
+/// map would pass its entire runtime, including the foreground environment,
+/// through the worker boundary. Only IndependentTools and Clock cross it.
+priv fn dispatch_foreground(home: Home, mut r: Run, call: core.Call, scripts: scriptkit.SessionState, outputs: TurnOutputs,
+    mut watch: WorkspaceWatch) needs { Runtime, Foreground, IndependentTools, gitops.WorkspaceScans } fails { Problem } {
+    if !watch.folders.is_empty() && r.turn.cursor == 0 { before_workspace_tools(mut watch) }
+    if !Foreground.execute(home,mut r,call,scripts)? && !independent_step(home,mut r,outputs)? {
+        tool_step_with_state(home,mut r,call,scripts,outputs)?
+    }
+    if !watch.folders.is_empty() && r.turn.status == "running" && r.turn.cursor == r.turn.calls.len() {
+        after_workspace_tools(mut watch,bw.now())
+        core.append_reminder(mut r.turn,take_workspace_note(mut watch))
     }
 }
 
 /// Both loops publish from the same foreground owner. The observer worker
 /// receives no script handle and cannot run jobs or publish tool events.
-priv fn publish_step(home: Home, mut r: Run, _scripts: scriptkit.SessionState) needs { Runtime } fails { Problem } {
+priv fn publish_step(home: Home, mut r: Run, scripts: scriptkit.SessionState) needs { Runtime } fails { Problem } {
+    script_user_stops(home,r,scripts)
+    advance_job_scripts(home,mut r,scripts)
+    script_job_events(home,mut r,scripts)
     publish(home,mut r)?
 }
 
-priv fn drive(base: Home, mut r: Run) needs { Runtime, Foreground } fails { Problem } {
+priv fn drive(base: Home, mut r: Run) needs { Runtime, Foreground, IndependentTools } fails { Problem } {
+    let outputs = turn_outputs(output_binding(base, r, true))
+    defer close_turn_outputs(move outputs)
+    drive_with_outputs(base, mut r, outputs)?
+}
+
+priv fn drive_with_outputs(base: Home, mut r: Run, outputs: TurnOutputs)
+    needs { Runtime, Foreground, IndependentTools } fails { Problem } {
+    let watch = watch_workspace([])
+    provide { gitops.LocalWorkspaceScans } { drive_with_workspace(base,mut r,outputs,mut watch)? }
+}
+
+priv fn drive_with_workspace(base: Home, mut r: Run, outputs: TurnOutputs, mut watch: WorkspaceWatch)
+    needs { Runtime, Foreground, IndependentTools, gitops.WorkspaceScans } fails { Problem } {
     let scripts = scriptkit.session_state()
     defer scripts.close()
+    defer finish_script_jobs(base,mut r,scripts)
     while r.turn.status == "running" {
         let home = at_home(base.root,r.cwd)
         publish_step(home,mut r,scripts)?
         if check_cancel(home,mut r) { break }
         if core.current(r.turn) is .Some(call) {
-            Foreground.execute(home,mut r,call,scripts)?
+            dispatch_foreground(home,mut r,call,scripts,outputs,mut watch)?
             if r.turn.guard.stopped { take_steers(home,mut r)? }
         }
         else {
+            script_job_notices(mut r,scripts)
             after_step_notes(mut r)
             take_steers(home,mut r)?
             if r.turn.status != "running" { break }
-            model_step(home,mut r,scripts)?
+            model_step(home,mut r,scripts,outputs,mut watch)?
             if r.turn.status == "completed" { take_steers(home,mut r)? }
         }
     }
@@ -130,7 +162,10 @@ priv fn finalize_run(base: Home, mut r: Run) -> str needs { Runtime } fails { Pr
     let usage = ledger.total(core.array(r.turn.rows))
     if r.turn.status == "awaiting-approval" {
         if !persistent(r) { fail problem("This turn cannot pause for approval.") }
-        if !r.pending_images.is_empty() { fail problem("Cannot save an unfinished image result in an approval.") }
+        if !r.pending_images.is_empty() || !r.pending_image_notes.is_empty() {
+            fail problem("Cannot save an unfinished image result in an approval.")
+        }
+        discard_inline_tool_images(mut r.turn)
         // Save before publishing the card. The caller can answer it as soon as
         // it arrives. The workspace sequence guards against a torn publication.
         let offset = r.turn.persistence_offset
@@ -139,10 +174,14 @@ priv fn finalize_run(base: Home, mut r: Run) -> str needs { Runtime } fails { Pr
         r.turn.persistence_offset = offset
         if !saved { core.terminate(mut r.turn,"failed","Could not save the pending approval.") }
     }
+    if r.turn.status != "awaiting-approval" && r.mcp_question.is_some() { clear_mcp_question(home,mut r) }
     core.finish(mut r.turn,usage,duration)
     publish(home,mut r) catch {
         Problem { message } => {
-            if r.turn.status == "awaiting-approval" { discard_file(pause_file(home,r.turn.id)) }
+            if r.turn.status == "awaiting-approval" {
+                clear_mcp_question(home,mut r)
+                discard_file(pause_file(home,r.turn.id))
+            }
             fail problem(message)
         }
     }
@@ -184,6 +223,8 @@ priv fn run_locked_collect(home: Home, options: str, id: str) -> (str,Option<Run
         return (finalize_run(home,mut r)?,.None)
     }
     defer { if !dispatch.is_empty() { discard_file(binding) } }
+    let recovery = remember_local_run(home, r)
+    defer forget_local_run(home, id, recovery)
     work(home,mut r) catch {
         Problem { message } => {
             if r.turn.persistence_offset == 0 { fail problem(message) }

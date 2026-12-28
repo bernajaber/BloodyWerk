@@ -1,0 +1,391 @@
+namespace files
+
+/// The file source owns the account and checkout, just as an authenticated
+/// host would. A caller can supply a query, never its own routing fields.
+priv fn listing_example() -> ListingScope {
+    ListingScope { owner: "account-1", machine: "machine", generation: "lease-1",
+        project: "p1", checkout: "main", directory: "/workspace", mount: "ws" }
+}
+
+priv struct DirectoryReply {
+    source: Option<ListingScope>
+    names: Vec<str> = []
+    count: u64 = 0
+    hold: bool = false
+    error: bool = false
+}
+
+priv shareable service ListingFixture {
+    fn select(source: Option<ListingScope>)
+    fn answer(names: Vec<str>, hold: bool, error: bool)
+    fn count() -> u64
+    fn started() -> bool
+    fn release()
+}
+
+priv layer DirectoryProvider: FileListing, ListingFixture {
+    let state: std.sync.Mutex<DirectoryReply> = std.sync.Mutex.new<DirectoryReply>(
+        DirectoryReply { source: .Some(listing_example()) })
+    let entered: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move entered)
+    let gate: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move gate)
+
+    fn select(source: Option<ListingScope>) { state.with { s => s.source = source.clone() } }
+    fn answer(names: Vec<str>, hold: bool, error: bool) {
+        state.with { s => s.names = names.clone(); s.hold = hold; s.error = error }
+    }
+    fn count() -> u64 { state.with { s => s.count } }
+    fn started() -> bool { entered.wait_timeout(4_000_000_000) }
+    fn release() { gate.notify_all() }
+
+    fn binding() -> Option<ListingScope> { state.with { s => s.source.clone() } }
+    fn list_files() -> Result<Vec<str>, str> {
+        let (names, hold, error) = state.with { s =>
+            s.count += 1
+            (s.names.clone(), s.hold, s.error)
+        }
+        if hold {
+            entered.notify_all()
+            if !gate.wait_timeout(8_000_000_000) { return .Err("Fixture fetch timed out.") }
+        }
+        if error { return .Err("private provider detail") }
+        .Ok(names)
+    }
+}
+
+priv fn listing_count(cache: ListingCache) -> u64 { cache.state.with { s => s.recent.len() } }
+
+priv fn pending_readers(cache: ListingCache) -> u64 {
+    cache.state.with { s =>
+        let n: u64 = 0
+        for request in s.pending { n += request.readers }
+        n
+    }
+}
+
+priv fn set_listing(source: ListingScope, name: str) needs { ListingFixture } {
+    ListingFixture.select(.Some(source.clone()))
+    ListingFixture.answer([name.clone()], false, false)
+}
+
+priv fn wait_for_listings(cache: ListingCache, count: u64) -> bool {
+    let probe = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move probe)
+    for _ in 0..2_000 {
+        if pending_readers(cache) == count { return true }
+        let _ = probe.wait_timeout(1_000_000)
+    }
+    false
+}
+
+test "Invalidating a blocked cloud listing preserves the first reply without caching it and fresh entries expire on time" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, DirectoryProvider } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let cache = listing_cache(10_000)
+        defer close_listing_cache(move cache)
+        ListingFixture.answer(["src/old.ts"], true, false)
+        scope {
+            let first = fork { search_listing(cache, "old") }
+            assert ListingFixture.started() && ListingFixture.count() == 1
+            assert cache.fetches.in_flight() == 1 && pending_readers(cache) == 1
+            assert invalidate_listing(cache)
+            ListingFixture.release()
+            assert first.join_ok() == bw.ok(r#"["ws/src/old.ts"]"#)
+        }
+        assert listing_count(cache) == 0 && pending_readers(cache) == 0
+        ListingFixture.answer(["src/fresh.ts"], false, false)
+        let expected = bw.ok(r#"["ws/src/fresh.ts"]"#)
+        assert search_listing(cache, "fresh") == expected
+        assert ListingFixture.count() == 2 && listing_count(cache) == 1
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        assert search_listing(cache, "fresh") == expected && ListingFixture.count() == 2
+        std.sys.Clock.Test.advance(std.time.millis(6_000))
+        assert search_listing(cache, "fresh") == expected && ListingFixture.count() == 3
+        assert listing_count(cache) == 1 && cache.fetches.in_flight() == 0 && pending_readers(cache) == 0
+    }
+}
+
+test "An older cloud fetch settling after a new one cannot replace fresh results" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, DirectoryProvider } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let cache = listing_cache(10_000)
+        defer close_listing_cache(move cache)
+        ListingFixture.answer(["src/old.ts"], true, false)
+        scope {
+            let first = fork { search_listing(cache, "old") }
+            assert ListingFixture.started()
+            assert invalidate_listing(cache)
+            ListingFixture.answer(["src/new.ts"], false, false)
+            assert search_listing(cache, "new") == bw.ok(r#"["ws/src/new.ts"]"#)
+            assert listing_count(cache) == 1 && ListingFixture.count() == 2
+            ListingFixture.release()
+            assert first.join_ok() == bw.ok(r#"["ws/src/old.ts"]"#)
+        }
+        assert search_listing(cache, "old") == bw.ok("[]")
+        assert search_listing(cache, "new") == bw.ok(r#"["ws/src/new.ts"]"#)
+        assert ListingFixture.count() == 2 && listing_count(cache) == 1
+    }
+}
+
+test "An unavailable or switched account cannot consume or invalidate another listing even while a fetch is pending" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, DirectoryProvider } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let cache = listing_cache(10_000)
+        defer close_listing_cache(move cache)
+        ListingFixture.answer(["private.txt"], true, false)
+        let original = listing_example()
+        let other = original.clone()
+        other.owner = "account-2"
+        scope {
+            let result = fork { search_listing(cache, "private") }
+            assert ListingFixture.started()
+            ListingFixture.select(.Some(other.clone()))
+            ListingFixture.release()
+            assert result.join_ok() == bw.err("The listing source changed.")
+        }
+        assert listing_count(cache) == 0 && pending_readers(cache) == 0
+        assert !invalidate_listing(cache)
+        assert search_listing(cache, "private") == bw.err("File listing unavailable.")
+        set_listing(original, "private.txt")
+        assert search_listing(cache, "private") == bw.ok(r#"["ws/private.txt"]"#)
+        set_listing(other, "second.md")
+        assert search_listing(cache, "private") == bw.err("File listing unavailable.")
+        assert !invalidate_listing(cache) && ListingFixture.count() == 2
+        let fresh = listing_cache()
+        defer close_listing_cache(move fresh)
+        assert search_listing(fresh, "second") == bw.ok(r#"["ws/second.md"]"#)
+        ListingFixture.select(.None)
+        assert !invalidate_listing(cache) && !invalidate_listing(fresh)
+        assert !bw.flag(search_listing(fresh, "second"), "ok")
+        let denied = listing_cache()
+        defer close_listing_cache(move denied)
+        set_listing(original, "unused")
+        assert !bw.flag(search_listing(denied, "private"), "ok")
+        assert search_listing(cache, "private") == bw.ok(r#"["ws/private.txt"]"#)
+        assert ListingFixture.count() == 3
+    }
+}
+
+test "A new lease and mount require fresh listings and checkout invalidation respects project and checkout boundaries" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, DirectoryProvider } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let cache = listing_cache(10_000)
+        defer close_listing_cache(move cache)
+        let original = listing_example()
+        set_listing(original, "first.ts")
+        assert search_listing(cache, "first") == bw.ok(r#"["ws/first.ts"]"#)
+        let changed = original.clone()
+        changed.generation = "lease-2"
+        set_listing(changed, "second.ts")
+        assert search_listing(cache, "second") == bw.ok(r#"["ws/second.ts"]"#)
+        changed.mount = "docs"
+        set_listing(changed, "third.ts")
+        assert search_listing(cache, "third") == bw.ok(r#"["docs/third.ts"]"#)
+        assert listing_count(cache) == 3
+        let nearby = original.clone()
+        nearby.checkout = "main-2"
+        set_listing(nearby, "near.ts")
+        assert search_listing(cache, "near") == bw.ok(r#"["ws/near.ts"]"#)
+        assert ListingFixture.count() == 4 && listing_count(cache) == 3
+        let outside = original.clone()
+        outside.project = "p10"
+        set_listing(outside, "outside.ts")
+        assert search_listing(cache, "outside") == bw.ok(r#"["ws/outside.ts"]"#)
+        ListingFixture.select(.Some(changed.clone()))
+        assert invalidate_listing(cache) && listing_count(cache) == 2
+        ListingFixture.select(.Some(nearby.clone()))
+        assert search_listing(cache, "near") == bw.ok(r#"["ws/near.ts"]"#)
+        ListingFixture.select(.Some(outside.clone()))
+        assert search_listing(cache, "outside") == bw.ok(r#"["ws/outside.ts"]"#)
+        assert ListingFixture.count() == 5
+    }
+}
+
+test "Invalid paths and failed listings never enter the cache and the provider can be retried" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, DirectoryProvider } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let cache = listing_cache(10_000)
+        defer close_listing_cache(move cache)
+        let original = listing_example()
+        for name in ["", ".", "../outside", ".git/config", "/a", "a/../b", "a//b", "a\\b", "Z:/a", "src/a/"] {
+            set_listing(original, name)
+            assert search_listing(cache, "a") == bw.err("Invalid directory listing.")
+            assert listing_count(cache) == 0 && pending_readers(cache) == 0
+        }
+        ListingFixture.answer(["src/a", "src/a"], false, false)
+        assert search_listing(cache, "a") == bw.err("Invalid directory listing.")
+        ListingFixture.answer([], false, true)
+        assert search_listing(cache, "b") == bw.err("Could not list files in the selected checkout.")
+        assert listing_count(cache) == 0 && pending_readers(cache) == 0
+        let invalid = original.clone()
+        invalid.mount = "../../root"
+        set_listing(invalid, "a")
+        assert search_listing(cache, "a") == bw.err("File listing unavailable.")
+        set_listing(original, "app.ts")
+        assert search_listing(cache, "") == bw.err("Invalid file query.")
+        assert search_listing(cache, std.text.repeat("x", 501)) == bw.err("Invalid file query.")
+        assert ListingFixture.count() == 12
+        assert search_listing(cache, "APP") == bw.ok(r#"["ws/app.ts"]"#)
+        assert listing_count(cache) == 1 && ListingFixture.count() == 13
+    }
+}
+
+test "Two different file queries share an in flight directory and a cancelled subscriber leaves the other reader alone" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, DirectoryProvider } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let cache = listing_cache(10_000)
+        defer close_listing_cache(move cache)
+        ListingFixture.answer(["src/First.ts", "lib/last.md"], true, false)
+        scope {
+            let first = fork { search_listing(cache, "first") }
+            assert ListingFixture.started()
+            let dropped = scope {
+                let token = std.tasks.scope_token()
+                let second = fork { search_listing(cache, "last") }
+                assert wait_for_listings(cache, 2) && cache.fetches.in_flight() == 1
+                token.cancel()
+                second.join_ok()
+            }
+            assert dropped == bw.ok("[]") && pending_readers(cache) == 1
+            let other = fork { search_listing(cache, "last") }
+            assert wait_for_listings(cache, 2) && cache.fetches.in_flight() == 1
+            assert ListingFixture.count() == 1
+            ListingFixture.release()
+            assert first.join_ok() == bw.ok(r#"["ws/src/First.ts"]"#)
+            assert other.join_ok() == bw.ok(r#"["ws/lib/last.md"]"#)
+        }
+        assert pending_readers(cache) == 0 && listing_count(cache) == 1
+        assert ListingFixture.count() == 1 && cache.fetches.in_flight() == 0
+    }
+}
+
+test "A pre-cancelled search never asks for a listing and a cancelled leader leaves no published entry" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, DirectoryProvider } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let cache = listing_cache(10_000)
+        defer close_listing_cache(move cache)
+        ListingFixture.answer(["project.ts"], true, false)
+        let before = scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            search_listing(cache, "project")
+        }
+        assert before == bw.ok("[]") && ListingFixture.count() == 0
+        let result = scope {
+            let token = std.tasks.scope_token()
+            let first = fork { search_listing(cache, "project") }
+            assert ListingFixture.started()
+            token.cancel()
+            ListingFixture.release()
+            first.join_ok()
+        }
+        assert result == bw.ok("[]") && ListingFixture.count() == 1 && listing_count(cache) == 0
+        assert pending_readers(cache) == 0 && cache.fetches.in_flight() == 0
+        assert search_listing(cache, "project") == bw.ok(r#"["ws/project.ts"]"#) && ListingFixture.count() == 2
+    }
+}
+
+test "A new listing for a neighboring checkout does not invalidate an unrelated pending result" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, DirectoryProvider } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let cache = listing_cache(10_000)
+        defer close_listing_cache(move cache)
+        let first = listing_example()
+        let next = first.clone()
+        next.checkout = "other-tree"
+        ListingFixture.answer(["one.ts"], true, false)
+        scope {
+            let pending = fork { search_listing(cache, "one") }
+            assert ListingFixture.started()
+            set_listing(next, "two.ts")
+            assert search_listing(cache, "two") == bw.ok(r#"["ws/two.ts"]"#)
+            assert invalidate_listing(cache) && listing_count(cache) == 0 && pending_readers(cache) == 1
+            ListingFixture.select(.Some(first.clone()))
+            ListingFixture.release()
+            assert pending.join_ok() == bw.ok(r#"["ws/one.ts"]"#)
+        }
+        assert search_listing(cache, "one") == bw.ok(r#"["ws/one.ts"]"#)
+        assert ListingFixture.count() == 2 && listing_count(cache) == 1
+    }
+}
+
+test "Clock rollback expires hot listings and zero lifetime retains no entries" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks, DirectoryProvider } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let cache = listing_cache(10_000)
+        defer close_listing_cache(move cache)
+        ListingFixture.answer(["before.ts"], false, false)
+        assert search_listing(cache, "before") == bw.ok(r#"["ws/before.ts"]"#)
+        std.sys.Clock.Test.reset()
+        ListingFixture.answer(["after.ts"], false, false)
+        assert search_listing(cache, "before") == bw.ok("[]")
+        assert search_listing(cache, "after") == bw.ok(r#"["ws/after.ts"]"#)
+        assert ListingFixture.count() == 2 && listing_count(cache) == 1
+        let cold = listing_cache(0)
+        defer close_listing_cache(move cold)
+        assert search_listing(cold, "after") == bw.ok(r#"["ws/after.ts"]"#)
+        assert search_listing(cold, "after") == bw.ok(r#"["ws/after.ts"]"#)
+        assert ListingFixture.count() == 4 && listing_count(cold) == 0
+        let bounded = listing_cache(std.u64.MAX)
+        defer close_listing_cache(move bounded)
+        assert bounded.ttl == 60_000
+        assert search_listing(bounded, "after") == bw.ok(r#"["ws/after.ts"]"#)
+        std.sys.Clock.Test.advance(std.time.millis(60_000))
+        assert search_listing(bounded, "after") == bw.ok(r#"["ws/after.ts"]"#)
+        assert ListingFixture.count() == 6
+    }
+}
+
+test "Local listings reuse the file index and reflect real creation, renaming, ignore changes and removal without following links" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("bounded-listing")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        let outside = "${temp.path()}/elsewhere"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text("$outside/private.ts", "private")?
+        std.sys.write_text("$cwd/src/a.ts", "")?
+        std.sys.write_text("$cwd/src/secret.log", "discard")?
+        std.sys.write_text("$cwd/.gitignore", "*.log\n")?
+        let marker = scan_marker(cwd)?
+        let reads = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move reads)
+        provide { ScanReads(marker, reads, 0, "", 0), LocalFileListing(root, cwd, "", "demo") } {
+            let cache = listing_cache()
+            defer close_listing_cache(move cache)
+            assert search_listing(cache, "a.ts") == bw.ok(r#"["demo/src/a.ts"]"#)
+            assert search_listing(cache, "secret") == bw.ok("[]")
+            assert scan_count(reads) == 1 && listing_count(cache) == 0
+            std.sys.write_text("$cwd/src/new-file.ts", "fresh")?
+            assert search_listing(cache, "new-file") == bw.ok(r#"["demo/src/new-file.ts"]"#)
+            std.sys.Fs.rename("$cwd/src/new-file.ts", "$cwd/src/second.ts")?
+            assert search_listing(cache, "new-file") == bw.ok("[]")
+            assert search_listing(cache, "second") == bw.ok(r#"["demo/src/second.ts"]"#)
+            assert scan_count(reads) == 3
+            std.sys.write_text("$cwd/.gitignore", "src/second.ts\n")?
+            assert search_listing(cache, "second") == bw.ok("[]")
+            assert search_listing(cache, "secret") == bw.ok(r#"["demo/src/secret.log"]"#)
+            std.sys.Fs.remove("$cwd/src/secret.log")?
+            assert search_listing(cache, "secret") == bw.ok("[]")
+            std.sys.Fs.symlink(outside, "$cwd/alias")?
+            std.sys.Fs.symlink("$outside/private.ts", "$cwd/link.ts")?
+            assert search_listing(cache, "private") == bw.ok("[]")
+            assert search_listing(cache, "link.ts") == bw.ok("[]")
+            assert scan_count(reads) == 6 && listing_count(cache) == 0
+            provide { LocalFileListing(root, cwd, "src", "app") } {
+                assert search_listing(cache, "a.ts") == bw.ok(r#"["app/a.ts"]"#)
+                assert search_listing(cache, "second") == bw.ok("[]")
+            }
+            provide { LocalFileListing(root, cwd, "alias", "bad") } {
+                assert search_listing(cache, "private") == bw.err("File listing unavailable.")
+            }
+            provide { LocalFileListing(root, cwd, "../elsewhere", "bad") } {
+                assert search_listing(cache, "private") == bw.err("File listing unavailable.")
+            }
+            assert std.sys.Fs.read_text("$outside/private.ts")? == "private"
+        }
+    }
+}

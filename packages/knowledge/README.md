@@ -15,7 +15,9 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `context(root, cwd, prompt, skills_dir, selection, ephemeral)` | `{rules, memory, skills}` with effective names, descriptions, scopes, files, locations and `required` | Fs, Env, Clock |
 | `load_skill(root, cwd, skills_dir, selection, ephemeral, name)` | JSON string containing instructions, supporting file names and any local notes | Fs, Env, Clock |
 | `load_skill_file(root, cwd, skills_dir, selection, ephemeral, name, file)` | JSON string containing a relative supporting file, or instructions for an empty file argument | Fs, Env, Clock |
-| `list_session_skills(session, project)` | Skills, sources and problems from explicit session roots | Fs, Env |
+| `list_session_skills(session, project, cached)` | Skills, sources and problems from explicit roots and an optional authorized MCP snapshot | Fs, Env |
+| `open_session_skill(session, project, file, action, cached)` | Opens or reveals only a listed local document, rejecting MCP URIs | Fs, Env, Process |
+| `global_skill_dirs(root, home)` | Canonical directories for enabled global skills, excluding protected parent folders and linked manifests | Fs, Env |
 | `skills_for_session(session)` | Active tool descriptions and skill context, refreshed from the catalog | Fs, Env, RemoteSkills |
 | `run_load_skill(mut session, input, approval_scope)` | Raw tool response containing `ok`, `output` and `summary` | Fs, Env, RemoteSkills |
 | `run_skill(mut session, input, policy, approved)` | Raw learned-skill tool result, including the resolved name in its summary | Fs, Env, Clock, Random |
@@ -47,6 +49,8 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `named_memory(root, cwd, thread, input, policy, ask_first, secrets)` | Group write result with approval decision, output and optional card id | Fs, Clock, Random |
 | `memory_model(thread, choices)` | A one-shot model descriptor or `null` | None |
 | `memory_calls(root)` | Recent model calls in completion order | Fs |
+| `evaluate_skill_cases(scratch, episodes, input)` | Offline lesson prompts, probe prompts, a storage check or an answer score | Fs, Env, Clock, Random |
+| `evaluate_classifier(root, input)` | Label mismatches, cue and topic coverage, and token usage | Fs, Clock, host-provided `MemoryModel` |
 | `classify_candidates(root, input)` | Ordered labels and token usage | Fs, Clock, host-provided `MemoryModel` |
 | `review_project_threads(root, input)` | Suggested facts and reversals for one batch | Fs, Clock, host-provided `MemoryModel` |
 | `project_discovery(root, name, args)` | Discovery IPC against the host's current workspace and UI event streams | Fs, Clock, Random, `ProjectHistory` and `ProjectReviewer` |
@@ -233,9 +237,11 @@ Supply current messages as a vector of model-message JSON strings. With `thread_
 
 For a local in-memory implementation, initialize `ThreadIndex` with the calling thread id and its visibility tags, then use `index_thread(mut index, metadata, messages)` for each authorized thread. Include `id`, `title`, `updatedAt` in milliseconds, `projectId`, `projectName` and `visibility` in metadata. Provide the resulting `IndexedThreads(index)` layer. When that layer shares its backing memory with the local store, drain `ArchiveReads.read_ids()` after a query and pass those ids to `note_memory_reads(root, ids)`. Visibility defaults to `org`. The index retains full authorized messages in memory, supports paged reads and strips context and reminders from search text. The host owns persistence and must refresh snapshots or revoke records when access changes.
 
-The stored log numbers every user message, including steering messages, and includes any leading messages in turn one. Search, event rows and windowed reads use the same numbering. The Observer separately groups steering messages with the ongoing turn. Archive search supports quoted phrases, exclusions and `OR`. When no visible messages match strictly, the index can fall back to two distinct normalized terms. Title matches remain available in either case.
+The stored log numbers every user message, including steering messages, and includes any leading messages in turn one. Search, event rows and windowed reads use the same numbering. The Observer separately groups steering messages with the ongoing turn. Archive search supports quoted phrases, exclusions and `OR`. When no visible messages match strictly, the index can fall back to two distinct normalized terms. Long plain queries also need evidence beyond the pieces of one hyphenated name. Title matches remain available in either case.
 
-Local search ranks threads by the number of distinct matching terms, then by recency. Within each thread it prefers a dense passage and picks the newest message on a tie. An unquoted search can also match all its terms in a short title in a different order. PostgreSQL has its own stemming, ranking and database access controls.
+Local search compares distinct terms per message. At equal coverage it uses the latest turn and chooses a dense snippet within that turn. For strict ties, terms found in replies and supporting messages count before recency. Counts stop at three messages per term. Loose matches consider the whole turn and favor dialogue and literal code identifiers over noisy logs.
+
+For plain queries with at least three terms, the index looks for the same five-word sequence repeated in both a question and its immediate reply. If at least three visible threads in the same project repeat the sequence, its matching terms count as one clue. When all strict results share such boilerplate, loose results can compete with them. Quoted searches, exclusions and alternatives retain the ordinary strict ordering. An unquoted search can also match all its terms in a short title in a different order. PostgreSQL has its own stemming, ranking and database access controls.
 
 ### Account archives and memory queries
 
@@ -253,7 +259,20 @@ Build a fresh `MemoryArchive {}` with `load_memory_archive(mut archive, account,
 
 `run_memory_sql(archive, sql)` evaluates a read-only SQL subset in Blood. The available relations are `memories`, `events` and `search_events(query, source, since, until, limit)`. Supported forms include projections, comparisons, `LIKE`, `ILIKE`, inner joins, common tables, subqueries, `COUNT(*)`, `GROUP BY`, `UNION ALL`, ordering and pagination. Results include `rows`, `truncated` and `elapsedMs`. At most 100 rows are returned. A simple query evaluates output expressions after ordering and pagination. Grouped projections and sort keys may refer only to grouped columns or aggregates. Common tables and union branches share a 64 MiB budget for projected values. Each projection and set of sort keys has a 32 MiB limit. The interpreter also limits nesting and work and checks elapsed time during evaluation. `run_memory_sql_with_options` accepts a timeout in milliseconds. No query text reaches a server or shell. PostgreSQL-specific syntax, catalog access, server roles and ranking functions are outside this interpreter.
 
-For the read-only `mem` script namespace, register the entries in `memory_script_catalog()` and supply `memory_script_guidance()` to the model. Provide `MemorySqlTelemetry` or `NoMemorySqlTelemetry` and dispatch `query` and `read_history` through `memory_script_tool(archive, name, input)`. Both tools use the same authorized snapshot. A query takes a JSON object containing `sql`. History requires a `thread_id` from that snapshot. The host should parse the query output as JSON and return history output as text. `query_memory(archive, input)` remains available for direct query calls. It records duration, row count, truncation and success. Treat diagnostic messages as private.
+The local foreground host builds a fresh `project_memory_script` projection for each authorized script read. It includes active private user and workspace facts plus the visible, idle local threads in the current group. It excludes the running thread, bots, automation, archived or review threads, remote data and other groups. The host verifies the current lease, workspace membership and log revisions before returning a result. The local interpreter has no direct access to a PostgreSQL account or external data source. The upstream PostgreSQL deployment can query additional sources.
+
+For the read-only `mem` script namespace, register the entries in `memory_script_catalog()` and supply `memory_script_guidance()` to the model. Provide `MemorySqlTelemetry` or `NoMemorySqlTelemetry` and dispatch `query` and `read_history` through `memory_script_tool(archive, name, input)`. Both tools use the same authorized snapshot. A query takes a JSON object containing `sql`. History requires a `thread_id` from that snapshot. Hosts can use `read_memory_history(archive, input)` directly to recheck visibility and copy only the selected turn. The host should parse the query output as JSON and return history output as text. `query_memory(archive, input)` remains available for direct query calls. It records duration, row count, truncation and success. Treat diagnostic messages as private.
+
+### Disposable hosts
+
+For a single account whose workspace should live only for the lifetime of a host, start with `MemoryStorage {}`. Build a new value for each account. The adapter exposes the records, documents, append logs and conversation logs used by the same archive reader. It never opens a data directory.
+
+1. Initialize `storage.workspace` with `seed_backend(mut storage.workspace, seed)` or apply an ordered batch with `write_backend(mut storage.workspace, batch)`. A seed maps collection names to arrays of whole JSON records. A batch maps each collection name to an object with `put`, `delete`, optional `order` and optional `expectedRev`. All expected revisions are checked before any collection changes. A partial ordering keeps the other records in their prior order after the listed ids.
+2. Store thread metadata in the `threads` collection. Write each corresponding conversation with `write_thread_data(mut storage.thread_log, id, data)`, where `data` contains `history` and `events` arrays. A standalone journal can be appended, inspected and cleared without changing the conversation version. Recovery fragments never enter the searchable conversation.
+3. Use `write_document(mut storage.documents, "memory/memory.json", document)` for a version 2 memory document. Other documents and log streams stay separate. An unreadable document can be moved aside with `set_aside_document`, which preserves its original version.
+4. Call `load_backend_archive(mut archive, storage, access, now)` with the host's `ArchiveAccess` and epoch time in milliseconds. It builds a fresh projection for the memory SQL and history tools. Repeat after writes and access changes. A project with `memoryOff` contributes no project entries or threads. Starting from a disabled thread or project blocks all retrieval. A failed refresh clears the previous snapshot.
+
+`load_collection` returns independent records. Use `collection_version` to observe writes and `next_epoch` for a separate change cursor. A thread lease can be acquired or renewed with `acquire_thread_lease(mut storage.thread_log, id, owner, ttl_ms, now)`. At its expiry boundary any owner can acquire it. The host checks `written_elsewhere` before writing, releases the lease when done and uses `release_owner_leases` during shutdown.
 
 ### Events, review and recall
 
@@ -311,6 +330,10 @@ Local sources support Claude and Agents marketplace manifests, `plugins/*`, `.ag
 
 Only explicit `inspectSkillRepo`, git `addSkillSource` and `syncSkillSource` can invoke `/usr/bin/git`. Public HTTPS, GitHub `owner/repo`, explicit SSH and absolute local paths or `file:///` addresses are supported. URL credentials, unencrypted HTTP, helper transports and unsafe paths are refused. There is no automatic credential or transport fallback. The command uses structured arguments, a private checkout, a 60-second timeout, a replacement environment, disabled hooks, no submodule checkout and no interactive credential prompts. Only an explicit SSH request may use the user's SSH agent and already trusted hosts. The helper never returns git output. A successful inspection can be reused for 15 minutes. Successful sync publishes a fresh checkout by atomically replacing the configuration. A failed fetch keeps the preceding checkout available. Reading context, listing skills, opening a document or reading a supporting file performs no sync.
 
+For a desktop list, supply a `CachedMcpSkills` snapshot bound to the same profile root, project, and thread. A missing server filter includes the approved cached rows. An empty filter includes none. Local entries win exact name conflicts. An ephemeral session or a mismatched binding ignores the snapshot. Listing never fetches skill contents or grants permission to load one.
+
+GitHub inspection can return an `sshFallback` address for display. Switching to it requires a new explicit SSH request. Resolve `global_skill_dirs` again after adding, disabling, refreshing or removing a source. Directory paths can change when a new snapshot is published.
+
 `openSkill` delegates a listed regular `SKILL.md` to macOS `open` or Linux `xdg-open`. On Linux, reveal opens the parent directory. Unsupported platforms and rejected OS requests return errors. Loading a skill never launches a desktop program.
 
 For explicit session roots, pass a `SkillSession` with the trusted app, home and project directories. Set `global_enabled` independently of `ephemeral` to select home skills. Use the `LocalSkills` layer for local-only access. The optional `RemoteSkills` service supplies MCP skill summaries, verified instructions, supporting files, live approval policy and cancellation. A local name takes precedence over a remote name. Read usage events with `take_skill_events`.
@@ -339,6 +362,35 @@ The separate `skill_pass` interface lets a host preview, inspect and authorize i
 - `improve` requires the preview `key`. It can replace `description`, `body` and `notes`, or move up to three safe `facts` into project memory. Changes to instructions require one distinct `{"case":1,"verdict":"same"}` or `better` result for each example. A missing or worse verdict blocks the update. The host supplies the judgments.
 - `create` accepts `description`, `body` and `entries` containing at least three distinct current `{id,version}` references from the preview. Eligible saved artifacts transfer to supporting files. The source records receive undoable stale revisions. Conflicting filenames or stale reference versions abort the change.
 
+### Evaluating learned skills and memory labels
+
+Use `evaluate_skill_cases` with a trusted temporary directory, a vector of episode JSON strings and an input object. Each episode has a numeric string `id`, `skill`, `trace`, boolean `learn` and a `follow` probe. Positive episodes also have a `boundary` probe. Supply `task`, three distinct `choices` and the correct letter in `answer` for each probe. The optional `split` is `all`, `general` for ids 1–16, or `project` for later ids.
+
+| Mode | Result |
+| --- | --- |
+| `check` (default) | Verify note storage, reloads and scoring with marker notes. Return episode, probe and expected write counts. |
+| `learn` | Return the skill guidance and an `episodes` array with opaque ids, instructions and traces. Ask the participant for a JSON object mapping each id to a note or an empty string. |
+| `probe` | Return a `probes` array with loaded instructions, tasks and choices. Omit `notes` for the baseline. Supply the notes object for the candidate. Use independent participants or contexts. |
+| `score` | Pass `notes`, `baseline` and `candidate` objects keyed by the corresponding opaque ids. Probe values must be A, B or C. The report separates writes, misses, transfer gains, regressions and boundary errors. |
+
+Each render creates and removes its own private learned-skill store, with local tools only. The earlier session adds notes and a later one loads the procedures. Commands from the cases are never run. The native suite uses the 24 sanitized episodes and 38 probes from the pin. A storage or scoring check makes no claim about a model’s performance.
+
+For `evaluate_classifier`, use the same input as `classify_candidates`. Each item also needs a `kind` array of acceptable labels and may specify the expected `about` subject. The classifier receives the statement, scope and provenance. The report includes `passed`, `total`, `correct`, `errors`, `uncued`, `general` and `usage`. Misclassifications appear in the report. Invalid inputs, cancellation and generation failures use the error envelope. Tests use deterministic fixture replies for the 20 pinned statements.
+
+The skill export tests share three inventory procedures across two sessions in one temporary workspace. They switch the saved ledger format between sessions, check a one-off override, and run the release checks in a temporary directory with a private home. The assertions use the recorded exit status even when output looks like a successful exit.
+
+### Replaying retrieval evaluations
+
+Both `fixed` and `script_sql` accept recorded answers. No download, agent or judge runs inside this package. Keep the trusted labels separate from what the participant receives.
+
+1. Call `retrieval_prompts(arm, questions)` with the labeled questions as a vector of JSON strings. Apply each returned `callerAcls` to the archive before exposing tools. Send only the prompt to the participant. The fixed arm uses search and history. The script arm uses the read-only `mem` namespace.
+2. Record one JSON object per `id`, with an `answer` or an `error`. Include `inputTokens`, `outputTokens`, `latencyMs` and the tool `events` array to measure cost. When events are unavailable, provide `toolCalls`, `memoryCalls`, `historyCalls`, `sqlCalls` and `sqlErrors`. Omitted counts default to zero.
+3. Call `evaluate_retrieval_answers(arm, questions, traces)`. It matches ids, checks forbidden patterns before required facts, and reports access leaks, failures, usage and per-category totals. The 14 pinned questions and example traces in `retrieval_trial_tests.blood` exercise the scorer. The examples are synthetic and say nothing about model accuracy.
+
+For BEAM, supply local chat and probe JSON. Start with `beam_targets("100K:1-4,10M:all")` or a smaller selection. For each `BeamTarget`, call `prepare_beam_history(mut batch, target, chat)` with a fresh `ArchiveBatch`. It replaces the batch on success. Write the batch to an isolated private archive for this chat. Never reuse another chat's history for a probe.
+
+Use a `BeamRun` with the target, arm, model id and optional per-category cap. Call `beam_prompts(run, probes, checkpoint)`, passing `{}` for the first run. A checkpoint includes `modelId` and previous `results`. Only successful answers with the same arm, target, question and position can be reused. Call `beam_judge_prompts(run, probes, id, answer)` after collecting the answer. Pass the `id`, `answer` and one raw judge string per criterion in `replies` to `grade_beam_answer(run, probes, trace)`. Record an agent or judge failure in `error` or `judgeError`. Use `agentLatencyMs` and `judgeLatencyMs` for separate timings. Call `summarize_beam(arm, rows)` with the graded results. Failures count in the denominator.
+
 ### Storage and boundaries
 
 All persistent paths are below `root/knowledge`. Treat this directory as private application data. JSON files are local plaintext.
@@ -346,6 +398,8 @@ All persistent paths are below `root/knowledge`. Treat this directory as private
 | Path under `knowledge/` | Contents |
 | --- | --- |
 | `memory.json` | Entries, proposals, history, notes, thread mappings, dismissals, review evidence and feedback |
+| `memory-reads.json` | Read counts and most recent read times by memory id |
+| `moment-words.json` | Aggregated word counts and a bounded list of processed threads |
 | `archive.json` | Optional authorized thread histories, thread events, versions and organization events |
 | `accounts/<digest>/knowledge/` | Separate archive and memory data for a nonlocal account |
 | `watch.json` | Model-assisted watch decisions, budgets, rejections, usage and unresolved evidence |
@@ -366,15 +420,19 @@ The credential guard recognizes common key shapes, private keys, signed token sh
 
 | Werk area | Blood implementation |
 | --- | --- |
-| `protocol/src/long-term-memory.ts`, `host/src/stores/memory-store.ts`, `host/src/handlers/memory-handlers.ts` | `protocol.blood`, `store.blood`, `rpc.blood`, `groups.blood`, `search.blood` |
-| `host/src/data/pg` memory and event stores, `host/src/memory/memory-sql-tool.ts` | `memory_migrate.blood`, `archive_*.blood`, `memory_sql*.blood` |
+| `protocol/src/long-term-memory.ts`, `host/src/stores/memory-store.ts`, `host/src/handlers/memory-handlers.ts` | `protocol.blood`, `store.blood`, `rpc.blood`, `groups.blood`, `search.blood`, `memory_reads.blood` |
+| `host/src/data/memory-backend.ts` and `memory-storage.ts` | `memory_backend.blood`, `memory_storage.blood`, `memory_thread_log.blood` and `backend_archive.blood` cover ordered records, documents, logs, leases and read projections in memory |
+| `host/src/data/pg` memory and event stores, `host/src/memory/memory-sql-tool.ts` | `memory_migrate.blood`, `archive_*.blood`, `postgres_*.blood`, `memory_sql*.blood` |
 | `core/src/intelligence/memory`, `host/src/memory-watch`, `core/src/control/capabilities/app/memory-tool.ts` | `observe.blood`, `transcript.blood`, `review.blood`, `watch.blood`, `memory_tool.blood`, `render.blood`, `recall.blood`, `recall_hook.blood`, `moments.blood` |
 | `core/src/control/loop/memory-scheduler.ts`, `core/src/intelligence/memory/observer.ts` and `prompts.ts` | `session_*.blood`, `memory_session.blood`, `observation_worker.blood`, `observer*.blood` and `reflection.blood` |
 | `host/scripts/memory-replay.ts`, `host/scripts/memory-reflect-replay.ts` | `recall_replay.blood` and `observer_replay.blood` |
-| `host/evals/memory/fixtures/core-experience.ts`, `cases/core-experience-cases.ts`, `run-retrieval.ts` | The baseline fixtures, generator and checks in `retrieval_*_tests.blood` |
-| `core/src/intelligence/memory/discover.ts` and `host/src/issues/project-catch-up.ts` | `discovery.blood` and `projects.blood` |
+| `core/scripts/memory-classify-eval.ts`, `host/evals/skills/run.ts` and `cases.ts` | `classifier_eval.blood`, `skill_evaluation.blood` and the pinned fixtures in the corresponding test files |
+| `host/evals/skills/desktop.mjs` and `pack.mjs` | `skill_export_tests.blood` exercises cross-session exports and release checks through native skill and ledger APIs |
+| `host/evals/memory/run-sql-ab.ts` and `run-beam.ts` | `retrieval_trial.blood` and `beam_*.blood` prepare local histories, prompts, checkpoints and scoring from recorded replies |
+| `host/evals/memory/fixtures/core-experience.ts`, `cases/core-experience*.ts`, `run-retrieval.ts` | Synthetic conversations, deterministic generators and scoring in `retrieval_*_tests.blood` |
+| `core/src/intelligence/memory/discover.ts` and `host/src/issues/project-memory-discovery.ts` | `discovery.blood`, `project_review.blood` and `projects.blood` |
 | `protocol/src/skills.ts`, `core/src/skills`, `host/src/skills/skill-sources.ts` and `docs/cli-ci-contract.md` | `skills*.blood`, `frontmatter.blood`, `source*.blood` and `bundled.blood` |
-| `host/src/memory/skill-watch.ts`, `core/src/intelligence/skills/pass.ts` and agent tool implementations | `learned*.blood`, `skill_watch.blood`, `skill_pass.blood` and `tools.blood` |
+| `host/src/memory/skill-watch.ts`, `core/src/intelligence/skills/pass.ts` and agent tool implementations | `learned*.blood`, `skill_watch.blood`, `skill_events.blood`, `skill_pass.blood` and `tools.blood` |
 
 This is a local Blood port of the above interfaces. It uses a new on-disk layout and does not directly open Werk databases or histories. The host provides checkout and group metadata. The default memory tool searches retained notes and turn excerpts. The archive API additionally reads authorized history supplied by its host. Named-group context requires a thread-aware tool or recall request. The generic `context` function has no thread identity. The separate context package handles request compaction and repeated-read reduction.
 
@@ -382,9 +440,15 @@ Review, discovery and filing use local rules plus optional host-provided inferen
 
 ## Verification
 
-The three optional PostgreSQL tests require the [marked disposable Linux fixture](POSTGRES.md). With no fixture configured, they report a skip. The archive tests that exercise local persistence, queries and access controls run independently.
+The [knowledge parity table](../../parity/pairs/knowledge.tsv) pairs individual upstream declarations with native tests. The partial rows identify remaining differences in database execution, desktop session creation, workspace deletion and the script runtime. The generated one-shot outcome cases run together in the native session suite and have no static mapping.
+
+The three optional PostgreSQL tests require the [marked disposable Linux fixture](POSTGRES.md). With no fixture configured, they report a skip. See the same guide for bound memory searches, proposal review, edits and history restoration. The archive tests that exercise local persistence, queries and access controls run independently.
 
 The native Core Experience baseline uses the pinned 24 labeled queries, 15 memories and 358 synthetic conversations. It checks expected memories, top-five thread recall, decision order, visibility, and the original messages at turns 187 and 164. The test generates the noisy tool output locally and never executes a command from the corpus. It exercises the local index with visibility filtering enabled.
+
+The hard split uses 630 threads and 4,680 messages. The extreme split uses 4,617 threads and 29,640 messages, including the 350-turn webhook trace, four revisions of the production limit and 80 repeated updates. Each test evaluates every label and enforces all 22 lexical cases. The pinned concept-only cases count toward the score. The local index currently misses four of those queries in the hard split and six in the extreme split. The measured results are 24/24 for the baseline, 22/26 for hard and 22/28 for extreme.
+
+Set `BLOODYWERK_RETRIEVAL_REPORT=1` and add `-k "Core Experience" --show-output` to the native test command to see all three scores, mean recall and reciprocal rank in the first five results, and each missed check. These are local retrieval measurements. PostgreSQL rank and provider behavior require separate runs.
 
 Run from the repository root with the pinned compiler after bootstrap. On a shared machine, prefix each compiler command with the build queue launcher.
 

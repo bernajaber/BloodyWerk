@@ -73,3 +73,14 @@ Every selected baseline pair must still be equivalent. A missing measurement, do
 | `2` | Report rendered with validation failures or regressions. Inspect `gate.errors` and `gate.regressions`. |
 
 Run `blood --frozen test tools/parityreport` for the isolated fixtures. They include stale pins, lost keys, duplicate evidence, invalid references, missing files, escaping and JSON round trips.
+
+### Reviewed baseline for Werk `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`
+
+The regression gate protects 2,918 platform and scenario combinations. Of those, 1,418 run on Linux, 1,421 on macOS and 79 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
+
+| Evidence run | BloodyWerk revision | SHA-256 of the downloaded BloodyWerk-parity archive |
+| --- | --- | --- |
+| [52222522161](https://github.com/bernajaber/BloodyWerk/actions/runs/52222522161) | `26c40839b6d5e762c5d1a84bdc352e5d5fe3bbe9` | `903f47fb087952a386baa144deff187153668461ab36de129e5572025055d821` |
+| [52232063789](https://github.com/bernajaber/BloodyWerk/actions/runs/52232063789) | `66a1e77b27360307654597df2b87d9137d06d64f` | `bba77f7f45e54f1e3564a1d3792502bed1570a89f1edd50d9cffc8a7f530ec58` |
+
+Both aggregate reports validated the same pin and retained all 361 earlier protections with zero evidence errors. Other jobs in these workflows had failures. For this review, 2,914 pairs were equivalent in both reports with unchanged native file and line, comparison detail, test name and full scope. The union with the previous baseline added 2,557 protections. Four earlier protections stayed in place despite line changes. Every retained pair appears in both reports. CI never promotes a candidate on its own.

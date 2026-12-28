@@ -2,6 +2,8 @@
 
 The native Blood window runs the same `werk` worker as the command line. It sends request arguments over stdin and reads the worker's responses and streaming events. Keep the worker and its helpers next to the desktop executable. For development, `BLOODYWERK_CLI` can point to an absolute path to a trusted build of `werk`.
 
+BloodyWerk keeps its own profile on normal launches. To move a legacy n8n Loop or Rokura installation to the Werk folder, see [Werk data migration](USER_DATA.md).
+
 ## Start a disposable workspace
 
 On Apple Silicon, run the following from the repository root. The commands create a new project and a separate state directory. A real model turn can still use credentials inherited from the environment.
@@ -29,6 +31,38 @@ On macOS, [voice input](../../docs/voice.md) requires activation in Settings and
 | `--snapshot FILE.png` | Run the smoke check and save the window image. Linux uses an offscreen surface for this option. |
 | `--offscreen-snapshot FILE.png` | Run the same startup check in a headless window and save the result. |
 
+## Guided setup
+
+On macOS and Linux, choose **Guided setup** on the welcome screen before opening a workspace. Pick a style, then connect a provider or continue without one. The model catalog labels a recommended model. You review selections before saving them. A connected provider outside Anthropic, OpenAI and Google also gets a separate default-model step.
+
+Choose **Check other apps** to scan local settings for connections, projects and skills. The Import step appears only when the scan finds new items. Selecting a source app checks its new connections, skills and up to five recent workspace folders. Adjust the selection and review it before importing. Cloud hosts skip the local scan.
+
+In **Providers**, open a model to change its context limit. Choose an adjacent preset or type a custom token count. Clear the field to use the full window. Bifrost model details show which provider receives the request. For a custom model, leave all four prices blank to clear pricing or enter both input and output rates. Cache rates are optional.
+
+## Appearance
+
+On macOS and Linux, open **Appearance and mods → Appearance** to pick a theme and file icon pack. **Light** and **Dark** keep their setting when the computer changes appearance. On macOS, **System** follows the application appearance. A theme that supplies just one color mode temporarily overrides the preference. Other windows read a saved preference when you return to them. A failed save leaves the choice in effect for the current session.
+
+**Open themes folder** prepares missing examples. Each theme folder can contain a `theme.css` file with native color overrides. Hex colors, CSS color names, RGB, OKLCH and two-color sRGB mixes are supported. Use `--color-attention-ink` for text and `--color-primary` for artwork. Use `--color-floor-hover` for hover and `--color-selected` for selected controls. A theme can set `color-scheme` to `light` or `dark` to lock the mode. Selected packs reload when you return to a local window. Use **Refresh** to rescan all folders after editing.
+
+File and attachment lists use the selected pack’s static SVGs. Exact filenames take priority over compound extensions and then generic file icons. If an open-folder icon is missing, the closed-folder icon is used. A removed pack falls back to the built-in symbols and can be restored with **Refresh**.
+
+## Working across views
+
+In **Files**, right-click a file or folder. **Copy Tree Path** keeps the workspace folder label. **Copy Relative Path** removes that first segment for nested items. **Copy Path** requests the full local path when available and falls back to the displayed tree path for remote workspaces.
+
+When **Browser** covers Chat, a question can appear directly above the browser. Choose **Open chat** to review other requests and approvals. Closing **Usage** returns to the rail page you opened it from. Opening another rail page or switching threads clears that return destination.
+
+In **Skills and servers**, open a server to inspect granted tools. On a large tool list, search names and descriptions or choose a subject group. The Read or Write label shows the saved grant. The icon is a hint based on the tool name.
+
+In **Issues and planning → Projects**, choose **Catch up** to see a local project's questions and outcomes. Matching prompts share a card, and each recipient has a separate **Open chat** button. Review and answer in that thread. **Resume thread** selects the last idle conversation or a previously read one. Merged pull requests come from the project's cached checkout results. Open **Pull requests → Worktrees** to refresh those results.
+
+## Window position
+
+On a normal launch, the desktop starts at 1280 × 820 logical points or restores the last window from `window-bounds.json` in the local profile. On Apple Silicon, the desktop keeps windows spanning connected displays, fits a stranded window into the nearest available work area and restores the last zoom choice. Minimizing or entering full screen leaves the previous normal frame intact. Smoke and snapshot modes ignore this file.
+
+Other hosts restore the size and use the active display’s work area. Positioning depends on the window manager, and native zoom restoration and multi-display detection currently require Apple Silicon. A missing, invalid or read-only state file never prevents the app from opening or closing.
+
 ## Keyboard, voice and suggested prompts
 
 Open **Settings → Keyboard shortcuts → Keyboard map** to search key combinations or choose a keyboard layout. On macOS and Linux, enable **Vim-style navigation** under **Appearance and mods → Keymap**. Press Escape in the composer for normal mode. Press **g** then **t** to change tabs, **Space** twice for the command palette or **i** to write.
@@ -36,6 +70,18 @@ Open **Settings → Keyboard shortcuts → Keyboard map** to search key combinat
 When voice input is enabled, the waveform in the toolbar opens a local review panel. Try “switch pane” or “read this tab”. You can also type a [structured request](../../docs/voice.md#review-local-actions) to read another open tab by name or ID. Each desktop operation needs confirmation. File and terminal excerpts come from the tab's loaded buffer. Switching the workspace or changing the selected tab can invalidate a review.
 
 To request follow-up ideas, enable **Prompt suggestions** in Settings and approve the displayed model. After an answer, the app can share recent conversation text with that provider. Usage may cost extra. Press **Tab** or **Right Arrow** in an empty composer to accept a suggestion as an editable draft. Choose **Stop automatic suggestions** to revoke access.
+
+## Workspace images and unsaved edits
+
+Open **Workspaces**, edit a workspace and select **Workspace settings**. Search icons by name or keyword. For example, “git branch” finds the branch icon and “delete” also finds the trash can. The picker starts with the original 40 workspace icons and shows up to 96 choices per page. Use the arrow buttons to change pages. Older Lucide names still resolve to their current drawings.
+
+Paste an emoji into the search field to use the first emoji in the text. The shuffle button pairs an original icon with a vivid color. You can also choose any of the 16 swatches yourself.
+
+Choose a local PNG, JPEG, WebP or GIF, or use **Paste image** to read a PNG from the clipboard. The editor accepts one raster image up to 8 MiB and 12 megapixels, with a maximum of 16,384 pixels on either side. It creates a static PNG up to 128 pixels on its longest edge. Simple static SVG files up to 64 KiB keep their vector data. Scripts, external references, styles, transforms and unsupported shapes are refused. The local file path stays out of the workspace record.
+
+**Restore icon** returns to the original image or glyph. **Remove image** keeps the underlying glyph and color. **Clear** removes the icon. Choose **Done** and **Review** to inspect the draft before saving. A changed workspace is checked again before the update. If you leave the editor with unsaved changes, **Keep editing** preserves them. Undoing all edits clears the prompt.
+
+The workspace list and sidebar share up to twelve image slots. The list gets priority when both are open. An image stays in memory while either copy is visible and has a slot. Changing an image releases its old texture. A damaged image or a tile waiting for a slot shows the workspace initials.
 
 ## Link and page previews
 
@@ -53,7 +99,13 @@ While enabled, sync runs across page changes and resumes after reopening the app
 
 ## Chat and workspace panes
 
+When a tool starts a thread or sends a message, its card follows the thread’s current title, workspace and status. Choose a local thread to open it. A queued message waits for that thread’s current turn to finish. Once it arrives, choose the sender beside **From** to return to the message card. Each direction briefly highlights the matching message when it’s in recent loaded history. **Tool details** shows the original call separately.
+
+In an open local conversation, type `/btw` followed by a question to ask for a read-only answer alongside the main turn. The command accepts mixed case and multiline text. A bare `/btw` stays in the composer until you add a question. Side questions accept text only.
+
 Choose **Split view with chat** to keep a conversation beside Files, Search, Changes, Terminal or Browser where available. Use **+** in a strip to add a view to that group or choose an edge to split it. You can also drag a tab to the center or edge of another pane. Drag the divider to resize, use the arrow keys when it has focus, or double-click to balance the two sides.
+
+In a narrow window, Files, Search or Changes can move from the right of Chat to the bottom. Hide the sidebar with **Command+B** on macOS or **Control+B** elsewhere to make room on the right. Dragging the horizontal divider while the panel is below Chat saves that height separately from the wide split. Explicit bottom, top and left docks keep their positions. Terminal, Browser, artifact and nested groups keep the layout you chose.
 
 Use Command on macOS or Control on Linux and Windows with **T** to open **New artifact**, **D** for a split to the right, or **Shift+D** for one below. Search for an open tab, a completed artifact or a new view. A temporary picker disappears on relaunch. Selecting **New terminal** or **New browser** explicitly creates a session on supported platforms.
 
@@ -61,11 +113,13 @@ From Chat, press **Command+Shift+E** on macOS or **Control+Shift+E** on Linux an
 
 **Back** returns to the tab you covered, even if you picked a tab in another group. Moving focus between visible panes keeps **Forward** available. The toolbar skips closed tabs and deleted threads. An arrow dims when no destination remains in that direction. Navigation remembers up to 100 places in the current window.
 
+In a split, selecting a file or comparison reuses a clean preview in the target group. Look for the eye icon. To keep a tab while browsing, Command-click on macOS or Control-click on Linux and Windows. You can also right-click its tab and choose **Keep this preview**. Editing a file, adding review notes, pinning a tab or assigning a color protects the document.
+
 Right-click a tab to pin it or set its color. Pinned tabs appear first. Closing the selected tab returns to the previous tab in its group if it is still open. A second close chooses a neighbor. **W** with Command or Control leaves pinned tabs open. Hiding a terminal tab keeps its shell running. Use **Close terminal** in the terminal panel to end it.
 
 A conversation stays visible while Chat is at the front of any group in the focused window. Covering it with another tab or switching away from the window lets new activity set the unread badge. Returning to visible Chat clears the badge.
 
-The thread remembers its groups, proportions, selection, pins and tab colors. Restoring the window lists existing terminal and browser tabs for that thread without starting a shell or navigating to a URL. Choose **Reopen file** on a restored document to read its contents.
+The thread remembers its groups, proportions, selection, pins and tab colors. Restoring the window lists existing terminal and browser tabs for that thread without starting a shell or navigating to a URL. Choose **Reopen file** on a restored document or **Reopen comparison** on a saved diff to request its contents. If the comparison name was too long to save, select it again in Changes.
 
 On macOS and Linux, a connected window can receive `werk_panes` requests from a local model turn. The [host](../../packages/host/pane_context.blood) selects a window and supplies the layout. The [renderer](renderer.blood) checks the window, thread and active tab before applying a request. A request for a known inactive thread can be acknowledged and held in memory until that thread reopens. Closing the window drops unapplied requests.
 
@@ -74,6 +128,18 @@ On macOS and Linux, a connected window can receive `werk_panes` requests from a 
 - Browser requests with a URL require approval for that URL and a macOS browser helper.
 - A temporary pane normally closes at the end of the turn. Choose **Keep this tab open** to retain it. Editing the file, changing the dock or dragging the divider also retains it.
 - A request can address an existing pane, move an owned terminal tab or split a group. The renderer protects Chat, terminal termination and unsaved file edits. Windows uses manual panes without the model-driven renderer.
+
+## Model costs
+
+Hover over a turn’s cost or a subagent group’s cost to see how much your subscription covers. Select it to keep the explanation open. A turn total already includes the subagents it started. Expand **Tool details** for an individual subagent’s cost.
+
+A **plan** amount estimates the cost at API rates and carries no extra charge. **Plan + API** includes both the estimate and separately billed calls. **Estimated** means the model lacked a specific rate for some tokens. **Partial** means some calls had no recorded price. A known zero appears as **$0.00**. A turn with no known prices shows no cost.
+
+Select the usage total beside the composer to see the **Usage** page. Filter the report by project, bot, model or activity. Choose **Token details** to inspect input, output, cache reads and cache writes.
+
+## Move files and folders
+
+In **Files**, choose **Manage files and attachments**. On macOS and Linux, drag an entry onto a folder or **Parent folder** to review a move. Check both paths and confirm. Refreshing the listing or changing the filter cancels a pending drop. Save open edits and clear draft references before moving a file or its parent folder.
 
 ## Edit Markdown
 

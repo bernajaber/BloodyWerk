@@ -1,0 +1,175 @@
+/// One mutable session owns its box identity and warm state. A view borrows
+/// that session, so waking a view never provisions an independent machine.
+namespace sandbox
+
+@derive(Copy)
+pub enum CloudStage { Waking, Creating, Connecting, Configuring, Cloning, Worktrees }
+
+pub struct CloudProgress {
+    pub stage: CloudStage
+    pub message: str
+    pub detail: str = ""
+    pub step: u64 = 0
+    pub total_steps: u64 = 0
+}
+
+pub struct BoxCheckout {
+    pub path: str
+    pub origin: BoxOrigin
+    pub branch: str
+}
+
+pub service CloudHost {
+    fn progress(event: Option<CloudProgress>)
+    fn created(id: str)
+    fn retry_delay(ms: u64) fails { BoxError }
+}
+
+/// The workspace layer issues structured repository requests only. A
+/// provider can fulfill them using a private fixture or a managed backend.
+pub service BoxCheckouts {
+    fn checkout(id: str, spec: BoxCheckout) fails { BoxError }
+    fn restore(id: str, checkout: str, worktree: CloudWorktree) fails { BoxError }
+}
+
+pub bundle CloudAccess = { BoxProvider, BoxCheckouts, CloudHost }
+
+priv fn wake_box(id: str, base_delay: u64) -> bool needs { BoxProvider, CloudHost } fails { BoxError } {
+    let message = "Waking cloud sandbox…"
+    CloudHost.progress(.Some(CloudProgress { stage: .Waking, message: message.clone() }))
+    for attempt in 1..=3 {
+        let .Err(error) = try BoxProvider.start(id) else { return true }
+        if error.unauthorized() || error.kind is .Cancelled | .Invalid | .Limit { fail error }
+        // Only a confirmed missing box permits replacement. An outage must
+        // never silently strand changes on a stopped box.
+        if error.kind is .Gone || (error.kind is .Provider && error.status == 404) { return false }
+        if attempt == 3 { fail error }
+        CloudHost.progress(.Some(CloudProgress {
+            stage: .Waking, message: message.clone(), detail: "Temporary wake error, retrying ($attempt/2)…",
+        }))
+        CloudHost.retry_delay(base_delay * attempt)?
+    }
+    fail invalid_box("Unexpected wake state")
+}
+
+priv fn obtain_box(mut session: CloudSession) -> str needs { BoxProvider, CloudHost } fails { BoxError } {
+    if session.id is .Some(current) {
+        if wake_box(current, session.options.wake_retry_ms)? { return current.clone() }
+    }
+    CloudHost.progress(.Some(CloudProgress { stage: .Creating, message: "Starting cloud sandbox…" }))
+    let id = BoxProvider.create(session.options.create)?
+    if !guest_name(id) { fail invalid_box("Provider returned an invalid box ID") }
+    session.id = .Some(id.clone())
+    CloudHost.created(id)
+    id
+}
+
+priv fn prepare_cloud(session: CloudSession, id: str) needs { CloudAccess } fails { BoxError } {
+    let total: u64 = 0
+    for repo in session.options.repos { if repo.origin.is_some() { total += 1 } }
+    let step: u64 = 0
+    for i in 0..session.options.repos.len() {
+        let repo = session.options.repos[i]
+        let path = session.mounts[i].path
+        let .Some(origin) = repo.origin else {
+            if BoxProvider.stat(id, path)? is .Some(item) {
+                if !box_directory(id, path, item)? { fail invalid_box("The scratch folder is not a directory") }
+            } else { BoxProvider.mkdir(id, path)? }
+            continue
+        }
+        if BoxProvider.stat(id, "$path/.git")?.is_some() { continue }
+        step += 1
+        let detail = if total > 1 { "Repository $step of $total" } else { "" }
+        CloudHost.progress(.Some(CloudProgress {
+            stage: .Cloning, message: "Cloning ${repo.name}…", detail, step, total_steps: total,
+        }))
+        BoxCheckouts.checkout(id, BoxCheckout {
+            path: path.clone(), branch: session.options.branch.clone(),
+            origin: BoxOrigin { url: https_remote(origin.url), reference: origin.reference.clone() },
+        })?
+    }
+}
+
+pub fn invalidate_cloud(mut session: CloudSession) {
+    session.ready = false
+    session.restored = Set.new<str>()
+}
+
+priv fn check_provider(session: CloudSession) needs { BoxProvider } fails { BoxError } {
+    let provider = BoxProvider.info()
+    if provider.name != session.provider.name || provider.workdir != session.provider.workdir {
+        fail invalid_box("Cloud session belongs to a different provider")
+    }
+}
+
+pub fn ready_cloud(mut session: CloudSession) -> str needs { CloudAccess } fails { BoxError } {
+    check_provider(session)?
+    if session.ready && session.id is .Some(id) { return id.clone() }
+    defer CloudHost.progress(.None)
+    let id = obtain_box(mut session)?
+    prepare_cloud(session, id)?
+    session.ready = true
+    id
+}
+
+pub fn stop_cloud(mut session: CloudSession) needs { BoxProvider } fails { BoxError } {
+    check_provider(session)?
+    invalidate_cloud(mut session)
+    if session.id is .Some(id) { BoxProvider.stop(id)? }
+}
+
+pub fn destroy_cloud(mut session: CloudSession) needs { BoxProvider } fails { BoxError } {
+    check_provider(session)?
+    invalidate_cloud(mut session)
+    if session.id is .Some(id) { BoxProvider.destroy(id)? }
+    session.id = .None
+}
+
+priv fn prepare_view(mut session: CloudSession, mounts: Vec<WorkspaceMount>) -> str
+    needs { CloudAccess } fails { BoxError } {
+    let id = ready_cloud(mut session)?
+    for tree in session.options.worktrees {
+        if session.restored.contains(tree.path) { continue }
+        let needed = for item in mounts { if item.path == tree.path { break true } } else { false }
+        if !needed { continue }
+        if BoxProvider.stat(id, "${tree.path}/.git")?.is_none() {
+            let root = for main in session.mounts {
+                if main.name == tree.repo_name { break main.path.clone() }
+            } else { fail invalid_box("No matching checkout for worktree") }
+            CloudHost.progress(.Some(CloudProgress { stage: .Worktrees, message: "Restoring worktree ${tree.branch}…" }))
+            defer CloudHost.progress(.None)
+            BoxCheckouts.restore(id, root, tree)?
+        }
+        let _ = session.restored.insert(tree.path.clone())
+    }
+    id
+}
+
+priv fn with_box<T>(mut session: CloudSession, mounts: Vec<WorkspaceMount>, operation: str -> Result<T, BoxError> from { operation })
+    -> T needs { CloudAccess } fails { BoxError } {
+    let first = prepare_view(mut session, mounts)?
+    let response = operation(first)
+    if response is .Err(error) {
+        if stopped_box(error) {
+            invalidate_cloud(mut session)
+            let second = prepare_view(mut session, mounts)?
+            return operation(second)?
+        }
+    }
+    response?
+}
+
+pub fn cloud_read(mut session: CloudSession, path: str, selected: CloudView = .Main) -> str
+    needs { CloudAccess } fails { BoxError } {
+    let roots = view_roots(session, selected)?
+    let absolute = guest_location(roots, path)?
+    with_box<str>(mut session, roots) { id => try box_text(id, absolute) }?
+}
+
+pub fn cloud_write(mut session: CloudSession, path: str, text: str, selected: CloudView = .Main)
+    needs { CloudAccess } fails { BoxError } {
+    if text.len() > MAX_FILE { fail box_limit() }
+    let roots = view_roots(session, selected)?
+    let absolute = guest_location(roots, path)?
+    with_box<()>(mut session, roots) { id => try BoxProvider.write_file(id, absolute, text) }?
+}

@@ -1,0 +1,163 @@
+/// Offline intent only. Operation and autopublish describe what the
+/// original workflow would select. There is no executor for this report.
+namespace releasecheck
+
+@derive(std.Json)
+priv struct Plan {
+    repository: str
+    mode: str
+    build: str
+    head: str
+    source: str
+    release: Release
+    ci: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct Outcome {
+    pub operation: str
+    @std.Json(omit_empty) pub build: str = ""
+    @std.Json(omit_empty) pub source: str = ""
+    @std.Json(omit_empty) pub ci: Option<u64> = .None
+    @std.Json(omit_empty) pub version: str = ""
+    @std.Json(omit_empty) pub target: str = ""
+    @std.Json(omit_empty) pub autopublish: Option<bool> = .None
+    @std.Json(omit_empty) pub hash: str = ""
+    @std.Json(omit_empty) pub reason: str = ""
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub output: Outcome
+    @std.Json(omit_empty) pub artifact: str = ""
+}
+
+priv fn skip(reason: str) -> Report { Report { output: Outcome { operation: "skip", reason: reason.clone() } } }
+
+/// JSON.stringify preserves the field order of parsed plans. Normalize
+/// spacing and quoted strings but keep that order when checking a receipt.
+/// Only verified Plan shapes (objects, strings and an integer) reach here.
+priv fn receipt_json(value: str) -> str {
+    if value.starts_with("\"") { return bw.q(bw.unquote(value)) }
+    if !value.starts_with("{") { return value.clone() }
+    let fields: Vec<str> = []
+    for key in bw.keys(value) { fields.push("${bw.q(key)}:${receipt_json(bw.raw(value, key))}") }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn digest(raw: str) -> str { std.enc.hex_32(std.crypto.sha256(receipt_json(raw.trim()))) }
+
+priv fn load_plan(raw: str) -> Plan fails { Problem } {
+    let message = "Invalid release plan artifact."
+    require(bw.unique_json(raw), message)?
+    let plan = std.json.decode<Plan>(raw) catch { _ => fail problem(message) }
+    require(same_document(raw, std.json.encode(plan)), message)?
+    require(plan.repository == REPO && valid_sha(plan.head) && valid_sha(plan.source) && run_id(plan.build) && plan.ci > 0, message)?
+    require(one_of(plan.mode, ["nightly", "release", "prepared"]), message)?
+    plan
+}
+
+pub fn read_plan(env: str, artifact: str) -> Release fails { Problem } {
+    check_env(env)?
+    let plan = load_plan(artifact)?
+    require(digest(artifact) == bw.text(env, "PLAN_HASH"), "Wrong release plan artifact.")?
+    require(plan.source == bw.text(env, "SOURCE") && plan.build == bw.text(env, "BUILD_RUN") &&
+        "${plan.ci}" == bw.text(env, "CI_RUN") && plan.release.version == bw.text(env, "VERSION") &&
+        plan.release.target == bw.text(env, "TARGET"), "Release plan metadata does not match the build.")?
+    plan.release
+}
+
+priv fn recover(mut api: Capture, dir: str, env: str, artifact: str) -> Plan needs { Local } fails { Problem } {
+    let id = bw.text(env, "BUILD_RUN")
+    let run = original_build(mut api, id)?
+    let plan = load_plan(artifact)?
+    require(plan.build == id && plan.head == bw.text(run, "head_sha"), "Unexpected build ID or head.")?
+    let event = if plan.mode == "nightly" { "schedule" } else { "workflow_dispatch" }
+    require(bw.text(run, "event") == event, "Unexpected build event.")?
+    ancestor(dir, plan.source, plan.head)?
+    ancestor(dir, plan.head, bw.text(env, "GITHUB_SHA"))?
+    let changed = git(dir, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", plan.source.clone(), "HEAD", "--", MANIFEST])?
+    require(changed == "", "A newer proposal superseded this run.")?
+    let release = plan.release
+    if plan.mode == "prepared" {
+        require(release == release_at(dir, plan.source)?, "Unexpected reviewed release.")?
+    } else {
+        if plan.mode == "release" { require(plan.source == plan.head, "Unexpected release source.")? }
+        require(one_of(release.target, ["all", "desktop"]) && release.base == "", "Invalid automatic release.")?
+        let _ = previous_version(release.previous)?
+        if plan.mode == "nightly" { require(release.previous.repository == REPO, "Unexpected nightly repository.")? }
+        let current = bw.text(package_at(dir, plan.source)?, "version")
+        require(release.version == proposed_version(current, "patch", release.previous)?, "Unexpected release version.")?
+        check_notes(release.notes)?
+    }
+    if bw.text(env, "OPERATION") == "publish" && release.target == "all" {
+        require(bw.text(env, "COMBINED_ENABLED") == "true", "Enable WERK_COMBINED_RELEASES after testing cloud recovery.")?
+    }
+    plan
+}
+
+priv fn outputs(plan: Plan, operation: str, artifact: str) -> Outcome {
+    let auto = operation == "build" && plan.mode != "prepared" && plan.release.previous.repository == REPO
+    Outcome {
+        operation: operation.clone(), build: plan.build.clone(), source: plan.source.clone(), ci: .Some(plan.ci),
+        version: plan.release.version.clone(), target: plan.release.target.clone(), autopublish: .Some(auto), hash: digest(artifact)
+    }
+}
+
+priv fn dispatch_mode(env: str) -> str fails { Problem } {
+    check_env(env)?
+    require(bw.text(env, "GITHUB_REPOSITORY") == REPO && bw.text(env, "GITHUB_REF") == MAIN,
+        "Expected a main run in the Werk repository.")?
+    require(bw.text(env, "GITHUB_RUN_ATTEMPT") == "1", "Use a new dispatch for release operations.")?
+    require(run_id(bw.text(env, "GITHUB_RUN_ID")), "Expected a numeric build ID.")?
+    let event = bw.text(env, "GITHUB_EVENT_NAME")
+    let mode = bw.text(env, "OPERATION")
+    if event == "schedule" { return "nightly" }
+    require(event == "workflow_dispatch" && one_of(mode, ["release", "prepared", "rehearse", "cloud", "recover", "publish"]),
+        "Unknown release operation.")?
+    mode
+}
+
+pub fn plan_release(mut api: Capture, dir: str, env: str, artifact: str = "") -> Report needs { Local } fails { Problem } {
+    let mode = dispatch_mode(env)?
+    let head = bw.text(env, "GITHUB_SHA")
+    let build = bw.text(env, "GITHUB_RUN_ID")
+    require(revision(dir, "HEAD")? == head, "The local HEAD differs from the workflow revision.")?
+    let resume = mode == "recover" || mode == "publish"
+    let nightly = mode == "nightly"
+    if !resume { require(bw.text(env, "BUILD_RUN") == "", "Unexpected build run ID.")? }
+    if nightly && bw.text(env, "NIGHTLY_ENABLED") != "true" { return skip("Nightly releases are disabled.") }
+    if mode == "rehearse" || mode == "cloud" {
+        let ci = require_ci(mut api, head, dir)?
+        current_main(mut api, head)?
+        let target = if mode == "cloud" { "cloud" } else { "desktop" }
+        let version = bw.text(package_at(dir, head)?, "version")
+        return Report { output: Outcome { operation: mode, source: head, build, target, version, ci: .Some(ci) } }
+    }
+    let plan = if resume {
+        recover(mut api, dir, env, artifact)?
+    } else {
+        let drafts = bw.text(env, "DRAFT_TAGS")
+        require(drafts != "", "Missing draft version list from the protected lookup.")?
+        let state = history(mut api, true, .Some(drafts))?
+        let combined = bw.text(env, "COMBINED_ENABLED") == "true"
+        let choice = select_candidate(mut api, dir, head, mode, state, combined)?
+        let candidate = match choice { .Skip(reason) => return skip(reason), .Chosen(found) => found }
+        Plan {
+            repository: REPO.clone(), mode: mode.clone(), build, head: head.clone(),
+            source: candidate.source, release: candidate.release
+        }
+    }
+    let ci = require_ci(mut api, plan.source, dir)?
+    if !nightly {
+        if plan.source != head { let _ = require_ci(mut api, head, dir)? }
+        current_main(mut api, head)?
+    }
+    if resume {
+        require(plan.ci == ci, "CI evidence belongs to a different run.")?
+        return Report { output: outputs(plan, mode, artifact) }
+    }
+    plan.ci = ci
+    let raw = std.json.encode(plan)
+    Report { output: outputs(plan, "build", raw), artifact: raw }
+}

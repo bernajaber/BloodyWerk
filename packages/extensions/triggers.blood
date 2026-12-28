@@ -1,0 +1,148 @@
+namespace extensions
+
+/// The host alone receives the dispatch envelope. Mod-facing responses
+/// contain just the result, with no way to pass fabricated host events.
+pub fn rpc_for_host(args: str, root: str, cwd: str, index: WorkspaceIndex, servers: Map<str, str> = Map.new()) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let parsed = arguments("modsRpc", args) catch { err => return bw.err(err.message) }
+    let value = dispatch("modsHostRpc", parsed, std.path.normalize(root), std.path.normalize(cwd),
+        servers, index) catch { err => return bw.err(err.message) }
+    bw.ok(value)
+}
+
+/// Include unavailable installations for subscription health, but never
+/// include their registrations or private settings in the task store.
+pub fn trigger_catalog(root: str, cwd: str, index: WorkspaceIndex) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let value = dispatch("modsTriggerCatalog", [], std.path.normalize(root), std.path.normalize(cwd),
+        Map.new(), index) catch { err => return bw.err(err.message) }
+    bw.ok(value)
+}
+
+priv fn trigger_sources(store: Store, catalog: Catalog) -> str needs { std.sys.Env } {
+    let sources: Vec<str> = []
+    for item in catalog.mods {
+        let rec = record_for(store, item)
+        let m = item.manifest
+        let source = "{\"id\":${bw.q(m.id)},\"name\":${bw.q(m.name)}}"
+        let health = if store.paused { "Mods paused" }
+            else if !approved(rec, item) { "Mod needs approval" }
+            else if rec.stopped.is_some() { "Mod error" }
+            else if !rec.enabled { "Mod disabled" }
+            else if !active(store, rec, item) { "Mod error" }
+            else if rec.run.is_none() { "Mod stopped" }
+            else { "" }
+        if !health.is_empty() { source = bw.put(source, "health", bw.q(health)) }
+        else if rec.run is .Some(run) {
+            source = bw.put(source, "triggerEvents", array(run.triggers))
+            if item.workspace {
+                let ids: Vec<str> = []
+                if allowed_in(rec, catalog.workspace_id) { ids.push(catalog.workspace_id.clone()) }
+                source = bw.put(source, "enabledWorkspaces", std.json.encode(ids))
+            } else if rec.enabled_workspaces is .Some(ids) {
+                source = bw.put(source, "enabledWorkspaces", std.json.encode(ids))
+            }
+        }
+        sources.push(move source)
+    }
+    array(sources)
+}
+
+priv fn register_trigger(mut events: Vec<str>, raw: str) fails { Problem } {
+    require(protocol.validate_schema("ModTriggerEventId", bw.raw(raw, "id")).is_empty(),
+        "triggers.register: id: invalid event ID.")?
+    let spec = match protocol.parse_schema("ModTriggerEventSpec", raw) {
+        .Ok(value) => value.clone(),
+        .Err(reason) => fail Problem { message: "triggers.register: $reason" },
+    }
+    let id = bw.text(spec, "id")
+    for i in 0..events.len() {
+        if bw.text(events[i], "id") == id {
+            events[i] = move spec
+            return
+        }
+    }
+    require(events.len() < 20, "A mod can register at most 20 trigger events.")?
+    events.push(move spec)
+}
+
+priv fn bounded_display_text(text: str, limit: u64, line: bool = false) -> str {
+    let out = ""
+    let newline = false
+    let chars: u64 = 0
+    for c in text.trim().chars() {
+        if line && (c == '\r' || c == '\n') {
+            if newline { continue }
+            out.push(" ")
+            newline = true
+        } else {
+            if c > 65535 { chars += 1 }
+            if chars >= limit { break }
+            std.text.push_char(mut out, c)
+            newline = false
+        }
+        chars += 1
+        if chars >= limit { break }
+    }
+    out
+}
+
+priv fn trigger_payload(id: str, event: str, input: str, now: u64) -> str fails { Problem } {
+    require(input.starts_with("{"), "triggers.emit: expected an event payload object.")?
+    let summary = bounded_display_text(bw.text(input, "summary"), 500, true)
+    require(!summary.is_empty(), "triggers.emit: summary must be a non-empty string.")?
+    let details: Vec<str> = []
+    for row in bw.items(bw.raw(input, "details")) {
+        if details.len() >= 20 { break }
+        let label = bounded_display_text(bw.text(row, "label"), 80, true)
+        let value = bounded_display_text(bw.text(row, "value"), 1000)
+        if !label.is_empty() && !value.is_empty() {
+            details.push("{\"label\":${bw.q(label)},\"value\":${bw.q(value)}}")
+        }
+    }
+    let fields = "{}"
+    let raw = bw.raw(input, "fields")
+    if raw.starts_with("{") {
+        for key in bw.keys(raw) {
+            if bw.keys(fields).len() >= 20 { break }
+            let clean = bounded_display_text(key, 60)
+            let value = bounded_display_text(bw.text(raw, key), 200)
+            if !clean.is_empty() && !value.is_empty() && safe_key(clean) {
+                fields = bw.put(fields, clean, bw.q(value))
+            }
+        }
+    }
+    let result = "{\"source\":\"mod\",\"modId\":${bw.q(id)},\"type\":${bw.q(event)},\"at\":$now,\"fields\":$fields,\"summary\":${bw.q(summary)},\"details\":${array(details)}}"
+    put_optional(result, "threadId", bounded_display_text(bw.text(input, "threadId"), 120))
+}
+
+priv fn trigger_operation(item: Mod, mut rec: Record, def: str, payload: str, host_rpc: bool, now: u64) -> str
+    fails { Problem } {
+    require(item.manifest.permissions.contains("bots.triggers"), "Trigger operations require bots.triggers.")?
+    let .Some(active_run) = rec.run else { fail Problem { message: "Mod stopped." } }
+    let run = active_run.clone()
+    let result = "null"
+    if bw.text(def, "op") == "triggers.register" {
+        let value = if has(def, "spec") { bw.raw(def, "spec") } else { payload.clone() }
+        if value.starts_with("[") {
+            let entries = bw.items(value)
+            require(entries.len() <= 100, "Too many trigger registrations.")?
+            for spec in entries { register_trigger(mut run.triggers, spec)? }
+        } else { register_trigger(mut run.triggers, value)? }
+    } else {
+        let event = bw.text(def, "event")
+        let registered = for spec in run.triggers {
+            if bw.text(spec, "id") == event { break true }
+        } else { false }
+        require(registered, "triggers.emit: event \"$event\" is not registered by this mod.")?
+        let input = if has(def, "value") { bw.raw(def, "value") } else { payload.clone() }
+        run.emitted.retain { at => at <= now && now - at <= 60000 }
+        if run.emitted.len() < 60 {
+            result = trigger_payload(item.manifest.id, event, input, now)?
+            require(host_rpc, "A trigger event needs a host delivery queue.")?
+            run.emitted.push(now)
+        }
+    }
+    rec.run = .Some(move run)
+    result
+}

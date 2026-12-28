@@ -8,7 +8,7 @@ Send UTF-8 JSON objects with distinct keys unless a route specifies a form or bi
 
 | Method and path | Response or effect |
 | --- | --- |
-| `GET /healthz`, `GET /api/health` | Reads and validates the registry. Returns `{"ok":true}` or 503 with `{"ok":false}`. Both paths support `HEAD`. A valid operator, device or session can add `?verbose=1` for `apiVersion`, `signIn` and `storage`. Storage is `local`, `postgres`, `gcs` or `postgres-gcs`. |
+| `GET /healthz`, `GET /api/health` | Reads and validates the registry. Returns `{"ok":true}` or 503 with `{"ok":false}`. Both paths support `HEAD`. A valid operator, device or session can add `?verbose=1` for `apiVersion`, `signIn` and `storage`. Only the operator can see `memoryMb.rss` and `memoryMb.peakRss` when the platform exposes these process measurements. Storage is `local`, `postgres`, `gcs` or `postgres-gcs`. |
 | `GET /api/capabilities` | Returns `local:false`, `telemetryDisabled:true` and `signIn`. Pairing adds `ownMachine:true` and optionally `serverFolders`. Account modes add `storageRpc:true`. When the operator enables text-only turns the reply includes `serverTurns:true`. |
 | `GET /api/me` | Returns `{"paired":true}` in pairing mode or `{"account":{…},"session":{…}}` for a signed-in account. |
 | `POST /api/sign-out` | Revokes the calling device or session and closes its event streams. Operator rotation is a configuration change. |
@@ -18,6 +18,8 @@ Send UTF-8 JSON objects with distinct keys unless a route specifies a form or bi
 | `GET /api/sessions`, `DELETE /api/sessions/<id>` | Account modes only. List or revoke sessions belonging to this account. Fields are `id`, `accountId`, `device`, `createdAt` and `lastSeenAt`. |
 
 Times are Unix milliseconds. Last-seen updates are throttled to about once per minute. Only the pairing and sign-in responses return a new bearer. Neither device nor session listings include token digests.
+
+After an unexpected request failure, an operator's verbose health response includes `errors` with `error_source: "cloud_http"`, `handled: true` and a process-local `count`. The counter resets at restart. It never contains messages, request paths, headers or account IDs. Devices and account sessions do not see this counter. HTTP 500 responses use a fixed error message.
 
 ## Account login
 
@@ -34,6 +36,8 @@ Use the operator bearer on the auth routes or the Google-only login bearer descr
 ```json
 {"name":"getWorkspace","args":[]}
 ```
+
+With neither `FOLDERS` nor a text model configured, a workspace has `local: false`, an empty `placements` array and the default draft target `activePlacement: "cloud"`. Full workspace updates carry the same fields. An empty list means there is no available runner. Repository metadata can be organized before configuring a provider. Always check `serverTurns` and `cloudProjects` independently before requesting either feature.
 
 For ordinary host calls the server checks `protocol.names()`, rejects `protocol.local_only(name)`, enforces the per-mode method policy, validates `protocol.parse_args` and passes the encoded argument array to `host.call(name,args,root,cwd)`. A successful call returns `{"ok":true,"value":…}`. A binary value uses `{"$bytes":"AQID"}` with standard base64. Clients cannot set `root` or `cwd`. The account or owner determines both paths. In cloud modes the same public scratchpad calls use the account storage adapter after the same method and argument checks.
 
@@ -147,7 +151,7 @@ A workspace write checks all `expectedRev` values before changing the index. A f
 
 ## Managed cloud projects
 
-The [operator configuration](README.md#optional-managed-cloud-projects) controls access for individual Google accounts. An eligible account sees `cloudProjects: true`, `cloudWorktreeTransfer: 1` and a boolean `cloudExec` in `GET /api/capabilities`. Use the account session bearer. Login and operator bearers cannot run projects.
+The [operator configuration](README.md#optional-managed-cloud-projects) controls access for individual Google accounts. An eligible account sees `cloudProjects: true`, `cloudWorktreeTransfer: 1` and boolean `cloudExec` and `cloudExecStream` flags in `GET /api/capabilities`. Use the account session bearer. Login and operator bearers cannot run projects.
 
 ### Project calls
 
@@ -169,7 +173,47 @@ Use `POST /api/call` and the version 2 header. The account worker handles these 
 
 A `cloudTransfer` object alongside `name` and `args` is allowed only for the three desktop-bound operations. Setup accepts `{sourceId,url,branch}` for an existing folder source. Uploads carry `{version:1,repository,branch,baseBranch,base,head,bundle,patch,skipped}`. Download requests carry `{version:1,repository,head}` with an empty head for a new link. The response is `{version:1,repository,branch,base,head,bundle,dirty}`. Bundle and patch are canonical standard base64, at most 4 MiB combined after decoding. The [desktop client](../../packages/remote/README.md#cloud-host-requirements) converts a download to a local `WorktreeResult`. No endpoint accepts a server folder for these operations.
 
+For a project containing only ordinary folder sources without Git metadata, start with empty guest folders by sending `{"name":"setupCloud","args":["p",[]],"cloudTransfer":{"scratch":true}}`. Each source needs a distinct safe name. The provider creates those folders without reading or copying desktop files. Repeating setup preserves the folders. Status reports `git:false` and branch, worktree and Git operations remain unavailable. The account scratchpad is separate.
+
 `getWorkspace` and `getWorkspaceChanges` include managed machine state and cloud worktrees. The server issues a new full workspace cursor when this view changes. Subscribe to `/api/events` for account-scoped `cloudProjectProgress` events with `projectId`, `stage` and `message`. A final empty message clears progress. A project checkout does not enable cloud model execution.
+
+### Managed conversations
+
+An account with `cloudThreads: true` can start a conversation in a prepared checkout. For example, `{"name":"newThread","args":["p",null,"cloud"]}` selects the project's main checkout. A linked worktree ID can replace null. An omitted placement defaults to the prepared checkout for that project. A subthread inherits the parent's placement. The server stores conversation history in the account workspace. The public thread, session and workspace views, sync rows and subsequent guest operations all use the chosen placement. The separate `serverTurns` capability still controls text-only model access.
+
+An ordinary `openThread` leaves placement unchanged. To move a conversation from a desktop checkout, explicitly select a prepared checkout in the same project.
+
+```json
+{"name":"openThread","args":["t"],"cloudCheckout":{"projectId":"p","worktreeId":null,"placement":"cloud"}}
+```
+
+This clears the desktop worktree association. It moves no files. A live writer lease, unfinished journal or archived thread blocks the change. A desktop can reclaim a thread by synchronizing its newer placement. A call that still names the old checkout then fails.
+
+Send `{"name":"updateSettings","args":[{"featureFlags":{"cloud":false}}]}` separately from other settings. The server persists the opt-out before asking the provider to stop the account's project machines. It hides managed threads in the workspace, search and session views and refuses checkout use. A failed stop returns `CLOUD_STOP` and leaves access off. Retry the same call to retry the stop. Setting the flag to true restores visibility. A later guest operation wakes the selected machine. Neither setting creates or deletes a machine. Synced settings documents cannot change this permission.
+
+### Managed checkout files and Git
+
+An account with `cloudCheckout: true` can address a prepared project with a `cloudCheckout` field on the versioned `POST /api/call` envelope. Set `worktreeId` to null for the main checkout or to a linked cloud worktree ID from this project's workspace. A request naming a checkout never falls back to the server's own filesystem.
+
+```json
+{"name":"searchFiles","args":["","readme"],"cloudCheckout":{"placement":"cloud","projectId":"p","worktreeId":null}}
+```
+
+The service resolves the authenticated owner's saved lease and rechecks the provider labels, repository root, origin and commit on every request. A linked checkout also has to match its branch and common Git directory. Clients cannot specify a machine, owner, endpoint or guest root. A method whose first argument is already a cloud Place can omit the envelope selector. When both are present they must agree. Thread IDs require a matching synced cloud thread and the explicit selector. For file and Git requests made from a conversation, add `threadId` to `cloudCheckout`. The worker checks the thread’s current project, placement and worktree before contacting the provider. A different thread argument, archived thread, unfinished journal or live writer blocks a thread-scoped mutation. Use an unscoped checkout to claim a thread.
+
+| Method | Behavior |
+| --- | --- |
+| `listDir`, `findFile`, `readFile` | The virtual root lists repository names. Paths use `repo/relative/path` or a relative name for a single repository. Reads accept regular files up to 1 MiB and return inert UTF-8 text, inline PNG, JPEG, GIF or WebP, or an unsupported-file result. |
+| `saveFile` | Send `[path,newText,expectedText]` using the exact last read or `null` for a new file. UTF-8 text is limited to 1 MiB. The server replies with `{"saved":true}` on success or `{"saved":false,"text":"..."}` when the current file differs. A missing original or a refused write returns an error. |
+| `saveFileAsset` | Send `[path,base64]` with a PNG, JPEG, GIF or WebP image up to 1 MiB. Use canonical standard base64 and a matching file extension. The guest creates missing parent folders and picks an unused name, adding a number on collision. The response contains `path` and `relative`. Existing files are never overwritten. |
+| `searchFiles`, `warmFileSearch` | Rank tracked and nonignored guest files. The account cache separates machine, commit, checkout, mount and directory. It refreshes after at most one minute or a managed mutation. |
+| `searchCode` | Literal search with case and whole-word options. A request returns up to 200 rows. In a scratch folder select a directory containing at most 24 files. Regex and include or exclude expressions are unavailable. |
+| `getGitState`, `getBranchLog` | Read the selected changes, pending commits, branch tips, comparison counts and up to 50 recent commits. This provider has no push credential. |
+| `getFileDiff`, `getFileDiffs` | Compare working, staged or branch content. Batch requests take up to 12 paths. A supplied review head must still be current. |
+| `getStagedChanges`, `getUnstagedChanges`, `stagePaths`, `unstagePaths` | Inspect the index or change exactly the selected paths. |
+| `stageForAgent`, `commitChanges`, `commitStaged`, `discardChanges` | Use the authenticated guest checkout only. Writes require a single repository. Select both names of a rename. Discard removes selected untracked files. Pass `"unstaged"` to keep the index. |
+
+Private names, parent traversal and unrecognized selectors fail closed. The server serializes guest operations with turns. Up to eight selected-file commits from the same session and project can wait behind a merge, sync or earlier selected commit. Their tickets expire after 210 seconds. The worker rechecks the waiting session, client connection, project, checkout and thread before executing. Other overlapping writes return HTTP 409. Refresh before retrying a conflict or a provider failure. A provider mutation may have completed before the connection failed.
 
 ### Provider API
 
@@ -177,7 +221,11 @@ A `cloudTransfer` object alongside `name` and `args` is allowed only for the thr
 
 - `listMachines []` lists the caller's direct handles. `start`, `stop` and `delete` take one handle. `previewUrl` takes a handle and port.
 - `readFile`, `readBytes`, `list` and `stat` take a handle and absolute guest path beneath `/home/daytona/workspace`. `readBytes` returns standard base64. `writeFile` additionally requires text. Each file is limited to 4 MiB.
-- `exec` requires the separate operator flag. It takes a handle, guest command and optional `{cwd,timeoutMs,maxOutputBytes}`. The limits are 55 seconds and 1 MiB of combined output, returned as `stdout` with empty `stderr` and the guest `exitCode`. No caller-provided environment or alternate shell is accepted. `/exec-stream` returns 404 so compatible clients can use the buffered call. Interactive PTY routes return 501.
+- `exec` requires the separate operator flag. It takes a handle, guest command and optional `{cwd,timeoutMs,maxOutputBytes}`. The limits are 55 seconds and 1 MiB of combined output, returned as `stdout` with empty `stderr` and the guest `exitCode`. No caller-provided environment or alternate shell is accepted. Interactive PTY routes return 501.
+
+If the account reports `cloudExecStream: true`, use `POST /api/cloud-provider/exec-stream` with `{"id":"<direct handle>","command":"<guest command>","opts":{"timeoutMs":30000}}`. Only a direct machine created by the signed-in account is eligible. The service verifies ownership before starting the job. The same output and directory restrictions apply. The default timeout is 55 seconds. A zero timeout selects the streaming limit of 120 seconds.
+
+Read one JSON object per line. A `chunk` frame contains new text in `data`. A `ping` frame needs no reply. A successful final `result` frame contains `value` with `exitCode`, `stdout`, `stderr` and `timedOut`. The final stdout includes the previous chunks. A timeout reports exit code 137. A provider failure ends with an `error` frame. Output only goes to the requesting socket. Closing the connection or revoking the session cancels the worker and requests cleanup of the guest job. After an interruption, check the machine before retrying. This route returns 404 while direct execution is disabled.
 
 The disabled provider route returns 503 in account mode. Cloud operation failures use `{ok:false,error,code,status,sandboxError:true}` with a fixed diagnostic. HTTP framing, authentication, busy and rate errors use standard HTTP statuses. The per-account rate is 60 admitted operations per minute. Up to eight machines per account, eight sources per project and 32 worktrees per machine are supported. The worker requests cancellation on disconnect, revocation, shutdown or a 210-second deadline. An in-flight provider request can finish after cancellation. Mutating calls are never automatically replayed.
 
@@ -185,7 +233,11 @@ The disabled provider route returns 503 in account mode. Cloud operation failure
 
 The MCP routes require a pairing-mode operator or device, or an account session. `GET` and `HEAD /oauth/mcp/client-metadata.json` return OAuth client metadata. `POST /oauth/mcp/<provider>/token` accepts URL-encoded `authorization_code` grants with `code`, `code_verifier` and an allowed `redirect_uri`, or `refresh_token` grants with `refresh_token` and optional `scope`. An optional `resource` is forwarded. The server supplies the configured client ID and secret. It forwards only selected fields to a fixed endpoint. `POST /oauth/mcp/github/revoke` takes `access_token` and optionally `refresh_token` and returns 204 on confirmation. Provider routes have a shared 30-request-per-minute limit and a 4 KiB form limit. The desktop callback is `http://127.0.0.1:33418/oauth/callback`. The host has no pending interactive MCP sign-in handler in this build, so `/oauth/mcp/callback` returns 404. Providers that require anonymous client metadata discovery cannot fetch the protected document directly.
 
+Token replies include an access token and available token type, scope, refresh token, identity token and lifetimes. Other fields and provider diagnostics are discarded. Treat successful replies as secrets. A failed provider grant may arrive as an OAuth error object on HTTP 200. Check for a grant before using it. Rate-limited responses include `Retry-After` in whole seconds. An explicitly trusted proxy can enable separate rate windows per final numeric address, with a maximum of 5,000 tracked windows. Forwarded addresses are never used for authentication.
+
 `GET` and `HEAD` serve files when `WEB_DIR` is set. When an HTTPS `PUBLIC_URL` is configured, web routes requested on another host redirect to that origin. API, health, preview and `/assets/` paths keep their own routing. Missing app routes fall back to `index.html` or `web.html`. Missing assets return 404. `/_preview/pending.attachments/<uuid>`, `/_preview/<thread-uuid>.attachments/<filename>` and `/_preview/<thread-uuid>.<preview-id>/<path>` serve staged files, allowed attachments and saved pages, with account-scoped blob fallback for saved content. Preview HTML has a sandbox CSP. `/_preview/kit/` maps `mermaid.js`, `elk.js` and `inter.woff2` to locally supplied `WEB_DIR/kit/mermaid.min.js`, `elk.bundled.js` and `inter-latin-wght-normal.woff2`, with the short names as fallbacks. No kit library is downloaded at runtime. Static files are limited to 50 MiB and support single byte ranges.
+
+Saved previews with a version 1 manifest resolve only files listed in it. The server checks each uncompressed SHA-256 and any declared size before serving bytes. Non-HTML assets support negotiated gzip. Ranges use uncompressed offsets. Preview responses default to `no-store`. When the operator enables private asset caching, verified non-HTML assets include a weak ETag and support `If-None-Match` with HTTP 304 after authorization and verification. Responses vary by bearer and content encoding. HTML, staged media and attachments stay uncached.
 
 The server accepts up to 64 concurrent sockets, a 16 KiB request head, a 128 MiB aggregate socket buffer budget and a 4 MiB pending queue per event stream. Ordinary requests and responses have a 30-second deadline. HTTP/1.1 requires `Host`. Repeated headers, ambiguous body lengths, chunk extensions and trailers are rejected. `Expect: 100-continue` is honored after header authorization. Request size limits also apply to chunked transfers.
 
@@ -194,6 +246,7 @@ The server accepts up to 64 concurrent sockets, a 16 KiB request head, a 128 MiB
 | `/api/call`, `/api/sync/blob` | 25 MiB | 25 MiB on calls. Raw blobs require identity encoding. |
 | `/api/storage`, `/api/sync/meta` | 25 MiB | 128 MiB |
 | `/api/cloud-provider` | 10 MiB | 32 MiB |
+| `/api/cloud-provider/exec-stream` | 2 MiB | 2 MiB |
 | `/api/sync/threads` | 30 MiB | 256 MiB |
 | `/api/sync/threads/fetch` | 1 MiB | 1 MiB |
 | `/api/sync/blobs-batch` | 25 MiB | 64 MiB |

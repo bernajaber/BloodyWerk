@@ -1,0 +1,331 @@
+/// Werk policy/folder-access.test.ts (Apache-2.0).
+/// Calls share the real approval flow but have distinct cancellation
+/// scopes. The native filesystem stays confined even on a positive vote.
+namespace sandbox
+
+priv fn outside_tree(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.join(root,"outside")
+    std.sys.Fs.make_dir_all(std.path.join(root,"workspace"))?
+    std.sys.Fs.make_dir_all(parent)?
+    for leaf in ["a.txt","b.txt","c.txt"] { std.sys.write_text(std.path.join(parent,leaf),leaf)? }
+    parent
+}
+
+priv fn locally_blocked(root: str, file: str) -> bool
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSystem } {
+    let input = "{\"path\":${bw.q(file)}}"
+    let result = execute("read_file",input,std.path.join(root,"workspace"),"yolo",true,false)
+    !bw.flag(result,"ok") && bw.raw(result,"value") == "null"
+}
+
+priv fn asked_reviews(flow: ApprovalFlow) -> Vec<str> needs { std.sys.Clock } {
+    let out: Vec<str> = []
+    for event in review_events(flow) {
+        if bw.text(event,"type") == "approval.request" { out.push(event.clone()) }
+    }
+    out
+}
+
+priv fn resolved_reviews(flow: ApprovalFlow) -> Vec<bool> needs { std.sys.Clock } {
+    let out: Vec<bool> = []
+    for event in review_events(flow) {
+        if bw.text(event,"type") == "approval.resolved" { out.push(bw.flag(event,"approved")) }
+    }
+    out
+}
+
+priv fn only_review(flow: ApprovalFlow) -> str needs { std.sys.Clock, std.r#test.Asserts } {
+    let cards = asked_reviews(flow)
+    assert cards.len() == 1 && !bw.text(cards[0],"requestId").is_empty()
+    cards[0].clone()
+}
+
+priv fn parallel_reviews(flow: ApprovalFlow, outside: str, children: bool) -> Vec<ReviewTicket>
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    scope {
+        let a = fork { review_folder(flow,"call",1,"$outside/a.txt") }
+        let b = fork { review_folder(flow,"call",if children { 2 } else { 1 },"$outside/b.txt") }
+        let c = fork { review_folder(flow,"call",if children { 3 } else { 1 },"$outside/c.txt") }
+        let tickets: Vec<ReviewTicket> = [a.join_ok(),b.join_ok(),c.join_ok()]
+        tickets
+    }
+}
+
+test "Three concurrent outside reads share one question and keep their distinct approved paths" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("folder-shared")?
+        defer tmp.close_quiet()
+        let outside = outside_tree(tmp.path())?
+        let flow = approval_flow("auto")
+        defer close_flow(move flow)
+        let reads = parallel_reviews(flow,outside,false)
+        let card = only_review(flow)
+        for read in reads { assert review_outcome(flow,read).decision == "ask" }
+        assert respond_review(flow,bw.text(card,"requestId"),true)
+        let names = ["a.txt","b.txt","c.txt"]
+        for i in 0..reads.len() {
+            let result = review_outcome(flow,reads[i])
+            assert result.decision == "allow" && result.reason.is_empty()
+            assert bw.text(result.action,"path").ends_with("/${names[i]}")
+        }
+        assert asked_reviews(flow).len() == 1 && resolved_reviews(flow) == [true]
+        assert remembered_rules(flow).is_empty() && locally_blocked(tmp.path(),"$outside/a.txt")
+    }
+}
+
+test "Remembering one shared folder suggestion records one rule for every waiting caller" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("folder-remember")?
+        defer tmp.close_quiet()
+        let outside = outside_tree(tmp.path())?
+        let flow = approval_flow("auto")
+        defer close_flow(move flow)
+        let a = review_folder(flow,"call",1,"$outside/a.txt")
+        let b = review_folder(flow,"call",1,"$outside/b.txt")
+        let card = only_review(flow)
+        let suggest = bw.raw(card,"suggest")
+        assert bw.items(suggest).len() == 1
+        assert respond_review(flow,bw.text(card,"requestId"),true,"",suggest)
+        assert review_outcome(flow,a).decision == "allow" && review_outcome(flow,b).decision == "allow"
+        assert remembered_rules(flow) == bw.items(suggest) && asked_reviews(flow).len() == 1
+        let next = review_folder(flow,"later",1,"$outside/c.txt")
+        assert review_outcome(flow,next).decision == "allow" && asked_reviews(flow).len() == 1
+    }
+}
+
+test "A shared folder rejection includes the note for both reads and permits a later question" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("folder-deny")?
+        defer tmp.close_quiet()
+        let outside = outside_tree(tmp.path())?
+        let flow = approval_flow("auto")
+        defer close_flow(move flow)
+        let a = review_folder(flow,"call",1,"$outside/a.txt")
+        let b = review_folder(flow,"call",1,"$outside/b.txt")
+        let card = only_review(flow)
+        assert respond_review(flow,bw.text(card,"requestId"),false,"private")
+        for ticket in [a,b] {
+            let result = review_outcome(flow,ticket)
+            assert result.decision == "deny" && result.reason.contains("didn't allow access")
+            assert result.reason.ends_with("outside the workspace. User's note: private")
+        }
+        assert asked_reviews(flow).len() == 1 && locally_blocked(tmp.path(),"$outside/a.txt")
+        let later = review_folder(flow,"call",1,"$outside/a.txt")
+        let cards = asked_reviews(flow)
+        assert cards.len() == 2 && bw.text(cards[1],"requestId") != bw.text(card,"requestId")
+        assert respond_review(flow,bw.text(cards[1],"requestId"),true)
+        assert review_outcome(flow,later).decision == "allow" && resolved_reviews(flow) == [false,true]
+    }
+}
+
+test "A shared folder question expires for all readers at thirty milliseconds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("folder-expire")?
+        defer tmp.close_quiet()
+        let outside = outside_tree(tmp.path())?
+        provide { std.sys.Clock.Test } {
+            let flow = approval_flow("auto","[]",30)
+            defer close_flow(move flow)
+            let a = review_folder(flow,"call",1,"$outside/a.txt")
+            let b = review_folder(flow,"call",1,"$outside/b.txt")
+            let card = only_review(flow)
+            std.sys.Clock.Test.advance(std.time.millis(29))
+            assert review_outcome(flow,a).decision == "ask" && resolved_reviews(flow).is_empty()
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            assert !respond_review(flow,bw.text(card,"requestId"),true,"",bw.raw(card,"suggest"))
+            for ticket in [a,b] {
+                let result = review_outcome(flow,ticket)
+                assert result.decision == "deny" && result.reason.contains("Nobody answered")
+            }
+            let events = review_events(flow)
+            assert events.len() == 2 && bw.flag(events[1],"expired") && resolved_reviews(flow) == [false]
+            assert remembered_rules(flow).is_empty()
+        }
+    }
+}
+
+test "Unrelated outside folders have simultaneous cards with independent answers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("folder-independent")?
+        defer tmp.close_quiet()
+        let outside = outside_tree(tmp.path())?
+        let other = std.path.join(tmp.path(),"other")
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.write_text("$other/x.txt","x")?
+        let flow = approval_flow("auto")
+        defer close_flow(move flow)
+        let a = review_folder(flow,"call",1,"$outside/a.txt")
+        let x = review_folder(flow,"call",1,"$other/x.txt")
+        let cards = asked_reviews(flow)
+        assert cards.len() == 2 && resolved_reviews(flow).is_empty()
+        assert respond_review(flow,bw.text(cards[0],"requestId"),false)
+        assert respond_review(flow,bw.text(cards[1],"requestId"),true)
+        assert review_outcome(flow,a).decision == "deny" && !review_outcome(flow,a).reason.is_empty()
+        assert review_outcome(flow,x).decision == "allow" && review_outcome(flow,x).reason.is_empty()
+    }
+}
+
+test "Two children and the main caller share the same folder response" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("folder-children")?
+        defer tmp.close_quiet()
+        let outside = outside_tree(tmp.path())?
+        let flow = approval_flow("auto")
+        defer close_flow(move flow)
+        let reads = parallel_reviews(flow,outside,true)
+        let card = only_review(flow)
+        assert respond_review(flow,bw.text(card,"requestId"),true)
+        for ticket in reads { assert review_outcome(flow,ticket).decision == "allow" }
+        assert reads.len() == 3 && resolved_reviews(flow) == [true]
+    }
+}
+
+test "Stopping the child that opened a folder request leaves the other child waiting" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("folder-first-child")?
+        defer tmp.close_quiet()
+        let outside = outside_tree(tmp.path())?
+        let flow = approval_flow("auto")
+        defer close_flow(move flow)
+        let first = review_folder(flow,"call",2,"$outside/a.txt")
+        let second = review_folder(flow,"call",3,"$outside/b.txt")
+        cancel_reviews(flow,2)
+        assert review_outcome(flow,first).decision == "deny" && review_outcome(flow,second).decision == "ask"
+        assert resolved_reviews(flow).is_empty()
+        assert respond_review(flow,bw.text(only_review(flow),"requestId"),true)
+        assert review_outcome(flow,second).decision == "allow" && asked_reviews(flow).len() == 1
+        assert review_outcome(flow,first).decision == "deny" && resolved_reviews(flow) == [true]
+    }
+}
+
+test "Stopping every waiting child closes the card once and another child can request it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("folder-last-child")?
+        defer tmp.close_quiet()
+        let outside = outside_tree(tmp.path())?
+        let flow = approval_flow("auto")
+        defer close_flow(move flow)
+        let a = review_folder(flow,"call",2,"$outside/a.txt")
+        let b = review_folder(flow,"call",2,"$outside/b.txt")
+        cancel_reviews(flow,2)
+        assert review_outcome(flow,a).decision == "deny" && review_outcome(flow,b).decision == "deny"
+        assert resolved_reviews(flow) == [false]
+        let later = review_folder(flow,"call",3,"$outside/c.txt")
+        let cards = asked_reviews(flow)
+        assert cards.len() == 2 && respond_review(flow,bw.text(cards[1],"requestId"),true)
+        assert review_outcome(flow,later).decision == "allow" && resolved_reviews(flow) == [false,true]
+    }
+}
+
+test "Stopping the turn denies every shared read and publishes one resolution" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("folder-stop")?
+        defer tmp.close_quiet()
+        let outside = outside_tree(tmp.path())?
+        let flow = approval_flow("auto")
+        defer close_flow(move flow)
+        let reads = parallel_reviews(flow,outside,false)
+        cancel_reviews(flow)
+        for ticket in reads { assert review_outcome(flow,ticket).decision == "deny" }
+        assert review_outcome(flow,review_folder(flow,"late",3,"$outside/c.txt")).decision == "deny"
+        assert asked_reviews(flow).len() == 1 && resolved_reviews(flow) == [false]
+    }
+}
+
+priv fn cancel_pending_review(flow: ApprovalFlow, ticket: ReviewTicket) -> str needs { std.sys.Clock, std.r#test.Asserts } {
+    let card = only_review(flow)
+    let suggestions = bw.raw(card,"suggest")
+    assert !bw.items(suggestions).is_empty()
+    cancel_reviews(flow,7)
+    assert review_outcome(flow,ticket).decision == "deny" && resolved_reviews(flow) == [false]
+    card
+}
+
+priv fn late_review(flow: ApprovalFlow, card: str) needs { std.sys.Clock, std.r#test.Asserts } {
+    let suggestions = bw.raw(card,"suggest")
+    assert !respond_review(flow,bw.text(card,"requestId"),true,"",suggestions)
+    assert remembered_rules(flow).is_empty() && resolved_reviews(flow) == [false]
+}
+
+test "Cancelling one outside read makes a late always allow reply powerless" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("folder-abort")?
+        defer tmp.close_quiet()
+        let outside = outside_tree(tmp.path())?
+        let flow = approval_flow("auto")
+        defer close_flow(move flow)
+        let ticket = review_folder(flow,"call",7,"$outside/a.txt")
+        let card = cancel_pending_review(flow,ticket)
+        assert locally_blocked(tmp.path(),"$outside/a.txt")
+        late_review(flow,card)
+        assert locally_blocked(tmp.path(),"$outside/a.txt")
+    }
+}
+
+test "Cancelling a gated command before its answer ignores a late rule and positive reply" {
+    provide { std.sys.Host } {
+        let flow = approval_flow("auto")
+        defer close_flow(move flow)
+        let ticket = review_command(flow,"call",7,r#"{"command":"rm -rf /tmp/never-runs"}"#)
+        assert bw.text(bw.raw(only_review(flow),"action"),"kind") == "exec"
+        late_review(flow,cancel_pending_review(flow,ticket))
+    }
+}
+
+test "An already stopped outside read stays refused under yolo with no review" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("folder-yolo")?
+        defer tmp.close_quiet()
+        let outside = outside_tree(tmp.path())?
+        let flow = approval_flow("yolo")
+        defer close_flow(move flow)
+        cancel_reviews(flow,7)
+        let ticket = review_folder(flow,"call",7,"$outside/a.txt")
+        assert review_outcome(flow,ticket).decision == "deny"
+        assert review_events(flow).is_empty() && locally_blocked(tmp.path(),"$outside/a.txt")
+    }
+}
+
+test "Explicit denies win over yolo and a positive answer cannot broaden its saved rule" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("folder-rules")?
+        defer tmp.close_quiet()
+        let outside = outside_tree(tmp.path())?
+        let dir = workspace(outside)?
+        let spec = "{\"kind\":\"external\",\"directory\":${bw.q(dir)}}"
+        let deny = "{\"decision\":\"deny\",\"match\":$spec}"
+        let allow = "{\"decision\":\"allow\",\"match\":$spec}"
+        let locked = approval_flow("yolo","[$allow,$deny]")
+        defer close_flow(move locked)
+        let ticket = review_folder(locked,"call",1,"$outside/a.txt")
+        assert review_outcome(locked,ticket).decision == "deny" && review_events(locked).is_empty()
+        let flow = approval_flow("auto")
+        defer close_flow(move flow)
+        let next = review_folder(flow,"call",1,"$outside/a.txt")
+        let card = only_review(flow)
+        let broad = r#"[{"decision":"allow","match":{"kind":"external","directory":"/"}}]"#
+        assert respond_review(flow,bw.text(card,"requestId"),true,"",broad)
+        assert review_outcome(flow,next).decision == "allow" && remembered_rules(flow).is_empty()
+        assert !respond_review(flow,bw.text(card,"requestId"),true,"",bw.raw(card,"suggest"))
+        assert review_outcome(locked,next).decision == "deny" && remembered_rules(flow).is_empty()
+    }
+}
+
+test "A review refuses protected and ambiguous paths before yolo or a shared decision" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("folder-checks")?
+        defer tmp.close_quiet()
+        let outside = outside_tree(tmp.path())?
+        let flow = approval_flow("yolo")
+        defer close_flow(move flow)
+        for leaf in ["../a","./a",".git/index",".env","foo/.sSh/a","a/","/a","a/.","a//b"] {
+            let ticket = review_folder(flow,"call",1,"$outside/$leaf")
+            assert review_outcome(flow,ticket).decision == "deny"
+        }
+        assert review_events(flow).is_empty() && remembered_rules(flow).is_empty()
+        let invalid = approval_flow("yolo","[{}]")
+        defer close_flow(move invalid)
+        let denied = review_folder(invalid,"call",1,"$outside/a.txt")
+        assert review_outcome(invalid,denied).decision == "deny" && review_events(invalid).is_empty()
+    }
+}

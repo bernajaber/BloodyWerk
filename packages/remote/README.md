@@ -4,6 +4,14 @@ This Blood package implements the 13 Werk account RPCs and 7 cloud RPCs. Discove
 
 Supply an absolute, trusted, user-specific application state directory as `root` and the active project directory as `cwd`. The caller supplies `std.sys.Fs`, `std.sys.Env`, `std.sys.Clock`, `std.sys.Process`, `std.sys.Random`, `std.sys.Net` and `std.os.Libc`. The package depends on `bw`, `workspace`, `gitops`, `knowledge` and `cloudproject`. It uses Blood's directory descriptor APIs and declares no custom externs.
 
+## Offline desktop account manager
+
+`managed_account(folder, server)` opens a private, disposable replica for an embedding host. With `defer_load` set, call `managed_init` before making changes. Supply an `AccountBridge` for permissions, local host switching, storage and simulated work. Each bridge serves one manager. Run callbacks on the manager's event loop. Queue each `AccountWork`, then pass the same work item and its reply to `managed_complete`. The manager publishes status with `changed` and settles an operation with `finished`. A late successful open still needs a close, even after cancellation.
+
+The preference in `managed_auto_sync` grants no permission. The bridge approves each operation for its server and account. Initial upload pauses the local host until the account switch succeeds. Skipping or failing the switch rolls back that pause. A skipped automatic upload and a failed manual upload both leave a pending account. This replica supports metadata exchange and thread downloads. Blobs and deletions need the full sync engine.
+
+Use synthetic account data only. The manager can read a copied `account-session.json` and saves only the display identity, server and sync flags in a separate `account-replica.json`. It preserves unreadable encrypted input. It has no default bridge or link to the operating system vault. The RPCs below keep their own session and consent checks.
+
 ## RPCs
 
 | Method | Argument array | Result and effects |

@@ -1,0 +1,134 @@
+/// Pairing hosts can keep recently opened, complete local transcripts between
+/// requests. The store lock still protects the index and all segment reads.
+/// Limits follow Werk host/src/threads/thread-registry.ts (Apache-2.0).
+namespace workspace
+
+priv const RECENT_THREADS: u64 = 16
+priv const RECENT_EVENT_BYTES: u64 = 48 * 1024 * 1024
+
+priv struct SavedEvents {
+    thread: str,
+    revision: str,
+    page: str,
+}
+
+priv struct RecentEvents {
+    owner: str = "",
+    pages: Vec<SavedEvents> = [],
+    bytes: u64 = 0,
+}
+
+pub struct ThreadEventCache {
+    priv recent: std.sync.Mutex<RecentEvents>,
+}
+
+pub fn thread_event_cache() -> ThreadEventCache {
+    ThreadEventCache { recent: std.sync.Mutex.new<RecentEvents>(RecentEvents {}) }
+}
+
+pub fn close_thread_event_cache(move cache: ThreadEventCache) {
+    let ThreadEventCache { recent } = move cache
+    let _ = std.sync.Mutex.into_inner(move recent)
+}
+
+priv fn stored_event_bytes(entry: SavedEvents) -> u64 {
+    entry.page.len() + entry.thread.len() + entry.revision.len()
+}
+
+priv fn forget_events(mut recent: RecentEvents, index: u64) -> Option<SavedEvents> {
+    let old = recent.pages.remove(index) ?? return .None
+    recent.bytes -= stored_event_bytes(old)
+    .Some(move old)
+}
+
+priv fn reusable_events(mut recent: RecentEvents, owner: str, id: str, revision: Option<str>) -> Option<str> {
+    if recent.owner != owner {
+        recent = RecentEvents { owner: owner.clone() }
+        return .None
+    }
+    for i in 0..recent.pages.len() {
+        if recent.pages[i].thread != id { continue }
+        let entry = forget_events(mut recent, i) ?? return .None
+        let .Some(current) = revision else { return .None }
+        if entry.revision != current { return .None }
+        recent.bytes += stored_event_bytes(entry)
+        recent.pages.push(move entry)
+        return .Some(recent.pages[recent.pages.len()-1].page.clone())
+    }
+    .None
+}
+
+priv fn retain_events(mut recent: RecentEvents, owner: str, entry: SavedEvents, limit: u64 = RECENT_EVENT_BYTES) {
+    let size = stored_event_bytes(entry)
+    if recent.owner != owner || size > limit { return }
+    while recent.pages.len() >= RECENT_THREADS || recent.bytes + size > limit {
+        let _ = forget_events(mut recent, 0) ?? return
+    }
+    recent.pages.push(entry.clone())
+    recent.bytes += size
+}
+
+/// Recheck read access even on a hit. Unstable or shared identities use the
+/// ordinary segment reader and its full content validation on every request.
+priv fn saved_event_file(path: str, bytes: u64) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move file)
+    let st = std.sys.Fs.stat_fd(file) ?? return .None
+    if !(st.kind is .File) || st.len != bytes || st.file_id().is_none() || st.nlink != 1 ||
+        st.modified.ns <= 0 || st.changed.ns <= 0 { return .None }
+    .Some(st)
+}
+
+/// A rewind or rewrite can change the log without advancing its last seq.
+/// Include all committed segment identities and checksums. A replaced or
+/// missing file must take the normal validating read path even on an index hit.
+priv fn event_revision(dir: str, thread: Thread) -> Option<str> needs { std.sys.Fs } {
+    if thread.meta.status != "idle" || thread.meta.placement != "local" { return .None }
+    let source = std.json.encode(thread.log)
+    let bytes: u64 = 0
+    for block in thread.log {
+        if !valid_uuid(block.key) || block.bytes > RECENT_EVENT_BYTES - bytes { return .None }
+        bytes += block.bytes
+        let .Some(st) = saved_event_file(segment_path(dir, block.key), block.bytes) else { return .None }
+        source.push("/${st.dev}/${st.inode}/${st.inode_hi}/${st.len}/${st.modified.ns}/${st.changed.ns}")
+    }
+    .Some(digest(source))
+}
+
+priv fn read_cached_events(cache: ThreadEventCache, root: str, raw_id: str)
+    -> Option<str> needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
+    let id = identifier(raw_id)?
+    let dir = store_dir(root)?
+    let lock = lock_store(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = load_store(dir)?
+    let owner = digest("$dir/${db.epoch}")
+    // Invalidate any previous entry even if the thread vanished, became busy
+    // or needs the normal RPC to finish pending workspace cleanup.
+    let index = try thread_index(db, id)
+    let revision: Option<str> = .None
+    if db.cleanup.is_empty() && index is .Ok(i) {
+        revision = event_revision(dir, db.threads[i])
+    }
+    let hit = cache.recent.with { mut recent => reusable_events(mut recent, owner, id, revision) }
+    if hit.is_some() { return hit }
+    let .Some(current) = move revision else { return .None }
+    let .Ok(i) = move index else { return .None }
+    let page = bw.ok(events_since(dir, db.threads[i], "-1")?)
+    if event_revision(dir, db.threads[i]) != .Some(current.clone()) { return .None }
+    let entry = SavedEvents { thread: id, revision: current, page }
+    cache.recent.with { mut recent => retain_events(mut recent, owner, entry) }
+    let SavedEvents { page: response, .. } = move entry
+    .Some(response)
+}
+
+/// Only validated full-log requests use this path. Let the regular RPC
+/// handle partial reads, busy threads, uncacheable logs and any error.
+pub fn paired_thread_events(cache: ThreadEventCache, root: str, args: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random } {
+    if !bw.unique_json(args) || bw.items(args).len() != 2 || bw.at(args, 1) != "-1" { return .None }
+    read_cached_events(cache, root, bw.at(args, 0)) catch {
+        Error { .. } => return .None
+        std.sys.IoError { .. } => return .None
+    }
+}

@@ -1,0 +1,230 @@
+namespace files
+
+/// Stop an actual refresh on its last ignore file. The previous slot stays
+/// readable on disk, and another worker can join the pending search.
+priv layer HoldIndex(marker: std.sys.Stat, entered: std.sync.Latch, release: std.sync.Latch):
+    std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if at == 0 && n > 0 && std.sys.Fs.stat_fd(fd)?.file_id() == marker.file_id() {
+            entered.count_down()
+            if !release.wait_timeout(std.time.millis(8_000)) { fail std.sys.io(.TimedOut, "refresh fixture") }
+        }
+        n
+    }
+    ..
+}
+
+priv fn gated_warm(root: str, cwd: str, marker: std.sys.Stat, entered: std.sync.Latch, release: std.sync.Latch)
+    -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    provide { HoldIndex(marker, entered, release) } { warm_index(root, cwd, []) ?? "failure" }
+}
+
+priv fn refresh_search(root: str, cwd: str, q: str, limits: IndexLimits)
+    -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    search_files(root, cwd, [bw.q(""), bw.q(q)], limits) ?? "failure"
+}
+
+priv fn during_refresh(root: str, cwd: str, marker: std.sys.Stat, reads: std.sync.Shared<std.sync.Mutex<u64>>,
+    limits: IndexLimits, count: u64, old: str, expected: str)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.r#test.Asserts }
+    fails { std.sys.IoError, std.Malformed } {
+    let entered = std.sync.Latch.new(1)
+    let release = std.sync.Latch.new(1)
+    let requested = std.sync.Latch.new(1)
+    let answered = std.sync.Latch.new(1)
+    let previous = std.sys.Fs.read_text("$root/files/index.json")?
+    let memo = std.sys.Fs.read_text("$root/files/index-matches.json")?
+    scope {
+        let update = fork { gated_warm(root, cwd, marker, entered, release) }
+        assert entered.wait_timeout(std.time.millis(4000))
+        let start = std.sys.Clock.now()
+        let stale = refresh_search(root, cwd, old, limits)
+        let duration = std.sys.Clock.now() - start
+        assert stale == expected && duration < 500_000_000
+        assert scan_count(reads) == count && !release.try_wait()
+        assert !previous.is_empty() && (std.sys.Fs.read_text("$root/files/index.json") ?? "") == previous
+        assert !memo.is_empty() && (std.sys.Fs.read_text("$root/files/index-matches.json") ?? "") == memo
+        let search = fork {
+            requested.count_down()
+            let result = refresh_search(root, cwd, "brand-new", limits)
+            answered.count_down()
+            result
+        }
+        assert requested.wait_timeout(std.time.millis(4_000))
+        assert !answered.wait_timeout(std.time.millis(75))
+        release.count_down()
+        assert update.join_ok() == "null"
+        assert search.join_ok() == r#"["repo/src/brand-new.ts"]"#
+    }
+    assert scan_count(reads) == count && std.sys.Fs.read_text("$root/files/index.json")? != previous
+}
+
+test "A previously indexed match returns during an overlapping refresh while a missing filename waits for that scan" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-refresh")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        let marker = scan_marker(cwd)?
+        let reads = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move reads)
+        std.sys.write_text("$cwd/src/alpha.ts", "")?
+        std.sys.write_text("$cwd/src/beta.ts", "")?
+        provide { ScanReads(marker, reads, 0, "", 0) } {
+            let limits = IndexLimits { refresh_wait_ms: 20 }
+            assert refresh_search(root, cwd, "alpha", limits) == r#"["repo/src/alpha.ts"]"#
+            assert scan_count(reads) == 1
+            std.sys.write_text("$cwd/src/brand-new.ts", "")?
+            during_refresh(root, cwd, marker, reads, limits, 2, "beta", r#"["repo/src/beta.ts"]"#)?
+            assert refresh_search(root, cwd, "brand-new", limits) == r#"["repo/src/brand-new.ts"]"#
+            assert scan_count(reads) == 2
+        }
+    }
+}
+
+test "A large repository skips a long refresh wait for a hit and still joins the refresh on a miss" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-refresh")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        let marker = scan_marker(cwd)?
+        let reads = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move reads)
+        for name in ["a", "b", "c"] { std.sys.write_text("$cwd/src/$name.ts", "first")? }
+        std.sys.write_text("$cwd/.gitignore", "# empty\n")?
+        provide { ScanReads(marker, reads, 0, "", 0) } {
+            let limits = IndexLimits { refresh_wait_ms: 5_000, large_repo: 2 }
+            assert refresh_search(root, cwd, "a", limits) == r#"["repo/src/a.ts"]"# && scan_count(reads) == 1
+            overwrite_index_fixture("$cwd/src/a.ts", "new contents")?
+            assert refresh_search(root, cwd, "a", limits) == r#"["repo/src/a.ts"]"# && scan_count(reads) == 1
+            overwrite_index_fixture("$cwd/.gitignore", "# changed\n")?
+            assert refresh_search(root, cwd, "a", limits) == r#"["repo/src/a.ts"]"# && scan_count(reads) == 2
+            std.sys.write_text("$cwd/src/brand-new.ts", "")?
+            during_refresh(root, cwd, marker, reads, limits, 3, "b", r#"["repo/src/b.ts"]"#)?
+            assert refresh_search(root, cwd, "b", limits) == r#"["repo/src/b.ts","repo/src/brand-new.ts"]"#
+        }
+    }
+}
+
+test "Revalidation refuses deleted files, replaced folders, hidden names, links and changed ignore rules" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-refresh")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        std.sys.Fs.make_dir_all("$cwd/.git")?
+        std.sys.write_text("$cwd/src/alpha.ts", "initial")?
+        std.sys.write_text("$cwd/src/.hidden.ts", "hidden")?
+        std.sys.write_text("$cwd/src/.ignore", "# none\n")?
+        assert find_indexed(root, cwd, "alpha") == r#"["repo/src/alpha.ts"]"#
+        let slot = index_catalog(root)[0].clone()
+        assert previous_hits(root, slot, "alpha").is_some() && previous_hits(root, slot, ".hidden").is_some()
+        assert previous_hits(root, slot, "new-file").is_none()
+        assert pending_slot(root, cwd, "src", IndexLimits {}).is_none()
+        assert pending_slot(root, "$cwd/other", "", IndexLimits {}).is_none()
+        std.sys.Fs.remove_tree("$cwd/.git")?
+        assert previous_hits(root, slot, ".hidden").is_none()
+        std.sys.write_text("$cwd/.ignore", "src/alpha.ts\n")?
+        assert previous_hits(root, slot, "alpha").is_none()
+        std.sys.Fs.remove("$cwd/.ignore")?
+        assert previous_hits(root, slot, "alpha").is_some()
+        std.sys.Fs.remove("$cwd/src/alpha.ts")?
+        assert previous_hits(root, slot, "alpha").is_none()
+        std.sys.write_text("${temp.path()}/outside", "outside")?
+        std.sys.Fs.symlink("${temp.path()}/outside", "$cwd/src/alpha.ts")?
+        assert previous_hits(root, slot, "alpha").is_none()
+        std.sys.Fs.remove("$cwd/src/alpha.ts")?
+        std.sys.write_text("$cwd/src/alpha.ts", "restored")?
+        assert previous_hits(root, slot, "alpha").is_some()
+        overwrite_index_fixture("$cwd/src/.ignore", "alpha.ts\n")?
+        assert previous_hits(root, slot, "alpha").is_none()
+        assert find_indexed(root, cwd, "alpha") == "[]"
+        std.sys.Fs.remove("$cwd/src/.ignore")?
+        assert find_indexed(root, cwd, "alpha") == r#"["repo/src/alpha.ts"]"#
+        let current = index_catalog(root)[0].clone()
+        std.sys.Fs.rename("$cwd/src", "$cwd/old")?
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        std.sys.write_text("$cwd/src/alpha.ts", "new root")?
+        assert previous_hits(root, current, "alpha").is_none()
+        assert std.sys.Fs.read_text("${temp.path()}/outside")? == "outside"
+    }
+}
+
+test "A corrupt or stale slot is never advertised by a contended search" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-refresh")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        std.sys.write_text("$cwd/src/a.ts", "ok")?
+        assert find_indexed(root, cwd, "a") == r#"["repo/src/a.ts"]"#
+        let slots = index_catalog(root)
+        assert slots.len() == 1 && previous_hits(root, slots[0], "a").is_some()
+        let raw = std.sys.Fs.read_text("$root/files/index.json")?
+        std.sys.write_text("$root/files/index.json", raw.replace("a.ts", "z.ts"))?
+        assert previous_hits(root, slots[0], "a").is_none()
+        assert previous_hits(root, slots[0], "z").is_none()
+        std.sys.write_text("$root/files/index.json", raw)?
+        let other = slots[0].clone()
+        other.scope = "src"
+        assert previous_hits(root, other, "a").is_none()
+        other = slots[0].clone()
+        other.cwd = "${temp.path()}/unrelated"
+        assert previous_hits(root, other, "a").is_none()
+        assert pending_slot(root, cwd, "", IndexLimits { roots: 0 }).is_none()
+        assert pending_slot(root, cwd, "", IndexLimits { files: 0 }).is_none()
+    }
+}
+
+/// The first failed probe checks for an existing scan. The second is
+/// the cold reader joining it. Signal only after observing real contention.
+priv layer ObserveIndexWait(waiting: std.sync.Latch): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        std.sys.Fs.lock(fd,how) catch {
+            error => {
+                if error.kind is .WouldBlock { waiting.count_down() }
+                fail error
+            }
+        }
+    }
+    ..
+}
+
+priv fn wait_for_cold_index(root: str, cwd: str, waiting: std.sync.Latch) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    provide { ObserveIndexWait(waiting) } { find_indexed(root, cwd, "alpha") }
+}
+
+test "A file query cancelled while joining a cold scan gives up without modifying the shared table" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-index-refresh")?
+        defer temp.close_quiet()
+        let cwd = "${temp.path()}/repo"
+        let root = "${temp.path()}/state"
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        std.sys.write_text("$cwd/src/alpha.ts", "")?
+        let state = state_lock(root)?
+        state.release()
+        let held = std.sys.Fs.lock_path("$root/files/index.lock")?
+        defer held.release()
+        let waiting = std.sync.Latch.new(2)
+        let result = scope {
+            let token = std.tasks.scope_token()
+            let search = fork { wait_for_cold_index(root,cwd,waiting) }
+            let joined = waiting.wait_timeout(std.time.millis(4_000))
+            let start = std.sys.Clock.now()
+            token.cancel()
+            let hits = search.join_ok()
+            assert joined && std.sys.Clock.now() - start < 1_000_000_000
+            hits
+        }
+        assert result == "[]"
+        assert index_catalog(root).is_empty() && !std.sys.Fs.exists("$root/files/index.json")?
+    }
+}
