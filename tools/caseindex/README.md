@@ -54,7 +54,7 @@ The ordinary verify command checks every opt-in against the scenario table. Supp
 
 ## Review a literal loop
 
-A `dynamic` declaration always retains its original ID and contributes one scenario per platform. The scanner can list concrete children for a limited subset of top-level `for (const … of […])` loops. It accepts literal strings or pairs of a decimal status code and a regular expression. The test must be the loop's only statement, with one direct interpolation and a block callback. The scanner never evaluates JavaScript. Unsupported loops, nested registrations, skip options, repeated values and transformed titles stay outside this candidate list.
+A `dynamic` declaration always retains its original ID and contributes one scenario per platform. The scanner can list concrete children for a limited subset of top-level `for (const … of […])` loops. It accepts literal strings or pairs of a decimal status code and a regular expression. The test must be the loop's only statement, with one direct interpolation and a block callback. A callback may use its context once for a direct, top-level `mock.method` with a named receiver, a literal method and an async block replacement. Aliases, additional uses, computed calls and indirect context access disqualify the loop. The scanner never evaluates JavaScript. Unsupported loops, nested registrations, skip options, repeated values and transformed titles stay outside this candidate list.
 
 ~~~sh
 build/bin/caseindex expansions .local/werk > build/expansion-candidates.tsv
