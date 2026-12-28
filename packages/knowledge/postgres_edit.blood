@@ -1,0 +1,225 @@
+namespace knowledge
+
+/// Data read by a trusted host from the same tenant as the write. Supply only
+/// the entry being edited, the proposal being decided, and (for restoration)
+/// the complete version-ordered history for that entry. Caller permissions
+/// and author identity are separate from the tool's request.
+pub struct PostgresMemoryContext {
+    entry: str = "null"
+    proposal: str = "null"
+    history: Vec<str> = []
+    history_scopes: Vec<str> = []
+    groups: str = "{}"
+    threads: Vec<str> = []
+    actor: str = "user"
+    source: str = ""
+    origin: str = "user"
+    reason: str = ""
+}
+
+// A statement can decide a pending proposal, mutate an entry and append its
+// revision. Lock the exact pending card and existing entry before writing.
+// Conflicting inserts cannot overwrite newer data. Restoration also checks
+// the original revision log, including when the entry has since been removed.
+priv fn postgres_edit_statement() -> str {
+    let p = r"$"
+    """
+WITH request AS (
+    SELECT ${p}1::jsonb AS spec, nullif(current_setting('app.account_id',true),'') AS tenant
+), pending AS MATERIALIZED (
+    SELECT p.id FROM memory_proposals p, request r
+     WHERE p.account_id=r.tenant AND p.id=r.spec->'pending'->>'id'
+       AND p.status='pending' AND p.data::jsonb=r.spec->'pending'
+     FOR UPDATE OF p
+), previous AS MATERIALIZED (
+    SELECT m.id FROM memories m, request r
+     WHERE m.account_id=r.tenant AND m.id=r.spec->'previous'->>'id'
+       AND m.data::jsonb=r.spec->'previous'
+     FOR UPDATE OF m
+), accepted AS MATERIALIZED (
+    SELECT r.tenant,r.spec,r.spec->'row'->'data' AS item,r.spec->'card'->'data' AS proposal
+      FROM request r
+     WHERE r.tenant IS NOT NULL
+       AND (NOT (r.spec ? 'pending') OR EXISTS (SELECT 1 FROM pending))
+       AND (NOT (r.spec ? 'previous') OR EXISTS (SELECT 1 FROM previous))
+       AND (NOT (r.spec ? 'history') OR r.spec->'history'=(
+           SELECT coalesce(jsonb_agg(l.entry::jsonb ORDER BY (l.entry->>'version')::bigint),'[]'::jsonb)
+             FROM log_entries l
+            WHERE l.account_id=r.tenant AND l.stream='memory/history.jsonl'
+              AND l.entry->>'entryId'=r.spec->'revision'->>'entryId'
+       ))
+), saved AS (
+    INSERT INTO memories(account_id,id,scope_key,topic,status,pinned,expires,updated_at,data,search_text,
+                         visibility,author_id,source_url,occurred_at,superseded_by)
+    SELECT tenant,item->>'id',spec->'row'->>'scopeKey',item->>'topic',item->>'status',
+           coalesce((item->>'pinned')::boolean,false),(item->>'expires')::bigint,(item->>'updatedAt')::bigint,
+           item::json,spec->'row'->>'searchText',spec->'row'->>'visibility',item->>'authorId',item->>'sourceUrl',
+           (item->>'occurredAt')::bigint,item->>'supersededBy'
+      FROM accepted WHERE item IS NOT NULL
+    ON CONFLICT (account_id,id) DO UPDATE SET
+       scope_key=excluded.scope_key,topic=excluded.topic,status=excluded.status,
+       pinned=excluded.pinned,expires=excluded.expires,updated_at=excluded.updated_at,
+       data=excluded.data,search_text=excluded.search_text,visibility=excluded.visibility,
+       author_id=excluded.author_id,source_url=excluded.source_url,occurred_at=excluded.occurred_at,
+       superseded_by=excluded.superseded_by
+       WHERE memories.id IN (SELECT id FROM previous)
+    RETURNING id
+), removed AS (
+    DELETE FROM memories m USING accepted a, previous b
+     WHERE m.account_id=a.tenant AND m.id=b.id AND a.item IS NULL AND a.spec ? 'revision'
+    RETURNING m.id
+), changed AS (
+    SELECT id FROM saved UNION ALL SELECT id FROM removed
+), decided AS (
+    UPDATE memory_proposals p
+       SET status=a.proposal->>'status',decided_at=(a.proposal->>'decidedAt')::bigint,data=a.proposal::json
+      FROM accepted a, pending b
+     WHERE p.account_id=a.tenant AND p.id=b.id
+       AND (NOT (a.spec ? 'revision') OR EXISTS (SELECT 1 FROM changed))
+    RETURNING p.id
+), proposed AS (
+    INSERT INTO memory_proposals(account_id,id,scope_key,status,created_at,decided_at,data)
+    SELECT tenant,proposal->>'id',spec->'card'->>'scopeKey','pending',
+           (proposal->>'createdAt')::bigint,NULL,proposal::json
+      FROM accepted WHERE proposal IS NOT NULL AND NOT (spec ? 'pending')
+    ON CONFLICT (account_id,id) DO NOTHING
+    RETURNING id
+), logged AS (
+    INSERT INTO log_entries(account_id,stream,entry)
+    SELECT tenant,'memory/history.jsonl',(spec->'revision')::json
+      FROM accepted WHERE EXISTS (SELECT 1 FROM changed)
+    RETURNING stream
+), done AS (
+    SELECT spec->'result' AS value FROM accepted
+     WHERE (NOT (spec ? 'revision') OR EXISTS (SELECT 1 FROM logged))
+       AND (NOT (spec ? 'card') OR EXISTS (SELECT 1 FROM decided) OR EXISTS (SELECT 1 FROM proposed))
+)
+SELECT jsonb_build_object('applied',EXISTS (SELECT 1 FROM done),'value',(SELECT value FROM done)) AS result
+"""
+}
+
+// The host sends the raw rows as read, including their original field order.
+// Compare those rows in Postgres and use validated, canonical data for edits.
+priv fn checked_previous(store: Store, entry: str) -> str fails { Problem } {
+    require(object(entry) && bw.unique_json(entry), "Expected a stored memory entry.")?
+    let row = migrated_entry(store, entry)?
+    require(bw.num(row, "version") < 9007199254740991, "Invalid memory version.")?
+    row
+}
+
+priv fn restore_history(mut store: Store, history: Vec<str>, id: str, authorized: Vec<str>) fails { Problem } {
+    let scope = bw.raw(by_id(store.entries, id), "scope")
+    let permits: Set<str> = []
+    for raw in authorized {
+        require(bw.unique_json(raw), "Invalid history scope.")?
+        let _ = permits.insert(scope_of(raw)?)
+    }
+    let last: u64 = 0
+    let removed = false
+    for raw in history {
+        require(object(raw) && bw.unique_json(raw) && bw.text(raw, "entryId") == id, "Invalid memory revision.")?
+        let version = positive(bw.raw(raw, "version"))?
+        require(version > last, "Expected revisions in increasing version order.")?
+        last = version
+        let row = raw.clone()
+        let valid = false
+        for key in ["before", "after"] {
+            let part = bw.raw(raw, key)
+            if part == "null" { continue }
+            let snapshot = checked_previous(store, part)?
+            if scope == "null" { scope = bw.raw(snapshot, "scope") }
+            let item_scope = bw.raw(snapshot, "scope")
+            require(bw.text(snapshot, "id") == id && (item_scope == scope || permits.contains(item_scope)),
+                "Revision belongs to a different entry or scope.")?
+            let expected = if key == "before" { version - 1 } else { version }
+            require(bw.num(snapshot, "version") == expected, "Inconsistent revision version.")?
+            row = bw.put(row, key, snapshot)
+            valid = true
+        }
+        require(valid, "Empty memory revision.")?
+        removed = bw.raw(row, "after") == "null"
+        store.history.push(row)
+    }
+    let actual = by_id(store.entries, id)
+    if actual != "null" {
+        require(!removed && bw.num(actual, "version") == last, "Memory history is out of date.")?
+    } else {
+        require(history.is_empty() || removed, "Memory history is out of date.")?
+    }
+}
+
+priv fn plan_postgres_edit(context: PostgresMemoryContext, input: str, now: u64, secrets: Vec<str>) -> str
+    needs { std.sys.Random } fails { Problem } {
+    require(object(input) && bw.unique_json(input) && now > 0 && now <= 9007199254740991, "Invalid memory edit.")?
+    let action = bw.text(input, "action")
+    let deciding = one_of(action, ["approve", "reject"])
+    let restoring = one_of(action, ["revert", "undo"])
+    require(deciding || restoring || one_of(action, ["apply", "propose"]), "Unknown memory edit.")?
+    require(deciding == (context.proposal != "null") && (restoring || (context.history.is_empty() && context.history_scopes.is_empty())), "Unexpected proposal or revision context.")?
+    let store = Store { secrets: secrets.clone(), groups: context.groups.clone(), threads: context.threads.clone() }
+    let plan = "{}"
+    if context.entry != "null" {
+        let current = checked_previous(store, context.entry)?
+        store.entries.push(current)
+        plan = bw.put(plan, "previous", context.entry)
+    }
+    require(context.actor == "user" || (context.actor.starts_with("thread:") && context.actor.len() > 7) ||
+        (context.actor.starts_with("dream:") && context.actor.len() > 6), "Invalid memory author.")?
+    let source = if context.source == "" { context.actor.clone() } else { context.source.clone() }
+    require(within(context.actor, 1, 200) && within(source, 1, 200) &&
+        one_of(context.origin, ["user", "agent", "tool"]) && units(context.reason) <= 1000, "Invalid memory provenance.")?
+    for text in [context.actor.clone(), source.clone(), context.reason.clone()] { check_private(text)? }
+    let author = Author {
+        actor: context.actor.clone(), source, origin: context.origin.clone(), reason: context.reason.clone()
+    }
+    screen_change(store, "{}", author)?
+    let result = "null"
+    let start: u64 = 0
+    if restoring {
+        let id = identifier(bw.raw(input, "entryId"))?
+        require(context.entry == "null" || bw.text(context.entry, "id") == id, "Unexpected memory entry.")?
+        restore_history(mut store, context.history, id, context.history_scopes)?
+        start = store.history.len()
+        let version = positive(bw.raw(input, "version"))?
+        result = restore_as(mut store, id, version, action == "undo", now, context.actor)?
+        require(store.history.len() == start + 1, "No change to restore.")?
+        plan = bw.put(plan, "history", array(context.history))
+    } else if deciding {
+        require(object(context.proposal) && bw.unique_json(context.proposal), "Expected a stored proposal.")?
+        let pending = migrated_card(store, context.proposal, now)?
+        let id = identifier(bw.raw(input, "id"))?
+        require(id == bw.text(pending, "id"), "Unexpected memory proposal.")?
+        let created = bw.num(pending, "createdAt")
+        require(now <= created || now - created <= WEEK_MS, "That memory proposal has expired.")?
+        let revised = if action == "approve" && has(input, "change") { checked_change(bw.raw(input, "change"))? } else { "" }
+        store.proposals.push(pending)
+        result = decide_as(mut store, id, action == "approve", revised, now, context.actor)?
+        if action == "reject" && context.reason != "" {
+            store.proposals[0] = bw.put(store.proposals[0], "rejectedBecause", bw.q(context.reason))
+        }
+        plan = bw.put(plan, "pending", context.proposal)
+    } else {
+        let scope = scope_of(bw.raw(input, "scope"))?
+        let change = checked_change(bw.raw(input, "change"))?
+        if action == "propose" { result = propose(mut store, scope, change, author, now)? }
+        else { result = apply_change(mut store, scope, change, author, now)? }
+    }
+    if !store.proposals.is_empty() { plan = bw.put(plan, "card", upgrade_row(store.proposals[0], false)) }
+    if store.history.len() > start {
+        let revision = store.history[start]
+        require((bw.raw(revision, "before") == "null") == (context.entry == "null"), "Unexpected memory entry.")?
+        let after = bw.raw(revision, "after")
+        if after != "null" { plan = bw.put(plan, "row", upgrade_row(after, true)) }
+        plan = bw.put(plan, "revision", revision)
+    }
+    bw.put(plan, "result", result)
+}
+
+/// Plan one authorized apply, propose, approve, reject, undo or revert operation.
+/// Bind the returned parameter as jsonb in the same tenant transaction. Check
+/// result.applied before using result.value. False means refresh and revalidate.
+pub fn postgres_memory_edit(context: PostgresMemoryContext, request: str, now: u64, secrets: Vec<str>) -> str
+    needs { std.sys.Random } {
+    let data = plan_postgres_edit(context, normalized_history_json(request), now, secrets) catch { err => return bw.err(err.message) }
+    postgres_plan(postgres_edit_statement(), data)
+}

@@ -1,0 +1,173 @@
+namespace knowledge
+
+// Build SQL exclusively from private constant fragments. A host authorizes the
+// selected scopes first. SQL independently checks the tenant and visibility
+// restrictions, including BOTH halves of a revision before returning either.
+priv fn pg_memory_request() -> str {
+    let p = r"$"
+    """
+WITH request AS (
+    SELECT ${p}1::jsonb AS spec,
+           nullif(current_setting('app.account_id',true),'') AS tenant,
+           string_to_array(nullif(current_setting('app.visibilities',true),''),',') AS allowed
+)
+"""
+}
+
+priv fn pg_scope_clause(scope: str) -> str {
+    "(NOT (r.spec ? 'scopes') OR EXISTS (SELECT 1 FROM jsonb_array_elements(r.spec->'scopes') s WHERE s=$scope))"
+}
+
+priv fn pg_visibility_clause(data: str) -> str {
+    """
+(r.allowed IS NULL OR coalesce($data->>'visibility',
+    CASE $data#>>'{scope,kind}'
+      WHEN 'team' THEN 'team:'||($data#>>'{scope,teamId}')
+      WHEN 'org' THEN 'org' ELSE 'private'
+    END) = ANY(r.allowed))
+"""
+}
+
+priv fn pg_memory_entries() -> str {
+    """
+, entries AS NOT MATERIALIZED (
+    SELECT m.id,m.data::jsonb AS item,m.updated_at,m.status,m.expires
+      FROM memories m CROSS JOIN request r
+     WHERE m.account_id=r.tenant
+       AND (r.allowed IS NULL OR m.visibility=ANY(r.allowed))
+       AND ${pg_scope_clause("(m.data->'scope')::jsonb")}
+)
+"""
+}
+
+priv fn pg_memory_cards() -> str {
+    """
+, cards AS NOT MATERIALIZED (
+    SELECT p.id,p.data::jsonb AS item,p.created_at,p.status
+      FROM memory_proposals p CROSS JOIN request r
+     WHERE p.account_id=r.tenant
+       AND ${pg_scope_clause("(p.data->'scope')::jsonb")}
+       AND ${pg_visibility_clause("p.data")}
+)
+"""
+}
+
+priv fn pg_memory_revisions(changes: bool) -> str {
+    let condition = if changes {
+        """
+(l.entry->>'at')::bigint >= (r.spec->>'since')::bigint
+       AND (NOT (r.spec ? 'actor') OR l.entry->>'actor'=r.spec->>'actor')
+"""
+    } else { "l.entry->>'entryId'=r.spec->>'id'" }
+    let order = if changes { "DESC" } else { "ASC" }
+    let limit = if changes { "LIMIT (SELECT (spec->>'limit')::bigint FROM request)" } else { "" }
+    """
+, revisions AS (
+    SELECT l.seq,l.entry::jsonb AS item
+      FROM log_entries l CROSS JOIN request r
+     WHERE l.account_id=r.tenant AND l.stream='memory/history.jsonl'
+       AND $condition
+       AND ${pg_scope_clause("coalesce(l.entry#>'{after,scope}',l.entry#>'{before,scope}')::jsonb")}
+       AND NOT EXISTS (
+          SELECT 1 FROM (VALUES (l.entry::jsonb->'before'),(l.entry::jsonb->'after')) s(part)
+           WHERE s.part IS NOT NULL AND s.part<>'null'::jsonb
+             AND NOT (${pg_visibility_clause("s.part")})
+       )
+     ORDER BY l.seq $order $limit
+)
+SELECT coalesce(jsonb_agg(item ORDER BY seq $order),'[]'::jsonb) AS result FROM revisions
+"""
+}
+
+// Scope filters refer to a revision's resulting entry, or the old entry when
+// it was removed. Sequence numbers determine history order even across ties.
+priv fn postgres_read_statement(action: str) -> str fails { Problem } {
+    let query = pg_memory_request()
+    match action {
+        "get" => """
+$query
+${pg_memory_entries()}
+SELECT (SELECT e.item FROM entries e, request r WHERE e.id=r.spec->>'id') AS result
+""",
+        "scopes" => """
+$query
+${pg_memory_entries()}
+, counts AS (
+    SELECT e.item->'scope' AS scope,count(*) AS n
+      FROM entries e CROSS JOIN request r
+     WHERE e.status='active' AND (e.expires IS NULL OR e.expires>(r.spec->>'now')::bigint)
+     GROUP BY e.item->'scope'
+)
+SELECT coalesce(jsonb_agg(jsonb_build_object('scope',scope,'count',n) ORDER BY scope),'[]'::jsonb) AS result FROM counts
+""",
+        "proposal" => """
+$query
+${pg_memory_cards()}
+SELECT (SELECT c.item FROM cards c, request r WHERE c.id=r.spec->>'id') AS result
+""",
+        "proposals" => """
+$query
+${pg_memory_cards()}
+SELECT coalesce(jsonb_agg(c.item ORDER BY c.created_at,c.id),'[]'::jsonb) AS result
+  FROM cards c CROSS JOIN request r WHERE c.status=r.spec->>'status'
+""",
+        "history" | "changes" => "$query\n${pg_memory_revisions(action == "changes")}",
+        "snapshot" => """
+$query
+${pg_memory_entries()}
+${pg_memory_cards()}
+SELECT jsonb_build_object('version',2,
+    'entries',coalesce((SELECT jsonb_agg(item ORDER BY updated_at,id) FROM entries),'[]'::jsonb),
+    'proposals',coalesce((SELECT jsonb_agg(item ORDER BY created_at,id) FROM cards),'[]'::jsonb)) AS result
+""",
+        "reads" => """
+$query
+${pg_memory_entries()}
+, ledger AS MATERIALIZED (
+    SELECT d.body FROM documents d CROSS JOIN request r
+     WHERE d.account_id=r.tenant AND d.name='memory/reads.json'
+)
+SELECT coalesce(jsonb_object_agg(k.key,k.value),'{}'::jsonb) AS result
+  FROM ledger d CROSS JOIN request r CROSS JOIN LATERAL jsonb_each(d.body::jsonb) k
+ WHERE (r.allowed IS NULL AND NOT (r.spec ? 'scopes')) OR EXISTS (SELECT 1 FROM entries e WHERE e.id=k.key)
+""",
+        _ => fail problem("Unknown memory read.")
+    }
+}
+
+priv fn pg_read_parameter(input: str, now: u64) -> str fails { Problem } {
+    require(object(input) && bw.unique_json(input) && now <= 9007199254740991, "Invalid memory request.")?
+    let action = bw.text(input, "action")
+    let spec = "{\"now\":$now}"
+    if has(input, "scopes") {
+        let scopes = scopes_of(bw.raw(input, "scopes"), 0)?
+        spec = bw.put(spec, "scopes", array(unique(scopes)))
+    }
+    if one_of(action, ["get", "proposal", "history"]) {
+        spec = bw.put(spec, "id", bw.q(checked_string(bw.raw(input, "id"), 1, 200, false)?))
+    }
+    if action == "proposals" {
+        let status = if has(input, "status") { bw.text(input, "status") } else { "pending" }
+        require(one_of(status, ["pending", "approved", "rejected", "expired"]), "Invalid proposal status.")?
+        spec = bw.put(spec, "status", bw.q(status))
+    }
+    if action == "changes" {
+        let limit = if has(input, "limit") { positive(bw.raw(input, "limit"))? } else { 100 }
+        let since = if has(input, "since") { std.num.parse_u64(bw.raw(input, "since")) ?? std.u64.MAX } else { 0 }
+        require(since <= 9007199254740991 && limit <= 9007199254740991, "Invalid range of memory changes.")?
+        spec = bw.put(bw.put(spec, "limit", "$limit"), "since", "$since")
+        if has(input, "actor") {
+            let actor = checked_string(bw.raw(input, "actor"), 1, 200, true)?
+            spec = bw.put(spec, "actor", bw.q(actor))
+        }
+    }
+    spec
+}
+
+/// Plan a typed management read for an authorized account. The statement
+/// returns one result column. Missing individual records are SQL null.
+pub fn postgres_memory_read(request: str, now: u64) -> str {
+    let spec = pg_read_parameter(request, now) catch { err => return bw.err(err.message) }
+    let query = postgres_read_statement(bw.text(request, "action")) catch { err => return bw.err(err.message) }
+    postgres_plan(query, spec)
+}
