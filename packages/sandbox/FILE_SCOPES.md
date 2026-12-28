@@ -119,3 +119,18 @@ up unchanged blocks, leaving any replacement or unrelated file alone.
 The provider tests use direct calls and private loopback sockets to carry
 the RPC documents and responses. They do not start an HTTP server, contact
 a cloud account, or implement an interactive terminal.
+
+## Supervised mounted utilities
+
+`run_local_utility` resolves a registered working directory, checks each
+mounted root and reapplies the ordinary command policy. It accepts only
+utilities supported by the existing launcher. Paths for the launcher,
+environment and isolation profile are fixed by the host. Selecting
+`.FilesOnly` prevents a launch. A missing required backend, changed
+mount or mismatched working directory also stops the request. After
+recreating a missing folder the host must select the root again.
+
+The native tests use only temporary projects. Successful launches on
+macOS use Seatbelt. Linux runs require Bubblewrap and working user
+namespaces. A refusal where the launcher is unavailable exercises the
+failure path and gives no success evidence for that host.
