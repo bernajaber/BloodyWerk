@@ -44,26 +44,29 @@ priv fn record_edit(mut edits: Vec<Edit>, r: Repo, path: str, input: str, write:
 
 priv fn extract_edits(r: Repo, events: str) -> Vec<Edit> needs { std.sys.Fs } fails { Problem } {
     if !events.starts_with("[") { fail problem("Expected CoreEvent histories.") }
-    let items = bw.items(events)
-    let ok: Set<str> = Set.new()
-    for e in items {
-        if bw.text(e, "type") == "tool.finished" && bw.flag(e, "ok") {
-            let call_id = bw.text(e, "callId")
-            if call_id != "" { let _ = ok.insert(move call_id) }
-        }
-    }
+    let pending: Map<str, str> = Map.new()
     let edits: Vec<Edit> = []
-    for e in items {
+    for e in bw.items(events) {
         let event = bw.text(e, "type")
-        if event == "tool.finished" && bw.flag(e, "ok") {
-            for item in bw.items(bw.raw(e, "fileEdits")) {
+        if event == "turn.started" || event == "turn.finished" { pending.clear(); continue }
+        let uid = bw.text(e, "callId")
+        if event == "tool.started" {
+            if uid != "" { pending.insert(uid, e.clone()) }
+            continue
+        }
+        if event != "tool.finished" { continue }
+        let started = pending.remove(uid)
+        if !bw.flag(e, "ok") { continue }
+        let direct = bw.items(bw.raw(e, "fileEdits"))
+        if !direct.is_empty() {
+            for item in direct {
                 record_edit(mut edits, r, bw.text(item, "path"), item, bw.text(item, "kind") == "write", true)
             }
             continue
         }
-        if event != "tool.started" || !ok.contains(bw.text(e, "callId")) { continue }
-        let tool = bw.text(e, "tool")
-        let input = bw.raw(e, "input")
+        let .Some(call) = started else { continue }
+        let tool = bw.text(call, "tool")
+        let input = bw.raw(call, "input")
         let path = bw.text(input, "path")
         if tool == "multi_edit" {
             for edit in bw.items(bw.raw(input, "edits")) { record_edit(mut edits, r, path, edit, false, false) }
@@ -150,55 +153,82 @@ priv fn own_version(head: str, edits: Vec<Edit>) -> Option<str> {
 priv struct SharedFile {
     file: File
     threads: Vec<str>
-    head: str
     own: Option<str>
-    separable: bool
-    has_edits: bool
+    unchanged: bool
 }
 
-priv fn shared_file(r: Repo, f: File, thread: str, all: Vec<Thread>) -> Option<SharedFile> needs { Disk } fails { Problem } {
-    if all.is_empty() { return .None }
-    let mine: Vec<Edit> = []
-    let other: Vec<Edit> = []
-    let titles: Vec<str> = []
-    for t in all {
-        let before = other.len()
-        for edit in t.edits {
-            if edit.path != f.rel { continue }
-            if t.id == thread { mine.push(edit.clone()) } else { other.push(edit.clone()) }
+priv struct FileEdits {
+    mine: Vec<Edit> = []
+    other: Vec<Edit> = []
+    titles: Vec<str> = []
+}
+
+// Resolve each event once for the checkout, preserving edit order and one
+// attribution per sibling thread even when it made several edits to a file.
+priv fn file_edits(state: str, r: Repo, at: str) -> Map<str, FileEdits> needs { std.sys.Fs } fails { Problem } {
+    let by_path = Map.new<str, FileEdits>()
+    if state == "" { return by_path }
+    let thread = bw.unquote(at)
+    for t in move threads(state, r)? {
+        let named = Set.new<str>()
+        for e in move t.edits {
+            let path = e.path.clone()
+            let group = by_path.remove(path) ?? FileEdits {}
+            if t.id == thread { group.mine.push(e) }
+            else {
+                if named.insert(path.clone()) {
+                    group.titles.push("{\"id\":${bw.q(t.id)},\"title\":${bw.q(t.title)}}")
+                }
+                group.other.push(e)
+            }
+            by_path.insert(path, move group)
         }
-        if other.len() > before { titles.push("{\"id\":${bw.q(t.id)},\"title\":${bw.q(t.title)}}") }
     }
-    if other.is_empty() { return .None }
+    by_path
+}
+
+priv fn shared_file(r: Repo, f: File, group: FileEdits, original: Blob) -> Option<SharedFile>
+    needs { std.sys.Fs } fails { Problem } {
     let disk = disk_blob(r, f.rel, MAX_TEXT)?
     if disk.missing { return .None }
-    let original = blob(r, tip(r, "HEAD"), f.rel)?
     let own: Option<str> = .None
-    let separable = false
+    let unchanged = false
     if !disk.binary && !original.binary {
         let st = std.sys.Fs.stat("${r.dir}/${f.rel}") catch { e => fail io_problem(e) }
         if st.kind is .File {
-            own = own_version(original.value, mine)
-            if own is .Some(value) {
+            if move own_version(original.value, group.mine) is .Some(value) {
                 if value == disk.value { return .None }
-                if own_version(value, other) is .Some(both) { separable = both == disk.value }
+                if own_version(value, group.other) is .Some(both) && both == disk.value {
+                    unchanged = value == original.value
+                    own = .Some(value)
+                }
             }
         }
     }
     .Some(SharedFile {
-        file: f.clone(), threads: move titles, head: original.value.clone(), own: move own,
-        separable, has_edits: !mine.is_empty(),
+        file: f.clone(), threads: group.titles.clone(), own: move own, unchanged,
     })
 }
 
-priv fn shared_files(state: str, r: Repo, at: str, files: Vec<File>) -> Map<str, SharedFile> needs { Disk } fails { Problem } {
-    let all = threads(state, r)?
-    let out: Map<str, SharedFile> = Map.new()
-    if all.is_empty() { return out }
-    let thread = bw.unquote(at)
-    for file in files {
-        if shared_file(r, file, thread, all)? is .Some(detail) { out.insert(file.rel.clone(), detail.clone()) }
+priv fn shared_candidates(r: Repo, files: Vec<File>, all: Map<str, FileEdits>, require_mine: bool) -> Vec<File>
+    needs { std.sys.Fs } {
+    let candidates: Vec<File> = []
+    for f in files {
+        let .Some(group) = all.get_view(f.rel) else { continue }
+        if group.other.is_empty() || (require_mine && group.mine.is_empty()) { continue }
+        if exists("${r.dir}/${f.rel}") { candidates.push(f.clone()) }
     }
+    candidates
+}
+
+priv fn shared_files(state: str, r: Repo, at: str, files: Vec<File>) -> Map<str, SharedFile> needs { Disk } fails { Problem } {
+    let all = file_edits(state, r, at)?
+    let out: Map<str, SharedFile> = Map.new()
+    head_texts(r, shared_candidates(r, files, all, false)) { file, original =>
+        if all.get_view(file.rel) is .Some(group) {
+            if move shared_file(r, file, group, original)? is .Some(detail) { out.insert(file.rel.clone(), detail) }
+        }
+    }?
     out
 }
 
@@ -206,7 +236,7 @@ priv fn shared_json(shared: Map<str, SharedFile>) -> str {
     let out: Vec<str> = []
     for path in shared.keys_view() {
         let .Some(s) = shared.get_view(path) else { continue }
-        out.push("{\"path\":${bw.q(s.file.name)},\"threads\":${array(s.threads)},\"separable\":${s.separable}}")
+        out.push("{\"path\":${bw.q(s.file.name)},\"threads\":${array(s.threads)},\"separable\":${!s.own.is_none()}}")
     }
     array(out)
 }
@@ -217,8 +247,8 @@ priv fn own_plan(files: Vec<File>, shared: Map<str, SharedFile>, choice: str) ->
     for file in files {
         if shared.get_view(file.rel) is .Some(s) {
             if choice == "skip" { continue }
-            if choice == "own" && s.separable && s.own is .Some(own) {
-                if own == s.head { continue }
+            if choice == "own" && s.own is .Some(own) {
+                if s.unchanged { continue }
                 partial.insert(file.rel.clone(), own.clone())
             }
         }
@@ -230,11 +260,14 @@ priv fn own_plan(files: Vec<File>, shared: Map<str, SharedFile>, choice: str) ->
 priv fn thread_state(state: str, r: Repo, at: str, files: Vec<File>) -> str needs { Disk } fails { Problem } {
     let omitted: Set<str> = Set.new()
     if at.starts_with("\"") {
-        let shared = shared_files(state, r, at, files)?
-        for key in shared.keys_view() {
-            let .Some(s) = shared.get_view(key) else { continue }
-            if s.has_edits && s.own is .Some(own) && own == s.head { let _ = omitted.insert(key.clone()) }
-        }
+        let all = file_edits(state, r, at)?
+        head_texts(r, shared_candidates(r, files, all, true)) { file, head =>
+            if !head.missing && !head.binary && all.get_view(file.rel) is .Some(group) {
+                if own_version(head.value, group.mine) is .Some(own) && own == head.value {
+                    let _ = omitted.insert(file.rel.clone())
+                }
+            }
+        }?
     }
     git_state(r, files, omitted)?
 }
@@ -262,11 +295,13 @@ priv fn text_counts(r: Repo, state: str, left: str, right: str) -> Counts needs 
     Counts { additions: number(fields[0]), deletions: number(fields[1]), binary: fields[0] == "-" }
 }
 
-priv fn own_diff(state: str, r: Repo, at: str, file: File, all: Vec<Thread>) -> Option<str>
+priv fn own_diff(state: str, r: Repo, file: File, group: FileEdits, head: Blob, disk: Blob) -> Option<str>
     needs { Disk, std.sys.Random } fails { Problem } {
-    let .Some(s) = shared_file(r, file, bw.unquote(at), all)? else { return .None }
-    if !s.has_edits { return .None }
-    let .Some(text) = s.own else { return .None }
-    let counts = text_counts(r, state, s.head, text)?
-    .Some(file_json(Blob { value: s.head.clone() }, Blob { value: text.clone() }, counts, true))
+    if group.other.is_empty() || group.mine.is_empty() || disk.value.is_empty() || disk.binary || head.binary { return .None }
+    let st = std.sys.Fs.stat("${r.dir}/${file.rel}") catch { e => fail io_problem(e) }
+    if !(st.kind is .File) { return .None }
+    let .Some(text) = own_version(head.value, group.mine) else { return .None }
+    if text == disk.value { return .None }
+    let counts = text_counts(r, state, head.value, text)?
+    .Some(file_json(head, Blob { value: text.clone() }, counts, true))
 }
