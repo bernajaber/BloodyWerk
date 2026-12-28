@@ -1,0 +1,342 @@
+namespace host
+
+test "A child reuses the workspace key and has its own stable fallback" {
+    let parent = feedback_run(feedback_turn("openai/gpt-6","[]"))
+    parent.turn.id = "thread-1"
+    parent.owner = "thread-1"
+    parent.turn.project = "project-1"
+    let conn = r#"{"model":"openai/gpt-6"}"#
+    let fitted = r#"{"messages":[{"role":"user","content":"Find login"}]}"#
+    let child = parent.clone()
+    child.turn.id = "call-1"
+    child.options = bw.put(child.options,"agentDepth","1")
+    let project = std.enc.hex_32(std.crypto.sha256("openai/workspace/project-1"))
+    let own = std.enc.hex_32(std.crypto.sha256("openai/thread-1"))
+    let group = std.enc.hex_32(std.crypto.sha256("openai/thread-1:general"))
+    for r in [parent.clone(),child.clone(),parent.clone()] {
+        let request = provider_request(r,conn,fitted)
+        assert bw.text(request,"workspaceKey") == project && !request.contains("thread-1") && !request.contains("project-1")
+    }
+    parent.turn.project = ""
+    child.turn.project = ""
+    let keys: Vec<str> = []
+    for r in [parent.clone(),child.clone(),parent.clone()] {
+        let request = provider_request(r,conn,fitted)
+        assert bw.raw(request,"workspaceKey") == "null"
+        keys.push(bw.text(request,"cacheKey"))
+    }
+    assert keys == [own.clone(),group.clone(),own.clone()] && own != group
+    child.turn.id = "call-2"
+    assert bw.text(provider_request(child,conn,fitted),"cacheKey") == group
+    child.owner = "thread-2"
+    assert bw.text(provider_request(child,conn,fitted),"cacheKey") != group
+    assert bw.text(provider_request(parent,conn,fitted),"cacheKey") == own
+    child.owner = ""
+    let isolated = std.enc.hex_32(std.crypto.sha256("openai/call-2"))
+    assert bw.text(provider_request(child,conn,fitted),"cacheKey") == isolated
+}
+
+test "An enabled model receives its requested effort and context limit" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-model-selection")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        let options = "{\"model\":${bw.q(models.main)},\"prompt\":\"where?\",\"policy\":\"ask\",\"contextLimit\":200000}"
+        let good = r#"{"task":"Where?","model":"opus","effort":"high","context_limit":300000}"#
+        let bad = r#"{"task":"Where?","model":"gemini"}"#
+        let requested_first = agent_brief(good)?
+        let requested_second = agent_brief(bad)?
+        assert requested_first.model == "opus" && requested_first.effort == "high" && requested_first.context_limit == .Some(300000.0)
+        assert requested_second.model == "gemini" && requested_second.effort.is_empty() && requested_second.context_limit.is_none()
+        let unbound = app_live_model(h,models.main,"ask")?
+        assert (try agent_route(h,unbound,good,requested_first)).is_err()
+        let forbidden = bw.put(options,"enableModels","[${bw.q(models.other)}]")
+        assert (try normalize_options(forbidden)).is_err()
+        let _ = verified(call("updateSettings","[{\"subagentModelId\":${bw.q(models.other)}}]",h.root,h.cwd))
+        let (result,sent) = paired_agent_run(h,listener,options,[
+            paired_spawn("call-1",good),paired_answer("Opus says auth.ts."),
+            paired_spawn("call-2",bad),paired_answer("Done.")])?
+        std.r#test.assert_msg(sent.len() == 4,result)
+        let requested: Vec<str> = []
+        for item in sent { requested.push(bw.text(item,"model")) }
+        assert requested == ["parent","opus","parent","parent"]
+        assert sent[2].contains("Opus says auth.ts.") && sent[3].contains(r#"No enabled model matches \"gemini\""#)
+        let id = bw.text(result,"threadId")
+        let saved = child_transcript(h,id,"call-1")?
+        assert bw.text(agent_transcript(h,"[${bw.q(id)},\"call-1\"]",true)?,"model") == "Opus"
+        assert !bw.keys(saved).contains("model")
+        let stamp = bw.raw(bw.at(bw.raw(saved,"events"),0),"runtime")
+        assert bw.num(stamp,"contextWindow") == 300000 && bw.text(stamp,"effort") == "high"
+        let starts = paired_agent_events(bw.raw(result,"events"),"agent.started")
+        assert starts.len() == 1 && bw.text(starts[0],"model") == "Opus" && bw.text(starts[0],"agentId") == "call-1"
+        assert child_transcript(h,id,"call-2")? == "null"
+        let r = app_live_model(h,models.main,"ask")?
+        for invalid in [bw.put(good,"effort","\"unsafe\""),bw.put(good,"context_limit","400001")] {
+            assert (try agent_route(h,r,invalid,agent_brief(invalid)?)).is_err()
+        }
+        assert bw.num(r.options,"contextLimit") == 200000 && bw.text(r.options,"modelSpec") == models.main
+        let _ = verified(call("updateSettings",r#"[{"subagentModelId":null}]"#,h.root,h.cwd))
+        assert (try agent_route(h,r,good,requested_first)).is_err()
+    }
+}
+
+priv layer PairedAgentObserver(items: std.sync.Mutex<Vec<str>>): AgentObserver {
+    fn finished(info: AgentFinish) {
+        let row = "{\"modelName\":${bw.q(info.model_name)},\"effort\":${bw.q(info.effort)}}"
+        items.with { entries => entries.push(row.clone()) }
+    }
+}
+
+priv fn paired_observed_agent(h: Home, mut r: Run, request: core.Call, log: std.sync.Mutex<Vec<str>>) -> str needs { Runtime } {
+    provide { PairedAgentObserver(log) } {
+        execute_agent(h,mut r,request,core.AgentLimits {}) catch { Problem { message } => bw.err(message) }
+    }
+}
+
+test "The finish callback reports the chosen model and actual effort once" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-finish-model")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?,"Chosen Model")
+        let _ = verified(call("updateSettings","[{\"subagentModelId\":${bw.q(models.other)}}]",h.root,h.cwd))
+        let r = app_live_model(h,models.main,"ask")?
+        let log = std.sync.Mutex.new<Vec<str>>([])
+        let request = paired_agent_call("call-1",r#"{"task":"Where is login defined?","effort":"high"}"#)
+        let done = std.sync.Atomic.new<u32>(0)
+        let (reply,sent) = scope {
+            let fixture = fork { serve_steps(listener,[paired_answer("auth.ts:1")],done) }
+            let result = paired_observed_agent(h,mut r,request,log)
+            done.store(1,std.sync.Ordering.Release)
+            (result,fixture.join_ok())
+        }
+        assert bw.unquote(verified(reply)) == "auth.ts:1"
+        assert sent.len() == 1 && bw.text(request_body(sent[0]),"model") == "opus"
+        let received = log.into_inner()
+        assert received == [r#"{"modelName":"Chosen Model","effort":"high"}"#]
+    }
+}
+
+test "Attribution verifies the child runtime and preserves legacy model identifiers" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-attribution")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        let r = app_live_model(h,models.main,"ask")?
+        let call = paired_agent_call("call-1",r#"{"task":"Where is login?"}"#)
+        let (reply,sent) = paired_agent_direct(h,listener,mut r,call,[paired_answer("auth.ts")])
+        assert bw.unquote(verified(reply)) == "auth.ts" && sent.len() == 1
+        let starts = paired_agent_events(core.array(r.turn.events),"agent.started")
+        assert starts.len() == 1 && !starts[0].contains(models.main) && !starts[0].contains("credentialId")
+        let config = attribution_settings(h)?
+        let id = r.turn.id
+        let row = starts[0]
+        let found = agent_attribution_model(h,config,id,row)
+        assert bw.text(found,"id") == models.main
+        let stored = files.load_agent_record(h.root,id,"call-1")
+        assert bw.text(bw.at(stored,0),"agentModelId") == models.main
+        let public = child_transcript(h,id,"call-1")?
+        assert !public.contains("agentModelId") && !public.contains(models.main)
+        assert agent_attribution_model(h,config,id,bw.put(row,"agentModelId",bw.q(models.other))) == "null"
+        let alias = bw.put(found,"id",bw.q(models.other))
+        assert agent_attribution_model(h,bw.put(config,"models","[$alias]"),id,row) == "null"
+        let false_name = bw.put(row,"model",bw.q("Opus"))
+        assert agent_attribution_model(h,config,id,false_name) == "null"
+        let false_id = bw.put(row,"model",bw.q(models.other))
+        assert agent_attribution_model(h,config,id,false_id) == "null"
+        assert agent_attribution_model(h,config,id,bw.put(row,"task",bw.q("Other"))) == "null"
+        assert agent_attribution_model(h,config,id,bw.put(row,"sessionId",bw.q("wrong"))) == "null"
+        let removed = bw.put(config,"models","[]")
+        assert agent_attribution_model(h,removed,id,row) == "null"
+        let ambiguous = bw.put(config,"models","[$found,$found]")
+        assert agent_attribution_model(h,ambiguous,id,row) == "null"
+        for legacy in [models.main.clone(),"custom/parent","parent"] {
+            let event = bw.put("{}","model",bw.q(legacy))
+            assert bw.text(agent_attribution_model(h,config,id,event),"id") == models.main
+        }
+        assert agent_attribution_model(h,config,id,r#"{"model":"Test Model","modelId":"unverified"}"#) == "null"
+    }
+}
+
+priv fn paired_agent_workspace(listener: std.os.Fd, settings: AgentPrompt, history: Vec<str>, task: str,
+    parent: bool = false) -> PromptExchange needs { GitTest } fails { Problem, std.sys.IoError } {
+    let .Some(source) = settings.workspace else { fail problem("No workspace source for the caching adapter.") }
+    source.cache_rules = !parent
+    if parent { source.options = bw.put(source.options,"agentDepth","0") }
+    let options = bw.put(source.options,"prompt",bw.q(task))
+    let turn = core.start("thread-1","project-1",options,core.array(history),core.role_message("user",task),0,bw.now())
+    assert core.watch_history(mut turn) && context.announce_workspace(mut turn,source).is_some()
+    let marker = agent_context_marker(turn.events[0],turn)
+    let port = std.sys.Net.local_port(listener)?
+    let conn = "{\"model\":\"anthropic/claude\",\"baseUrl\":\"http://127.0.0.1:$port/v1\",\"stream\":true,\"apiKey\":\"local-agent-fixture\",\"tools\":${settings.tools}}"
+    let request = context.workspace_request(turn,settings.system,conn)
+    let stop = std.sync.Atomic.new<u32>(0)
+    let (response,sent) = scope {
+        let fixture = fork { serve_steps(listener,[aside_anthropic()],stop) }
+        let received = models.complete(request)
+        stop.store(1,std.sync.Ordering.Release)
+        (received,fixture.join_ok())
+    }
+    std.r#test.assert_msg(bw.flag(response,"ok"),bw.text(response,"error"))
+    assert sent.len() == 1
+    let body = request_body(sent[0])
+    assert !body.contains("providerOptions") && !body.contains("contextPrefixChars") && !body.contains("local-agent-fixture")
+    let user = bw.at(bw.raw(body,"messages"),0)
+    assert bw.text(user,"role") == "user"
+    let parts = bw.items(bw.raw(user,"content"))
+    assert parts.len() == 3
+    for part in parts { assert bw.text(part,"type") == "text" }
+    assert bw.raw(parts[0],"cache_control") == r#"{"type":"ephemeral"}"#
+    assert bw.raw(parts[1],"cache_control") == "null" && bw.raw(parts[2],"cache_control") == "null"
+    core.receive(mut turn,bw.raw(response,"value"),bw.now())
+    core.finish(mut turn,"{}",1)
+    let saved = history.clone()
+    for delta in core.take_checkpoints(mut turn) { assert core.apply_checkpoint(mut saved,delta) }
+    assert saved == turn.messages && !core.array(turn.events).contains("contextPrefixChars")
+    let private_events = turn.events.clone()
+    private_events[0] = marker
+    let private_history = bw.items(agent_history(core.array(private_events)))
+    assert private_history[0] == saved[history.len()]
+    assert !files.public_agent_events(core.array(private_events)).contains("agentContext")
+    saved[history.len()] = private_history[0].clone()
+    PromptExchange { history:saved,body,first:parts,key:"",system:settings.system.clone() }
+}
+
+test "Sibling prompts share rules and retain the original brief across a follow up" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-workspace-cache")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = r#"{"agentDepth":1,"model":"anthropic/claude","projectId":"project-1","policy":"read-only","agentCache":true}"#
+        let rules = "${h.cwd}/AGENTS.md"
+        assert bw.save(rules,"Use the old routes.")
+        let initial = agent_prompt(h,opts)?
+        let parent = paired_agent_workspace(listener,initial,[],"Find login",true)?
+        let prefix = bw.text(parent.first[0],"text")
+        let snapshot = bw.text(parent.first[1],"text")
+        assert !prefix.contains("Environment") && !prefix.contains("Use the old")
+        assert snapshot.starts_with("\n\n# Environment\n") && snapshot.ends_with("Use the old routes.\n</context>")
+        assert bw.text(parent.first[2],"text") == "Find login"
+        let first = paired_agent_workspace(listener,initial,[],"Find login")?
+        assert bw.save("${h.cwd}/logout.ts","")
+        let second = paired_agent_workspace(listener,agent_prompt(h,opts)?,[],"Find logout")?
+        assert bw.save(rules,"Use the new routes.")
+        let third = paired_agent_workspace(listener,agent_prompt(h,opts)?,[],"Find routes")?
+        let resumed = paired_agent_workspace(listener,agent_prompt(h,opts)?,first.history,"Check login again")?
+        assert first.first[0] == second.first[0]
+        let shared = bw.text(first.first[0],"text")
+        assert shared.contains("Use the old routes") && !shared.contains("Environment")
+        assert !shared.contains("Top-level entries") && !shared.contains("Find login")
+        let one = bw.text(first.first[1],"text")
+        assert one.starts_with("\n\n# Environment\n") && one.contains("Today's date: ") && one.contains("\n\n# Top-level entries\n")
+        assert !one.contains("logout.ts") && bw.text(second.first[1],"text").contains("logout.ts")
+        assert bw.text(second.first[2],"text").contains("Find logout")
+        assert bw.text(third.first[0],"text").contains("Use the new routes") && !third.first[0].contains("Use the old routes")
+        assert resumed.first == first.first
+        let messages = bw.items(bw.raw(resumed.body,"messages"))
+        assert messages.len() >= 3 && messages[2].contains("Use the new routes") && messages[2].contains("Check login again")
+        let saved = first.history[0]
+        let parts = bw.items(bw.raw(saved,"content"))
+        assert bw.text(saved,"role") == "user" && parts.len() == 2 && bw.text(parts[0],"type") == "text"
+        assert bw.text(parts[0],"text") == "$shared$one" && bw.raw(parts[0],"providerOptions") == "null"
+    }
+}
+
+priv fn paired_memory_agent_run(h: Home, listener: std.os.Fd, mut r: Run, replies: Vec<str>, observer: str)
+    -> (str,Vec<str>,Vec<str>) needs { Runtime } fails { Problem } {
+    let done = std.sync.Atomic.new<u32>(0)
+    let sent = scope {
+        let server = fork { memory_replies(listener,replies,paired_answer(observer),done) }
+        let attempt = try work(h,mut r)
+        done.store(1,std.sync.Ordering.Release)
+        let requests = server.join_ok()
+        if attempt is .Err(e) { fail e }
+        requests
+    }
+    let ordinary: Vec<str> = []
+    let observations: Vec<str> = []
+    for raw in sent {
+        let body = request_body(raw)
+        if observer_request(body) { observations.push(body) } else { ordinary.push(body) }
+    }
+    (finalize_run(h,mut r)?,ordinary,observations)
+}
+
+test "A resumed child compacts its retained history before the first model step" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-early-memory")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        let r = app_live_model(h,models.main,"ask")?
+        paired_seed_child(h,mut r,"call-1","Check files","Inspect files","step-limit","x".repeat(595000))?
+        let resumed = paired_reopen(h,r,"Continue.")?
+        let (result,sent,observed) = paired_memory_agent_run(h,listener,mut resumed,[
+            paired_spawn("follow",r#"{"resume":"call-1","task":"Check files"}"#),paired_answer("Finished."),paired_answer("Done.")],
+            "<observations>Fresh summary</observations>")?
+        std.r#test.assert_msg(sent.len() == 3 && !observed.is_empty(),result)
+        assert sent[1].contains("Fresh summary") && !sent[1].contains("x".repeat(2048))
+        let events = bw.raw(paired_agent_saved(h,r,"call-1")?,"events")
+        assert agent_report(events) == "Finished." && !events.contains("Fresh summary")
+        assert !sent[2].contains("Fresh summary") && sent[2].contains("Finished.")
+    }
+}
+
+test "A child compacts on its own model without persisting its private summary" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-private-memory")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?,"Child")
+        let _ = verified(call("updateSettings","[{\"subagentModelId\":${bw.q(models.other)}}]",h.root,h.cwd))
+        let r = app_live_model(h,models.main,"ask")?
+        let note = "<observations>private-summary</observations><durable>[project] private-fact</durable>"
+        let signed = fixture_reply(200,r#"{"choices":[{"message":{"role":"assistant","content":"Child report.","reasoning_details":[{"type":"reasoning.encrypted","data":"compacted-signature"}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#)
+        let (result,sent,observed) = paired_memory_agent_run(h,listener,mut r,[
+            paired_spawn("child",r#"{"task":"Check files"}"#),
+            memory_call("list_files","list-125000",125000),
+            memory_call("list_files","list-165000",165000),
+            signed,paired_answer("Done.")],note)?
+        std.r#test.assert_msg(sent.len() == 5 && observed.len() == 1,result)
+        let saved = paired_agent_saved(h,r,"child")?
+        assert agent_report(bw.raw(saved,"events")) == "Child report."
+        assert bw.text(observed[0],"model") == "opus" && bw.items(bw.raw(observed[0],"tools")).is_empty()
+        assert !observed[0].contains("DURABLE FACTS")
+        assert sent[3].contains("private-summary") && sent[3].contains("list-165000")
+        assert !sent[3].contains("private-fact") && !sent[3].contains("list-125000")
+        let charges = 0u64
+        for row in r.turn.rows {
+            if bw.text(row,"feature") == "memory.observer" {
+                charges += 1
+                assert bw.text(row,"agentId") == "child" && bw.num(bw.raw(row,"usage"),"input") == 10
+            }
+        }
+        assert charges == 1
+        let request = private_request(r#"{"model":"custom/opus","maxOutput":8192}"#,r#"{"system":"memory","prompt":"Observe","maxOutputTokens":16000}"#,200000,300000)
+        assert bw.num(request,"maxTokens") == 8192
+        let follow = paired_reopen(h,r,"Follow up.")?
+        let (second,more,other) = paired_memory_agent_run(h,listener,mut follow,[
+            paired_spawn("follow",r#"{"resume":"child","task":"Check again"}"#),
+            paired_answer("Follow-up report."),paired_answer("Done again.")],note)?
+        std.r#test.assert_msg(more.len() == 3 && other.is_empty(),second)
+        assert more[1].contains("list-125000")
+        let latest = paired_agent_saved(h,follow,"child")?
+        assert agent_report(bw.raw(latest,"events")) == "Follow-up report."
+        let visible = core.array([saved,latest,sent[0].clone(),sent[4].clone(),core.array(more),core.array(r.turn.rows),result,second])
+        assert !visible.contains("private-summary") && !visible.contains("private-fact") && !visible.contains("compacted-signature")
+    }
+}

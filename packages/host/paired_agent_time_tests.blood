@@ -1,0 +1,166 @@
+namespace host
+
+/// Only the wall clock advances on demand. Socket deadlines, the task
+/// scheduler and provider cancellation continue to use the live clock.
+priv layer PairedAgentClock(offset: std.sync.Atomic<u32>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp {
+        let ms = offset.load(std.sync.Ordering.Acquire).to_i64()
+        std.time.Timestamp { ns: 1_797_258_420_000_000_000 + ms * 1000000 }
+    }
+    fn sleep(duration: std.time.Duration) { std.sys.Clock.sleep(duration) }
+    fn zone_offset(_time: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+}
+
+priv fn paired_clock_drive(h: Home, mut r: Run, offset: std.sync.Atomic<u32>, stop: std.sync.Atomic<u32>, limit: u64)
+    needs { Runtime } fails { Problem } {
+    provide { PairedAgentClock(offset), AgentStop(stop), PairedAgentLimits(core.AgentLimits { timeout_ms:limit }) } {
+        drive(h,mut r)?
+    }
+}
+
+test "A child receives one ten second warning and finishes its report" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-clock-warning")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        let r = app_live_model(h,models.main,"ask")?
+        let clock = std.sync.Atomic.new<u32>(0)
+        let done = std.sync.Atomic.new<u32>(0)
+        let report = "Partial: login is in auth.ts."
+        let replies: Vec<str> = [paired_spawn("call-1",r#"{"task":"Map the auth code"}"#),paired_agent_list("sub-1"),paired_answer(report),paired_answer("Done.")]
+        let sent = scope {
+            let server = fork {
+                serve_observing(listener,replies,done) { index =>
+                    if index == 1 { clock.store(50000,std.sync.Ordering.Release) }
+                    true
+                }
+            }
+            let outcome = try paired_clock_drive(h,mut r,clock,std.sync.Atomic.new<u32>(0),60000)
+            done.store(1,std.sync.Ordering.Release)
+            let requests = server.join_ok()
+            if outcome is .Err(e) { fail e }
+            requests
+        }
+        let result = finalize_run(h,mut r)?
+        std.r#test.assert_msg(sent.len() == 4,result)
+        let warning = "Your time on this task is nearly up: about 10 seconds left"
+        assert !sent[1].contains(warning) && sent[2].contains(warning) && !sent[3].contains(warning)
+        assert sent[3].contains(report)
+        let saved = paired_agent_saved(h,r,"call-1")?
+        assert bw.text(saved,"status") == "completed" && agent_report(bw.raw(saved,"events")) == report
+        assert core.agent_time_warning(60000,47999).is_empty()
+        assert core.agent_time_warning(60000,48000).contains("about 12 seconds")
+        assert core.agent_time_warning(60000,59999).contains("about 1 second left")
+        assert core.agent_time_warning(600000,480000).contains("about 2 minutes")
+    }
+}
+
+/// Wait for the child request itself, then stop the in-flight stream.
+/// A response cannot be mistaken for a cancellation because none is sent.
+priv fn paired_abort_server(listener: std.os.Fd, initial: Vec<str>, offset: std.sync.Atomic<u32>, stop: std.sync.Atomic<u32>,
+    delay: u32, tail: str) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { Problem } {
+    let sent = serve(listener,initial)
+    if sent.len() != initial.len() { fail problem("Missing request before child cancellation.") }
+    let deadline = std.sys.Clock.now()+6_000_000_000
+    let peer = overlap_socket(listener,deadline)?
+    defer std.sys.Net.close_quiet(move peer)
+    let request = read_fixture(peer,deadline)
+    if !request.contains("BloodyWerk subagent") { fail problem("Expected the child provider request.") }
+    sent.push(request)
+    if delay == 0 { stop.store(1,std.sync.Ordering.Release) }
+    else { offset.store(delay,std.sync.Ordering.Release) }
+    if !peer_closed(peer) { fail problem("The cancelled child left its provider connection open.") }
+    if !tail.is_empty() {
+        for row in serve(listener,[paired_answer(tail)]) { sent.push(row.clone()) }
+    }
+    sent
+}
+
+priv fn paired_abort(h: Home, listener: std.os.Fd, mut r: Run, initial: Vec<str>, delay: u32, tail: str)
+    -> (str,Vec<str>) needs { Runtime } fails { Problem } {
+    let offset = std.sync.Atomic.new<u32>(0)
+    let stop = std.sync.Atomic.new<u32>(0)
+    let limit = if delay == 0 { 60000u64 } else { delay.to_u64() }
+    let sent = scope {
+        let server = fork {
+            let replies = try paired_abort_server(listener,initial,offset,stop,delay,tail)
+            if replies.is_err() { stop.store(1,std.sync.Ordering.Release) }
+            replies
+        }
+        let outcome = try paired_clock_drive(h,mut r,offset,stop,limit)
+        let replies = server.join_ok()
+        if outcome is .Err(e) { fail e }
+        match replies { .Err(e) => fail e, .Ok(value) => value }
+    }
+    (finalize_run(h,mut r)?,sent)
+}
+
+test "A user stopped child is never selected for automatic continuation" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-user-abort")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        let r = app_live_model(h,models.main,"ask")?
+        let input = r#"{"task":"Look around"}"#
+        let (cancelled,sent) = paired_abort(h,listener,mut r,[paired_spawn("call-1",input)],0,"")?
+        assert sent.len() == 2 && bw.text(cancelled,"status") == "cancelled"
+        let saved = paired_agent_saved(h,r,"call-1")?
+        assert bw.text(saved,"status") == "cancelled" && !saved.contains("agentUserStopped")
+        let stored = files.load_agent_record(h.root,r.turn.id,"call-1")
+        assert stored.contains("agentUserStopped") && !stored.contains("agentTimedOut")
+        let (result,more) = paired_agent_run(h,listener,paired_next_agent(r,"explore"),[
+            paired_spawn("call-2",input),paired_answer("Found it."),paired_answer("Done.")])?
+        std.r#test.assert_msg(more.len() == 3,result)
+        assert !more[1].contains("You were interrupted")
+        assert agent_report(bw.raw(paired_agent_saved(h,r,"call-2")?,"events")) == "Found it."
+        assert bw.text(paired_agent_saved(h,r,"call-1")?,"status") == "cancelled"
+    }
+}
+
+test "A one millisecond timeout aborts the provider and tells the parent" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-one-ms")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        let r = app_live_model(h,models.main,"ask")?
+        let (result,sent) = paired_abort(h,listener,mut r,[paired_spawn("call-1",r#"{"task":"Look around"}"#)],1,"Done.")?
+        assert sent.len() == 3 && sent[2].contains("it ran out of time")
+        assert sent[2].contains(r#"resume: \"call-1\""#) && bw.text(result,"status") == "completed"
+        let saved = paired_agent_saved(h,r,"call-1")?
+        assert bw.text(saved,"status") == "cancelled" && !saved.contains("agentTimedOut")
+        assert files.load_agent_record(h.root,r.turn.id,"call-1").contains("agentTimedOut")
+    }
+}
+
+test "A first request timeout withdraws the empty turn and replays the brief" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-first-call")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        let r = app_live_model(h,models.main,"ask")?
+        let input = r#"{"task":"Look around the repo"}"#
+        let (_,sent) = paired_abort(h,listener,mut r,[paired_spawn("call-1",input)],200,"It ran out of time.")?
+        assert sent.len() == 3 && sent[2].contains("it ran out of time")
+        let before = paired_agent_saved(h,r,"call-1")?
+        assert agent_history(bw.raw(before,"events")) == "[]"
+        let (result,more) = paired_agent_run(h,listener,paired_next_agent(r,"again"),[
+            paired_spawn("call-2",input),paired_answer("Found auth.ts."),paired_answer("Done.")])?
+        std.r#test.assert_msg(more.len() == 3,result)
+        assert more[1].contains("Look around the repo") && !more[1].contains("You were interrupted")
+        assert agent_report(bw.raw(paired_agent_saved(h,r,"call-1")?,"events")) == "Found auth.ts."
+        assert child_transcript(h,r.turn.id,"call-2")? == "null"
+    }
+}

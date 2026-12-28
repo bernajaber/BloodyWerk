@@ -1,0 +1,290 @@
+namespace host
+
+priv fn paired_denied_tools(saved: str, count: u64) needs { std.r#test.Asserts } {
+    let rows = paired_agent_events(bw.raw(saved,"events"),"tool.finished")
+    std.r#test.assert_msg(rows.len() == count,saved)
+    for row in rows {
+        std.r#test.assert_msg(!bw.flag(row,"ok"),row)
+        assert bw.raw(row,"fileEdits") == "null"
+    }
+    assert paired_agent_events(bw.raw(saved,"events"),"approval.request").is_empty()
+}
+
+test "Read only agents offer the script tool without command or job tools" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-tool-list")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = turn_options(std.sys.Net.local_port(listener)?,"check")
+        let (result,sent) = paired_agent_run(h,listener,opts,[paired_spawn("call-1",r#"{"task":"Check files"}"#),
+            paired_answer("Done."),paired_answer("Done.")])?
+        std.r#test.assert_msg(sent.len() == 3,result)
+        assert paired_agent_tools(sent[1]) == ["run_script"]
+        let tools = bw.raw(sent[1],"tools")
+        assert tools.contains("File operations are read-only") && !tools.contains("await sh(") && !tools.contains("bg.wait")
+    }
+}
+
+test "A child without long running commands still offers the script tool" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-no-command-slot")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = bw.put(turn_options(std.sys.Net.local_port(listener)?,"inspect"),"policy","\"yolo\"")
+        let (result,sent) = paired_agent_run(h,listener,opts,[
+            paired_spawn("call-1",r#"{"description":"Check cloud sandbox","task":"Inspect workspace"}"#),
+            paired_answer("Inspected."),paired_answer("Done.")])?
+        std.r#test.assert_msg(sent.len() == 3,result)
+        assert paired_agent_tools(sent[1]) == ["run_script"] && !bw.raw(sent[1],"tools").contains("bg.list")
+        assert sent[2].contains("Inspected.")
+    }
+}
+
+test "Parent connected services cannot be used through an ungranted child" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-connected-scope")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        let r = app_live_model(h,models.main,"ask")?
+        r.grants = r#"[{"name":"tracker","tools":[{"name":"list_issues","readOnly":true},{"name":"create_issue","readOnly":false}]},{"name":"mailer","tools":[{"name":"send","readOnly":false}]}]"#
+        let input = r#"{"task":"How many issues are open?"}"#
+        let request = paired_agent_call("call-1",input)
+        let (reply,sent) = paired_agent_direct(h,listener,mut r,request,[
+            tool_reply("call_tool",r#"{"namespace":"tracker","tool":"list_issues"}"#,"sub-1"),
+            tool_reply("call_tool",r#"{"namespace":"tracker","tool":"create_issue"}"#,"sub-2"),paired_answer("3 issues are open.")])
+        std.r#test.assert_msg(sent.len() == 3,reply)
+        assert paired_agent_tools(sent[0]) == ["run_script"]
+        assert !sent[0].contains("create_issue") && !sent[0].contains("list_issues") && !sent[0].contains("mailer")
+        let saved = paired_agent_saved(h,r,"call-1")?
+        paired_denied_tools(saved,2)
+        assert paired_agent_events(core.array(r.turn.events),"approval.request").is_empty()
+    }
+}
+
+test "An attempted background command leaves the parent job registry empty" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-parent-jobs")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        let r = app_live_model(h,models.main,"yolo")?
+        let input = r#"{"description":"Run background task","task":"Start a background command and read its output"}"#
+        let code = "const started = await sh('echo hello; sleep 2; echo done', {timeoutMs: 1000});\nconst waited = started.job ? await bg.wait(started.job, 10000) : started;\nreturn {started, waited};"
+        let replies: Vec<str> = [paired_script("sub-1","start and wait for background command",code),paired_answer("Background job finished with done.")]
+        let request = paired_agent_call("call-1",input)
+        r.turn.calls = [request.clone()]
+        let scripts = scriptkit.session_state()
+        defer scripts.close()
+        let outputs = turn_outputs(.None)
+        defer close_turn_outputs(move outputs)
+        let done = std.sync.Atomic.new<u32>(0)
+        let sent = scope {
+            let server = fork { serve_steps(listener,replies,done) }
+            let outcome = try tool_step_with_state(h,mut r,request,scripts,outputs)
+            done.store(1,std.sync.Ordering.Release)
+            let wires = server.join_ok()
+            if outcome is .Err(e) { fail e }
+            wires
+        }
+        assert sent.len() == 2
+        paired_denied_tools(paired_agent_saved(h,r,"call-1")?,1)
+        let (_,running,ended) = scriptkit.command_notices(scripts)
+        assert running.is_empty() && ended.is_empty() && scriptkit.command_updates(scripts).is_empty()
+        assert paired_agent_events(core.array(r.turn.events),"job.started").is_empty()
+    }
+}
+
+test "Completion step exhaustion and abort leave no child process behind" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-job-stop")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        for mode in ["completed","step-limit","aborted"] {
+            let r = app_live_model(h,models.main,"yolo")?
+            let input = r#"{"description":"Start server","task":"Start a long-running command"}"#
+            let code = "return await sh('echo $$ > bg-$mode.pid; exec sleep 60', {timeoutMs: 1000});"
+            let initial: Vec<str> = [paired_spawn("call-1",input),paired_script("sub-1","start bg sleep",code)]
+            let (result,_) = if mode == "aborted" { paired_abort(h,listener,mut r,initial,1500,"Parent saw timeout.")? }
+                else {
+                    let steps = if mode == "completed" { 200u64 } else { 1u64 }
+                    if mode == "completed" { initial.push(paired_answer("Started.")) }
+                    initial.push(paired_answer("Done."))
+                    paired_agent_limited(h,listener,mut r,core.AgentLimits { steps },initial)?
+                }
+            assert bw.text(result,"status") == "completed"
+            let saved = paired_agent_saved(h,r,"call-1")?
+            let expected = if mode == "aborted" { "cancelled" } else { mode.clone() }
+            assert bw.text(saved,"status") == expected
+            paired_denied_tools(saved,1)
+            assert !std.sys.Fs.exists("${h.cwd}/bg-$mode.pid")?
+            assert paired_agent_events(bw.raw(saved,"events"),"job.started").is_empty()
+        }
+    }
+}
+
+test "A follow up never inherits background command access" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-followup-job")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        let r = app_live_model(h,models.main,"yolo")?
+        paired_seed_child(h,mut r,"call-1","Inspect repo","Initial work","completed","Inspected.")?
+        let input = r#"{"description":"Start follow-up job","task":"Start a background process for verification","resume":"call-1"}"#
+        let code = "return await sh('echo $$ > bg-resume.pid; exec sleep 60', {timeoutMs: 1000});"
+        let (result,sent) = paired_agent_run(h,listener,paired_next_agent(r,"follow up"),[
+            paired_spawn("call-2",input),paired_script("sub-1","start bg sleep",code),paired_answer("Done."),paired_answer("All set.")])?
+        std.r#test.assert_msg(sent.len() == 4,result)
+        assert sent[1].contains("Inspected.") && !sent[1].contains("You were interrupted")
+        let saved = paired_agent_saved(h,r,"call-1")?
+        assert bw.text(saved,"task") == "Start a background process for verification"
+        paired_denied_tools(saved,1)
+        assert !std.sys.Fs.exists("${h.cwd}/bg-resume.pid")?
+    }
+}
+
+test "Both network command methods remain unavailable to read only children" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-loopback-methods")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let peer = fixture_listener()?
+        defer std.sys.Net.close_quiet(move peer)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(peer)?}/"
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        for policy in ["read-only","yolo"] {
+            let r = app_live_model(h,models.main,policy)?
+            let id = if policy == "yolo" { "call-full" } else { "call-ro" }
+            let task = if policy == "yolo" { "Fetch and POST $url" } else { "Fetch $url" }
+            let description = if policy == "yolo" { "Fetch and POST page" } else { "Fetch page read-only" }
+            let input = "{\"description\":${bw.q(description)},\"task\":${bw.q(task)}}"
+            let request = paired_agent_call(id,input)
+            let (reply,sent) = paired_agent_direct(h,listener,mut r,request,[
+                paired_script("get","curl GET","return await sh('curl -sS $url');"),
+                paired_script("post","curl POST","return await sh('curl -sS -X POST -d \"a=1\" $url');"),
+                paired_answer("Done.")])
+            std.r#test.assert_msg(sent.len() == 3,reply)
+            let saved = paired_agent_saved(h,r,id)?
+            paired_denied_tools(saved,2)
+            assert agent_history(bw.raw(saved,"events")).contains("read-only")
+            assert !still_pending(peer)
+            assert paired_agent_events(bw.raw(saved,"events"),"turn.finished").len() == 1
+        }
+    }
+}
+
+/// Run identical requests through both boundaries. The live child has no
+/// write grant. A separate authorized fixture produces real script receipts
+/// so the host's forwarding logic is tested with the native edit records.
+priv fn paired_agent_edits(h: Home, listener: std.os.Fd, input: str, scripts: Vec<(str,str)>, expected: str, stopped: bool)
+    needs { Runtime, std.r#test.Asserts } fails { Problem, std.sys.IoError, std.Malformed } {
+    let original = "export function login() {}\n"
+    assert bw.save("${h.cwd}/auth.ts",original)
+    let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+    let owner = app_live_model(h,models.main,"yolo")?
+    let request = paired_agent_call("call-1",input)
+    let replies: Vec<str> = []
+    for i in 0..scripts.len() {
+        let (title,code) = scripts[i]
+        replies.push(paired_script("sub-${i+1}",title,code))
+    }
+    if !stopped { replies.push(paired_answer("Done in script.")) }
+    let limits = if stopped { core.AgentLimits { steps:1 } } else { core.AgentLimits {} }
+    let (response,sent) = paired_agent_direct(h,listener,mut owner,request,replies,limits)
+    assert sent.len() == replies.len() && bw.flag(response,"ok") != stopped
+    paired_denied_tools(paired_agent_saved(h,owner,"call-1")?,scripts.len())
+    assert std.sys.Fs.read_text("${h.cwd}/auth.ts")? == original
+    for name in ["notes.txt","created.txt","partial.txt"] { assert !std.sys.Fs.exists("${h.cwd}/$name")? }
+    assert bw.raw(response,"fileEdits") == "null"
+
+    let producer = app_live(h,"yolo")?
+    for (title,code) in scripts {
+        let args = bw.put(script_input(code),"title",bw.q(title))
+        app_step(h,mut producer,"run_script",args,"")?
+        let _ = app_test_success(producer)
+    }
+    producer.turn.status = if stopped { "step-limit" } else { "completed" }
+    let parent = app_live(h,"ask")?
+    parent.turn.calls = [request.clone()]
+    core.begin_tool(mut parent.turn,bw.now())
+    let record = AgentRecord { id:"call-1",task:bw.text(input,"task"),description:bw.text(input,"description") }
+    let base = r#""callId":"call-1","agentId":"call-1""#
+    agent_record(mut parent,producer,base,10,"{}")
+    let result = agent_result(record,producer.turn.status,"Done in script.","",false,core.array(producer.turn.events))
+    apply_output(mut parent,request,agent_tool_output(result),bw.now())
+    let rows = core.array(parent.turn.events)
+    let edits: Vec<str> = []
+    for event in paired_agent_events(rows,"agent.tool") {
+        for edit in bw.items(bw.raw(event,"fileEdits")) { edits.push(edit.clone()) }
+    }
+    assert app_same(core.array(edits),expected,0)
+    let final_rows = paired_agent_events(rows,"tool.finished")
+    assert final_rows.len() == 1 && bw.text(final_rows[0],"callId") == "call-1"
+    assert bw.flag(final_rows[0],"ok") != stopped && app_same(bw.raw(final_rows[0],"fileEdits"),expected,0)
+    if stopped { assert bw.text(final_rows[0],"output").contains("it used all its steps") }
+    else { assert bw.text(final_rows[0],"output") == "Done in script." }
+}
+
+test "Verified edits preserve operation order in child and parent tool receipts" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-edit-order")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let input = r#"{"description":"Edit and write files","task":"Update auth.ts and create notes.txt"}"#
+        let expected = r#"[{"kind":"edit","path":"auth.ts","oldString":"export function login() {}","newString":"export function login() { return true; }"},{"kind":"edit","path":"auth.ts","oldString":"return true;","newString":"return 1;"},{"kind":"write","path":"notes.txt","lines":2}]"#
+        paired_agent_edits(h,listener,input,[
+            ("edit auth.ts","await fs.edit('auth.ts', 'export function login() {}', 'export function login() { return true; }');"),
+            ("multiEdit auth.ts","await fs.multiEdit('auth.ts', [{old_string: 'return true;', new_string: 'return 1;'}]);"),
+            ("write notes.txt",r"await fs.write('notes.txt', 'line 1\nline 2\n');")],expected,false)?
+        assert std.sys.Fs.read_text("${h.cwd}/auth.ts")? == "export function login() { return 1; }\n"
+        assert std.sys.Fs.read_text("${h.cwd}/notes.txt")? == "line 1\nline 2\n"
+    }
+}
+
+test "A batch script receipt preserves the edit and the three line write" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-batch-edits")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let input = r#"{"description":"Batch edit in script","task":"Edit auth.ts via run_script"}"#
+        let expected = r#"[{"kind":"edit","path":"auth.ts","oldString":"login()","newString":"login(user)"},{"kind":"write","path":"created.txt","lines":3}]"#
+        let code = r"await fs.edit('auth.ts', 'login()', 'login(user)');
+await fs.write('created.txt', 'a\nb\nc\n');"
+        paired_agent_edits(h,listener,input,[("edit auth",code)],expected,false)?
+        assert std.sys.Fs.read_text("${h.cwd}/created.txt")? == "a\nb\nc\n"
+    }
+}
+
+test "A stopped child result retains earlier verified edit metadata" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-stopped-edits")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let input = r#"{"description":"Partial edit","task":"Edit auth.ts"}"#
+        let expected = r#"[{"kind":"write","path":"partial.txt","lines":1}]"#
+        paired_agent_edits(h,listener,input,[("write partial.txt",r"await fs.write('partial.txt', 'hello\n');")],expected,true)?
+        assert std.sys.Fs.read_text("${h.cwd}/partial.txt")? == "hello\n"
+    }
+}
