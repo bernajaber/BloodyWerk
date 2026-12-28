@@ -30,7 +30,7 @@ On a supported terminal the message prompt offers arrow-key editing, Home and En
 
 ## Sign in
 
-`./werk login`, `./werk login --server URL` and `./werk logout` use the host's account service. Live sign-in depends on the server, its client registration and the machine's credential services.
+`./werk login`, `./werk login --server URL` and `./werk logout` use the host's account service. For login, an explicit `--server` wins, followed by `BLOODYWERK_ACCOUNT_SERVER`, `N8N_WERK_ACCOUNT_SERVER` and `N8N_LOOP_ACCOUNT_SERVER`. Without an override the host chooses the saved server or its default. Live sign-in depends on the server, its client registration and the machine's credential services. The host stores the session in the OS keyring. The local account configuration contains a reference and sync preferences. Signing in does not start a transfer.
 
 For an eligible installation on your own machine, use `./werk login chatgpt` in an interactive terminal. Open the displayed authorization page in your browser. After consent, copy the complete loopback callback URL from the address bar, even if the page cannot load. Paste it at the hidden terminal prompt. Leave the prompt empty to cancel. Never put the callback in a command argument, a chat message or a log. A new authorization page may appear once if the provider asks for a retry. Check any consent message before assuming model access is available.
 
