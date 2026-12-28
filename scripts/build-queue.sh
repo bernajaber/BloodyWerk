@@ -41,11 +41,24 @@ esac
 # Wrapping a whole build and its individual phases must not deadlock.
 if [ "${BLOODYWERK_BUILD_ACTIVE:-}" = "$q" ]; then exec "$@"; fi
 start=$(build_clock_ms)
-# One waiter examines the pool. Kernel locks are released on exit, including
-# interruptions. Keep the lock inodes in place across successive invocations.
-exec 9>>"$q/line"
-lock_build_file 9
+# File-descriptor lockf can spin at high CPU on macOS when blocking.
+# Queue tickets order waiting launchers. Only the oldest probes a free slot.
+# A signal or a failed command releases the descriptor lock in the kernel.
+ticket="$q/wait-$start-$$"
+: > "$ticket"
+trap 'rm -f "$ticket"' EXIT
+trap 'exit 1' HUP INT TERM
 while :; do
+    for first in "$q"/wait-*-*; do
+        if [ "$first" = "$ticket" ]; then break; fi
+        pid=${first##*-}
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        if kill -0 "$pid" 2>/dev/null; then
+            sleep 0.45
+            continue 2
+        fi
+        rm -f "$first"
+    done
     slots=2
     if [ -f "$q/slots" ]; then read -r slots < "$q/slots"; fi
     case "$slots" in [1-8]) ;; *) echo 'Invalid build queue size.' >&2; exit 2 ;; esac
@@ -54,21 +67,22 @@ while :; do
         if lock_build_file -t 0 8; then break 2; fi
         exec 8>&-
     done
-    sleep 0.20
+    sleep 0.25
 done
-exec 9>&-
+rm -f "$ticket"
+trap - EXIT HUP INT TERM
 active=$(build_clock_ms)
 pressure=$(build_pressure)
 # Record no arguments, filenames, environment variables or child output.
 kind=command
-case "${1##*/}" in
-    blood) kind=blood
-        for arg in "$@"; do
-            case "$arg" in build|check|lint|test|run) kind=$arg; break ;; esac
-        done ;;
-    test-native.sh) kind=test ;;
-    ci.sh|build.sh|parity.sh) kind=${1##*/} ;;
-esac
+for arg in "$@"; do
+    case "${arg##*/}" in
+        blood) kind=blood ;;
+        build|check|lint|test|run) kind=$arg; break ;;
+        test-native.sh) kind=test; break ;;
+        ci.sh|build.sh|parity.sh) kind=${arg##*/}; break ;;
+    esac
+done
 export BLOODYWERK_BUILD_ACTIVE="$q"
 rc=0
 "$@" 8>&- || rc=$?
