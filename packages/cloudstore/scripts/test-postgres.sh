@@ -11,6 +11,9 @@ command -v openssl >/dev/null
 test -x /usr/bin/curl
 psql=$(command -v psql) || { printf '%s\n' 'Install postgresql-client first.' >&2; exit 2; }
 case "$psql" in /*) ;; *) exit 2 ;; esac
+# Resolve the directory, preserving Debian's psql -> pg_wrapper basename.
+client_dir=$(cd -P "$(dirname "$psql")" && pwd -P)
+psql="${client_dir%/}/psql"
 
 endpoint=${DOCKER_HOST:-}
 if [ -z "$endpoint" ]; then endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}'); fi
@@ -26,7 +29,10 @@ fixture_docker image inspect "$image" >/dev/null || {
     exit 2
 }
 
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/bloodywerk-pg.XXXXXXXX")
+# macOS commonly exports TMPDIR with a trailing slash. Supply a canonical
+# certificate path to the same validation used by the server fixture.
+temp_root=$(cd -P "${TMPDIR:-/tmp}" && pwd -P)
+scratch=$(mktemp -d "${temp_root%/}/bloodywerk-pg.XXXXXXXX")
 cleanup_fixture() {
     if [ -s "$scratch/id" ]; then
         id=$(cat "$scratch/id")
@@ -116,4 +122,6 @@ fixture_suite packages/knowledge/postgres_fixture_tests.blood 3
 fixture_suite packages/hoststore/postgres_fixture_tests.blood 8
 fixture_suite packages/hoststore/postgres_race_tests.blood 3
 fixture_suite packages/hoststore/postgres_account_tests.blood 2
+fixture_suite packages/hoststore/scratchpad_postgres_tests.blood 2
+fixture_suite packages/hoststore/scratchpad_race_tests.blood 2
 fixture_suite apps/server/postgres_fixture_tests.blood 1
