@@ -1,0 +1,244 @@
+namespace desktop
+
+priv const ACCOUNT_INVALID: str = "The host returned an unexpected account response. Refresh to check the current state."
+
+priv fn account_error(body: str, method: str) -> str {
+    if !bw.unique_json(body) { return ACCOUNT_INVALID }
+    if bw.raw(body, "ok") == "true" && bw.raw(body, "error") == "null" { return "" }
+    if bw.raw(body, "ok") != "false" { return ACCOUNT_INVALID }
+    // No credential-bearing diagnostic, even from an older host, belongs in
+    // the UI. A successful syncGhToken reply is reduced to a known status too.
+    if method == "syncGhToken" {
+        return "Could not confirm GitHub token delivery. Check the account and the host before trying again."
+    }
+    let message = bw.text(body, "error")
+    if account_plain(message, 1024) { return message }
+    ACCOUNT_INVALID
+}
+
+priv fn account_store(mut a: AccountPanel, move status: AccountStatus) {
+    if a.status is .Some(previous) && !account_same_session(previous, status) {
+        a.merge = .None
+        a.editing = false
+        a.server = ""
+    }
+    if !account_allowed(status, .Server) {
+        a.editing = false
+        a.server = ""
+    }
+    // The result belongs to a specific download, never to a later poll.
+    status.sync_result = .None
+    a.status = .Some(move status)
+}
+
+priv fn account_status_reply(mut s: State, raw: str, error: str) {
+    s.account_panel.status_key = ""
+    s.account_panel.next_poll = s.now.saturating_add(1200)
+    let next: Option<AccountStatus> = if error.is_empty() { account_decode(raw) } else { .None }
+    let .Some(current) = move next else {
+        account_end_review(mut s.account_panel)
+        if s.account_panel.action == .Idle {
+            s.account_panel.status = .None
+            s.account_panel.merge = .None
+            s.account_panel.editing = false
+            s.account_panel.server = ""
+        }
+        s.error = fallback(error, ACCOUNT_INVALID)
+        return
+    }
+    let same = false
+    let previous = account_operation(s.account_panel)
+    if s.account_panel.status is .Some(old) {
+        same = account_same_session(old, current) && old.cloud_active == current.cloud_active &&
+            old.pending_initial_sync == current.pending_initial_sync
+    }
+    let action = s.account_panel.review
+    let allowed = same && account_allowed(current, action)
+    let operation = account_remote_operation(current)
+    account_store(mut s.account_panel, move current)
+    if s.account_panel.verifying {
+        account_end_review(mut s.account_panel)
+        if !allowed {
+            s.error = "The account or sync status changed. Review the current account and try again."
+            return
+        }
+        account_start(mut s, action)
+        return
+    }
+    if s.account_panel.stopping && s.account_panel.stop_key.is_empty() && operation != .Idle {
+        // A cancel can arrive before the worker creates its operation marker.
+        // Keep the cancel control usable if the host still reports activity.
+        s.account_panel.stopping = false
+        s.error = "The host is still working. You can request cancellation again."
+    }
+    if s.account_panel.action == .Idle && operation == .Idle {
+        if previous == .Download { queue(mut s, .Workspace, "getWorkspace", "[]") }
+        if s.account_panel.scan_after_status || previous != .Idle || !same {
+            s.account_panel.scan_after_status = false
+            account_measure(mut s)
+        }
+    }
+}
+
+priv fn account_stop_reply(mut s: State, raw: str, error: str) {
+    s.account_panel.stop_key = ""
+    s.account_panel.next_poll = s.now.saturating_add(750)
+    let result: Option<AccountStatus> = if error.is_empty() { account_decode(raw) } else { .None }
+    let .Some(status) = move result else {
+        s.account_panel.stopping = false
+        s.error = fallback(error, "Cancellation was not confirmed. Try again.")
+        return
+    }
+    let previous = account_operation(s.account_panel)
+    account_store(mut s.account_panel, move status)
+    // Acknowledging a cancel marker is not proof of rollback. For our own
+    // worker wait for the terminal response before enabling another action.
+    if s.account_panel.action == .Idle {
+        s.account_panel.stopping = false
+        s.notice = "Cancellation requested. Changes already applied will remain."
+        if previous == .Download { queue(mut s, .Workspace, "getWorkspace", "[]") }
+        account_measure(mut s)
+    }
+}
+
+priv fn account_failed(mut s: State, action: AccountAction, error: str) {
+    s.notice = ""
+    s.error = error.clone()
+    if error == "The operation was cancelled." {
+        s.error = ""
+        s.notice = if action == .SignIn { "Sign-in canceled." }
+            else { "Sync canceled. Changes already applied remain. Run it again to resume." }
+    } else if action == .Upload || action == .Download {
+        s.error = "${clipped(error, 200)} Some changes may already have been applied. Check both copies before trying again."
+    }
+    // A 401 may have cleared the session. Recover even when the failed RPC
+    // had no status payload. Never retry a mutation on the user's behalf.
+    if action == .Download { queue(mut s, .Workspace, "getWorkspace", "[]") }
+    account_query(mut s)
+}
+
+priv fn account_valid_result(action: AccountAction, req: Request, previous: AccountStatus, next: AccountStatus) -> bool {
+    if account_remote_operation(next) != .Idle { return false }
+    let same = account_same_session(previous, next)
+    match action {
+        .Server => !next.signed_in && next.server_url == bw.unquote(bw.at(req.args, 0))
+        .SignIn => next.signed_in && next.server_url == previous.server_url
+        .SignOut => !next.signed_in && next.server_url == previous.server_url
+        .Upload => same && next.cloud_active
+        .Download => same && next.sync_result.is_some()
+        .Enable | .Disable => same && next.auto_sync == (action == .Enable)
+        .Dismiss => same && next.unexpected_sign_out.is_none()
+        _ => false
+    }
+}
+
+priv fn account_changed(mut s: State, req: Request, action: AccountAction, raw: str) {
+    let .Some(previous) = s.account_panel.status else {
+        account_failed(mut s, action, ACCOUNT_INVALID)
+        return
+    }
+    let .Some(status) = account_decode(raw) else {
+        account_failed(mut s, action, ACCOUNT_INVALID)
+        return
+    }
+    if !account_valid_result(action, req, previous, status) {
+        account_failed(mut s, action, fallback(status.error, ACCOUNT_INVALID))
+        return
+    }
+    s.notice = match action {
+        .SignIn => "Signed in. Your workspace stays local until you choose to sync."
+        .SignOut => "Signed out. Local data and cached downloads remain on this computer."
+        .Server => "Account server saved."
+        .Enable | .Disable => if status.manual_sync_only {
+            "Preference saved. This client still requires manual transfers."
+        } else { "Auto-sync preference saved." }
+        .Upload => "Upload complete. Cloud actions are available."
+        .Download => "Download complete. Review the merge below."
+        .Dismiss | .Idle | .Optimize | .GitHub => ""
+    }
+    if action == .Server {
+        s.account_panel.editing = false
+        s.account_panel.server = ""
+    }
+    if action == .Download {
+        s.account_panel.merge = std.mem.take(mut status.sync_result)
+        s.account_panel.conflict_start = 0
+        if status.error.is_empty() && s.account_panel.merge is .Some(report) && !report.conflicts.is_empty() {
+            status.error = "Some threads have conflicting histories. Local copies were kept."
+        }
+        queue(mut s, .Workspace, "getWorkspace", "[]")
+    }
+    // Sign-out may succeed locally without confirmed revocation. Download
+    // may merge only some threads. Neither warning is a locked session.
+    if !status.error.is_empty() && (action == .SignOut || action == .Download) {
+        s.notice = ""
+        s.error = std.mem.take(mut status.error)
+    }
+    account_store(mut s.account_panel, move status)
+    if action == .Upload || action == .Download || action == .SignIn || action == .SignOut {
+        account_measure(mut s)
+    }
+}
+
+priv fn account_completed(mut s: State, req: Request, raw: str, error: str) {
+    let action = s.account_panel.action
+    account_finish(mut s)
+    if !error.is_empty() {
+        account_failed(mut s, action, error)
+        return
+    }
+    s.error = ""
+    s.notice = ""
+    if action == .Optimize {
+        let .Ok(report) = (try std.json.decode<AccountOptimization>(raw)) else {
+            account_failed(mut s, action, ACCOUNT_INVALID)
+            return
+        }
+        if report.saved_bytes != report.before_bytes.saturating_sub(report.after_bytes) {
+            account_failed(mut s, action, ACCOUNT_INVALID)
+            return
+        }
+        s.account_panel.bytes = .Some(report.after_bytes)
+        s.account_panel.storage_error = ""
+        s.account_panel.optimization = .Some(move report)
+        s.notice = "Local storage optimization complete."
+        return
+    }
+    if action == .GitHub {
+        match bw.text(raw, "status") {
+            "synced" => s.notice = "GitHub CLI token sent to the selected host."
+            "unchanged" => s.notice = "The host already has the current GitHub CLI token."
+            "missing" => {
+                s.error = "No token was sent. Check your cloud connection and run gh auth login for github.com, then try again."
+                account_read(mut s)
+            }
+            _ => account_failed(mut s, action, ACCOUNT_INVALID)
+        }
+        return
+    }
+    account_changed(mut s, req, action, raw)
+}
+
+priv fn account_reply(mut s: State, req: Request, body: str) {
+    if req.context.is_empty() { return }
+    let a = s.account_panel
+    let poll = req.method == "accountStatus" && req.context == a.status_key
+    let scan = req.method == "accountStorageUsage" && req.context == a.storage_key
+    let stop = req.method == account_stop_method(account_operation(a)) && req.context == a.stop_key
+    let mutation = req.method == account_method(a.action) && req.context == a.action_key
+    if !poll && !scan && !stop && !mutation { return }
+    let error = account_error(body, req.method)
+    let raw = bw.raw(body, "value")
+    if scan {
+        s.account_panel.storage_key = ""
+        if error.is_empty() && (try std.json.decode<u64>(bw.raw(raw, "bytes"))) is .Ok(bytes) {
+            s.account_panel.bytes = .Some(bytes)
+            s.account_panel.storage_error = ""
+        } else {
+            s.account_panel.bytes = .None
+            s.account_panel.storage_error = fallback(error, "Storage usage could not be read.")
+        }
+    } else if poll { account_status_reply(mut s, raw, error) }
+    else if stop { account_stop_reply(mut s, raw, error) }
+    else { account_completed(mut s, req, raw, error) }
+}
