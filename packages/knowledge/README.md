@@ -160,6 +160,14 @@ For example, these are complete argument arrays for `memoryApply` and a subseque
 
 The store accepts user, project, named group, repo, system, team and org scopes. Tool reads and edits use the active project, its observed named group, the user's own records and shared system records. The host remains responsible for authenticated project selection and any organization-level access policy. Explicit `memoryFind` honors caller-supplied visibility filters. A named group's entries stay in a single topic. The workspace may call `delete_group_memory` **after** it has confirmed and committed the deletion. It also clears that group's revisions, proposals, dismissals and relevance feedback, detaches its thread records, and refuses the default group. Cleanup may safely be retried.
 
+### Session history and resuming
+
+Pass ordered JSON model messages to `model_view`. Use `with_observation` on the last covered message and `with_resume` with `{from, observation, changed}` on the resuming turn. Indices are zero-based. Check a proposed boundary with `resume_from`. A saved observation is valid after a tool result or before a new user turn. The resulting prompt includes later messages verbatim and can reference an earlier identical, explicitly read-only result visible in that same prompt. Keep the original messages for `read_history`. Use `without_compaction` when creating a child transcript.
+
+The host supplies an `ObservationFiles` adapter for tool-specific input parsing and sandboxed reads. `WorkspaceFiles(root)` handles standard local file operations. `NoObservationFiles` skips tool hooks and reports every file as missing. `touched_files` keeps the latest 40 paths. Snapshot them with `hash_files` before inference, then call `changed_files` on resume.
+
+Use `with_script_steps` before saving the result of a script. It only attaches file or command subjects already visible in the input or returned output. Intermediate command output is excluded. `coding_ledger` reduces trusted tool calls and their results, and `render_coding_ledger` formats the recent paths and command status for a resume. Treat `providerOptions.rokura` as private host metadata and remove it before sending messages to a model provider.
+
 ### Memory and skill tools
 
 `input` is a JSON object encoded as a string. `approved` and `policy` are separate, trusted host arguments. The package rejects attempts to set them in the input. Unknown policies fail closed. `read-only` exposes only memory `search`, `open` and skill `history`. `ask` requires host approval for every mutation. `auto` asks before memory updates, user-scope writes, removals, learned file writes, skill updates and restores. `yolo` bypasses those interactive approval checks. Independent review gates can still create a pending proposal, for example for unapproved knowledge from a web or MCP source. The host should show that outcome as pending.
