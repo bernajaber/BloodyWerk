@@ -29,6 +29,22 @@ On macOS, [voice input](../../docs/voice.md) requires activation in Settings and
 | `--snapshot FILE.png` | Run the smoke check and save the window image. Linux uses an offscreen surface for this option. |
 | `--offscreen-snapshot FILE.png` | Run the same startup check in a headless window and save the result. |
 
+## Guided setup
+
+On macOS and Linux, choose **Guided setup** on the welcome screen before opening a workspace. Pick a style, then connect a provider or continue without one. The model catalog labels a recommended model. You review selections before saving them. A connected provider outside Anthropic, OpenAI and Google also gets a separate default-model step.
+
+Choose **Check other apps** to scan local settings for connections, projects and skills. The Import step appears only when the scan finds new items. Selecting a source app checks its new connections, skills and up to five recent workspace folders. Adjust the selection and review it before importing. Cloud hosts skip the local scan.
+
+In **Providers**, open a model to change its context limit. Choose an adjacent preset or type a custom token count. Clear the field to use the full window. Bifrost model details show which provider receives the request. For a custom model, leave all four prices blank to clear pricing or enter both input and output rates. Cache rates are optional.
+
+## Working across views
+
+In **Files**, right-click a file or folder. **Copy Tree Path** keeps the workspace folder label. **Copy Relative Path** removes that first segment for nested items. **Copy Path** requests the full local path when available and falls back to the displayed tree path for remote workspaces.
+
+When **Browser** covers Chat, a question can appear directly above the browser. Choose **Open chat** to review other requests and approvals. Closing **Usage** returns to the rail page you opened it from. Opening another rail page or switching threads clears that return destination.
+
+In **Skills and servers**, open a server to inspect granted tools. On a large tool list, search names and descriptions or choose a subject group. The Read or Write label shows the saved grant. The icon is a hint based on the tool name.
+
 ## Window position
 
 On a normal launch, the desktop starts at 1280 × 820 logical points or restores the last window from `window-bounds.json` in the local profile. On Apple Silicon, the desktop keeps windows spanning connected displays, fits a stranded window into the nearest available work area and restores the last zoom choice. Minimizing or entering full screen leaves the previous normal frame intact. Smoke and snapshot modes ignore this file.
