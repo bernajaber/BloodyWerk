@@ -79,6 +79,10 @@ The Bubblewrap fixtures also rely on local Git, Node, shell utilities,
 namespace support and a private loopback listener. A skip or a provider
 trace cannot establish that a native process ran.
 
+The combined scanner accepts literal platform comparisons and a boolean
+alias. The shared skip object, availability predicate and provider
+factory registrations above still need their own runner support.
+
 ## Private search results
 
 Ordinary `execute_in_session` calls and searches of saved files retain
@@ -98,6 +102,12 @@ bounded report, including any truncation notice. If exclusive storage
 fails, the inline fallback does not advertise a file. Standalone callers
 can use `search_with_spill` with an existing registry and the same
 workspace and folder selection.
+
+Cancellation is checked before and after a search, including an empty
+file or a glob that matches nothing. The host checks a stop again before
+delivering a search of a previous spill. A cancelled turn cannot publish
+even a short private match. Command capture never changes the search
+budget on the same file context.
 
 A host can use `save_job_log` to register a completed, sanitized job log.
 It can use `restore_outputs` to open a specific set of ordinary .txt files
@@ -297,6 +307,12 @@ only extra command binding recognizes the exact sample command from the
 pinned test and selects two fixed inspections. No input is passed to a
 shell. The search turn runs with read-only policy and the ordinary
 non-review limits. Both turns keep the original call IDs.
+
+The native host fixtures preserve the runner's `BW_TEST_REQUIRE_SANDBOX`
+requirement before clearing the model environment. If set to `1`, a
+missing launcher fails the test. A separate ephemeral review model sees
+the 200-line read continuation, the 30-match ceiling and the context cap
+of 20 with no output directory.
 
 The outside read fixtures install a read-only script tool for their own
 turns. They pass real sandbox review events back to the foreground and
