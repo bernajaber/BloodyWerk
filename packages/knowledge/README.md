@@ -15,7 +15,8 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `context(root, cwd, prompt, skills_dir, selection, ephemeral)` | `{rules, memory, skills}` with effective names, descriptions, scopes, files, locations and `required` | Fs, Env, Clock |
 | `load_skill(root, cwd, skills_dir, selection, ephemeral, name)` | JSON string containing instructions, supporting file names and any local notes | Fs, Env, Clock |
 | `load_skill_file(root, cwd, skills_dir, selection, ephemeral, name, file)` | JSON string containing a relative supporting file, or instructions for an empty file argument | Fs, Env, Clock |
-| `list_session_skills(session, project)` | Skills, sources and problems from explicit session roots | Fs, Env |
+| `list_session_skills(session, project, cached)` | Skills, sources and problems from explicit roots and an optional authorized MCP snapshot | Fs, Env |
+| `open_session_skill(session, project, file, action, cached)` | Opens or reveals only a listed local document, rejecting MCP URIs | Fs, Env, Process |
 | `global_skill_dirs(root, home)` | Canonical directories for enabled global skills, excluding protected parent folders and linked manifests | Fs, Env |
 | `skills_for_session(session)` | Active tool descriptions and skill context, refreshed from the catalog | Fs, Env, RemoteSkills |
 | `run_load_skill(mut session, input, approval_scope)` | Raw tool response containing `ok`, `output` and `summary` | Fs, Env, RemoteSkills |
@@ -313,6 +314,8 @@ An ephemeral invocation omits learned skills, stored source configuration and lo
 Local sources support Claude and Agents marketplace manifests, `plugins/*`, `.agents/skills`, `skills` and direct folders. A plugin id qualifies its skill names. An exact name wins. An unqualified name may identify one plugin, and an ambiguous name reports the alternatives. Settings detect Claude Code, Codex, Cursor and opencode folders when `HOME` is set. Dismissals persist. Removing a folder source preserves the folder. The built-in global folder cannot be removed.
 
 Only explicit `inspectSkillRepo`, git `addSkillSource` and `syncSkillSource` can invoke `/usr/bin/git`. Public HTTPS, GitHub `owner/repo`, explicit SSH and absolute local paths or `file:///` addresses are supported. URL credentials, unencrypted HTTP, helper transports and unsafe paths are refused. There is no automatic credential or transport fallback. The command uses structured arguments, a private checkout, a 60-second timeout, a replacement environment, disabled hooks, no submodule checkout and no interactive credential prompts. Only an explicit SSH request may use the user's SSH agent and already trusted hosts. The helper never returns git output. A successful inspection can be reused for 15 minutes. Successful sync publishes a fresh checkout by atomically replacing the configuration. A failed fetch keeps the preceding checkout available. Reading context, listing skills, opening a document or reading a supporting file performs no sync.
+
+For a desktop list, supply a `CachedMcpSkills` snapshot bound to the same profile root, project, and thread. A missing server filter includes the approved cached rows. An empty filter includes none. Local entries win exact name conflicts. An ephemeral session or a mismatched binding ignores the snapshot. Listing never fetches skill contents or grants permission to load one.
 
 GitHub inspection can return an `sshFallback` address for display. Switching to it requires a new explicit SSH request. Resolve `global_skill_dirs` again after adding, disabling, refreshing or removing a source. Directory paths can change when a new snapshot is published.
 
