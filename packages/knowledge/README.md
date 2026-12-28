@@ -11,12 +11,15 @@ All public functions have no `fails` clause. Except for the raw helpers in the l
 | Function | Success value | Services needed from `std.sys` |
 | --- | --- | --- |
 | `call(name, args, root, cwd)` | IPC result, including `null` for void operations | Fs, Env, Clock, Process, Random |
+| `call_scanned(name, args, root, cwd, secrets)` | IPC with host-supplied protected values checked on memory writes | Fs, Env, Clock, Process, Random |
 | `context(root, cwd, prompt, skills_dir, selection, ephemeral)` | `{rules, memory, skills}` with effective names, descriptions, scopes, files, locations and `required` | Fs, Env, Clock |
 | `load_skill(root, cwd, skills_dir, selection, ephemeral, name)` | JSON string containing instructions, supporting file names and any local notes | Fs, Env, Clock |
 | `load_skill_file(root, cwd, skills_dir, selection, ephemeral, name, file)` | JSON string containing a relative supporting file, or instructions for an empty file argument | Fs, Env, Clock |
 | `observe(root, cwd, thread, events)` | `{observed, saved, proposed}` | Fs, Env, Clock, Random |
 | `recall(root, cwd, thread, request_json)` | `{text, entries, last}` | Fs, Clock |
 | `memory(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Clock, Random |
+| `memory_scanned(root, cwd, thread, input, policy, approved, secrets)` | The same tool with host-supplied protected values | Fs, Clock, Random |
+| `memory_changes(root, query)` | Newest revisions first with optional scopes, actor, since and limit | Fs, Clock |
 | `skill(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Env, Clock, Random |
 | `skill_pass(root, cwd, input, policy, approved)` | Maintenance preview or the applied operation | Fs, Env, Clock, Random |
 | `take_reply(root, thread, request_id)` | Matching one-shot question response or `null` | Fs, Clock |
@@ -28,6 +31,8 @@ All public functions have no `fails` clause. Except for the raw helpers in the l
 | `review_project_threads(root, input)` | Suggested facts and reversals for one batch | Fs, Clock, host-provided `MemoryModel` |
 | `watch_submit(root, settings, input)` | One decision per candidate, in caller order | Fs, Clock, Random, host-provided `MemoryModel` |
 | `watch_agent(root, settings, input)` | A single write decision or `null` when the tool retains control | Fs, Clock, Random, host-provided `MemoryModel` |
+| `watch_event(mut watch, root, settings, thread, event)` | Next review deadline and decisions for one live thread | Fs, Clock, Random, host-provided `MemoryModel` |
+| `watch_replay(root, settings, threads)` | Decisions made by replaying saved events and flushing each pending review | Fs, Clock, Random, host-provided `MemoryModel` |
 | `watch_cleanup(root, settings)` | Counts of checked, proposed and skipped changes | Fs, Clock, Random, host-provided `MemoryModel` |
 | `watch_state(root)` | Private audit records, pending evidence, usage and per-entry tallies | Fs, Clock, Random |
 | `memory_stats(root, scopes, since)` | Revision and entry counts for scope objects since a timestamp in milliseconds (`u64`) | Fs, Clock |
@@ -37,6 +42,8 @@ All public functions have no `fails` clause. Except for the raw helpers in the l
 | `requires_approval(name, input, policy)` and `clean_text(s)` | Raw boolean and redacted plain string, respectively | None |
 
 ### Host-provided memory models
+
+The two scanned variants take a final `Vec<str>` of protected values for this request. The host supplies these separately from the user's input. The values are excluded from snapshots. They are checked when writing memory fields, approving pending proposals and restoring revisions. Use the regular calls when no additional values need screening.
 
 The optional `MemoryModel` service lets the host supply `generate(request)`, `cancelled()` and `on_call(record)`. The host owns the connection, enforces the requested timeout and stops in-flight work on cancellation. Requests include a prompt, system instructions, a schema name, output limit and no tools. Return JSON with `text`, optional `model`, `finishReason`, `usage` with `inputTokens` and `outputTokens`, or an `error`. A nonempty root enables a separate best-effort call log. It records counts, timings, model id and a bounded error, excluding prompts and responses. The host should keep sensitive content out of diagnostic messages.
 
@@ -49,6 +56,8 @@ Classification takes `items` with scope, text and optional source in `from`, plu
 The host supplies trusted `settings` separately from candidate data. Supply the active `project` scope object, optional `alsoRead` project or repo scopes, `mode` (`on`, `shadow`, `off`), `memoryOn`, `agentSavesFreely`, optional saved permission `rules` and any additional `secrets` to screen. Keep this interface private to the host. A candidate specifies `source`, `threadId`, `scope`, `text`, `confidence` and `reason` and may include `projectId`, `system`, `from`, `turn`, `details`, `artifact`, `topic` and `entryId`. Pass an array to `watch_submit` or one candidate to `watch_agent`. Neither accepts a candidate-provided classifier label.
 
 The watch groups model calls by thread and releases the store lock before each batch. It rechecks pending changes, entries and budgets before admitting anything. Classification failure leaves eligible facts for review. Cancellation aborts the batch. Shadow mode records decisions and call usage without creating entries, proposals or new evidence. The optional model-assisted watch retains safe candidate text in its private ledger so a classifier can compare a later rewording. The default local observer continues to retain only digests of unconfirmed guesses. Avoid submitting the same suggestion through both paths.
+
+Use a fresh `LiveWatch {}` for each thread. Feed events to `watch_event` in order. Schedule an empty event at the returned `dueAt` in epoch milliseconds, replacing any previous timer. A zero cancels it. A redirection schedules a review after 30 seconds of quiet. Two completed turns schedule one after ten minutes. Drop the instance when stopping. The transient review transcript can contain excerpts of tool output. Keep it in memory. For offline replay, pass `watch_replay` an array of objects with `id` and `events`. The event APIs ignore ephemeral, memory-off and one-shot work.
 
 ### IPC methods
 
