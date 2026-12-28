@@ -259,6 +259,17 @@ Build a fresh `MemoryArchive {}` with `load_memory_archive(mut archive, account,
 
 For the read-only `mem` script namespace, register the entries in `memory_script_catalog()` and supply `memory_script_guidance()` to the model. Provide `MemorySqlTelemetry` or `NoMemorySqlTelemetry` and dispatch `query` and `read_history` through `memory_script_tool(archive, name, input)`. Both tools use the same authorized snapshot. A query takes a JSON object containing `sql`. History requires a `thread_id` from that snapshot. Hosts can use `read_memory_history(archive, input)` directly to recheck visibility and copy only the selected turn. The host should parse the query output as JSON and return history output as text. `query_memory(archive, input)` remains available for direct query calls. It records duration, row count, truncation and success. Treat diagnostic messages as private.
 
+### Disposable hosts
+
+For a single account whose workspace should live only for the lifetime of a host, start with `MemoryStorage {}`. Build a new value for each account. The adapter exposes the records, documents, append logs and conversation logs used by the same archive reader. It never opens a data directory.
+
+1. Initialize `storage.workspace` with `seed_backend(mut storage.workspace, seed)` or apply an ordered batch with `write_backend(mut storage.workspace, batch)`. A seed maps collection names to arrays of whole JSON records. A batch maps each collection name to an object with `put`, `delete`, optional `order` and optional `expectedRev`. All expected revisions are checked before any collection changes. A partial ordering keeps the other records in their prior order after the listed ids.
+2. Store thread metadata in the `threads` collection. Write each corresponding conversation with `write_thread_data(mut storage.thread_log, id, data)`, where `data` contains `history` and `events` arrays. A standalone journal can be appended, inspected and cleared without changing the conversation version. Recovery fragments never enter the searchable conversation.
+3. Use `write_document(mut storage.documents, "memory/memory.json", document)` for a version 2 memory document. Other documents and log streams stay separate. An unreadable document can be moved aside with `set_aside_document`, which preserves its original version.
+4. Call `load_backend_archive(mut archive, storage, access, now)` with the host's `ArchiveAccess` and epoch time in milliseconds. It builds a fresh projection for the memory SQL and history tools. Repeat after writes and access changes. A project with `memoryOff` contributes no project entries or threads. Starting from a disabled thread or project blocks all retrieval. A failed refresh clears the previous snapshot.
+
+`load_collection` returns independent records. Use `collection_version` to observe writes and `next_epoch` for a separate change cursor. A thread lease can be acquired or renewed with `acquire_thread_lease(mut storage.thread_log, id, owner, ttl_ms, now)`. At its expiry boundary any owner can acquire it. The host checks `written_elsewhere` before writing, releases the lease when done and uses `release_owner_leases` during shutdown.
+
 ### Events, review and recall
 
 `parse_observer_output(text)` separates observations, continuity hints, the working set and durable facts. `latest_observation(messages)` cleans leaked sections and invalidates reflection offsets if the saved text changed. To render long-term memory by scope, call `memory_index(groups, limit, now)`. The index shows topic names, bounded summaries and verification dates. `memory_catalog(mut provider)` adds guidance on search, correction and one-off exceptions when the provider has readable memory.
@@ -402,6 +413,7 @@ The credential guard recognizes common key shapes, private keys, signed token sh
 | Werk area | Blood implementation |
 | --- | --- |
 | `protocol/src/long-term-memory.ts`, `host/src/stores/memory-store.ts`, `host/src/handlers/memory-handlers.ts` | `protocol.blood`, `store.blood`, `rpc.blood`, `groups.blood`, `search.blood`, `memory_reads.blood` |
+| `host/src/data/memory-backend.ts` and `memory-storage.ts` | `memory_backend.blood`, `memory_storage.blood`, `memory_thread_log.blood` and `backend_archive.blood` cover ordered records, documents, logs, leases and read projections in memory |
 | `host/src/data/pg` memory and event stores, `host/src/memory/memory-sql-tool.ts` | `memory_migrate.blood`, `archive_*.blood`, `postgres_*.blood`, `memory_sql*.blood` |
 | `core/src/intelligence/memory`, `host/src/memory-watch`, `core/src/control/capabilities/app/memory-tool.ts` | `observe.blood`, `transcript.blood`, `review.blood`, `watch.blood`, `memory_tool.blood`, `render.blood`, `recall.blood`, `recall_hook.blood`, `moments.blood` |
 | `core/src/control/loop/memory-scheduler.ts`, `core/src/intelligence/memory/observer.ts` and `prompts.ts` | `session_*.blood`, `memory_session.blood`, `observation_worker.blood`, `observer*.blood` and `reflection.blood` |
