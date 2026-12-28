@@ -1,0 +1,213 @@
+namespace host
+
+priv fn feedback_inspected(id: str) -> str {
+    let input = bw.put(bw.at(FEEDBACK_BUG, 0), "includeReport", "true")
+    if !id.is_empty() { input = bw.put(input, "reportId", bw.q(id)) }
+    "[$input]"
+}
+
+priv fn feedback_capture(h: Home, args: str, mut sent: Vec<FeedbackPost>)
+    -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.r#test.Asserts } {
+    verified(feedback_handle(h, "submitFeedback", args, feedback_fixture_app()) { post =>
+        sent.push(post.clone())
+        FeedbackResponse { status:201 }
+    })
+}
+
+priv fn feedback_decoded(file: str) -> str needs { std.r#test.Asserts } {
+    assert bw.text(file, "name") == "werk-diagnostic-report.json"
+    assert bw.text(file, "mimeType") == "application/json"
+    let bytes = std.enc.base64_decode_vec(bw.text(file, "data"), .Standard) ?? []
+    let decoded = std.bytes.to_str(bytes) ?? ""
+    assert bw.unique_json(decoded) && !decoded.contains("reportId")
+    assert bw.text(file, "sha256") == std.enc.hex_32(std.crypto.sha256(decoded))
+    decoded
+}
+
+test "A diagnostic preview exposes runtime and service counts without provider labels or private endpoints" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-feedback-preview")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let app = feedback_fixture_app()
+        app.electron = "35.0.0"
+        let prefs = r#"{"policy":"auto","network":"git","modelsEnabledCount":1,"providers":[{"id":"c1","name":"My Secret Key","providerId":"anthropic","adapter":"anthropic"}]}"#
+        let servers = r#"[{"name":"private-server","config":{"url":"https://secret.example.com/mcp"},"transport":"http","state":"connected","toolCount":1,"tools":[{"name":"tool1"}]}]"#
+        let activity = r#"{"projectsCount":1,"threadsCount":2,"projects":[{"id":"p1"}],"threads":[{"id":"t1"},{"id":"t2"}]}"#
+        let preview = verified(feedback_preview(h.root, feedback_report(h.root, app, prefs, servers, activity)))
+        assert bw.text(preview, "appVersion") == "0.12.0" && bw.text(preview, "electronVersion") == "35.0.0"
+        assert bw.text(preview, "source") == "desktop" && bw.num(preview, "modelsEnabledCount") == 1
+        assert bw.text(preview, "policy") == "auto" && bw.text(preview, "network") == "git"
+        assert bw.num(preview, "projectsCount") == 1 && bw.num(preview, "threadsCount") == 2
+        assert bw.raw(preview, "providers") == r#"[{"providerId":"anthropic","adapter":"anthropic"}]"#
+        assert bw.raw(preview, "mcpServers") == r#"[{"transport":"http","state":"connected","toolCount":1}]"#
+        assert bw.raw(preview, "activeThreadTrace") == "null" && bw.raw(preview, "startupLogTail") == "null"
+        for name in ["My Secret Key","private-server","secret.example.com","tool1"] { assert !preview.contains(name) }
+        let cache = read_private(feedback_review_file(h.root, false))
+        assert !cache.is_empty() && !cache.contains("anthropic") && !cache.contains("projectsCount")
+    }
+}
+
+test "Reviewed traces scrub prompts identities and MCP names and attach exactly the inspected diagnostic bytes" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-feedback-trace")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        std.sys.Env.Test.set("WERK_FEEDBACK_ENABLED", "1")
+        std.sys.Env.Test.set("WERK_FEEDBACK_URL", "https://fixture.invalid/submit")
+        let saved = r#"{"type":"user.message","text":"Private prompt content"},{"type":"tool.started","tool":"mcp__acme-private__payroll_lookup"},{"type":"tool.error","tool":"run_command","error":"Failed for alice@example.com at /Users/alice/code with token super-secret-api-token-12345"}"#
+        let journal = r#"{"type":"tool.finished","tool":"run_command","ok":true}"#
+        let activity = "{\"threadsCount\":1,\"modelId\":\"claude-sonnet\",\"events\":[$saved,$journal]}"
+        let prefs = r#"{"policy":"auto","network":"git","providers":[]}"#
+        let report = feedback_report(h.root, feedback_fixture_app(), prefs, "[]", activity)
+        let preview = verified(feedback_preview(h.root, report))
+        let trace = bw.raw(preview, "activeThreadTrace")
+        let recent = bw.items(bw.raw(trace, "recentEvents"))
+        assert bw.text(trace, "modelId") == "claude-sonnet" && bw.num(trace, "eventCount") == 4
+        assert recent.len() == 3 && bw.text(recent[0], "type") == "tool.started" && bw.text(recent[0], "tool") == "mcp"
+        assert bw.text(recent[1], "type") == "tool.error" && bw.text(recent[1], "error") == "<redacted>"
+        assert bw.text(recent[2], "type") == "tool.finished" && bw.flag(recent[2], "ok")
+        assert bw.num(preview, "redactedSecretsCount") > 0
+        let id = bw.text(preview, "reportId")
+        assert (try std.Uuid.parse(id)).is_ok()
+        let cache = read_private(feedback_review_file(h.root, false))
+        for value in ["Private prompt content","super-secret-api-token-12345","/Users/alice","alice@example.com",
+            "acme-private","payroll_lookup","fixture.invalid"] {
+            assert !preview.contains(value) && !cache.contains(value)
+        }
+        // A later state and clock change must not silently replace the preview.
+        std.sys.Clock.Test.advance(std.time.millis(90000))
+        assert bw.save(std.path.join(h.root, "startup.log"), "ERROR later diagnostic\n")
+        let sent: Vec<FeedbackPost> = []
+        let receipt = feedback_capture(h, feedback_inspected(id), mut sent)
+        assert bw.text(receipt, "status") == "submitted" && sent.len() == 1
+        let file = bw.raw(sent[0].body, "report")
+        assert file == feedback_attachment(preview)?
+        let decoded = feedback_decoded(file)
+        assert bw.raw(decoded, "startupLogTail") == "null"
+        assert std.json.format_pretty_with(report, std.json.PrettyOptions { indent:2, max_output:262144 })? == decoded
+    }
+}
+
+test "A missing expired or evicted feedback review rejects the same submission without sending a new report" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-feedback-expiry")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let sent: Vec<FeedbackPost> = []
+        let missing = feedback_capture(h, feedback_inspected(FEEDBACK_SAMPLE), mut sent)
+        assert bw.text(missing, "submissionId") == FEEDBACK_SAMPLE && bw.text(missing, "status") == "rejected"
+        assert bw.text(missing, "reason") == "report_expired"
+        std.sys.Env.Test.set("WERK_FEEDBACK_ENABLED", "true")
+        std.sys.Env.Test.set("WERK_FEEDBACK_URL", "https://fixture.invalid/submit")
+        let ids: Vec<str> = []
+        for _i in 0..6 {
+            let preview = verified(feedback_preview(h.root, ledger.diagnostics(h.root, "{}")))
+            ids.push(bw.text(preview, "reportId"))
+        }
+        assert ids[0] != ids[1]
+        let file = feedback_review_file(h.root, false)
+        assert bw.items(read_private(file)).len() == 5
+        let evicted = feedback_capture(h, feedback_inspected(ids[0]), mut sent)
+        assert evicted == missing && sent.is_empty()
+        std.sys.Clock.Test.advance(std.time.millis(3_599_999))
+        let current = feedback_capture(h, feedback_inspected(ids[1]), mut sent)
+        assert bw.text(current, "status") == "submitted" && sent.len() == 1
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        let expired = feedback_capture(h, feedback_inspected(ids[5]), mut sent)
+        assert expired == missing && sent.len() == 1 && read_private(file) == "[]"
+    }
+}
+
+test "Host feedback stays local by default and rejects stale consent or invalid submissions" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-feedback-off")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Test, std.sys.Process.Test } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let preview = verified(call("previewFeedbackReport", "[]", h.root, h.cwd))
+            let id = bw.text(preview, "reportId")
+            assert (try std.Uuid.parse(id)).is_ok()
+            assert bw.text(preview, "appVersion") == platform.VERSION && bw.text(preview, "source") == "web"
+            assert bw.text(preview, "platform") == ledger.platform_name()
+            assert bw.raw(preview, "electronVersion") == "null" && bw.text(preview, "nodeVersion") == "n/a"
+            assert bw.raw(preview, "activeThreadTrace") == "null" && bw.raw(preview, "mcpServers") == "[]"
+            for dir in ["workspace","settings","usage","telemetry"] { assert !std.sys.Fs.exists(std.path.join(h.root, dir))? }
+            let denied = verified(call("submitFeedback", feedback_inspected(id), h.root, h.cwd))
+            assert bw.text(denied, "reason") == "disabled" && bw.text(denied, "submissionId") == FEEDBACK_SAMPLE
+            let contact = verified(call("requestInterview", INTERVIEW_DETAILS, h.root, h.cwd))
+            assert bw.text(contact, "reason") == "disabled" && bw.text(contact, "submissionId") == FEEDBACK_SAMPLE
+            assert !bw.flag(call("previewFeedbackReport", "[{}]", h.root, h.cwd), "ok")
+            assert !bw.flag(call("submitFeedback", FEEDBACK_BUG.replace(FEEDBACK_SAMPLE,"bad"), h.root, h.cwd), "ok")
+            assert !bw.flag(call("requestInterview", INTERVIEW_DETAILS.replace("sam@example.com","bad"), h.root, h.cwd), "ok")
+            let cache = read_private(feedback_review_file(h.root, false))
+            assert !cache.contains("flickers") && !cache.contains("Sam Doe") && !cache.contains("sam@example.com")
+            std.sys.Env.Test.set("WERK_FEEDBACK_ENABLED","true")
+            std.sys.Env.Test.set("WERK_FEEDBACK_URL","https://fixture.invalid/submit")
+            let sent: Vec<FeedbackPost> = []
+            let expired = feedback_capture(h, feedback_inspected(id), mut sent)
+            assert bw.text(expired, "reason") == "report_expired" && sent.is_empty()
+            let input = bw.put(bw.at(feedback_inspected(id), 0), "includeReport", "false")
+            let ignored = feedback_capture(h, "[$input]", mut sent)
+            assert bw.text(ignored, "status") == "submitted" && sent.len() == 1
+            assert bw.raw(sent[0].body, "report") == "null" && !sent[0].body.contains(id)
+            std.sys.Env.Test.set("WERK_FEEDBACK_URL","http://disallowed.invalid/submit")
+            let broken = verified(call("submitFeedback", FEEDBACK_BUG, h.root, h.cwd))
+            assert bw.text(broken, "reason") == "invalid_configuration" && !broken.contains("disallowed")
+        }
+    }
+}
+
+test "Native diagnostic collection reads saved metadata and only the active ordinary conversation" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-feedback-metadata")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Test, std.sys.Process.Test } {
+            std.sys.Env.Test.set("BLOODYWERK_DESKTOP", "1")
+            std.sys.Env.Test.set("NODE_ENV", "development")
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let model = neon_model(h, 1, "null")
+            let _ = verified(call("updateSettings", r#"[{"policy":"auto","network":"git"}]"#, h.root, h.cwd))
+            let project = ensure_project(h)?
+            let unrelated = bw.raw(workspace_value(h, "newThread", "[${bw.q(project)}]")?, "id")
+            usage_turn(h, unrelated, "hidden older conversation", 1)
+            let thread = bw.text(workspace_value(h, "newThread", "[${bw.q(project)}]")?, "id")
+            let _ = verified(workspace.change_settings(h.root, thread, r#"{"modelId":"claude-sonnet"}"#))
+            let rows = r#"[{"type":"turn.started","text":"a private request"},{"type":"tool.started","callId":"first","tool":"mcp__private__salaries","input":{"text":"private query"}},{"type":"tool.finished","callId":"first","ok":true,"output":"private output"},{"type":"turn.finished","status":"failed","error":"private error token=private-value"}]"#
+            let _ = workspace_value(h, "appendEvents", "[${bw.q(thread)},$rows]")?
+            assert bw.save(std.path.join(h.root, "startup.log"), "WARN private log\n")
+            assert bw.save(std.path.join(h.root, "mcp.json"), r#"{"mcpServers":{"secret-server":{"command":"offline-private","disabled":true}}}"#)
+            assert bw.save(std.path.join(h.cwd, ".mcp.json"), r#"{"mcpServers":{"untrusted":{"url":"https://fixture.invalid"}}}"#)
+            let preview = verified(call("previewFeedbackReport", "[]", h.root, h.cwd))
+            assert bw.text(preview, "source") == "desktop" && bw.flag(preview, "development")
+            assert bw.text(preview, "policy") == "auto" && bw.text(preview, "network") == "git"
+            assert bw.num(preview, "projectsCount") == 1 && bw.num(preview, "threadsCount") == 2
+            assert bw.num(preview, "modelsEnabledCount") == 1
+            assert bw.raw(preview, "providers") == r#"[{"providerId":"custom","adapter":"openai-compatible"}]"#
+            assert bw.raw(preview, "mcpServers") == r#"[{"transport":"stdio","state":"disabled","toolCount":0}]"#
+            let trace = bw.raw(preview, "activeThreadTrace")
+            assert bw.text(trace, "modelId") == "claude-sonnet" && bw.num(trace, "eventCount") == 4
+            assert bw.text(bw.at(bw.raw(trace, "recentEvents"), 1), "tool") == "mcp"
+            assert bw.text(preview, "startupLogTail").contains("1 warnings") && bw.num(preview, "redactedSecretsCount") == 1
+            assert !preview.contains(h.cwd) && !preview.contains(model) && !preview.contains(thread)
+            for value in ["hidden older","private","salaries","Neon","127.0.0.1","secret-server","untrusted"] {
+                assert !preview.contains(value)
+            }
+            let _ = verified(workspace.change_settings(h.root, thread, r#"{"modelId":"private-route/claude-sonnet"}"#))
+            let hidden = feedback_diagnostic(h, feedback_fixture_app())
+            assert bw.raw(bw.raw(hidden, "activeThreadTrace"), "modelId") == "null" && !hidden.contains("private-route")
+            let _ = workspace_value(h, "archiveThreads", "[[${bw.q(thread)}],true]")?
+            let neighbor = bw.raw(feedback_diagnostic(h, feedback_fixture_app()), "activeThreadTrace")
+            assert bw.text(bw.at(bw.raw(neighbor, "recentEvents"), 1), "type") == "context.updated"
+            let _ = workspace_value(h, "archiveThreads", "[[$unrelated],true]")?
+            assert bw.raw(feedback_diagnostic(h, feedback_fixture_app()), "activeThreadTrace") == "null"
+            let _ = workspace_value(h, "createReviewThread", "[${bw.q(project)}]")?
+            assert bw.raw(feedback_diagnostic(h, feedback_fixture_app()), "activeThreadTrace") == "null"
+            let bot = "{\"id\":${bw.q(bw.id())},\"projectId\":${bw.q(bw.id())},\"threadId\":${bw.q(bw.id())},\"name\":\"private bot\"}"
+            let _ = verified(workspace.bot_place(h.root, bot))
+            let _ = workspace_value(h, "openThread", "[${bw.raw(bot, "threadId")}]")?
+            let isolated = feedback_diagnostic(h, feedback_fixture_app())
+            assert bw.raw(isolated, "activeThreadTrace") == "null" && !isolated.contains("private bot")
+        }
+    }
+}

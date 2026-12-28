@@ -34,7 +34,9 @@ The model ID is split at the first slash to retain nested routes. With no slash 
 
 `total` reports `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, optional `reasoningTokens`, `calls`, `costUnknown`, `costEstimated`, `knownCostUsd` and `costUsd`. If any attempt was unreported or unpriced, or there are no calls, `costUsd` is null. The known subtotal includes plan calls at API rates. A nonzero plan portion also appears as `planCostUsd`. Bad rows in a supplied array mark the total unknown. The ledger never reprices an existing row.
 
-## Host methods
+## Standalone ledger methods
+
+The local review and disabled delivery behavior described below apply to `ledger.call`. The [native host](../../docs/feedback.md) supplies its own diagnostic context and handles explicitly enabled delivery and reviewed snapshots separately.
 
 `call(name, args, root, cwd)` requires Fs, Clock and Random. `args` is a JSON array. `root` is the trusted absolute app state directory. `cwd` is unused. `methods()` returns the following names. Success envelopes carry `ok` and `value`. Argument errors and unknown methods return `ok: false` and `error`.
 
