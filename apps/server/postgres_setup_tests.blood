@@ -1,0 +1,127 @@
+/// Optional native alternative to the shared container fixture. This only
+/// initializes a brand new directory below a TempDir. There is no path to
+/// an existing data directory or connection string.
+namespace server
+
+priv struct TestCluster {
+    root: str
+    bin: str
+    psql: str
+    password: str
+    port: u16
+}
+
+priv fn fixture_cluster_command(root: str, program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.cwd = root.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin","HOME=$root","TMPDIR=$root","LC_ALL=C"])
+    cmd.timeout_ns = 30_000_000_000
+    cmd
+}
+
+priv fn database_fixture_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.local_port(socket)?
+}
+
+priv fn prepare_test_cluster(home: str, bin: str, psql: str) -> TestCluster
+    needs { std.sys.Host, std.r#test.Asserts } fails { Problem, std.sys.IoError, std.os.Errno }
+{
+    let root = std.sys.Fs.resolve(home)?
+    if !std.path.is_abs(bin) || !bin.ends_with("/bin") || bin.contains("..") ||
+        !std.path.is_abs(psql) || !psql.ends_with("/psql") || psql.contains("..") { fail server_error() }
+    for executable in ["initdb","postgres"] {
+        let path = std.sys.Fs.resolve("$bin/$executable")?
+        let st = std.sys.Fs.stat(path)?
+        if !(st.kind is .File) || (st.mode & 0o111) == 0 || (st.mode & 0o002) != 0 || !path.ends_with("/$executable") {
+            fail server_error()
+        }
+    }
+    let data = "$root/data"
+    let ca = "$root/ca.crt"
+    let port = database_fixture_port()?
+    if port <= 1024 || port == 5432 || std.sys.Fs.exists(data)? { fail server_error() }
+    let ssl = if std.sys.Fs.exists("/opt/homebrew/opt/openssl@3/bin/openssl")? {
+        "/opt/homebrew/opt/openssl@3/bin/openssl"
+    } else { "/usr/bin/openssl" }
+    let make_cert = fixture_cluster_command(root,ssl,[
+        "req","-x509","-newkey","rsa:2048","-sha256","-nodes","-days","1","-subj","/CN=fixture.invalid",
+        "-addext","subjectAltName=IP:127.0.0.1","-out",ca.clone(),"-keyout","$root/server.key"
+    ])
+    let generated = std.sys.Process.run_status(make_cert)?
+    std.r#test.assert_msg(generated.status == .Code(0),"Could not issue the disposable loopback certificate.")
+    let initial = std.enc.hex_str(std.sys.Random.bytes(32)?)
+    let secret = "$root/bootstrap"
+    if !bw.save(secret,"$initial\n") { fail server_error() }
+    let init = fixture_cluster_command(root,"$bin/initdb",[
+        "-D",data.clone(),"--username=werk_bootstrap","--auth-local=reject","--auth-host=scram-sha-256",
+        "--pwfile=$secret","--no-sync","--no-instructions","--locale=C","--encoding=UTF8"
+    ])
+    let created = std.sys.Process.run_status(init)?
+    std.sys.Fs.remove(secret)?
+    if created.status != .Code(0) || !std.sys.Fs.exists("$data/PG_VERSION")? || std.sys.Fs.exists("$data/postmaster.pid")? {
+        fail server_error()
+    }
+    let allowed = "hostssl werk_cloudstore_fixture werk_fixture 127.0.0.1/32 scram-sha-256\n"
+    if !bw.save("$data/pg_hba.conf",allowed) { fail server_error() }
+    // The restricted role and marker are created offline before any socket
+    // exists. The random password is hex and reaches postgres only on stdin.
+    let password = std.enc.hex_str(std.sys.Random.bytes(32)?)
+    let setup = """
+CREATE ROLE werk_fixture LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '$password';
+GRANT CONNECT, TEMPORARY ON DATABASE werk_cloudstore_fixture TO werk_fixture;
+CREATE SCHEMA bloodywerk_store_v1 AUTHORIZATION werk_fixture;
+CREATE TABLE public.bloodywerk_fixture (id int PRIMARY KEY);
+INSERT INTO public.bloodywerk_fixture VALUES (17);
+GRANT SELECT ON public.bloodywerk_fixture TO werk_fixture;
+"""
+    for (name,sql) in [("template1","CREATE DATABASE werk_cloudstore_fixture;\n"),("werk_cloudstore_fixture","$setup\n")] {
+        let command = fixture_cluster_command(root,"$bin/postgres",[
+            "--single","-D",data.clone(),"-c","exit_on_error=on",name.clone()
+        ])
+        let child = std.sys.spawn_stdin(command)?
+        child.write_all(sql) catch { e => { child.abort(); fail e } }
+        child.close_stdin()
+        if child.close()?.status != .Code(0) { fail server_error() }
+    }
+    TestCluster { root, bin: bin.clone(), psql: psql.clone(), password, port }
+}
+
+priv fn start_test_cluster(cluster: TestCluster) -> std.sys.IoChild
+    needs { std.sys.Host } fails { Problem, std.sys.IoError }
+{
+    let base = cluster.root
+    let data = "$base/data"
+    if std.sys.Fs.exists("$data/postmaster.pid")? { fail server_error() }
+    let cmd = fixture_cluster_command(base,"${cluster.bin}/postgres",[
+        "-D",data.clone(),"-h","127.0.0.1","-p","${cluster.port}","-c","unix_socket_directories=",
+        "-c","ssl=on","-c","ssl_key_file=$base/server.key","-c","ssl_cert_file=$base/ca.crt",
+        "-c","max_connections=16","-c","shared_buffers=8MB"
+    ])
+    cmd.timeout_ns = 0
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    errdefer child.abort()
+    let deadline = std.sys.Clock.now()+10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if child.try_wait()?.is_some() { fail server_error() }
+        let lines = bw.load("$data/postmaster.pid","").split("\n")
+        if lines.len() >= 8 && lines[0] == "${child.pid()}" && lines[1] == data && lines[3] == "${cluster.port}" &&
+            lines[5] == "127.0.0.1" && lines[7].trim() == "ready" { return move child }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    fail server_error()
+}
+
+priv fn stop_test_cluster(move child: std.sys.IoChild) needs { std.sys.Process, std.r#test.Asserts } {
+    defer child.abort()
+    let running = (try child.try_wait()) is .Ok(.None)
+    let stopped = running && child.pid().to_u64() > 1 && (try std.sys.Process.kill(child.pid().to_u64(),std.os.SIGINT)).is_ok() &&
+        (try child.wait_within(10_000_000_000)) is .Ok(.Some(.Code(0)))
+    std.r#test.assert_msg(stopped,"The disposable server database did not exit cleanly.")
+}
