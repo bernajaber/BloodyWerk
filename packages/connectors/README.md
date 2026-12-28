@@ -170,6 +170,10 @@ For example, the model can request `{"action":"get_prompt","name":"issues","prom
 
 Management proposals are human-reviewed even under `yolo`. The host reconstructs the request from the original call and compares the current source and proposal with the accepted card. An edited destination cannot inherit grants or credentials through this tool. Use the settings replacement flow to review such a change. A named lookup can offer repository trust, a missing-variable prompt for a global connection, or a new login for a static endpoint marked as needing authorization. Broad lists return immediately. Credential entry is a separate `mcp.setSecret` operation. Repair never writes the masked preview back to the configuration.
 
+If the user signs in from a card before approval, run discovery with the current checkout and policy. Completing the original `sign_in` request then uses that verified connection, lists its available tools and leaves the receipt intact. When the card has yet to start sign-in, approval opens the browser and the host refreshes discovery after the callback.
+
+After an approved change, pass the original card and the complete results from `management` and the refreshed `prepare` or `prepare_assigned` to `management_outcome(card, result, discovery)`. It can append the selected server’s verified tool names to a successful save, enable or sign-in reply. Other servers, descriptions and connection details stay out of that message. An unsuccessful refresh preserves the original reply.
+
 ### Remote skills
 
 The host merges verified static manifests into `skills` and the model's skill list. Exact local names take precedence. Use `load_skill` with `{"name":"issues:triage"}`, then `{"name":"issues:triage","file":"refs/guide.md"}` for a declared file. Bare names must resolve uniquely. For an explicitly granted unlisted URI, use `{"name":"issues:skill://issues/audit/SKILL.md"}`. The client attempts `skills/get` only for an exact URI grant. Remote skills have no local preview or file-open operation.
