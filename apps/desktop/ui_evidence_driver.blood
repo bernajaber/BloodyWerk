@@ -1,0 +1,190 @@
+/// Inject events only into this verifier's native offscreen window. No OS
+/// automation, pasteboard, file picker, visible windows or external URLs.
+namespace desktop
+
+priv bundle UiEvidenceIO = { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ui.WindowHost }
+
+priv struct UiEvidence {
+    app: str
+    dir: str
+    project: str
+    worker: Worker
+    state: State
+    runner: ui.app.Runner<ui.app.Main, Msg>
+    report: UiEvidenceReport
+    endpoint: str = ""
+    previous: Option<image.Image> = .None
+}
+
+priv fn ui_evidence_guard(s: State, project: str, endpoint: str) fails { UiEvidenceFailure } {
+    ui_evidence_require(s.page == .Chat || s.page == .Search || s.page == .Files || s.page == .Settings,
+        "An interaction left the expected desktop views.")?
+    ui_evidence_require(s.picker == .Closed && !s.attachments_panel.picker && s.link.is_empty() &&
+        s.clipboard.is_empty() && !s.paste_plain && !s.pty.keys.paste && !s.voice.active && !s.signing_in &&
+        s.customize_panel.paste_key.is_empty() && s.scripts_panel.paste.is_none() &&
+        s.credentials_panel.secret.paste == ui.Id.none(), "The interaction unexpectedly requested a system service.")?
+    if s.menu is .Some(menu) && menu.kind == .Field && menu.selected != .Dismiss {
+        fail UiEvidenceFailure { reason: "A field menu tried to use a system edit command." }
+    }
+    // A misplaced click or a future shortcut cannot silently contact a real
+    // provider. All generated requests must belong to this local exercise.
+    for req in s.queue {
+        ui_evidence_require(req.cwd.is_empty() || req.cwd == project, "A request left the fixture checkout.")?
+        if req.purpose == .Turn {
+            let arg = bw.at(req.args, 0)
+            ui_evidence_require(req.method == "streamTurn" && req.cwd == project &&
+                endpoint.starts_with("http://127.0.0.1:") && bw.text(arg, "baseUrl") == endpoint &&
+                bw.text(arg, "model") == "custom/ui-test" && bw.text(arg, "policy") == "read-only",
+                "The simulated turn must use the private loopback endpoint and read-only policy.")?
+            continue
+        }
+        match req.method {
+            "setThreadLayout" => {
+                let keys = bw.keys(bw.at(req.args, 1))
+                ui_evidence_require(req.purpose == .SaveView && req.cwd == project && !s.thread_id.is_empty() &&
+                    req.context == s.thread_id && bw.unquote(bw.at(req.args, 0)) == s.thread_id &&
+                    keys.contains("panes") && !keys.contains("clientId") && !keys.contains("disconnected"),
+                    "The layout must belong to the selected thread and cannot register a renderer.")?
+            }
+            "getWorkspace" | "getSettings" | "getViewState" | "listBots" | "getUsage" |
+            "getSession" | "getThreadLayout" | "openThread" | "renameThread" | "pinThread" |
+            "setViewState" | "listDir" | "readFile" | "saveFile" | "searchCode" | "searchFiles" |
+            "taskRunnerStatus" => {}
+            _ => fail UiEvidenceFailure { reason: "Unexpected desktop request ${req.method}." }
+        }
+    }
+}
+
+/// Run one production shell turn and pump the same asynchronous worker bridge
+/// as desktop.main. There is intentionally no OS host-effects dispatcher here.
+priv fn ui_evidence_tick(mut d: UiEvidence, mut jobs: Vec<Process>) -> bool
+    needs { UiEvidenceIO } fails { UiEvidenceFailure } {
+    let alive = d.runner.next(mut d.state, shell, draw, update)
+    ui_evidence_require(alive && d.runner.open_error_count() == 0 && d.runner.is_open(ui.app.MAIN),
+        "The native offscreen renderer could not open or keep its window.")?
+    d.state.now = bw.now()
+    ui_evidence_guard(d.state, d.project, d.endpoint)?
+    let changed = sync_frame(mut d.state, mut d.runner)
+    if poll_children(mut jobs, mut d.state) { changed = true }
+    ui_evidence_guard(d.state, d.project, d.endpoint)?
+    if d.state.cancel {
+        ui_evidence_require(d.state.run_cwd == d.project && d.state.run_thread == d.state.thread_id &&
+            !d.endpoint.is_empty(), "Stop targeted a different workspace, turn or thread.")?
+        request_stop(mut d.state, mut jobs, d.worker)
+    }
+    for reply in start_jobs(mut jobs, mut d.state.queue, d.worker) {
+        handle_reply(mut d.state, reply)
+        changed = true
+    }
+    d.state.pending = jobs.len()
+    if changed {
+        d.runner.invalidate_all()
+        d.runner.wake_now()
+    }
+    changed
+}
+
+priv fn ui_evidence_settle(mut d: UiEvidence, mut jobs: Vec<Process>, expected_error: str = "")
+    needs { UiEvidenceIO } fails { UiEvidenceFailure } {
+    // next() presents before routing. Wait for the following presentations,
+    // the real autofocus pulse and the last reply, with a hard timeout.
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    let quiet: u64 = 0
+    while std.sys.Clock.now() < deadline {
+        let changed = ui_evidence_tick(mut d, mut jobs)?
+        let focusing = d.state.focus_pending && (has_chat(d.state) || d.state.page == .Search) &&
+            d.state.dialog == .Closed && !pending_approval(d.state)
+        if changed || focusing || pending(d.state) || d.state.loading {
+            quiet = 0
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        quiet += 1
+        if quiet >= 3 {
+            ui_evidence_require(d.state.error == expected_error,
+                if expected_error.is_empty() { "A desktop action returned an error." } else { "Expected validation feedback was missing." })?
+            return
+        }
+    }
+    fail UiEvidenceFailure { reason: "The desktop did not settle during ${d.report.step}." }
+}
+
+priv fn ui_evidence_wait(mut d: UiEvidence) needs { UiEvidenceIO } fails { UiEvidenceFailure } {
+    let jobs = Vec.new_linear<Process>()
+    defer shutdown(move jobs, d.worker)
+    ui_evidence_settle(mut d, mut jobs)?
+}
+
+priv fn ui_evidence_post(mut d: UiEvidence, kind: u32, mods: u32, a: i32, b: i32)
+    needs { ui.WindowHost } fails { UiEvidenceFailure } {
+    let posted = false
+    let _ = d.runner.with_window(ui.app.MAIN) { mut window =>
+        if window.mode is .Headless { .. } { posted = window.post_event(kind, mods, a, b) }
+    }
+    ui_evidence_require(posted, "The offscreen window refused an input event.")?
+    d.report.events += 1
+}
+
+priv fn ui_evidence_press(mut d: UiEvidence, key: i32, mods: ui.Mods = ui.Mods {})
+    needs { ui.WindowHost } fails { UiEvidenceFailure } {
+    let bits = ui.engine.mac_mod_bits(mods)
+    ui_evidence_post(mut d, ui.engine.EV_KEY, bits, key, 0)?
+    ui_evidence_post(mut d, ui.engine.EV_KEY_UP, bits, key, 0)?
+}
+
+priv fn ui_evidence_key(mut d: UiEvidence, key: i32, mods: ui.Mods = ui.Mods {})
+    needs { UiEvidenceIO } fails { UiEvidenceFailure } {
+    ui_evidence_press(mut d, key, mods)?
+    ui_evidence_wait(mut d)?
+}
+
+priv fn ui_evidence_mod(mut d: UiEvidence, key: u32, shift: bool = false)
+    needs { UiEvidenceIO } fails { UiEvidenceFailure } {
+    ui_evidence_key(mut d, key.to_i32(), ui.Mods { cmd: true, shift })?
+}
+
+priv fn ui_evidence_type(mut d: UiEvidence, text: str) needs { UiEvidenceIO } fails { UiEvidenceFailure } {
+    for ch in text.chars() { ui_evidence_post(mut d, ui.engine.EV_TEXT, 0, 0, ch.to_i32())? }
+    ui_evidence_wait(mut d)?
+}
+
+/// Compute the center in native event units only if the visible view actually
+/// receives the hit. The same geometry is used for clicks and wheel targets.
+priv fn ui_evidence_position(mut d: UiEvidence, key: ui.Id, label: str) -> (i32, i32)
+    needs { ui.WindowHost } fails { UiEvidenceFailure } {
+    let .Some(i) = d.runner.find_slot(ui.app.MAIN) else { fail UiEvidenceFailure { reason: "Missing main window." } }
+    let .Some(slot) = d.runner.take_slot(i) else { fail UiEvidenceFailure { reason: "Missing window session." } }
+    let scene = slot.session.scene
+    let a: i32 = -1
+    let b: i32 = -1
+    if scene.control(key).is_some() && scene.slab.shown.find(key) is .Some(ix) && scene.a11y.node(key) is .Some(node) {
+        let box = scene.slab.shown.presented[ix]
+        let hit = scene.pick(.Control, box.x + box.w * 0.5, box.y + box.h * 0.5)
+        // The narrowest interactive target is the five-point pane divider.
+        if hit is .Some(target) && target.target.owner.key == key.bits && box.w >= 5.0 && box.h >= 5.0 &&
+            node.bounds.w > 0.0 && node.bounds.h > 0.0 && (node.flags & ui.DISABLED) == 0 {
+            a = ((box.x + box.w * 0.5) * 16.0).to_i32()
+            b = ((box.y + box.h * 0.5) * 16.0).to_i32()
+        }
+    }
+    d.runner.restore_slot(i, move slot)
+    let .Some(info) = d.runner.window(ui.app.MAIN) else { fail UiEvidenceFailure { reason: "Missing window geometry." } }
+    ui_evidence_require(a > 0 && b > 0 && a.to_f32() < info.w * 16.0 && b.to_f32() < info.h * 16.0,
+        "No visible and enabled $label control at this step.")?
+    (a, b)
+}
+
+priv fn ui_evidence_pointer(mut d: UiEvidence, key: ui.Id, label: str, secondary: bool = false)
+    needs { ui.WindowHost } fails { UiEvidenceFailure } {
+    let (a, b) = ui_evidence_position(mut d, key, label)?
+    let mods = if secondary { 1u32 << ui.engine.BUTTON_SHIFT } else { 0u32 }
+    ui_evidence_post(mut d, ui.engine.EV_MOVE, 0, a, b)?
+    ui_evidence_post(mut d, ui.engine.EV_DOWN, mods, a, b)?
+    ui_evidence_post(mut d, ui.engine.EV_UP, mods, a, b)?
+}
+
+priv fn ui_evidence_click(mut d: UiEvidence, key: ui.Id, label: str, secondary: bool = false)
+    needs { UiEvidenceIO } fails { UiEvidenceFailure } {
+    ui_evidence_pointer(mut d, key, label, secondary)?
+    ui_evidence_wait(mut d)?
+}
