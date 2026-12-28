@@ -152,6 +152,28 @@ test -x build/bin/werk
 install_reference() {
     env -i HOME="$tmp/home" TMPDIR="$tmp/tmp" CI=true PATH="$PATH" "$@"
 }
+# The pinned terminal tests import node-pty eagerly. Its npm tarball has
+# no Linux binary. Compile just its reviewed Unix target with the bundled
+# Node headers, inside an offline namespace. No install hooks or downloads.
+prepare_linux_pty() (
+    local pkg="$tmp/ref/node_modules/.pnpm/node-pty@1.1.0/node_modules/node-pty"
+    local napi="$tmp/ref/node_modules/.pnpm/node-addon-api@7.1.1/node_modules/node-addon-api"
+    local headers
+    headers=$(cd "$(dirname "$(readlink -f "$node")")/../include/node" && pwd -P)
+    [ -f "$headers/node_api.h" ] && [ -f "$napi/napi.h" ] || exit 1
+    cd "$pkg"
+    [ "$(pwd -P)" = "$pkg" ] && [ ! -L src ] && [ ! -L src/unix ] && [ ! -L src/unix/pty.cc ] || exit 1
+    printf '%s  src/unix/pty.cc\n' 5e1005d6bdcfbe97b486ee415419fe7adae99035047f07340fbad36419e0bae6 | shasum -a 256 -c -
+    mkdir build build/Release
+    /usr/bin/bwrap --die-with-parent --new-session --unshare-all --unshare-user \
+        --disable-userns --cap-drop ALL --clearenv --setenv PATH /usr/bin:/bin \
+        --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /bin /bin \
+        --dev /dev --proc /proc --tmpfs /tmp --ro-bind "$headers" /node --ro-bind "$napi" /napi \
+        --ro-bind "$pkg/src/unix" /src --bind "$pkg/build/Release" /out --chdir /tmp \
+        -- /usr/bin/g++ -std=c++17 -O2 -Wall -fPIC -shared -pthread -D_FORTIFY_SOURCE=2 \
+            -DNODE_GYP_MODULE_NAME=pty -DNAPI_CPP_EXCEPTIONS -I/node -I/napi /src/pty.cc -lutil -o /out/pty.node
+    [ -s build/Release/pty.node ]
+)
 # pnpm skips lifecycle scripts. The pinned Linux archive ships its shared
 # libraries without links. Prepare those links before the reference is
 # mounted read-only, using only the reviewed names from pg-symlinks.json.
@@ -180,6 +202,9 @@ if [ -s "$scheduled" ]; then (
     install_reference "$tmp/pm/node_modules/.bin/pnpm" install --frozen-lockfile --ignore-scripts
 ); fi
 if [ "$platform" = linux ]; then
+    if grep -Fq $'\tapps/desktop/test/terminals.test.ts\t' "$scheduled"; then
+        prepare_linux_pty
+    fi
     if [ -s "$scheduled" ] && [ "$(uname -m)" = x86_64 ]; then
         prepare_linux_postgres "$tmp/ref/node_modules/.pnpm/@embedded-postgres+linux-x64@17.12.0-beta.19/node_modules/@embedded-postgres/linux-x64/native"
     fi
