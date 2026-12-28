@@ -26,6 +26,7 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `log_skill_run(session, name, run)`, `add_skill_eval(session, name, item)` | Saves an individual usage record or evaluation case | Fs |
 | `observe(root, cwd, thread, events)` | `{observed, saved, proposed}` | Fs, Env, Clock, Random |
 | `run_observer(messages, input)` | Observation log, covered message count, reflection status, durable candidates and usage | Fs, Clock, host-provided `MemoryModel` |
+| `run_memory_turn(mut session, turn)` | Turn status, answer, usage, duration and optional error | `SessionDriver`, `SessionObserver`, `ObservationFiles` |
 | `recall(root, cwd, thread, request_json)` | `{text, entries, last}` | Fs, Clock |
 | `memory(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Clock, Random |
 | `memory_scanned(root, cwd, thread, input, policy, approved, secrets)` | The same tool with host-supplied protected values | Fs, Clock, Random |
@@ -174,6 +175,16 @@ Pass ordered JSON model messages to `model_view`. Use `with_observation` on the 
 The host supplies an `ObservationFiles` adapter for tool-specific input parsing and sandboxed reads. `WorkspaceFiles(root)` handles standard local file operations. `NoObservationFiles` skips tool hooks and reports every file as missing. `touched_files` keeps the latest 40 paths. Snapshot them with `hash_files` before inference, then call `changed_files` on resume.
 
 Use `with_script_steps` before saving the result of a script. It only attaches file or command subjects already visible in the input or returned output. Intermediate command output is excluded. `coding_ledger` reduces trusted tool calls and their results, and `render_coding_ledger` formats the recent paths and command status for a resume. Treat `providerOptions.rokura` as private host metadata and remove it before sending messages to a model provider.
+
+### Session scheduling
+
+Build a `MemorySession` with `new_memory_session(settings, messages, initial_tokens)`. Pass zero when the provider's last measurement is unknown. The host supplies the thread window, model id, system text, advertised tool names and tool definition size in `MemorySettings`. The nested `observer` config holds the memory model's window, reasoning and output limits, and optional long-term context. Set `enabled` to false to turn off observation, or use `observer.compaction_only` to keep child summaries private.
+
+Call `run_memory_turn` with a `MemoryTurn`. Provide a trusted `SessionDriver` with a millisecond clock, cancellation check and sinks for core events, memory notifications and checkpoint snapshots. Its `respond` callback receives a JSON prompt array, tool names, step and provider options. Return JSON with `text`, optional `calls` of the form `{id,tool,input}`, usage counts and finish reason. For a provider failure return `error` and `statusCode`. The driver must enforce normal permissions in `execute` and return `{ok,output}` with optional script steps. The library strips internal marks from outgoing prompts and rejects unadvertised calls. Operational statuses such as `context-full`, `cancelled` and `failed` appear inside the turn result. An invalid input fails the outer envelope.
+
+Use `InlineObserver` to run inference synchronously. For background observations provide one `QueuedObserver` per session and fork `serve_observations()` in the same scope. Both use the `MemoryModel` service. Call `poll_observations(mut session, false)` on worker completion and when the host clock reaches `session.retry_at`. Pass true to wait for a pending observation. The retry deadline is zero when no retry is scheduled. `retry_observation` retries on demand when idle. Call `take_back` when truncating a turn to invalidate in-flight results. Close the session with `dispose_session`, then signal `ObserverQueue.stop()` before joining the worker. The host should signal cancellation to any outstanding model request on shutdown.
+
+The default scheduler starts observing at 20 percent of the window and waits for another 10 percent before the next observation. It prepares summaries at 60 percent during a turn and waits at 80 percent. A fitting tail of recent tool results stays visible across compaction. A full window forces coverage through the last tool result. `session_history` returns the persistable transcript. Use `session_prompt` for the provider-facing view and `next_request_tokens` for the estimated size including tool definitions.
 
 ### Memory and skill tools
 
