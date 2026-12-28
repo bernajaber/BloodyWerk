@@ -109,9 +109,11 @@ When a host already has the latest account revision, a thread upload refreshes o
 
 Deleting a synced row or replacing a collection does not command the native host to delete its own workspace or files. A failed local refresh leaves a durable pending marker for the next workspace request. `X-Bloodywerk-Workspace: pending` on a successful upload means the transport commit succeeded. On incompatible records or divergent histories, reads show the existing workspace with `X-Bloodywerk-Workspace: conflict`. Workspace mutations are blocked until the uploaded data is reconciled. Inspect and preserve both histories before replacing any conflicting entry.
 
-Successful native workspace mutations export only changed rows and event histories to sync, retaining existing model history. The native workspace and the account index are separate commits. A storage failure after a native mutation can require reconciliation. Re-read the workspace and manifest before retrying a write.
+Successful native workspace mutations export only changed rows and event histories to sync. A fork copies the matching provider history prefix. Editing an earlier message removes the superseded suffix, including all provider messages when editing the first turn. Steered input stays with its original turn. Active writer leases, unflushed journals and unmatchable histories block these edits before the native host changes state. Other updates retain existing model history. The native workspace and the account index are separate commits. A storage failure after a native mutation can require reconciliation. Re-read the workspace and manifest before retrying a write.
 
 ## Storage RPC
+
+The account store can pack repeated context sections and observation prefixes and suffixes inside a private `packedHistoryV1` object. Every API returns expanded provider messages. Existing plain histories remain readable. `threadLog.size` measures bytes on disk. Response limits also apply to the expanded records. Older server binaries cannot read the packed objects, so use an expanded account snapshot when moving to an older server.
 
 Send `POST /api/storage` with `{"op":"workspace.load","args":["projects"]}`. Arguments are positional. An empty result is represented by `value:null`. The following operations are available in account modes.
 
