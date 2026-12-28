@@ -26,7 +26,8 @@ priv fn settings_error() -> Problem {
 
 priv fn as_settings(text: str) -> str fails { Problem } {
     let data = checked(text, true) catch { Problem { .. } => fail settings_error() }
-    if !is_object(data) || (has(data, "mcpServers") && !is_object(bw.raw(data, "mcpServers"))) { fail settings_error() }
+    if !is_object(data) { fail Problem { message: "The MCP settings file isn't a JSON object." } }
+    if has(data, "mcpServers") && !is_object(bw.raw(data, "mcpServers")) { fail settings_error() }
     data
 }
 
@@ -47,15 +48,31 @@ priv fn config_file(path: str, global: bool, trust: str) -> ConfigFile needs { s
         Problem { message, .. } => { file.error = message; return file }
     }
     let entries = bw.raw(data, "mcpServers")
+    let issues: Vec<str> = []
     for name in bw.keys(entries) {
         let config = bw.raw(entries, name)
-        let server = parse_server(name, config, false, true) catch {
-            Problem { .. } => { file.error = "Invalid MCP server name, transport or grants."; continue }
+        let server = parse_server(name, config, false, true, true) catch {
+            Problem { .. } => {
+                let reason = if !valid_name(name,false) { "Invalid MCP server name." }
+                    else if has(config,"command") && has(config,"url") { "Specify a command or a URL, not both." }
+                    else { "Invalid MCP server transport or grants." }
+                issues.push("${bw.q(name)}: $reason")
+                continue
+            }
         }
         let disabled = bw.flag(config, "disabled")
         file.entries.push(Definition { config, server, disabled })
     }
+    file.error = std.text.join(issues, "; ")
     file
+}
+
+priv fn launch_directory(file: ConfigFile) -> str needs { std.sys.Env } {
+    if file.global {
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        if bw.local_path(home) && !home.contains("\0") { return home }
+    }
+    std.path.parent(file.path) ?? "/"
 }
 
 priv fn files_for(root: str, dirs: Vec<str>) -> Vec<ConfigFile> needs { std.sys.Fs } {
@@ -94,22 +111,39 @@ priv fn project_dirs(request: str, cwd: str) -> Vec<str> fails { Problem } {
     out
 }
 
-priv fn write_settings(path: str, data: str) needs { std.sys.Fs } fails { Problem } {
+/// The caller holds the settings lock. Set the final permissions before
+/// renaming, including when the umask would allow a shared trust database.
+priv fn publish_settings(path: str, contents: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.windows() { return std.sys.Fs.write_atomic(path, contents)? }
+    let staging = "$path.pending"
+    std.sys.Fs.write_atomic(staging, contents)?
+    errdefer { std.sys.Fs.remove(staging) ?? () }
+    {
+        let fd = std.sys.Fs.open(staging, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, mode)?
+    }
+    std.sys.Fs.rename(staging, path)?
+}
+
+priv fn write_settings(path: str, data: str, mode: u32 = 0o600) needs { std.sys.Fs } fails { Problem } {
     let contents = "$data\n"
-    if contents.len() > MAX_SETTINGS || !bw.valid(contents) || !bw.save(path, contents) {
+    if contents.len() > MAX_SETTINGS || !bw.valid(contents) || (try publish_settings(path,contents,mode)).is_err() {
         fail Problem { message: "Could not save MCP settings." }
     }
 }
 
-priv fn edit_servers(root: str, request: str) needs { std.sys.Fs } fails { Problem } {
+priv fn edited_settings(data: str, request: str, allow_local: bool) -> str fails { Problem } {
     let name = bw.text(request, "name")
     if !valid_name(name, false) { fail bad_request() }
-    let path = global_path(root)
-    let data = as_settings(document(path, MAX_SETTINGS, true)?)?
     let entries = if has(data, "mcpServers") { bw.raw(data, "mcpServers") } else { "{}" }
+    if !allow_local && has(entries,name) && host_only(bw.raw(entries,name)) {
+        fail Problem { message: "A local command MCP server named ${bw.q(name)} already exists." }
+    }
     match bw.text(request, "type") {
         "mcp.save" => {
             let config = bw.raw(request, "config")
+            if !allow_local && host_only(config) { fail Problem { message: "Use a remote URL server on a cloud host." } }
             let _ = parse_server(name, config, false, true) catch {
                 Problem { .. } => fail Problem { message: "Invalid MCP server name, transport or grants." }
             }
@@ -126,7 +160,20 @@ priv fn edit_servers(root: str, request: str) needs { std.sys.Fs } fails { Probl
         }
         _ => fail bad_request()
     }
-    write_settings(path, bw.put(data, "mcpServers", entries))?
+    bw.put(data, "mcpServers", entries)
+}
+
+priv fn edit_servers(root: str, request: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random, Keyring } fails { Problem } {
+    let path = global_path(root)
+    let data = as_settings(document(path, MAX_SETTINGS, true)?)?
+    let mode: u32 = if (try std.sys.Fs.lstat(path)) is .Ok(st) { (st.mode & 0o777).to_u32() } else { 0o600 }
+    let next = edited_settings(data,request,true)?
+    let forget = if bw.text(request,"type") == "mcp.remove" {
+        let removed = bw.raw(bw.raw(data,"mcpServers"),bw.text(request,"name"))
+        unused_bindings(root,removed,bw.raw(next,"mcpServers"))?
+    } else { "{}" }
+    write_settings(path, next, mode)?
+    if forget != "{}" { update_secrets(root,forget)? }
 }
 
 /// Validate every pair against the current checkout before writing anything.
@@ -150,7 +197,8 @@ priv fn approve(root: str, dirs: Vec<str>, request: str) needs { std.sys.Fs } fa
     write_settings(trust_path(root), trust)?
 }
 
-priv fn apply_edit(root: str, dirs: Vec<str>, request: str) needs { std.sys.Fs } fails { Problem } {
+priv fn apply_edit(root: str, dirs: Vec<str>, request: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, Keyring } fails { Problem } {
     std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail settings_error() }
     let lock = std.path.join(root, "mcp.lock")
     std.sys.Fs.with_lock(lock, .Exclusive, || -> () {
