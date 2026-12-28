@@ -27,6 +27,14 @@ On macOS, [voice input](../../docs/voice.md) requires activation in Settings and
 | `--snapshot FILE.png` | Run the smoke check and save the window image. Linux uses an offscreen surface for this option. |
 | `--offscreen-snapshot FILE.png` | Run the same startup check in a headless window and save the result. |
 
+## Keyboard, voice and suggested prompts
+
+Open **Settings → Keyboard shortcuts → Keyboard map** to search key combinations or choose a keyboard layout. On macOS and Linux, enable **Vim-style navigation** under **Appearance and mods → Keymap**. Press Escape in the composer for normal mode. Press **g** then **t** to change tabs, **Space** twice for the command palette or **i** to write.
+
+When voice input is enabled, the waveform in the toolbar opens a local review panel. Try “switch pane” or “read this tab”. You can also type a [structured request](../../docs/voice.md#review-local-actions) to read another open tab by name or ID. Each desktop operation needs confirmation. File and terminal excerpts come from the tab's loaded buffer. Switching the workspace or changing the selected tab can invalidate a review.
+
+To request follow-up ideas, enable **Prompt suggestions** in Settings and approve the displayed model. After an answer, the app can share recent conversation text with that provider. Usage may cost extra. Press **Tab** or **Right Arrow** in an empty composer to accept a suggestion as an editable draft. Choose **Stop automatic suggestions** to revoke access.
+
 ## Account sync
 
 On macOS and Linux, open **Account**, verify the HTTPS server and sign in through the browser. For a one-time transfer, choose an upload or download and review the destination. For continuing two-way transfers, select **Background sync**, review what will be shared and choose **Turn on sync**. Signing in alone keeps the workspace local. A profile created before the sync engine that never completed its first sync may require a fresh sign-in.
@@ -43,6 +51,8 @@ Use Command on macOS or Control on Linux and Windows with **T** to open **New ar
 
 Right-click a tab to pin it or set its color. Pinned tabs appear first. Closing the selected tab returns to the previous tab in its group if it is still open. A second close chooses a neighbor. **W** with Command or Control leaves pinned tabs open. Hiding a terminal tab keeps its shell running. Use **Close terminal** in the terminal panel to end it.
 
+A conversation stays visible while Chat is at the front of any group in the focused window. Covering it with another tab or switching away from the window lets new activity set the unread badge. Returning to visible Chat clears the badge.
+
 The thread remembers its groups, proportions, selection, pins and tab colors. Restoring the window lists existing terminal and browser tabs for that thread without starting a shell or navigating to a URL. Choose **Reopen file** on a restored document to read its contents.
 
 On macOS and Linux, a connected window can receive `werk_panes` requests from a local model turn. The [host](../../packages/host/pane_context.blood) selects a window and supplies the layout. The [renderer](renderer.blood) checks the window, thread and active tab before applying a request. A request for a known inactive thread can be acknowledged and held in memory until that thread reopens. Closing the window drops unapplied requests.
@@ -58,6 +68,12 @@ On macOS and Linux, a connected window can receive `werk_panes` requests from a 
 Choose **Edit** in a Markdown preview to work one block at a time. Use the arrows to move through the document. The toolbar changes headings, lists, quotes and code blocks. You can also move or duplicate a block, insert a paragraph and check off tasks. Edit the selected lines directly above the live preview. HTML and scripts stay inert.
 
 **Source** shows the same buffer in pages of 80 lines. Use it for long blocks or documents above the block editor's limits. **Done** leaves editing mode and **Save** writes your changes after checking the original file for edits on disk. Copy your draft before reloading if a conflict occurs.
+
+## Review patches
+
+In **Code review**, open **Files** and choose **Show patches in the file list**. A wide window can show the old and new lines side by side. Select a line range to open the full file and comment on that side of the change. The list previews the first six edits per file and marks shortened excerpts.
+
+Nearby patches open first. As you stop scrolling, the review prepares more patches in the background. It keeps a file with a draft open and releases distant editors when space runs short or the view stays hidden.
 
 ## Verify a build
 
