@@ -1,0 +1,180 @@
+namespace server
+
+priv fn word_provider(listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let raw = provider_request(fd, deadline)
+        if !raw.starts_with("POST /v1/chat/completions ") || lower(raw).contains("authorization:") { return false }
+        let request = reply_body(raw)
+        if !bw.flag(request, "stream") || bw.text(bw.at(bw.raw(request, "messages"), 1), "content") != "hello" { return false }
+        let pieces: Vec<str> = []
+        for i in 0..40 {
+            pieces.push("data: {\"choices\":[{\"delta\":{\"content\":\"w$i \"}}]}\n\n")
+        }
+        pieces.push("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n")
+        let n = std.text.join(pieces, "").len()
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: $n\r\nConnection: close\r\n\r\n"
+        std.sys.Net.set_nonblocking(fd, false) catch { _ => return false }
+        std.sys.Net.send(fd, headers) catch { _ => return false }
+        for part in pieces {
+            std.sys.Net.send(fd, part) catch { _ => return false }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        return true
+    }
+    false
+}
+
+priv struct ReplayClient {
+    peer: Peer
+    decoder: protocol.SseDecoder = protocol.SseDecoder.new()
+    events: Vec<str> = []
+    drop_after: u64 = 0
+}
+
+priv fn read_stream(mut client: ReplayClient, pushes: Vec<Push>, now: u64) {
+    at_frame(mut client.peer, now, pushes)
+    let text = client.peer.tx.to_str() ?? ""
+    client.peer.tx.clear()
+    for item in client.decoder.feed(text) {
+        if item.name != "event" { continue }
+        client.events.push(item.payload.clone())
+        if client.events.len() == client.drop_after {
+            stop_stream(mut client.peer)
+            break
+        }
+    }
+}
+
+priv fn replay_rpc(config: Config, mut s: State, name: str, args: str) -> str
+    needs { DataIO, std.sys.Clock, std.sys.Random, std.os.Libc, Dispatch, OAuthTransport } fails { Problem }
+{
+    let request = Request { path: "/api/call", method: "POST", version: "2", bearer_hash: config.operator_hash.clone() }
+    let body = "{\"name\":\"$name\",\"args\":$args}"
+    let reply = response_text(route(config, mut s, request, body, bw.now())?)
+    if !bw.flag(reply, "ok") { fail smoke_failure("event RPC $name ${bw.text(reply, "error")}") }
+    bw.raw(reply, "value")
+}
+
+priv fn replay_text(events: Vec<str>) -> str {
+    let text = ""
+    for event in events { if bw.text(event, "type") == "assistant.delta" { text.push(bw.text(event, "text")) } }
+    text
+}
+
+test "A dropped stream resumes exactly at event five while restart falls back to the compacted text" {
+    provide { Offline, std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-replay")?
+        defer temp.close_quiet()
+        let root = std.sys.Fs.resolve(temp.path())?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let endpoint = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+        let env = std.sys.EnvMap.from([("HOME", root.clone()), ("TMPDIR", root.clone()), ("PATH", "/usr/bin:/bin"), ("OPENAI_BASE_URL", endpoint)])?
+        provide { std.sys.Env.Fixed(move env) } {
+            provide { HostDispatch, HostTurns, TestOAuth } {
+                let config = test_config("pairing")
+                config.data = "$root/state"
+                config.folders = "$root/project"
+                config.turn_model = "openai-chat/fixture"
+                std.sys.Fs.make_dir_all(config.folders)?
+                let state = State { registry: open_registry(config)? }
+                let project = "{\"name\":\"demo\",\"sources\":[{\"kind\":\"folder\",\"path\":${bw.q(config.folders)}}]}"
+                let _ = replay_rpc(config, mut state, "createProject", "[$project]")?
+                let start = Request { path: "/api/turn", method: "POST", version: "2", bearer_hash: config.operator_hash.clone() }
+                let queued = route(config, mut state, start, r#"{"prompt":"hello"}"#, bw.now())?
+                assert queued.deferred != "" && queued.deferred == state.active.ticket
+                let .Some(job) = std.mem.replace<Option<PreparedTurn>>(mut state.active.queued, .None) else { fail std.NotFound {} }
+                let buffer = std.sync.Mutex.new<TurnBuffer>(TurnBuffer {})
+                let watcher = ReplayClient { peer: batch_client("") }
+                let flaky = ReplayClient { peer: batch_client(""), drop_after: 5 }
+                let (answer, served) = scope {
+                    let provider = fork { word_provider(listener) }
+                    let worker = fork {
+                        let value = TurnRunner.execute(job.input, buffer)
+                        buffer.with { feed => feed.done = true }
+                        value
+                    }
+                    let deadline = std.sys.Clock.now() + 12_000_000_000
+                    loop {
+                        let finished = buffer.with { feed => feed.done }
+                        stream_notices(mut state, buffer)
+                        let now = bw.now()
+                        read_stream(mut watcher, state.notices, now)
+                        read_stream(mut flaky, state.notices, now)
+                        state.notices.clear()
+                        if finished { break }
+                        if std.sys.Clock.now() >= deadline {
+                            buffer.with { feed => feed.cancelled = true }
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.millis(2))
+                    }
+                    (worker.join_ok(), provider.join_ok())
+                }
+                let _ = buffer.into_inner()
+                assert served
+                std.r#test.assert_msg(bw.flag(answer, "ok"), answer)
+                let _ = complete_turn(config, job, "", answer, bw.now())?
+                state.active = ActiveTurn {}
+                assert watcher.events.len() > 10 && flaky.peer.closing && flaky.events.len() == 5
+                let all = watcher.events
+                let last = all.len() - 1
+                assert bw.text(all[last], "type") == "turn.finished" && bw.text(all[last], "status") == "completed"
+                let id = bw.raw(all[0], "sessionId")
+                let cursor = bw.raw(flaky.events[4], "seq")
+                let end = bw.raw(all[last], "seq")
+                let missed = replay_rpc(config, mut state, "threadEventsSince", "[$id,$cursor]")?
+                assert bw.flag(missed, "resumed")
+                let joined = flaky.events
+                for item in bw.items(bw.raw(missed, "events")) { joined.push(item.clone()) }
+                assert joined == all
+                let entire = replay_rpc(config, mut state, "threadEventsSince", "[$id,-1]")?
+                assert bw.items(bw.raw(entire, "events")) == all
+                let fresh = State { registry: open_registry(config)? }
+                let cold = replay_rpc(config, mut fresh, "threadEventsSince", "[$id,$cursor]")?
+                assert !bw.flag(cold, "resumed")
+                let stored = bw.items(bw.raw(cold, "events"))
+                let expected = ""
+                for i in 0..40 { expected.push("w$i ") }
+                assert stored.len() < all.len() && replay_text(all) == expected && replay_text(stored) == expected
+                assert bw.raw(stored[stored.len() - 1], "seq") == end
+                let done = replay_rpc(config, mut fresh, "threadEventsSince", "[$id,$end]")?
+                assert done == r#"{"resumed":true,"events":[]}"#
+            }
+        }
+    }
+}
+
+test "Replay is bounded to one authorized thread and refuses a changed log with the same high watermark" {
+    let turn = RecentTurn {}
+    let start = r#"{"type":"turn.started","sessionId":"a","seq":0,"text":"hello"}"#
+    retain_notice(mut turn, "one", start, 100)
+    for i in 1..5 { retain_notice(mut turn, "one", "{\"type\":\"assistant.delta\",\"sessionId\":\"a\",\"seq\":$i,\"text\":\"w$i \"}", 101) }
+    let call = r#"{"name":"threadEventsSince","args":["a",2]}"#
+    assert replay_request(turn, "one", call) == .Some(2)
+    assert replay_request(turn, "two", call).is_none()
+    assert replay_request(turn, "one", bw.put(call, "args", "[\"b\",2]")).is_none()
+    assert replay_request(turn, "one", bw.put(call, "args", "[\"a\",-2]")).is_none()
+    let active = workspace.replay_since("[$start]", turn.rows, 2, true)
+    assert bw.flag(active, "resumed") && replay_text(bw.items(bw.raw(active, "events"))) == "w3 w4 "
+    let end = r#"{"type":"turn.finished","sessionId":"a","seq":5,"status":"completed"}"#
+    retain_notice(mut turn, "one", end, 102)
+    let changed = "[$start,{\"type\":\"assistant.delta\",\"sessionId\":\"a\",\"seq\":4,\"text\":\"updated\"},$end]"
+    let reread = workspace.replay_since(changed, turn.rows, 2, false)
+    assert !bw.flag(reread, "resumed") && bw.raw(reread, "events") == changed
+    assert bw.raw(workspace.replay_since("[]", turn.rows, -1, false), "events") == "[]"
+    expire_notices(mut turn, 102 + REPLAY_MS)
+    assert turn.rows.is_empty() && replay_request(turn, "one", call).is_none()
+    retain_notice(mut turn, "one", start, 110)
+    retain_notice(mut turn, "one", bw.put(end, "seq", "2"), 111)
+    assert turn.rows.is_empty()
+    retain_notice(mut turn, "one", start, 112)
+    retain_notice(mut turn, "one", bw.put(bw.put(end, "seq", "1"), "withdrawn", "true"), 113)
+    assert turn.rows.is_empty()
+}
