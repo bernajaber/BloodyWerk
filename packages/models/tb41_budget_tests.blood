@@ -1,0 +1,89 @@
+namespace models
+
+priv const TB41_TEST_USAGE: str = r#"{"input_tokens":10,"cache_creation_input_tokens":5,"cache_read_input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":4}}"#
+priv const TB41_TEST_URL: str = "https://aiplatform.googleapis.com/v1/projects/instance-ai-494613/locations/global/publishers/anthropic/models/claude-opus-5-5:streamRawPredict"
+priv const TB41_TEST_OPTIONS: str = r#"{"max_tokens":16384,"output_config":{"effort":"max"},"tools":[{"name":"shell"}]}"#
+
+priv fn budget_stream() -> str {
+    let result = "data: {\"type\":\"message_start\",\"message\":{\"usage\":$TB41_TEST_USAGE}}\n\n"
+    result.push("data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\n")
+    result.push("data: {\"type\":\"message_stop\"}\n\n")
+    result
+}
+
+test "TB41 charges both cache durations and hits and refuses incomplete or unpriced output" {
+    let stream = budget_stream()
+    assert vertex_charge(stream)? == 1280
+    assert (try vertex_charge(stream[..stream.len() - 10])).is_err()
+    assert (try vertex_charge(stream.replace("output_tokens", "missing"))).is_err()
+}
+
+priv service VertexPosts { fn seen() -> Vec<RecordedPost> }
+
+priv layer BenchmarkRecording(reply_body: RecordedResponse, overlap: bool): ModelRecording, VertexPosts, VertexFixture
+    needs { std.sys.Clock } {
+    let requests: Mutex<Vec<RecordedPost>> = Mutex.new([])
+    fn seen() -> Vec<RecordedPost> { requests.with { posts => posts.clone() } }
+    fn host_marker() -> str { "host-adc-secret-token" }
+    fn reply(post: RecordedPost) -> RecordedResponse {
+        requests.with { posts => posts.push(post.clone()) }
+        if overlap {
+            // A serialized request would time out here before its peer
+            // reached the recording. Never hold the trace over the wait.
+            let end = std.sys.Clock.now() + 4_000_000_000
+            while (requests.with { posts => posts.len() }) < 2 {
+                if std.sys.Clock.now() >= end { return RecordedResponse { status: 504, chunks: [] } }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        reply_body.clone()
+    }
+}
+
+test "TB41 permits overlapping requests and persists both complete stream charges" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tb41-")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "budget.json")
+        std.sys.Fs.write_atomic(path, r#"{"spent":0,"calls":0}"#)?
+        let packet = RecordedResponse { chunks: [budget_stream()] }
+        let post = RecordedPost { url: TB41_TEST_URL, body: TB41_TEST_OPTIONS }
+        provide { LocalVertexLedger(dir.path()), BenchmarkRecording(packet, true) } {
+            let (a, b) = scope {
+                let first = fork { try guarded_vertex_recording(post, "instance-ai-494613") }
+                let second = fork { try guarded_vertex_recording(post, "instance-ai-494613") }
+                (first.join_ok(), second.join_ok())
+            }
+            assert std.text.join(a?.chunks, "") == budget_stream() && std.text.join(b?.chunks, "") == budget_stream()
+            assert VertexPosts.seen().len() == 2
+            let ledger = std.sys.Fs.read_text(path)?
+            assert bw.num(ledger, "spent") == 2560 && bw.num(ledger, "calls") == 2
+        }
+    }
+}
+
+test "TB41 rejects unexpected requests before exchange and preserves the ledger on aborted or invalid replies" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tb41-abort-")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "budget.json")
+        let prior = r#"{"spent":200,"calls":1}"#
+        std.sys.Fs.write_atomic(path, prior)?
+        let post = RecordedPost { url: TB41_TEST_URL, body: TB41_TEST_OPTIONS }
+        for packet in [
+            RecordedResponse { chunks: [budget_stream()], complete: false },
+            RecordedResponse { chunks: [budget_stream()], status: 503 },
+            RecordedResponse { chunks: [budget_stream().replace("message_stop", "error")] },
+        ] {
+            provide { LocalVertexLedger(dir.path()), BenchmarkRecording(packet, false) } {
+                assert (try guarded_vertex_recording(post, "")).is_err()
+                let fast = post.clone()
+                fast.body = bw.put(post.body, "speed", "\"fast\"")
+                assert (try guarded_vertex_recording(fast, TB41_PROJECT)).is_err()
+                assert VertexPosts.seen().is_empty()
+                let _ = guarded_vertex_recording(post, TB41_PROJECT)?
+                assert VertexPosts.seen().len() == 1 && std.sys.Fs.read_text(path)? == prior
+            }
+        }
+    }
+}
