@@ -1,0 +1,63 @@
+# Verify Werk fixtures
+
+This is a Blood port of the pure helpers and scripted HTTP provider in `.agents/skills/verify-werk` at [the reviewed Werk revision](../../upstream/werk.rev). Use a recorded browser accessibility tree or exercise a client against a private script. No Electron instance, actual home directory, live model, MCP process or PostgreSQL installation is needed.
+
+## Build and run
+
+At the repository root with Blood 0.0.25 and the locked packages available, run the following commands. The executable and sample data stay in a private temporary directory.
+
+```sh
+set -eu
+umask 077
+work=$(mktemp -d)
+queue="$PWD/scripts/build-queue.sh"
+blood="$PWD/.local/toolchain/blood"
+"$queue" "$blood" --frozen check verifywerk
+"$queue" "$blood" --frozen lint verifywerk
+BLOOD_NO_VERDICT_CACHE=1 "$queue" "$blood" --frozen test verifywerk
+"$queue" "$blood" --frozen build verifywerk.main -o "$work/verifywerk"
+"$work/verifywerk" key 'Meta+K'
+printf '%s\n' '{"turns":[{"expect":"hello","say":"Hello from the fixture."}]}' > "$work/script.json"
+"$work/verifywerk" validate < "$work/script.json"
+```
+
+Use `tree` on an `Accessibility.getFullAXTree` JSON object or its `nodes` array. `--root` accepts a CDP node ID. A printed `[e3]` refers to backend DOM node 3. `find` returns matching roles and names in input order. A miss offers close visible names.
+
+```sh
+printf '%s\n' '[{"nodeId":"a","backendDOMNodeId":3,"role":{"value":"button"},"name":{"value":"Inbox 1"}}]' > "$work/tree.json"
+"$work/verifywerk" tree --interactive < "$work/tree.json"
+"$work/verifywerk" find button '/^Inbox/' < "$work/tree.json"
+```
+
+`target` previews a pointer gesture when the recording also includes CSS boxes keyed by element ref. Pick a zero-based `--nth` when several elements match. This prints the ref, start, optional destination and screenshot label. It sends no input.
+
+```sh
+printf '%s\n' '{"nodes":[{"nodeId":"a","backendDOMNodeId":3,"role":{"value":"button"},"name":{"value":"Inbox"}}],"boxes":{"e3":{"x":100,"y":200,"width":400,"height":300}}}' |
+  "$work/verifywerk" target button Inbox --edge right --to 10,20 --shot before
+```
+
+`inspect` reads a disposable instance description from stdin. Supply `platform` and `home`. The optional `existing` path list replaces filesystem probes. `env`, `prepend`, `state_dir` and `servers` describe the launcher configuration. `pg` accepts a `pg_dir` and recorded `cmd`, `argv` or `exe` and `live_cwd`. `postmaster` accepts the PID file as a string. The report contains paths, environment and server names, ownership and shared memory IDs. Leave all real credentials out of the input.
+
+Use `serve` to start a single-user fixture on an ephemeral IPv4 loopback port. It prints the base URL with a `/v1` suffix. Optional positional arguments add model IDs. `--port` chooses an explicit port. `--requests` stops the process after the specified number of connections. Without a limit, interrupt it when finished.
+
+```sh
+"$work/verifywerk" serve --requests 3 local-extra
+```
+
+A local HTTP client can make this sequence using the printed host and port. POST bodies use `Content-Type: application/json` and `Content-Length`. Control paths are relative to the origin.
+
+1. POST `/__fake/script` with `{"script":{"turns":[{"expect":"hello","say":"Hello from the fixture."}]}}`.
+2. POST `/v1/chat/completions` with `{"model":"fake-main","messages":[{"role":"user","content":"hello"}],"stream":true}`. The reply includes text deltas, a finish reason, usage and `data: [DONE]`.
+3. GET `/__fake/state` to inspect the cursor, remaining turns and flagged request count.
+
+The provider also accepts `GET /__fake/health`, `GET /__fake/requests?last=5`, `POST /__fake/reset` with `{}` and prefixed `/models` routes. Set `append: true` next to `script` to extend a script. A turn can supply text, reasoning, tool-call data, an HTTP error, usage and stream timing. A tool call is serialized as a request to the client. This process never executes it. A later matching turn may play before the next one. An unmatched expectation consumes a turn and records a diagnostic. `fake-small` returns the fixed background object, a schema-shaped sample or short text without advancing the main script.
+
+## Scope and isolation
+
+Use disposable fake data and a client with every external integration disabled. Anyone able to connect locally can read the in-memory request summaries and replace the script. The listener accepts only a local Host header, rejects browser origins and transfer encodings, and closes each connection after one HTTP/1.1 response. It serves requests serially. A deliberate hang ends on disconnect or after the two-minute stream budget. There is no persistent request log.
+
+The implementation bounds headers at 16 KiB, bodies and scripts at 4 MiB, scripts at 4,096 turns, and history at 500 entries. It limits stream text to 196,608 UTF-16 units and 1,024 tool calls, and caps each delay at one minute. The schema sampler supports common JSON-schema shapes with at most 4,096 nodes and 1 MiB of output. Regex matching uses the locked Blood regex library. Unsupported constructs such as backreferences and lookbehind fail explicitly. Text boundaries count UTF-16 units and preserve complete Unicode scalars. No host process is queried or stopped.
+
+[The pair ledger](../../parity/pairs/verifywerk.tsv) links the 19 pure checks and eight real loopback HTTP checks to the original tests. Additional native tests cover framing, invalid inputs, traversal, turn reordering and streamed diagnostics. The original files require Node built-ins only. Loading `lib/instance.mjs` also imports `lib/state.mjs`, resolves the checkout and probes a data-directory name under the disposable home. The HTTP file needs ephemeral loopback listen and connect. Neither test file starts Electron or a database. Execute references only through the repository's isolated parity runner after review. A pair row alone supplies no measured parity.
+
+Derived from n8n Werk under [Apache 2.0](../../LICENSE). See [NOTICE](../../NOTICE).
