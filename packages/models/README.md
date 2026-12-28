@@ -77,6 +77,14 @@ With `stream:true`, `complete_streaming` emits only visible answer text through 
 
 The cancellable entry points poll during pipe writes, reads, event processing and retry waits. Cancellation aborts and reaps curl and returns `bw.err("Cancelled")`. `complete` supplies a never-cancelled implementation. The two entry points without a callback still accept streamed responses.
 
+## Native model hooks
+
+A trusted caller can combine `HarnessLayer` values with `compose_hooks`, or select them by adapter, provider and model predicate with `model_hooks_for`. Supply a `HarnessCall` with the current session, cache and context details. The hooks run in declaration order. The default Gemini system hook supplies guidance for batching scripts. The wire adapter includes that guidance only when the caller exposes `run_script`.
+
+`hooks.tools` preserves the original schemas and returns an alias-to-original map. Translate the returned name before checking the original host declaration and authorizing execution. A malformed declaration or colliding name rejects the whole set. `hooks.memory` folds a typed `MemoryPolicy` without modifying the input. Hooks are native functions and cannot be registered through settings JSON, messages or tool data.
+
+Before launching a model worker, call `session_environment(request)` on the trusted side. Install its result with `std.sys.Env.Fixed` around the same checked request. This captures only the current provider's applicable environment, with no API key fallback for a plan, a custom route or a keyless connection.
+
 ## Draft helpers
 
 `generate_commit_message(config, diff, recent_subjects)` returns the cleaned proposal in `value.text`. `draft_text(config, system, prompt, limit)` sends a system message and one user message, with a 60-second deadline. The Forge adapter passes a filtered comparison to this helper and validates the title from `parse_pull_request_suggestion(text)` before offering a draft.
