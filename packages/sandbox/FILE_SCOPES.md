@@ -283,3 +283,23 @@ The detached job fixture calls `save_job_log` explicitly when the command
 finishes. It checks the registration beside an existing large spill and
 a separate model turn's failed read. The host still chooses which
 completed logs to save. This exercise does not enable automatic logging.
+
+## Capturing ordered inspections
+
+`capture_inspection_output` formats a complete supervised inspection as
+a command result. It preserves the real exit status, including the last
+command's unsuccessful status. It refuses a timeout, cancellation or
+truncated capture. The streaming interface remains available for a
+caller that needs progress or an incomplete result.
+
+The parallel model fixture runs two turns against the same project. Its
+only extra command binding recognizes the exact sample command from the
+pinned test and selects two fixed inspections. No input is passed to a
+shell. The search turn runs with read-only policy and the ordinary
+non-review limits. Both turns keep the original call IDs.
+
+The outside read fixtures install a read-only script tool for their own
+turns. They pass real sandbox review events back to the foreground and
+persist the request before responding. One user response is delayed by
+50 ms. A denied read uses a disposable sibling file. Both tests inspect
+the next loopback model request and the stored events.
