@@ -18,9 +18,14 @@ pub fn complete_cancellable(request: str) -> str
 
 pub fn complete_streaming(request: str) -> str
     needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, Cancellation, Deltas }
+
+pub fn stream_side_question(request: str) -> str
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, Cancellation, Deltas }
 ```
 
-All three take one JSON object encoded as a string. A minimal turn with an optional function tool looks like this.
+These calls take one JSON object encoded as a string. The side-question worker uses `stream_side_question` with `oneShot:true`, `stream:true`, no session turn and an empty tools list. It selects minimal reasoning and can finish without text when the provider explicitly reports a normal stop. An empty reply without that finish, a refusal or an unexpected tool call still fails.
+
+A minimal turn with an optional function tool looks like this.
 
 ```json
 {
