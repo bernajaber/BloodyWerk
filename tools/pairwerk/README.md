@@ -4,7 +4,7 @@ Run `./scripts/parity.sh` from a clean checkout for a full comparison. Use this 
 
 ## Runner interface
 
-These are internal commands for the trusted parity launcher. Use a new, private, canonical scratch directory (mode `0700`) for each run.
+These are internal commands for the trusted parity launcher. Use a new, private, canonical scratch directory (mode `0700`) for each run. Write the plan and runtime metadata before executing either test engine. Raw TAP, exit files and native verdicts that predate selection cannot establish a new measurement.
 
 ```text
 pairwerk plan SCRATCH
@@ -26,7 +26,7 @@ One receipt covers one reviewed source file and its exact selector. The key incl
 
 Only zero-exit TAP 13 runs with complete numbered records, matching titles, nested plans, metadata and a consistent final summary qualify. A skipped, todo, cancelled, failed, missing or extra test prevents reuse of that file. A failed refresh retires the old receipt. A parent that runs additional, unselected children stays on the list for fresh execution.
 
-Pairwerk keeps the cache at `.local/reference-cache/` (mode `0700`) and generates a separate random 32-byte authentication key at `.local/reference-cache.key` (mode `0600`). Receipt files contain the schema, key digest, test count, original TAP digest, whole milliseconds and an HMAC-SHA-256 tag. The verifier reconstructs titles from the validated selection. It never takes paths, names or status strings from a cache entry. A separate authenticated record binds the restored set to the scratch directory and native selection.
+Pairwerk keeps the cache at `.local/reference-cache/` (mode `0700`) and generates a separate random 32-byte authentication key at `.local/reference-cache.key` (mode `0600`). Receipt files contain the schema, key digest, test count, original TAP digest, whole milliseconds and an HMAC-SHA-256 tag. The verifier reconstructs titles from the validated selection. It never takes paths, names or status strings from a cache entry. A separate authenticated record binds the restored set to the scratch directory, native selection and corresponding Blood test source digests for this run.
 
 Trust the checkout, the local user, the parity launcher and the isolated producers of the raw results. Anyone able to read the signing key or invoke store on fabricated local inputs is inside that trust boundary. Never import a key, populate the cache from a shared artifact, upload the cache or sign raw output from an untrusted source. Discard the cache and key if their provenance is uncertain. Comparison evidence contains the reference provenance, original TAP digest, per-file key digest and `reference_cached` flag. The key, raw TAP, diagnostics and native verdict contents stay private.
 

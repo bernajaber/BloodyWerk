@@ -150,7 +150,10 @@ run_module() {
             run_reference "$profile" --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
                 --import tsx --import ./packages/host/raw-loader.mjs --test --test-timeout=30000 \
                 --test-isolation=none --test-reporter=tap "--test-name-pattern=$pattern" "$source" \
-                > "$tmp/run/$key.tap" 2> "$tmp/run/$key.err" || result=$?
+                < /dev/null > "$profile/result.tap" 2> "$profile/diagnostics" || result=$?
+            # Node inspects its standard descriptors on startup. Keep them
+            # in this sandbox until the child exits, then collect the TAP.
+            mv "$profile/result.tap" "$tmp/run/$key.tap"
             printf '%s\n' "$result" > "$tmp/run/$key.exit"
             printf 'Reference exit %s  %s\n' "$result" "$source"
         )
