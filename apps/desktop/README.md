@@ -13,7 +13,9 @@ mkdir "$trial/project"
 BLOODYWERK_HOME="$trial/state" build/bin/BloodyWerk --project "$trial/project"
 ```
 
-Use **Choose model** in the composer to select a [provider](../../packages/models/README.md). Open the command palette with Command+K on macOS or Control+K on Linux and Windows. The palette lists the views available on the current platform.
+Use **Choose model** in the composer to select a [provider](../../packages/models/README.md). Open the command palette with Command+K on macOS or Control+K on Linux and Windows. Type a view, thread title, workspace, worktree or status such as “waiting”. Use the arrow keys to highlight a match and Return to open it.
+
+To search conversations directly, press Command+E on macOS or Control+E on Linux and Windows. The current workspace appears first. Choose the **more** row to see the rest of a workspace’s threads. Escape returns to the previous list. To move through waiting, failed or unread conversations, choose **Next unread thread** or press Command+J on macOS or Control+Alt+J elsewhere.
 
 On macOS, [voice input](../../docs/voice.md) requires activation in Settings and confirmation for each recording. Review the transcript in the composer before sending it.
 
