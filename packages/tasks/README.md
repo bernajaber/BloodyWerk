@@ -121,7 +121,24 @@ The host can instead call `tasksSource` with `[{id,items,writable:true}]` to att
 
 ## Host integration
 
-The following additional names are available directly via `tasks.call`. They are intentionally absent from `methods()` to keep runner control and context updates out of ordinary desktop RPC discovery.
+### Desktop and CLI runner
+
+Automatic polling starts disabled. A running desktop can poll while the saved switch is on. Saving a routine schedules its next occurrence. An explicit manual run can start its own queued dispatch while polling is off. A selected dispatch waits behind earlier work in the same conversation.
+
+| Host RPC | Arguments | Result |
+| --- | --- | --- |
+| `taskRunnerStatus` | `[]` | `{enabled,queued,running,waiting,nextRunAt,latest}`. A zero next time means no pending schedule or gather window. The latest ID can be null. |
+| `setTaskRunnerEnabled` | `[boolean]` | Updated status. Disabling polling leaves existing schedules, active turns and approvals intact. |
+| `runNextTask` | `[]` or `[dispatchId]` | Starts one detached worker and returns `{id,threadId,status:"running"}`, or null when no eligible job is ready. An empty argument list requires opt-in. |
+| `runDueTasks` | `[]` | Explicit foreground drain. Returns an array of `{id,result}` pairs. |
+| `tasksSnapshot` | `[]` | Queue, history, cards and thread metadata without worker tickets or raw results. |
+| `tasksRetry` | `[dispatchId]` | New queued dispatch. Live workers and pending approvals block recovery. |
+
+The host provisions a private bot project on save. It resolves the saved model and checkout, checks current permissions, then runs through the ordinary turn, cancellation and approval paths. A detached worker receives IDs and a one-use ticket over stdin. It reads the prompt and authority from the locked task store. Pending actions stay bound to the original conversation and provider route. Use `cancelTurn` with the conversation ID to stop a running or waiting turn.
+
+### Task store calls
+
+The following names are available directly via `tasks.call`. They are absent from `tasks.methods()`. The host exposes only the runner controls above and keeps the underlying claim operations private.
 
 | Name | Arguments | Effect |
 | --- | --- | --- |
@@ -130,6 +147,9 @@ The following additional names are available directly via `tasks.call`. They are
 | `tasksSource` | `[mirror]` | Attach, read or detach a local source mirror |
 | `tasksSnapshot` | `[]` | Read boards, cards, routines, threads, queue and history without raw runner results or event logs |
 | `tasksDue` | `[nowMs?]` | Claim work with diagnostic errors in the RPC envelope |
+| `tasksNext` | `[dispatchId?]` | Claim one ready dispatch and issue a private worker ticket |
+| `tasksBatch` | `[]` | Issue tickets for a foreground drain |
+| `tasksStart` | `[dispatchId,threadId,ticket]` | Validate and consume the ticket under the task lock |
 | `tasksFinish` | `[dispatchId,resultObject]` | Acknowledge a claim and return the recorded entry or an error |
 | `tasksRetry` | `[dispatchId]` | Replace a failed or abandoned running claim with a fresh queued dispatch |
 

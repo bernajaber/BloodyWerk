@@ -1,63 +1,137 @@
-/// Scheduled jobs enter the same validated turn path as foreground messages.
-/// The task store owns claims so concurrent callers cannot execute a job twice.
+/// A host dispatch always starts from a private task-store claim. The window's
+/// active project, the worker pipe and the provider cannot supply permissions.
 namespace host
 
+priv layer OwnedBotWorkspace: tasks.BotWorkspace needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn provision(root: str, bot: str) -> str { workspace.bot_place(root,bot) }
+}
+
+priv fn task_value(home: Home, name: str, args: str) -> str needs { Services } fails { Problem } {
+    unwrap(tasks.call(name,args,home.root,home.cwd))?
+}
+
 priv fn refresh_tasks(home: Home) needs { Services } fails { Problem } {
-    let state = workspace_value(home,"getWorkspace","[]")?
+    let state = unwrap(workspace.task_catalog(home.root))?
     let config = unwrap(settings.call("getSettings","[]",home.root,home.cwd))?
-    state = copy_into(config,["models","policy","effort","boardEnabled"],state)
-    if bw.text(config,"defaultModelId") != "" { state = bw.put(state,"model",bw.raw(config,"defaultModelId")) }
-    let _ = unwrap(tasks.call("tasksContext","[$state]",home.root,home.cwd))?
+    // Match the desktop planning panel. The legacy featureFlags default to
+    // false even in profiles where local boards and todos are available.
+    state = copy_into(config,["models","policy","boardEnabled","todosEnabled","botTeamMaxDepth"],state)
+    for key in ["defaultModelId","subagentModelId"] { state = bw.put(state,key,bw.raw(config,key)) }
+    let _ = task_value(home,"tasksContext","[$state]")?
 }
 
 priv fn task_rpc(home: Home, name: str, args: str) -> str needs { Services } fails { Problem } {
     if !name.contains("Scratchpad") && !name.starts_with("list") && name != "getTaskBoard" {
         refresh_tasks(home)?
     }
-    tasks.call(name,args,home.root,home.cwd)
+    provide { OwnedBotWorkspace } { return tasks.dispatch(name,args,home.root,home.cwd) }
+}
+
+priv fn stored_bot(home: Home, id: str) -> str needs { Services } fails { Problem } {
+    let bots = task_value(home,"listBots","[]")?
+    for bot in bw.items(bw.raw(bots,"bots")) {
+        if bw.text(bot,"id") == id { return bot.clone() }
+    }
+    fail problem("The bot no longer exists.")
+}
+
+priv fn scheduled_model(home: Home, requested: str, session: str) -> str needs { Services } fails { Problem } {
+    let id = first(requested,bw.text(session,"modelId"))
+    let config = unwrap(settings.call("getSettings","[]",home.root,home.cwd))?
+    if id.is_empty() || id == "default" { id = bw.text(config,"defaultModelId") }
+    for row in bw.items(bw.raw(config,"models")) {
+        if !id.is_empty() && bw.text(row,"id") == id && bw.raw(row,"enabled") != "false" { return id }
+    }
+    fail problem("Select an available saved model before running this task.")
 }
 
 priv fn job_options(home: Home, job: str) -> str needs { Services } fails { Problem } {
-    let input = copy_into(job,["projectId","model","effort","policy","intent"],"{}")
+    let id = bw.text(job,"id")
+    let logical = bw.text(job,"taskThreadId")
+    let bot_id = bw.text(job,"botId")
     let thread = bw.text(job,"threadId")
-    if thread == "" {
-        let candidate = bw.text(job,"taskThreadId")
-        if !identifier(candidate) { fail problem("The scheduled task has no valid conversation.") }
-        let result = workspace.call("getSession","[${bw.q(candidate)}]",home.root,home.cwd)
-        if bw.flag(result,"ok") { thread = candidate.clone() }
-        else { input = bw.put(input,"id",bw.q(candidate)) }
+    let project = bw.text(job,"projectId")
+    let tree = bw.text(job,"worktreeId")
+    if !identifier(id) || !identifier(logical) || bw.text(job,"status") != "running" {
+        fail problem("Invalid task claim.")
     }
-    if thread != "" { input = bw.put(input,"threadId",bw.q(thread)) }
-    let prompt = bw.text(job,"prompt")
-    let instructions = bw.text(job,"job")
-    if instructions != "" { prompt = "$instructions\n\n$prompt" }
-    input = bw.put(input,"prompt",bw.q(prompt))
-    input = bw.put(input,"interactive","true")
-    let options = normalize_options(input)?
-    bw.put(options,"dispatchId",bw.raw(job,"id"))
+    if bw.text(job,"placement") == "cloud" { fail problem("A cloud task needs a connected server.") }
+    let bot = "null"
+    if !bot_id.is_empty() {
+        bot = stored_bot(home,bot_id)?
+        let assigned = bw.text(bot,"projectId")
+        if bw.text(bot,"threadId") != logical || (!thread.is_empty() && thread != logical) ||
+            bw.text(job,"taskProjectId") != assigned || (!project.is_empty() && project != assigned) || !tree.is_empty() {
+            fail problem("This bot's workspace changed. Check its settings before retrying.")
+        }
+        let _ = unwrap(workspace.bot_place(home.root,bot))?
+        thread = logical.clone()
+        project = assigned.clone()
+    }
+    if !identifier(project) { fail problem("The task has no registered local project.") }
+    if thread.is_empty() {
+        let _ = unwrap(workspace.task_thread(home.root,project,tree,logical,bw.text(job,"title")))?
+        thread = logical.clone()
+    }
+    if !identifier(thread) { fail problem("The task has no valid conversation.") }
+    let session = selected_session(home,thread)?
+    if bw.text(session,"threadId") != thread || bw.text(session,"projectId") != project ||
+        bw.text(session,"worktreeId") != tree || bw.text(session,"placement") == "cloud" ||
+        bw.raw(session,"archivedAt") != "null" {
+        fail problem("The scheduled conversation has moved or is archived.")
+    }
+    let input = copy_into(job,["worktreeId","effort","intent"],r#"{"interactive":true,"placement":"local"}"#)
+    let model = bw.text(job,"model")
+    if bot != "null" {
+        input = bw.put(input,"policy",bw.raw(bot,"policy"))
+        model = bw.text(bot,"model")
+    } else {
+        // Re-read live policy and effort in prepare. A stale queue snapshot
+        // must never restore permissions withdrawn in the conversation.
+        if bw.text(session,"modelId") != "" { model = bw.text(session,"modelId") }
+    }
+    input = bw.put(input,"model",bw.q(scheduled_model(home,model,session)?))
+    input = bw.put(input,"threadId",bw.q(thread))
+    input = bw.put(input,"projectId",bw.q(project))
+    let options = normalize_options(bw.put(input,"prompt",bw.raw(job,"prompt")))?
+    if bot != "null" {
+        options = bw.put(options,"bot",bot)
+        options = bw.put(options,"botId",bw.q(bot_id))
+    }
+    bw.put(options,"dispatchId",bw.q(id))
 }
 
 priv fn acknowledge_job(home: Home, id: str, result: str) needs { Services } fails { Problem } {
     if id == "" { return }
-    let _ = unwrap(tasks.call("tasksFinish","[${bw.q(id)},$result]",home.root,home.cwd))?
+    let status = bw.text(result,"status")
+    let known: Vec<str> = ["completed","cancelled","interrupted","step-limit","context-full","awaiting-approval","failed"]
+    let record = if known.contains(status) { result.clone() } else { bw.put(result,"status","\"failed\"") }
+    let _ = task_value(home,"tasksFinish","[${bw.q(id)},$record]")?
+}
+
+priv fn job_error(home: Home, id: str, message: str) -> str needs { Services } fails { Problem } {
+    let result = "{\"status\":\"failed\",\"error\":${bw.q(message)}}"
+    acknowledge_job(home,id,result)?
+    result
+}
+
+priv fn execute_job(home: Home, job: str) -> str needs { Runtime } fails { Problem } {
+    let result = try {
+        let opts = job_options(home,job)?
+        run(home,opts)?
+    } catch { Problem { message } => return job_error(home,bw.text(job,"id"),message)? }
+    result
 }
 
 priv fn run_due(home: Home, args: str) -> str needs { Runtime } fails { Problem } {
     if !bw.items(args).is_empty() { fail problem("runDueTasks takes no arguments.") }
     refresh_tasks(home)?
-    let due = unwrap(tasks.call("tasksDue","[]",home.root,home.cwd))?
+    let due = task_value(home,"tasksBatch","[]")?
     let results: Vec<str> = []
     for job in bw.items(due) {
         let id = bw.text(job,"id")
-        let result = try {
-            let opts = job_options(home,job)?
-            run(home,opts)?
-        } catch {
-            Problem { message } => {
-                let value = "{\"status\":\"failed\",\"error\":${bw.q(message)}}"
-                acknowledge_job(home,id,value)?
-                value
-            }
+        let result = perform_dispatch(home,dispatch_payload(job)) catch {
+            Problem { message } => "{\"status\":\"failed\",\"error\":${bw.q(message)}}"
         }
         results.push("{\"id\":${bw.q(id)},\"result\":$result}")
     }

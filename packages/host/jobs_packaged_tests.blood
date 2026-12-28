@@ -1,0 +1,141 @@
+/// A real process boundary is essential here. The caller must have exited
+/// before the fixture accepts a connection, without an inherited output pipe.
+namespace host
+
+priv fn submit_packaged_job(h: Home, binary: str, id: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(binary)
+    cmd.cwd = h.cwd.clone()
+    cmd.args = ["rpc","runNextTask"]
+    cmd.env = .Some(["HOME=${h.root}","BLOODYWERK_HOME=${h.root}","TMPDIR=${h.root}","PATH=/usr/bin:/bin",
+        "BLOODYWERK_ALLOW_DESKTOP=0","LC_ALL=C"])
+    cmd.timeout_ns = 15_000_000_000
+    let child = std.sys.spawn_stdin(cmd)?
+    let args = if id.is_empty() { "[]" } else { "[${bw.q(id)}]" }
+    child.write_all(args) catch { error => { child.abort(); fail error } }
+    child.close_stdin()
+    let output = child.close()?
+    if !(output.status is .Code(0)) || !output.stderr.is_empty() { return bw.err("Task RPC failed.") }
+    output.stdout.trim()
+}
+
+priv fn job_wait(h: Home, id: str, status: str) -> bool needs { Services } {
+    let deadline = std.sys.Clock.now() + 12_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let rows = bw.raw(call("tasksSnapshot","[]",h.root,h.cwd),"value")
+        let field = if status == "waiting" { "queue" } else { "history" }
+        for row in bw.items(bw.raw(rows,field)) {
+            if bw.text(row,"id") == id && bw.text(row,"status") == status {
+                return !row.contains("workerTicket")
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn stop_job_connection(listener: std.os.Fd, h: Home, thread: str) -> bool needs { Services } {
+    let deadline = std.sys.Clock.now() + 12_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let peer = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue }
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        if !read_fixture(peer,deadline).contains("offline-blood") { return false }
+        if bw.raw(call("cancelTurn","[${bw.q(thread)}]",h.root,h.cwd),"value") != "true" { return false }
+        let incoming = std.bytes.Bytes.new()
+        while std.sys.Clock.now() < deadline {
+            let n = std.sys.Net.recv(peer,mut incoming) catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .WouldBlock) { return false }
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    continue
+                }
+            }
+            if n == 0 { return true }
+        }
+    }
+    false
+}
+
+test "Scheduled task packaged CLI hands off once, waits for consent and closes an active socket on cancellation" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let binary = std.sys.Env.var_non_empty("BLOODYWERK_TEST_BIN") ?? ""
+        if std.os.windows() || binary.is_empty() { std.r#test.skip("Requires a local POSIX werk CLI.") }
+        assert bw.local_path(binary)
+        provide { std.sys.Env.Test } {
+            let temp = std.r#test.TempDir.with_prefix("bw-dispatch-cli")?
+            defer temp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let _ = job_model(h,std.sys.Net.local_port(listener)?)?
+            let _ = unwrap(call("updateSettings",r#"[{"policy":"ask"}]"#,h.root,h.cwd))?
+            let thread = new_thread(h,"{}")?
+            let args = "[${bw.q(thread)}]"
+            defer { let _ = call("cancelTurn",args,h.root,h.cwd) }
+            let first_job = bw.text(job_thread(h,thread)?,"id")
+            let receipt = verified(submit_packaged_job(h,binary,first_job)?)
+            assert bw.text(receipt,"status") == "running" && bw.text(receipt,"id") == first_job
+            assert bw.text(receipt,"threadId") == thread && bw.keys(receipt).len() == 3
+            assert verified(submit_packaged_job(h,binary,first_job)?) == "null"
+            let reply = tool_reply("write_file",r#"{"path":"consent.txt","content":"deferred"}"#)
+            let seen = serve(listener,[reply])
+            assert seen.len() == 1 && request_body(seen[0]).contains("Check the status")
+            assert job_wait(h,first_job,"waiting")
+            assert !bw.flag(call("tasksRetry","[${bw.q(first_job)}]",h.root,h.cwd),"ok")
+            assert verified(call("cancelTurn",args,h.root,h.cwd)) == "true"
+            assert job_wait(h,first_job,"cancelled")
+            assert !std.sys.Fs.exists(std.path.join(h.cwd,"consent.txt"))?
+            let second = bw.text(job_thread(h,thread)?,"id")
+            assert bw.text(verified(submit_packaged_job(h,binary,second)?),"id") == second
+            assert stop_job_connection(listener,h,thread)
+            assert job_wait(h,second,"cancelled")
+            let status = verified(call("taskRunnerStatus","[]",h.root,h.cwd))
+            assert !bw.flag(status,"enabled") && bw.text(status,"latest") == second
+            assert bw.num(status,"running") + bw.num(status,"waiting") + bw.num(status,"queued") == 0
+            let rows = bw.items(ledger.rows(h.root,thread))
+            assert rows.len() == 2 && bw.text(rows[1],"status") == "aborted"
+            assert bw.text(selected_session(h,thread)?,"status") == "idle"
+        }
+    }
+}
+
+test "Scheduled task packaged CLI polls an overdue reminder only after opt-in and never replays it" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let binary = std.sys.Env.var_non_empty("BLOODYWERK_TEST_BIN") ?? ""
+        if std.os.windows() || binary.is_empty() { std.r#test.skip("Requires a local POSIX werk CLI.") }
+        assert bw.local_path(binary)
+        provide { std.sys.Env.Test } {
+            let temp = std.r#test.TempDir.with_prefix("bw-dispatch-due")?
+            defer temp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let _ = job_model(h,std.sys.Net.local_port(listener)?)?
+            let thread = new_thread(h,"{}")?
+            let args = "[${bw.q(thread)}]"
+            defer { let _ = call("cancelTurn",args,h.root,h.cwd) }
+            provide { std.sys.Clock.Test } {
+                // A one-off saved on a simulated prior day is overdue for
+                // the real CLI without a wall-clock delay or clock change.
+                std.sys.Clock.Test.advance(std.time.millis(1_609_459_200_000))
+                let input = r#"{"prompt":"A due reminder","schedule":{"kind":"once","date":"2021-01-03","time":"10:00"}}"#
+                let _ = verified(call("saveThreadRoutine","[${bw.q(thread)},$input]",h.root,h.cwd))
+            }
+            let initial = verified(call("taskRunnerStatus","[]",h.root,h.cwd))
+            assert bw.num(initial,"nextRunAt") > 0 && bw.num(initial,"nextRunAt") < bw.now()
+            assert verified(submit_packaged_job(h,binary,"")?) == "null"
+            assert verified(call("taskRunnerStatus","[]",h.root,h.cwd)) == initial
+            let _ = verified(call("setTaskRunnerEnabled","[true]",h.root,h.cwd))
+            let receipt = verified(submit_packaged_job(h,binary,"")?)
+            assert bw.text(receipt,"threadId") == thread && bw.text(receipt,"status") == "running"
+            let seen = serve(listener,[text_reply("Reminder delivered.")])
+            assert seen.len() == 1 && request_body(seen[0]).contains("A due reminder")
+            assert job_wait(h,bw.text(receipt,"id"),"completed")
+            assert verified(submit_packaged_job(h,binary,"")?) == "null"
+            assert verified(call("listThreadRoutines",args,h.root,h.cwd)) == "[]"
+            assert bw.items(ledger.rows(h.root,thread)).len() == 1
+        }
+    }
+}
