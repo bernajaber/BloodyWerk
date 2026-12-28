@@ -129,6 +129,7 @@ The web process keeps one result for up to ten minutes. A new cloud action, clea
 - **Scratchpad** filters by title prefix and text, showing 20 notes at a time up to the server’s 100 most recent matches. Create a general pad or edit its title, description and lifetime. Choose one hour, six hours, a day, three days or a week for new and edited notes. Edits carry a version and rejected drafts remain copyable. Review and confirm before deleting a plain note or an empty general pad. Workflow pads and structured records remain read-only.
 - **Usage** groups recorded calls by server day, UTC hour, project, conversation, model or call type. Filter by project or call type. Missing prices remain unknown. Subscription rates and estimates are labeled. The hourly report covers the current hour and 72 previous buckets.
 - **Settings** controls the session's theme, spacing, text size, live updates and activity disclosure. Workspace preferences affect desktop prompt suggestions, handling of messages during a turn and default thread placement.
+- **Settings → Browse model catalog** compares context windows, maximum output and host model capabilities using the server’s bundled or cached list. Provider name, capability and text filters stay in the web app. This view does not test a connection, refresh the catalog or change the selected model.
 
 ## Trust and limits
 
