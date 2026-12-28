@@ -1,6 +1,6 @@
 #!/bin/bash
 # Cooperative launcher for concurrent local Blood builds across checkouts.
-# Use scripts/build-queue.sh command [args ...] or --slots N or --directory.
+# Use scripts/build-queue.sh command [args ...] or --slots N, --workers N, --directory.
 set -euo pipefail
 case "$(uname -s)" in
     Darwin) base=$(getconf DARWIN_USER_TEMP_DIR); type=macos ;;
@@ -41,6 +41,11 @@ build_pressure() {
 }
 case "${1:-}" in
     --directory) echo "$q"; exit 0 ;;
+    --workers)
+        case "${2:-}" in auto|[1-9]|[1-5][0-9]|6[0-4]) ;; *) echo 'Choose auto or 1 to 64 compiler workers.' >&2; exit 2 ;; esac
+        printf '%s\n' "$2" > "$q/workers.$$"
+        mv -f "$q/workers.$$" "$q/workers"
+        exit 0 ;;
     --slots)
         case "${2:-}" in [1-8]) ;; *) echo 'Choose 1 to 8 concurrent jobs.' >&2; exit 2 ;; esac
         printf '%s\n' "$2" > "$q/slots.$$"
@@ -108,12 +113,28 @@ for arg in "$@"; do
         ci.sh|build.sh|parity.sh) kind=${arg##*/}; break ;;
     esac
 done
+# Limit compiler fan-out separately from the number of active invocations.
+# Blood's jobserver is per machine. Do not change the task pool of the
+# application under test or override an explicit compiler setting.
+workers=auto
+if [ -f "$q/workers" ]; then read -r workers < "$q/workers"; fi
+case "$workers" in
+    auto) ;;
+    [1-9]|[1-5][0-9]|6[0-4])
+        if [ -z "${BLOOD_JOBS:-}" ]; then
+            export BLOOD_JOBS="$workers"
+            cap=$((workers*slots))
+            if [ "$cap" -gt 64 ]; then cap=64; fi
+            export BLOOD_JOBSERVER_SLOTS="${BLOOD_JOBSERVER_SLOTS:-$cap}"
+        fi ;;
+    *) echo 'Invalid compiler worker count.' >&2; exit 2 ;;
+esac
 export BLOODYWERK_BUILD_ACTIVE="$q"
 rc=0
 "$@" 8>&- 9>&- || rc=$?
 end=$(build_clock_ms)
 after=$(build_pressure)
-printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$start" "$active" "$end" "$((active-start))" "$((end-active))" "$slots" "$slot" \
-    "$kind" "$rc" "$pressure" "$after" >> "$q/jobs.tsv"
+    "$kind" "$rc" "$pressure" "$after" "${BLOOD_JOBS:-auto}" >> "$q/jobs.tsv"
 exit "$rc"
