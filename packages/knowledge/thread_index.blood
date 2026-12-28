@@ -7,6 +7,7 @@ priv struct ArchivedThread {
     text: Vec<str>
     times: Vec<u64>
     words: Vec<Vec<str>> = []
+    roles: Vec<str> = []
 }
 
 /// Build from a host-authorized snapshot. The visibility filter is an additional restriction.
@@ -113,6 +114,7 @@ priv struct HistoryCursor {
 
 priv struct IndexedMessage {
     body: str
+    role: str
     text: str
     turn: u64
     at: u64
@@ -122,13 +124,14 @@ priv struct IndexedMessage {
 // belongs to the first turn. A timestamp mark applies until another mark arrives.
 priv fn index_message(mut cursor: HistoryCursor, original: str) -> IndexedMessage fails { Problem } {
     let body = normalized_history_json(original)
-    require(bw.unique_json(body) && one_of(bw.text(body, "role"), ["user", "assistant", "tool", "system"]),
+    let role = bw.text(body, "role")
+    require(bw.unique_json(body) && one_of(role, ["user", "assistant", "tool", "system"]),
         "Invalid history message.")?
     let at = bw.num(marks_of(body), "at")
     if at > 0 { cursor.at = at }
-    if bw.text(body, "role") == "user" { cursor.users += 1 }
+    if role == "user" { cursor.users += 1 }
     let text = searchable_message(body)
-    IndexedMessage { body, text, turn: std.num.max(1, cursor.users), at: cursor.at }
+    IndexedMessage { body, role, text, turn: std.num.max(1, cursor.users), at: cursor.at }
 }
 
 priv fn index_record(mut index: ThreadIndex, meta: str, messages: Vec<str>) -> u64 fails { Problem } {
@@ -144,6 +147,7 @@ priv fn index_record(mut index: ThreadIndex, meta: str, messages: Vec<str>) -> u
         let row = index_message(mut cursor, original)?
         if row.turn > record.starts.len() { record.starts.push(record.history.len()) }
         record.times.push(row.at)
+        record.roles.push(row.role)
         record.words.push(event_words(row.text))
         record.text.push(row.text)
         record.history.push(row.body)
@@ -221,10 +225,143 @@ priv fn thread_coverage(words: Vec<str>, terms: Vec<str>) -> u64 {
     count
 }
 
+// A long query mentioning one compound name and several other subjects
+// needs an independent match. Two pieces of that name alone are weak evidence.
+priv fn independent_terms(words: Vec<str>, parsed: EventTerms) -> bool {
+    let parts = parsed.groups[0]
+    if parts.len() < 3 { return true }
+    let count: u64 = 0
+    for part in parts {
+        let matched = part.terms.any { term => words.contains(term) }
+        if matched { count += 1 }
+        if count == 2 { return true }
+    }
+    false
+}
+
+// Keep a compound identifier as one match in FTS. When it occurs
+// literally, give it weight above a common word in a loose query.
+priv fn query_identifiers(query: str) -> Vec<str> {
+    let identifiers: Vec<str> = []
+    for word in compact(query).split(" ") {
+        let terms = event_query_words(word, false)
+        if terms.len() == 1 && search_words(word).len() > 1 { identifiers.push(terms[0].clone()) }
+    }
+    unique(identifiers)
+}
+
+// For loose matches, the answer often supplies the terms missing in the
+// question. Count the union once per turn, retaining a single best snippet.
+priv fn turn_coverage(thread: ArchivedThread, turn: u64, terms: Vec<str>) -> u64 {
+    let start = thread.starts[turn - 1]
+    let end = thread.starts.get(turn) ?? thread.history.len()
+    let n: u64 = 0
+    let supported: u64 = 0
+    for term in terms {
+        let occurrences: u64 = 0
+        for i in start..end {
+            if thread.words[i].contains(term) { occurrences += 1 }
+            if occurrences == 3 { break }
+        }
+        if occurrences > 0 { n += 1 }
+        if occurrences == 3 { supported += 1 }
+    }
+    // Give one additional point for corroboration across at least three
+    // messages. A single term repeated in a tool log cannot earn it.
+    if supported >= 2 { n += 1 }
+    n
+}
+
 priv struct ThreadHit {
     data: str
     rank: u64
+    reply_terms: u64 = 0
+    support: u64 = 0
+    copied_phrase: str = ""
+    copied_terms: u64 = 0
     updated: u64
+}
+
+// For strict matches, prefer terms that also occur in a reply over a
+// question alone. Count each term once per message, with a maximum of
+// three supporting messages per term to bound repeated retries.
+priv fn turn_support(mut hit: ThreadHit, thread: ArchivedThread, turn: u64, terms: Vec<str>) {
+    let start = thread.starts[turn - 1]
+    let end = thread.starts.get(turn) ?? thread.history.len()
+    for term in terms {
+        let count: u64 = 0
+        let reply = false
+        for i in start..end {
+            if !thread.words[i].contains(term) { continue }
+            count += 1
+            if thread.roles[i] == "assistant" || thread.roles[i] == "tool" { reply = true }
+            if count == 3 { break }
+        }
+        if reply { hit.reply_terms += 1 }
+        hit.support += count
+    }
+}
+
+// Find a normalized phrase copied from the opening question into
+// its answer. Require several independent conversations before treating it as
+// boilerplate. A lone exchange, an explicit phrase or a boolean search keeps
+// its original relevance. Only compare bounded prefixes of an adjacent reply.
+priv fn copied_question(mut hit: ThreadHit, thread: ArchivedThread, turn: u64, terms: Vec<str>) {
+    let start = thread.starts[turn - 1]
+    let end = thread.starts.get(turn) ?? thread.history.len()
+    if end <= start + 1 || thread.roles[start] != "user" || thread.roles[start + 1] != "assistant" { return }
+    let question = thread.words[start]
+    if question.len() < 5 { return }
+    let reply = thread.words[start + 1]
+    let prefix = reply.slice(0, std.num.min(reply.len(), 128))
+    for i in 0..=std.num.min(question.len(), 96) - 5 {
+        if question[i] == "" { continue }
+        let phrase = question.slice(i, i + 5)
+        if phrase.contains("") { continue }
+        let covered = thread_coverage(phrase, terms)
+        if covered < 2 || !event_phrase(prefix, phrase) { continue }
+        hit.copied_phrase = string_array([bw.text(thread.meta, "projectId"), string_array(phrase)])
+        hit.copied_terms = covered
+        break
+    }
+}
+
+@derive(Copy)
+priv struct Passage {
+    row: u64 = 0
+    turn: u64 = 0
+    terms: u64 = 0
+    coverage: u64 = 0
+    density: u64 = 0
+    strict: bool = false
+}
+
+// Select a later turn at equal coverage and break ties inside that turn
+// by message density. A strict match replaces any loose match.
+priv fn best_passage(thread: ArchivedThread, parsed: EventTerms, plain: bool) -> Passage {
+    let best = Passage {}
+    for t in 0..thread.starts.len() {
+        let end = thread.starts.get(t + 1) ?? thread.history.len()
+        let whole: u64 = 0
+        for i in thread.starts[t]..end {
+            let words = thread.words[i]
+            let strict = exact_event(words, parsed)
+            if !strict {
+                if best.strict || !partial_event(words, parsed.partial) { continue }
+                if plain && !independent_terms(words, parsed) { continue }
+                if plain && whole == 0 { whole = turn_coverage(thread, t + 1, parsed.positive) }
+            }
+            let terms = thread_coverage(words, parsed.positive)
+            let coverage = if !strict && plain { whole } else { terms }
+            let density = word_rank(words, parsed.positive, 0)
+            if strict == best.strict {
+                if coverage < best.coverage { continue }
+                if best.turn == t + 1 && (terms < best.terms || (terms == best.terms && density < best.density)) { continue }
+            }
+            best = Passage { row: i, turn: t + 1, terms, coverage, density, strict }
+        }
+    }
+    best
 }
 
 // A body match wins over a title match. Keep titles separate until we know whether there were
@@ -238,6 +375,9 @@ priv fn find_archived(index: ThreadIndex, input: str) -> Vec<str> fails { Proble
     let since = date_bound(bw.text(input, "since").trim(), false) ?? 0
     let until = date_bound(bw.text(input, "until").trim(), true) ?? std.u64.MAX
     let limit = history_limit(input, 12, 30)
+    let plain = !parsed.exclusion && parsed.groups.len() == 1 && parsed.positive.len() >= 3 && !needle.contains("\"")
+    let identifiers = if plain { query_identifiers(query) } else { [] }
+    let copies: Map<str, u64> = Map.new()
     let strict: Vec<ThreadHit> = []
     let partial: Vec<ThreadHit> = []
     let titles: Vec<ThreadHit> = []
@@ -256,45 +396,60 @@ priv fn find_archived(index: ThreadIndex, input: str) -> Vec<str> fails { Proble
             titles.push(ThreadHit { data: bw.put(result, "snippet", "\"\""), updated, rank: 0 })
             continue
         }
-        let best_row: u64 = 0
-        let rank: u64 = 0
-        let density: u64 = 0
-        let turn: u64 = 0
-        let selected: u64 = 0
-        let exact = false
-        for i in 0..thread.words.len() {
-            if turn < thread.starts.len() && i == thread.starts[turn] { turn += 1 }
-            let words = thread.words[i]
-            let all = exact_event(words, parsed)
-            if !all && (exact || !strict.is_empty() || !partial_event(words, parsed.partial)) { continue }
-            // Compare threads by distinct terms, so repetitive tool output cannot swamp a more complete answer.
-            // Within each thread, choose the densest passage and then the newest message with the same rank.
-            let covered = thread_coverage(words, parsed.positive)
-            let score = word_rank(words, parsed.positive, 0)
-            if all == exact && (covered < rank || (covered == rank && score < density)) { continue }
-            best_row = i
-            selected = turn
-            rank = covered
-            density = score
-            exact = all
-        }
-        if !exact && archive_title_match(title, needle, parsed) {
+        let passage = best_passage(thread, parsed, plain)
+        if !passage.strict && archive_title_match(title, needle, parsed) {
             titles.push(ThreadHit { data: bw.put(result, "snippet", bw.q("(matched title) $title")), updated, rank: 0 })
         }
+        let selected = passage.turn
         if selected == 0 { continue }
-        let snippet = hit_excerpt(thread.text[best_row], query, parsed.positive)
+        let snippet = hit_excerpt(thread.text[passage.row], query, parsed.positive)
         result = bw.put(result, "turn", "$selected")
-        let hit = ThreadHit { data: bw.put(result, "snippet", bw.q(snippet)), rank: rank + 1, updated }
-        if exact { strict.push(hit) } else { partial.push(hit) }
+        let hit = ThreadHit { data: bw.put(result, "snippet", bw.q(snippet)), rank: passage.terms + 1, updated }
+        if plain {
+            copied_question(mut hit, thread, selected, parsed.positive)
+            if hit.copied_phrase != "" {
+                let count = copies.lookup(hit.copied_phrase) ?? 0
+                copies.insert(hit.copied_phrase.clone(), count + 1)
+            }
+        }
+        if passage.strict {
+            turn_support(mut hit, thread, selected, parsed.positive)
+            strict.push(hit)
+        } else {
+            // Loose matches in logs often come from unrelated filenames. Favor
+            // dialogue and then recency when equally many terms match.
+            if one_of(thread.roles[passage.row], ["user", "assistant"]) { hit.support = 1 }
+            hit.rank += thread_coverage(thread.words[passage.row], identifiers)
+            let question = thread.words[thread.starts[selected - 1]]
+            if thread.roles[passage.row] == "assistant" && passage.terms > thread_coverage(question, parsed.positive) {
+                hit.support += 1
+            }
+            partial.push(hit)
+        }
     }
-    let matches = if strict.is_empty() { std.mem.take(mut partial) } else { std.mem.take(mut strict) }
+    // A phrase echoed in at least three visible threads counts as one
+    // shared clue. If it accounts for every strict match, retain ordinary
+    // partial matches as well so the original discussion can surface.
+    let only_copies = strict.all { row => (copies.lookup(row.copied_phrase) ?? 0) >= 3 }
+    let matches = std.mem.take(mut strict)
+    if only_copies { for row in partial { matches.push(row.clone()) } }
+    for row in mut matches {
+        if (copies.lookup(row.copied_phrase) ?? 0) >= 3 {
+            row.rank -= std.num.min(row.rank - 2, row.copied_terms - 1)
+            row.reply_terms = 0
+            row.support = 0
+        }
+    }
     let found: Set<str> = []
     for row in matches { let _ = found.insert(bw.text(row.data, "threadId")) }
     for title in titles {
         if !found.contains(bw.text(title.data, "threadId")) { matches.push(title.clone()) }
     }
     matches.sort_by { a, b =>
-        if a.rank == b.rank { b.updated.cmp(a.updated) } else { b.rank.cmp(a.rank) }
+        if a.rank != b.rank { b.rank.cmp(a.rank) }
+        else if a.reply_terms != b.reply_terms { b.reply_terms.cmp(a.reply_terms) }
+        else if a.support != b.support { b.support.cmp(a.support) }
+        else { b.updated.cmp(a.updated) }
     }
     let out: Vec<str> = []
     for row in matches {
