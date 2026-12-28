@@ -27,10 +27,10 @@ function Enable-WindowsBuildTools {
     if (!$clang) {
         $clang = Join-Path $env:ProgramFiles 'LLVM/bin/clang.exe'
         if (!(Test-Path -LiteralPath $clang -PathType Leaf)) {
-            $clang = (Get-Command clang.exe -CommandType Application -ErrorAction Stop).Source
+            $clang = (Get-Command clang.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         }
     }
-    $env:BLOOD_CC = (Get-Command $clang -CommandType Application -ErrorAction Stop).Source
+    $env:BLOOD_CC = (Get-Command $clang -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $llvm = Split-Path -Parent $env:BLOOD_CC
     $lld = Join-Path $llvm 'lld-link.exe'
     if (!(Test-Path -LiteralPath $lld -PathType Leaf)) { throw "Missing $lld. Install Clang and LLD together." }

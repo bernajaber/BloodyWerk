@@ -10,8 +10,8 @@ if ($env:GITHUB_HEAD_REF -or $env:GITHUB_REF -like 'refs/pull/*' -or
 }
 
 $Utf8 = [Text.UTF8Encoding]::new($false, $true)
-$Git = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
-$Node = (Get-Command node.exe -CommandType Application -ErrorAction Stop).Source
+$Git = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$Node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $Pair = Join-Path $Repo 'build/windows/pairwerk-windows.exe'
 $Report = Join-Path $Repo 'build/windows/parityreport.exe'
 $Out = 'build/parity/windows'
