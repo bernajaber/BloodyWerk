@@ -13,7 +13,17 @@ if [ ! -d "$q" ]; then mkdir -m 700 "$q" 2>/dev/null || test -d "$q"; fi
 if [ ! -O "$q" ] || [ -L "$q" ]; then echo 'Unsafe build queue directory.' >&2; exit 1; fi
 chmod 700 "$q"
 lock_build_file() {
-    if [ "$type" = macos ]; then /usr/bin/lockf -s "$@"; else flock "$@"; fi
+    local result=0
+    if [ "$type" = macos ]; then
+        /usr/bin/lockf -s -t 0 "$1" || result=$?
+    else
+        flock -n -E 75 "$1" || result=$?
+    fi
+    case "$result" in
+        0) return 0 ;;
+        75) return 1 ;;
+        *) echo "Could not lock a build slot (exit $result)." >&2; exit "$result" ;;
+    esac
 }
 build_clock_ms() {
     if [ "$type" = macos ]; then
@@ -41,6 +51,21 @@ esac
 # Wrapping a whole build and its individual phases must not deadlock.
 if [ "${BLOODYWERK_BUILD_ACTIVE:-}" = "$q" ]; then exec "$@"; fi
 start=$(build_clock_ms)
+# Blood serializes compilations within one checkout. Wait for that
+# checkout before taking a machine slot, so other worktrees can run.
+if [ -f workspace.blood ]; then
+    case "${1##*/}" in
+        blood|nice|test-native.sh|build.sh|ci.sh|parity.sh)
+            if [ "$type" = macos ]; then
+                workspace=$(stat -f '%d-%i' workspace.blood)
+            else
+                workspace=$(stat -c '%d-%i' workspace.blood)
+            fi
+            exec 9>>"$q/checkout-$workspace"
+            until lock_build_file 9; do sleep 0.45; done
+            ;;
+    esac
+fi
 # File-descriptor lockf can spin at high CPU on macOS when blocking.
 # Queue tickets order waiting launchers. Only the oldest probes a free slot.
 # A signal or a failed command releases the descriptor lock in the kernel.
@@ -64,7 +89,7 @@ while :; do
     case "$slots" in [1-8]) ;; *) echo 'Invalid build queue size.' >&2; exit 2 ;; esac
     for ((slot=1;slot<=slots;slot++)); do
         exec 8>>"$q/lane-$slot"
-        if lock_build_file -t 0 8; then break 2; fi
+        if lock_build_file 8; then break 2; fi
         exec 8>&-
     done
     sleep 0.25
@@ -85,7 +110,7 @@ for arg in "$@"; do
 done
 export BLOODYWERK_BUILD_ACTIVE="$q"
 rc=0
-"$@" 8>&- || rc=$?
+"$@" 8>&- 9>&- || rc=$?
 end=$(build_clock_ms)
 after=$(build_pressure)
 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
