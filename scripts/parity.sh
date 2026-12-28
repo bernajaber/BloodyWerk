@@ -26,9 +26,16 @@ if [ "$platform" = linux ] && [ -x "$root/.local/linux-wgpu/bin/clang" ]; then
 fi
 
 ./scripts/upstream.sh verify
-for tool in caseindex pairwerk parityreport; do
-    ./scripts/build-queue.sh blood --frozen build "$tool.main" --dev -o "$tmp/$tool"
-done
+# Build the small tools consecutively under one queue ticket. Release the
+# ticket before extracting the reference or installing dependencies.
+./scripts/build-queue.sh sh -ec '
+    for tool in caseindex pairwerk parityreport; do
+        blood --frozen build "$tool.main" --dev -o "$1/$tool"
+    done
+    if [ "$2" = verify ]; then
+        blood --frozen build casebook.main --dev -o "$1/casebook"
+    fi
+' parity-tools "$tmp" "$mode"
 mkdir -p "$tmp/run" "$tmp/home" "$tmp/tmp" "$tmp/ref"
 mirror="$root/.local/werk.git"
 git -C "$mirror" archive "$pin" | tar -xf - -C "$tmp/ref"
@@ -45,7 +52,12 @@ verify_reference() {
 reference_git read-tree "$pin"
 verify_reference
 "$tmp/pairwerk" plan "$tmp/run"
-if [ "$mode" = verify ]; then exit 0; fi
+if [ "$mode" = verify ]; then
+    # Extraction checks the pinned blobs, produces no execution evidence,
+    # and keeps upstream test values out of the public report.
+    "$tmp/casebook" summary "$tmp/ref"
+    exit 0
+fi
 check_checkout() {
     if [ "$(git rev-parse HEAD)" != "$revision" ] ||
         [ -n "$(git status --porcelain --untracked-files=normal -- apps packages tools parity scripts upstream workspace.blood package.lock)" ]; then
