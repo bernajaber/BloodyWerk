@@ -45,6 +45,8 @@ When **Browser** covers Chat, a question can appear directly above the browser. 
 
 In **Skills and servers**, open a server to inspect granted tools. On a large tool list, search names and descriptions or choose a subject group. The Read or Write label shows the saved grant. The icon is a hint based on the tool name.
 
+In **Issues and planning → Projects**, choose **Catch up** to see a local project's questions and outcomes. Matching prompts share a card, and each recipient has a separate **Open chat** button. Review and answer in that thread. **Resume thread** selects the last idle conversation or a previously read one. Merged pull requests come from the project's cached checkout results. Open **Pull requests → Worktrees** to refresh those results.
+
 ## Window position
 
 On a normal launch, the desktop starts at 1280 × 820 logical points or restores the last window from `window-bounds.json` in the local profile. On Apple Silicon, the desktop keeps windows spanning connected displays, fits a stranded window into the nearest available work area and restores the last zoom choice. Minimizing or entering full screen leaves the previous normal frame intact. Smoke and snapshot modes ignore this file.

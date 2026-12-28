@@ -54,8 +54,14 @@ Both reports separate thread, project, bot, feature, model, subscription and app
 - `usage-cache/YYYY-MM.json` is a disposable monthly summary of daily and hourly buckets and per-thread spend. It is written atomically with `bw.save` and invalidated by stream metadata changes, local offset changes or a backwards clock jump beyond its retained hours. Missing hourly or spend data triggers a rebuild. Detailed `rows` still come from the JSONL file.
 - Dates use the supplied clock's historical zone offset, with UTC as fallback when the clock cannot resolve a zone. Millisecond timestamps must fit Blood's nonnegative signed-nanosecond range. Counters saturate at `u64` limits. Costs use IEEE-754 doubles, as in Werk.
 - `thread_usage(meta, events)` reconstructs turn-day groups from supplied snapshots, excluding inherited turns. `legacy_rows(meta, events, models)` and `dream_rows(dreams, models)` produce approximate v1 rows at base rates. The models object maps each settings ID to `{modelId, modelName, apiModel, providerId, price}`. Missing descriptors keep the original IDs and unknown rates. The host supplies these snapshots explicitly.
-- `import_legacy(root, records_json)` accepts an explicit batch. The host uses `import_once(root, snapshot)` to read historical workspace steps and legacy dreaming only on first access, under a profile import lock. Threads already metered by a native agent or memory call are excluded from transcript reconstruction. The importer groups writes by month and publishes `usage/imported.json` after success. A retry with the same snapshot subtracts already persisted occurrences and preserves legitimate duplicates.
+- `import_legacy(root, records_json)` accepts an explicit batch. The host uses `import_once(root, snapshot)` to read historical workspace steps and legacy dreaming only on first access, under a profile import lock. Threads already metered by a native agent or memory call are excluded from transcript reconstruction. The importer groups writes by month and publishes `usage/imported.json` after success. A retry subtracts already persisted occurrences and preserves legitimate duplicates. If a catalogue label or price changes during recovery, the first saved quote remains intact. A malformed regular marker is retried under the import lock. A marker that cannot be read safely blocks migration.
 - Host calls retain their selected model name and known bot owner at write time. `ownership(bots, threads)` builds an accounting lookup for older rows from local project, conversation and `privateTo` bindings. This fallback is applied when reading a report and never overwrites a stamped owner or grants access. The optional spend listener is scoped to a recording call. The desktop refreshes its own reports through the two RPCs.
+
+## Desktop usage
+
+The sidebar uses the last five local days of saved usage. Opening Usage also loads hourly records for Today and Last 24h. The 7, 30 and 90 day ranges use local dates. A refresh retains the previous valid report until the latest request succeeds. Workspace changes and live context or memory steps schedule a refresh. Once loaded, the closed page coalesces these updates into at most one daily report request per 15 seconds. A local day change also reloads the sidebar.
+
+The page groups priced calls by model, project, bot, thread and call kind. Project filters exclude bot work. A task average counts a thread once in the chosen window, and a bot average counts each bot once. A chart reference line weights each bucket by its active owners. Tokens include input and output, with cache reads already part of input. Missing prices and calls that ended before reporting have separate counts. Plan equivalents are part of the displayed total and shown separately from API charges.
 
 ## Privacy boundaries
 
@@ -69,11 +75,19 @@ After a saved turn appends its events, the host counts new tool completions and 
 
 The host also counts successful task, mod, page comment, script, scratchpad and bot actions. It skips polling and rejected operations. Thread and worktree creation totals distinguish user, agent, bot and import sources. A new board conversation has its own source. Moving an existing thread onto a board or editing a bot adds no creation count. The only placement counters describe a thread with a worktree and a local worktree. Import batches count each newly registered checkout once. Branch names, locations, titles, provider IDs and action payloads stay out of the counter file.
 
-`scrub_string`, `scrub_properties`, `scrub_error` and `unlink_properties` are pure inspection helpers. They redact recognizable secrets and addresses, filter sensitive keys recursively, and restrict anonymous interview properties. String matching is best effort. The counter store and feedback preview independently restrict what can be retained. `linux_release` and `os_info` derive coarse OS and distribution hints from supplied data without reading system configuration.
+`scrub_string`, `scrub_properties`, `scrub_property_graph`, `scrub_error` and `unlink_properties` are pure inspection helpers. They redact recognizable secrets and addresses, filter sensitive keys recursively, and restrict anonymous interview properties. String matching is best effort. The counter store and feedback preview independently restrict what can be retained. `linux_release` and `os_info` derive coarse OS and distribution hints from supplied data without reading system configuration.
 
 `diagnostics(root, context)` accepts optional host-supplied runtime fields, counts, `providers`, `mcpServers` and an `events` array. It retains at most 60 recognized operational events, generalizes MCP tool names, drops free-form errors, and summarizes the last 16 KiB of `startup.log` by level. `redactedSecretsCount` counts recognized secret substitutions. The no-argument RPC has no attached workspace snapshot, so unavailable counts and lists default to zero and empty, nullable fields to null and `nodeVersion` to `n/a`. The generic source defaults to `web`. No settings or thread files are opened to infer these values.
 
 The local review window keeps up to five random IDs and one-hour expiry times in `feedback/reviews.json`. The report contents, feedback text and contact details are never persisted. Feedback and interview delivery are deliberately disabled. A valid request receives a rejection, never a synthetic success.
+
+## In-process telemetry observers
+
+`TelemetryClient.new` takes explicit observer targets and starts disabled unless the caller opts in. The application supplies only `LocalCounters`, which checks saved profile consent again at write time. An empty observer list stays disabled. `telemetry_policy` reports environment eligibility separately from the profile preference.
+
+An embedding that provides its own `TelemetryObservers` service can manage account scopes, merge sanitized process fields and process deferred captures. Identity labels live only in memory. Queued captures retain the label from capture time. Disabling a scope discards its pending work and leaves other scopes alone. Re-enabling the base starts a new load generation if the previous load was cancelled. Interview captures require a separate UUID and retain only approved build and form fields.
+
+`browser_event` inspects an in-memory adapter envelope and can preserve its ingestion fields. Keep that result out of logs and storage. `BufferedObserver` accepts a caller-provided asynchronous `TelemetryWriter` and tracks an outstanding write until completion or its timeout, including after a threshold flush. The owner calls `TelemetryBatch.tick` to service an interval. The package ships no remote writer. The HTTP fixtures use only temporary loopback listeners.
 
 ## Source mapping and verification
 
@@ -83,7 +97,7 @@ The local review window keeps up to five random IDs and one-hour expiry times in
 | `packages/host/src/{usage,usage-ledger,composition/usage}.ts` | `legacy.blood`, `import.blood`, `store.blood`, `report.blood`, `observer.blood` |
 | `apps/cli/src/commands/print.ts` and `docs/cli-ci-contract.md` | `summary.blood` |
 | Host usage and feedback handlers and `protocol/src/host-api/feedback.ts` | `rpc.blood`, `feedback.blood` |
-| `packages/telemetry/src/{config,client,events,scrub,os-info}.ts` and host `pii-scan.ts` | `telemetry.blood`, `tools.blood`, `scrub.blood`, `properties.blood`, `os_info.blood` |
+| `packages/telemetry/src/{config,client,events,scrub,os-info}.ts` and host `pii-scan.ts` | `telemetry.blood`, `client*.blood`, `tools.blood`, `scrub.blood`, `properties.blood`, `property_graph.blood`, `os_info.blood` |
 
 Run the following from the port workspace root when the isolated verification helper is present.
 

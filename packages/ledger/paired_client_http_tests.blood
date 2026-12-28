@@ -1,0 +1,122 @@
+namespace ledger
+
+priv fn upload_exercise(mode: UploadMode, options: BatchOptions)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.r#test.Asserts } fails { std.sys.IoError } {
+    let log = std.sync.Mutex.new<UploadLog>(UploadLog {})
+    let buffer = std.sync.Mutex.new<TelemetryBatch>(TelemetryBatch.new(options))
+    defer { let _ = log.into_inner() }
+    defer { let _ = buffer.into_inner() }
+    run_upload(mode, log, buffer)?
+}
+
+priv fn run_upload(mode: UploadMode, log: std.sync.Mutex<UploadLog>, buffer: std.sync.Mutex<TelemetryBatch>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.r#test.Asserts } fails { std.sys.IoError } {
+    let count: u64 = if mode == .Retry { 2 } else { 1 }
+    let listener = upload_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let (sent, served) = scope {
+        let server = fork { upload_server(listener, count, mode, log) }
+        let sender = fork { upload_worker(port, count, log) }
+        provide { FixtureWriter(log) } {
+            provide { BufferedObserver(buffer) } {
+                let c = TelemetryClient.new([TelemetryTarget { name: "buffer" }], true, "host_1")
+                match mode {
+                    .Retry => {
+                        assert c.track("first_event")
+                        c.flush()
+                        let first = log.with { t => t.clone() }
+                        assert first.hits == 1 && first.received.is_empty() && first.jobs[0].state == .Failed
+                        assert c.track("second_event")
+                        c.flush()
+                        let second = log.with { t => t.clone() }
+                        assert second.hits == 2 && second.received == ["second_event"]
+                        assert second.jobs[1].state == .Complete
+                        c.shutdown()
+                    }
+                    .NoReply => {
+                        assert c.track("hung_event")
+                        let start = batch_now()
+                        c.shutdown()
+                        let elapsed = batch_now() - start
+                        assert elapsed < 1000
+                        let stuck = log.with { t => t.clone() }
+                        assert stuck.jobs.len() == 1 && stuck.jobs[0].cancelled && stuck.jobs[0].timeout_ms == 5000
+                        assert stuck.received.is_empty()
+                    }
+                    .Delayed => {
+                        assert c.track("threshold_event")
+                        let flight = log.with { t => t.clone() }
+                        assert !flight.completed && flight.jobs.len() == 1 && flight.jobs[0].state == .Pending
+                        assert buffer.with({ b => b.active.is_some() && b.queue.is_empty() })
+                        c.shutdown()
+                        let done = log.with { t => t.clone() }
+                        assert done.completed && done.received == ["threshold_event"]
+                        assert done.jobs[0].state == .Complete && !done.jobs[0].cancelled
+                    }
+                }
+                assert !c.enabled() && !c.track("after_shutdown")
+            }
+        }
+        (sender.join_ok(), server.join_ok())
+    }
+    assert sent && served && log.with({ t => t.hits == count })
+}
+
+test "Telemetry buffer recovers quietly after HTTP failure and bounds shutdown on an unanswered socket" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            upload_exercise(.Retry, BatchOptions { interval_ms: 0, request_timeout_ms: 500, shutdown_timeout_ms: 500 })?
+            upload_exercise(.NoReply, BatchOptions { interval_ms: 0, request_timeout_ms: 5000, shutdown_timeout_ms: 150 })?
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "Telemetry shutdown awaits an in flight threshold batch even with an empty pending queue" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        upload_exercise(.Delayed, BatchOptions { flush_at: 1, interval_ms: 0, request_timeout_ms: 2000, shutdown_timeout_ms: 2000 })?
+    }
+}
+
+
+priv fn check_observer_scopes(log: std.sync.Mutex<UploadLog>, buffer: std.sync.Mutex<TelemetryBatch>)
+    needs { std.sys.Clock, std.sys.Clock.TestControl, std.r#test.Asserts } {
+    provide { FixtureWriter(log) } {
+        provide { BufferedObserver(buffer) } {
+            let c = TelemetryClient.new([TelemetryTarget { name: "buffer" }], true)
+            assert c.add_scope("a", "alpha") && c.add_scope("b", "beta")
+            assert c.track("first", "{}", "a")
+            assert log.with({ t => t.jobs.is_empty() })
+            std.sys.Clock.Test.advance(std.time.millis(99))
+            buffer.with { mut b => b.tick() }
+            assert log.with({ t => t.jobs.is_empty() })
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            buffer.with { mut b => b.tick() }
+            assert log.with({ t => t.jobs.len() == 1 && !t.jobs[0].cancelled })
+            assert c.track("second", "{}", "b") && c.track("third", "{}", "a")
+            c.set_enabled(false, "a")
+            assert buffer.with({ b => b.active.is_none() && b.queue.len() == 1 })
+            std.sys.Clock.Test.advance(std.time.millis(100))
+            buffer.with { mut b => b.tick() }
+            let state = log.with { t => t.clone() }
+            assert state.jobs.len() == 2 && state.jobs[0].cancelled
+            let batch = bw.items(bw.raw(state.jobs[1].body, "batch"))
+            assert batch.len() == 1 && bw.text(batch[0], "event") == "second"
+            assert bw.text(batch[0], "distinct_id") == "beta"
+            log.with { mut t => t.jobs[1].state = .Complete }
+            c.shutdown()
+            assert !log.with({ t => t.jobs[1].cancelled })
+        }
+    }
+}
+
+test "Telemetry buffer interval honors opt out for a queued and in flight scope without losing its peer" {
+    provide { std.sys.Clock.Test } {
+        let log = std.sync.Mutex.new<UploadLog>(UploadLog {})
+        let buffer = std.sync.Mutex.new<TelemetryBatch>(TelemetryBatch.new(BatchOptions { interval_ms: 100 }))
+        check_observer_scopes(log, buffer)
+        let _ = log.into_inner()
+        let _ = buffer.into_inner()
+    }
+}

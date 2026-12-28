@@ -16,7 +16,12 @@ priv struct UsageChoice {
 priv struct UsagePanel {
     clock: UsageCalendar = UsageCalendar {}
     serial: u64 = 0
+    requested_at: u64 = 0
+    refresh_at: u64 = 0
     daily: UsageSource = UsageSource {}
+    active_thread: ThreadReading = ThreadReading {}
+    seen_run: u64 = 0
+    seen_rows: u64 = 0
     hourly: UsageSource = UsageSource {}
     period: UsageRange = .Month
     metric: str = "spend"
@@ -32,6 +37,9 @@ priv struct UsagePanel {
     sidebar: Vec<UsageAmount> = []
     choices: Map<str, Vec<UsageChoice>> = Map.new()
     hide_deleted: bool = false
+    show_deleted_bots: bool = false
+    thread_query: str = ""
+    thread_models: Map<str, str> = Map.new()
     notes: bool = false
 }
 
@@ -103,10 +111,26 @@ priv fn usage_sidebar_totals(mut panel: UsagePanel) {
     panel.sidebar = usage_daily_totals(panel.daily.entries, usage_last_days(panel.clock, 5))
 }
 
+priv fn usage_changed(mut s: State) {
+    if s.usage.serial == 0 { return }
+    // Coalesce rapid workspace updates and limit closed-page history
+    // reads to once per fifteen seconds. Opening the page always bypasses
+    // this delay so the first hourly report is immediately available.
+    let earliest = if s.page == .Usage { 0u64 } else { s.usage.requested_at.saturating_add(15_000) }
+    s.usage.refresh_at = std.num.max(s.now.saturating_add(250), earliest)
+}
+
+priv fn usage_request(mut s: State, optional: bool) {
+    if optional && s.usage.daily.ready { usage_changed(mut s); return }
+    usage_enqueue(mut s, optional)
+}
+
 /// Use the same host request path as the rest of the application. Keep the
 /// last good report visible and discard a response overtaken by a refresh.
 priv fn usage_enqueue(mut s: State, optional: bool) {
     s.usage.serial += 1
+    s.usage.requested_at = s.now
+    s.usage.refresh_at = 0
     let tag = "usage-${s.usage.serial}"
     s.queue.retain { req => req.purpose != .Usage }
     s.usage.daily.pending = tag.clone()
@@ -116,6 +140,7 @@ priv fn usage_enqueue(mut s: State, optional: bool) {
         s.usage.hourly.pending = tag.clone()
         s.queue.push(Request { purpose: .Usage, method: "getUsageHourly", args: "[]", context: tag,
             cwd: s.cwd.clone(), revision: s.revision, run: s.run_number, optional })
+        usage_thread_models(mut s.usage)
         usage_redraw(mut s)
     } else { s.usage.hourly.pending = "" }
 }
@@ -135,6 +160,21 @@ priv fn usage_received(mut source: UsageSource, body: str, hourly: bool) {
     source.error = ""
 }
 
+priv fn usage_thread_models(mut panel: UsagePanel) {
+    let models = Map.new<str, str>()
+    for row in panel.daily.entries {
+        if row.feature == "agent" && !row.thread_id.is_empty() && !row.model_name.is_empty() {
+            models.insert(row.thread_id.clone(), row.model_name.clone())
+        }
+    }
+    for row in panel.hourly.entries {
+        if row.feature == "agent" && !row.thread_id.is_empty() && !row.model_name.is_empty() {
+            models.insert(row.thread_id.clone(), row.model_name.clone())
+        }
+    }
+    panel.thread_models = models
+}
+
 priv fn usage_reply(mut s: State, req: Request, reply: str) {
     let hourly = req.method == "getUsageHourly"
     if !hourly && req.method != "getUsage" { return }
@@ -144,23 +184,53 @@ priv fn usage_reply(mut s: State, req: Request, reply: str) {
     if hourly { usage_received(mut s.usage.hourly, body, true) }
     else {
         usage_received(mut s.usage.daily, body, false)
+        if s.usage.daily.error.is_empty() { s.usage.active_thread = usage_active_reading(s, req) }
         usage_sidebar_totals(mut s.usage)
     }
-    if s.page == .Usage { usage_redraw(mut s) }
+    if s.page == .Usage {
+        usage_thread_models(mut s.usage)
+        usage_redraw(mut s)
+    }
+}
+
+/// A streamed context step follows a provider call. Treat it only as an
+/// invalidation. Prices and tokens come from the persisted report, never
+/// from the streamed transcript or from text in an assistant message.
+priv fn usage_turn_progress(mut s: State) {
+    if !s.running || s.usage.serial == 0 || s.run_thread.is_empty() { return }
+    let end = s.live_events.len()
+    if s.usage.seen_run != s.run_number || s.usage.seen_rows > end {
+        s.usage.seen_run = s.run_number
+        s.usage.seen_rows = 0
+    }
+    let start = s.usage.seen_rows
+    s.usage.seen_rows = end
+    for i in start..end {
+        let row = s.live_events[i]
+        if !row.contains("context.updated") && !row.contains("memory.updated") { continue }
+        let kind = bw.text(row, "type")
+        if (kind == "context.updated" || kind == "memory.updated") && bw.text(row, "sessionId") == s.run_thread {
+            usage_changed(mut s)
+            return
+        }
+    }
 }
 
 priv fn usage_tick(mut s: State) -> bool needs { std.sys.Clock } {
+    usage_turn_progress(mut s)
     let before = s.usage.clock.now
-    if s.now >= before && s.now - before < 60_000 && usage_hour(s.now) == s.usage.clock.hour { return false }
+    let due = s.usage.refresh_at != 0 && s.now >= s.usage.refresh_at
+    if !due && s.now >= before && s.now - before < 60_000 && usage_hour(s.now) == s.usage.clock.hour { return false }
     let day = std.i64.div_floor(s.now.to_i64() + usage_offset(s.now), USAGE_DAY)
     let next_day = day != s.usage.clock.day
     if !next_day && usage_hour(s.now) == s.usage.clock.hour {
         s.usage.clock.now = s.now
-        return false
+        if due { usage_enqueue(mut s, true) }
+        return due
     }
     s.usage.clock = usage_calendar(s.now)
     if next_day { usage_sidebar_totals(mut s.usage) }
-    if s.page == .Usage || next_day { usage_enqueue(mut s, true) }
+    if s.page == .Usage || next_day || due { usage_enqueue(mut s, true) }
     true
 }
 
@@ -183,16 +253,17 @@ priv fn usage_pick(mut panel: UsagePanel, key: str, value: str) -> bool {
     match key {
         "project" => {
             panel.filters.project = value.clone()
-            if !value.is_empty() { panel.filters.bot = "" }
+            panel.filters.bot = ""
         }
         "bot" => {
             panel.filters.bot = value.clone()
-            if !value.is_empty() { panel.filters.project = "" }
+            panel.filters.project = ""
         }
         "model" => panel.filters.model = value.clone()
         "kind" => panel.filters.kind = value.clone()
         _ => return false
     }
+    panel.selection = ""
     true
 }
 
@@ -248,7 +319,18 @@ priv fn usage_action(mut s: State, key: str, value: str) {
             if !known && !value.is_empty() { return }
             s.usage.selection = if value == s.usage.selection { "" } else { value.clone() }
         }
-        "usage-hide" => { s.usage.hide_deleted = !s.usage.hide_deleted; return }
+        "usage-hide" => { s.usage.hide_deleted = !s.usage.hide_deleted; s.usage.thread_limit = 8; return }
+        "usage-deleted-bots" => {
+            s.usage.show_deleted_bots = !s.usage.show_deleted_bots
+            s.usage.breakdown_limit = 8
+            return
+        }
+        "usage-query" => {
+            if value.len() > 1024 { return }
+            s.usage.thread_query = value.clone()
+            s.usage.thread_limit = 8
+            return
+        }
         "usage-notes" => { s.usage.notes = !s.usage.notes; return }
         "usage-more-choices" => { s.usage.menu_limit = s.usage.menu_limit.saturating_add(20); return }
         "usage-more-groups" => { s.usage.breakdown_limit = s.usage.breakdown_limit.saturating_add(16); return }

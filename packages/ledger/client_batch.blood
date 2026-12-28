@@ -1,0 +1,142 @@
+/// Bounded, ordered dispatch for an explicitly installed asynchronous
+/// observer. The application uses synchronous local counters by default.
+namespace ledger
+
+@derive(Copy)
+pub struct BatchOptions {
+    pub flush_at: u64 = 20,
+    pub interval_ms: u64 = 10_000,
+    pub request_timeout_ms: u64 = 5_000,
+    pub shutdown_timeout_ms: u64 = 500,
+}
+
+@derive(Copy, Eq)
+pub enum WriteStatus { Pending, Complete, Failed }
+
+/// These calls return immediately. The observer owns the outstanding job
+/// until status resolves it or cancel releases it. There is no built-in
+/// remote transport.
+pub service TelemetryWriter {
+    fn submit(samples: Vec<TelemetrySample>, timeout_ms: u64) -> u64 fails { TelemetryFault }
+    fn status(ticket: u64) -> WriteStatus fails { TelemetryFault }
+    fn cancel(ticket: u64)
+}
+
+@derive(Copy)
+priv struct PendingWrite { ticket: u64, deadline: u64, group: u64 }
+
+pub struct TelemetryBatch {
+    priv options: BatchOptions,
+    priv queue: Vec<TelemetrySample> = [],
+    priv active: Option<PendingWrite> = .None,
+    priv next_flush: u64 = 0,
+    priv enabled: bool = false,
+    priv closed: bool = false,
+}
+
+pub fn TelemetryBatch.new(options: BatchOptions = BatchOptions {}) -> TelemetryBatch {
+    let config = options
+    config.flush_at = std.num.clamp(config.flush_at, 1, 256)
+    config.request_timeout_ms = std.num.clamp(config.request_timeout_ms, 1, 60_000)
+    config.shutdown_timeout_ms = std.num.clamp(config.shutdown_timeout_ms, 1, 60_000)
+    TelemetryBatch { options: config }
+}
+
+priv fn batch_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn cancel_batch(mut b: TelemetryBatch) needs { TelemetryWriter } {
+    if b.active is .Some(job) { TelemetryWriter.cancel(job.ticket) }
+    b.active = .None
+    b.queue.clear()
+}
+
+priv fn check_write(mut b: TelemetryBatch, now: u64) needs { TelemetryWriter } {
+    let .Some(job) = b.active else { return }
+    let status = TelemetryWriter.status(job.ticket) ?? WriteStatus.Failed
+    if status == .Pending && now < job.deadline { return }
+    if status != .Complete { TelemetryWriter.cancel(job.ticket) }
+    b.active = .None
+}
+
+priv fn send_batch(mut b: TelemetryBatch, now: u64) needs { TelemetryWriter } {
+    if b.queue.is_empty() || b.active.is_some() { return }
+    let timeout = b.options.request_timeout_ms
+    // Keep each in-flight job within a single consent scope. Revoking
+    // one account can then cancel its write without losing a peer's work.
+    let group = b.queue[0].group
+    let n: u64 = 1
+    while n < b.queue.len() && b.queue[n].group == group { n += 1 }
+    let result = try TelemetryWriter.submit(b.queue.slice(0, n), timeout)
+    b.queue = b.queue.slice(n, b.queue.len())
+    if result is .Ok(ticket) {
+        b.active = .Some(PendingWrite { ticket, group, deadline: now.saturating_add(timeout) })
+    }
+}
+
+/// Poll from the owning event loop. A threshold capture also polls here
+/// synchronously so the queue drains without waiting for a timer tick.
+pub fn TelemetryBatch.tick(mut b: TelemetryBatch) needs { TelemetryWriter, std.sys.Clock } {
+    if !b.enabled || b.closed { return }
+    let now = batch_now()
+    check_write(mut b, now)
+    if b.queue.len() >= b.options.flush_at || (b.options.interval_ms != 0 && now >= b.next_flush) {
+        send_batch(mut b, now)
+    }
+}
+
+priv fn drain_batch(mut b: TelemetryBatch, budget: u64) needs { TelemetryWriter, std.sys.Clock } {
+    let end = batch_now().saturating_add(budget)
+    let polls = budget
+    while b.active.is_some() || !b.queue.is_empty() {
+        let now = batch_now()
+        check_write(mut b, now)
+        if now >= end || polls == 0 { cancel_batch(mut b); break }
+        polls -= 1
+        send_batch(mut b, now)
+        if b.active.is_some() { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+
+priv fn batch_notice(mut b: TelemetryBatch, message: TelemetryNotice) -> bool needs { TelemetryWriter, std.sys.Clock } {
+    if b.closed { return false }
+    match message {
+        .Enabled(value) => {
+            b.enabled = value
+            if !value { cancel_batch(mut b) }
+        }
+        .DropScope(group) => {
+            b.queue.retain { sample => sample.group != group }
+            if b.active is .Some(job) && job.group == group {
+                TelemetryWriter.cancel(job.ticket)
+                b.active = .None
+            }
+        }
+        .Capture(sample) => {
+            if !b.enabled { return false }
+            b.tick()
+            if b.queue.len() >= 256 { return false }
+            if b.queue.is_empty() { b.next_flush = batch_now().saturating_add(b.options.interval_ms) }
+            b.queue.push(sample.clone())
+            b.tick()
+        }
+        .Flush => {
+            let budget = b.options.request_timeout_ms
+            if b.enabled { drain_batch(mut b, budget) }
+        }
+        .Shutdown => {
+            let budget = b.options.shutdown_timeout_ms
+            if b.enabled { drain_batch(mut b, budget) }
+            b.closed = true
+            b.enabled = false
+        }
+        _ => ()
+    }
+    true
+}
+
+pub layer BufferedObserver(buffer: std.sync.Mutex<TelemetryBatch>): TelemetryObservers
+    needs { std.sys.Clock, TelemetryWriter } {
+    fn notify(_name: str, message: TelemetryNotice) -> bool fails { TelemetryFault } {
+        buffer.with { mut batch => batch_notice(mut batch, message) }
+    }
+}
