@@ -49,6 +49,10 @@ The host ignores paths outside the project when grouping `stagePaths` and `unsta
 
 Selective commits build a private index from HEAD and refresh only the selected paths in the real index. A subfolder's staged commit uses a private copy that excludes other folders. Final changes in that copy carry back to the real index only for files that still match the planned version. Independently staged changes stay intact. Repository hooks remain disabled.
 
+Thread diffs resolve successful tool edits by file and replay them against the same pinned Git blobs used to display each diff. Batches contain up to 32 paths. Each blob is read by byte length and checked for binary data before decoding. A missing HEAD entry stays distinct from a tracked empty file.
+
+Whole-checkout status uses porcelain v2 to read the branch, revision, upstream distances, changed paths and conflict counts together. On Git 2.37 or newer the status command can refresh the index's untracked directory cache. Project-scoped path queries retain NUL-delimited output and leave optional index writes off.
+
 The shared-file choices are `own` (default), `skip` and `all`. As in Werk, `own` splits a file only when edit replay accounts for its full disk contents. An inseparable file is included whole. Choose `skip` to omit it. `stageForAgent` first reports other staged files without changing them. Pass `include` or `unstage` to decide what to do with those paths. Discard skips known shared files and non-Git files.
 
 | Project and worktree methods | Arguments | Value |
@@ -122,8 +126,8 @@ The protocol reference is Werk's `packages/protocol/src/host-api/{ipc-channels,i
 
 | Blood tests | Werk behavior and test sources |
 | --- | --- |
-| `git_tests`, `safety_tests`, `checkout_tests` | `src/locate-file.ts`, `src/git/parse.ts`, thread handlers, `test/git-parse.test.ts`, `test/git-host.test.ts` |
-| `diff_tests`, `remote_tests` | `src/git/thread-git/local.ts`, `test/file-diffs.test.ts`, `test/branch-log.test.ts`, `test/thread-branches.test.ts` |
-| `index_tests`, `shared_tests` | `src/git/thread-commit.ts`, `test/thread-commit.test.ts` |
+| `git_tests`, `safety_tests`, `checkout_tests`, `parse_tests`, `status_tests` | `src/locate-file.ts`, `src/git/parse.ts`, thread handlers, `test/git-parse.test.ts`, `test/worktrees.test.ts` |
+| `diff_tests`, `history_tests`, `transfer_tests`, `remote_tests` | `src/git/thread-git/local.ts`, `test/file-diffs.test.ts`, `test/branch-log.test.ts` |
+| `index_tests`, `shared_tests`, `thread_commit_tests` | `src/git/thread-commit.ts`, `test/thread-commit.test.ts` |
 | `worktrees_tests`, `integrate_tests`, `conflicts_tests` | `src/worktrees/worktrees.ts`, `src/worktrees/worktree-service.ts`, `src/git/conflicts.ts`, `test/worktrees.test.ts`, `test/worktree-service.test.ts`, and the stale-ID guard in `build/upstream/werk.patch` |
 | `jobs_tests` | `src/git/git-queue.ts`, `test/git-queue.test.ts` |
