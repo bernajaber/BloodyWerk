@@ -1,0 +1,256 @@
+namespace tasks
+
+pub struct BotSubscription {
+    bot: str
+    thread: str
+    trigger: str
+    revision: str
+    proof: BotEventProof
+    cursor: Option<str> = .None
+    missing_cursor: bool = false
+    pending: bool = false
+    drain_at: u64 = std.u64.MAX
+    paused: bool = false
+}
+
+priv fn bot_subscription(row: str) -> BotSubscription {
+    let cursor: Option<str> = if bw.raw(row,"cursor") != "null" { .Some(bw.text(row,"cursor")) } else { .None }
+    BotSubscription { bot: bw.text(row,"botId"), thread: bw.text(row,"threadId"), trigger: bw.text(row,"id"),
+        revision: bw.text(row,"revision"), proof: saved_proof(row), cursor, pending: !bw.items(bw.raw(row,"pending")).is_empty(),
+        missing_cursor: has(row,"cursor") && cursor.is_none(), paused: bw.text(row,"status").starts_with("Paused") }
+}
+
+priv fn bot_public_view(db: State, bot: str) -> str {
+    let visible = public_thread(db,bot)
+    let triggers = bw.items(bw.raw(visible,"triggers"))
+    let changed = false
+    for i in 0..triggers.len() {
+        let trigger = triggers[i]
+        if bw.text(bw.raw(trigger,"when"),"source") != "mcp" { continue }
+        let row = by_id(subscriptions(db),bw.text(trigger,"id"))
+        let status = if !bw.flag(trigger,"enabled") { "Off" } else if active_subscription(bot,trigger,row) {
+            let health = bw.text(row,"status")
+            if health.is_empty() { health = "Connecting" }
+            let count = bw.items(bw.raw(row,"pending")).len()
+            if count > 0 { health.push(" · $count pending") }
+            if count >= BOT_EVENT_LIMIT { health.push(" · Inbox full") }
+            if has(row,"coverage") { health.push(" · ${bw.text(row,"coverage")}") }
+            health
+        } else { "Paused: check app permissions and account" }
+        triggers[i] = bw.put(without(trigger,["gathered"]),"health",bw.q(status))
+        changed = true
+    }
+    if changed { bw.put(visible,"triggers",array(triggers)) } else { visible }
+}
+
+priv fn same_subscription(row: str, token: BotSubscription) -> bool {
+    !token.revision.is_empty() && token.revision == bw.text(row,"revision") && token.bot == bw.text(row,"botId") &&
+        token.thread == bw.text(row,"threadId") && token.trigger == bw.text(row,"id") && token.proof.condition == bw.raw(row,"when") &&
+        token.proof.source == bw.text(row,"sourceHash") && token.proof.descriptor == bw.text(row,"eventHash") &&
+        token.proof.snapshot == bw.text(row,"snapshotHash")
+}
+
+priv fn bot_event_receipt(db: State, thread: str, id: str) -> bool {
+    for event in bw.items(bw.raw(thread_meta(db,thread),"events")) {
+        let intent = bw.raw(event,"intent")
+        if bw.text(event,"type") == "turn.started" && bw.text(intent,"kind") == "trigger" &&
+            bw.text(intent,"deliveryId") == id { return true }
+    }
+    for item in db.history {
+        if bw.text(item,"taskThreadId") == thread && bw.text(bw.raw(item,"intent"),"deliveryId") == id { return true }
+    }
+    false
+}
+
+/// A queued task and the cursor it consumes are written in one commit. The
+/// durable queue owns delivery after that point, including worker retries.
+priv fn drain_bot_events(mut db: State, row: str, bot: str, current: BotSnapshot, now: u64) -> str
+    needs { std.sys.Random } fails { Error } {
+    let pending = bw.items(bw.raw(row,"pending"))
+    if pending.is_empty() { return row.clone() }
+    let id = bw.text(pending[0],"id")
+    let thread = bw.text(bot,"threadId")
+    if id.is_empty() || !id.starts_with("${bw.text(row,"revision")}/") { fail bad("Invalid app event delivery.") }
+    let triggers = bw.items(bw.raw(bot,"triggers"))
+    let trigger = by_id(triggers,bw.text(row,"id"))
+    if !active_subscription(bot,trigger,row) { fail bad("This subscription is no longer current.") }
+    let minutes = bw.num(trigger,"gather")
+    let count = if minutes == 0 { 1 } else { std.num.min(pending.len(),30) }
+    let next = bw.put(row,"pending",array(pending.slice(count,pending.len())))
+    if bot_event_receipt(db,thread,id) { return next }
+    if busy(db,thread) || !bw.items(bw.raw(thread_meta(db,thread),"queued")).is_empty() ||
+        now < bw.num(pending[0],"at").saturating_add(minutes.saturating_mul(60_000)) { return row.clone() }
+    let gathered = without(trigger,["gathered"])
+    let keys: Vec<str> = []
+    let report = false
+    for i in 0..count {
+        let item = pending[i]
+        let event = app_event_item(row,item,current,id)
+        if event == "null" { continue }
+        if bw.flag(event,"reportOnly") { report = true }
+        if has(item,"key") { keys.push(bw.text(item,"key")) }
+        gathered = gather_event(gathered,event,bw.num(item,"at"))
+    }
+    let batch = bw.items(bw.raw(bw.raw(gathered,"gathered"),"events"))
+    if batch.is_empty() { return next }
+    let posted = post_trigger(mut db,bot,trigger,batch,0,now)?
+    if posted == trigger { return row.clone() }
+    upsert(mut triggers,posted)
+    upsert(mut db.bots,bw.put(bot,"triggers",array(triggers)))
+    let deliveries = bw.items(bw.raw(row,"deliveries"))
+    let receipt = "{\"id\":${bw.q(id)},\"keys\":${std.json.encode(keys)},\"reportOnly\":$report}"
+    deliveries.push(bw.put(receipt,"stream",bw.raw(row,"stream")))
+    bw.put(next,"deliveries",array(last_rows(deliveries,256,1_048_576)))
+}
+
+priv fn apply_bot_event(mut db: State, root: str, token: BotSubscription, frame: BotEventFrame, now: u64)
+    needs { BotConnections, std.sys.Random } fails { Error } {
+    let rows = subscriptions(db)
+    let row = by_id(rows,token.trigger)
+    let bot = by_id(db.bots,token.bot)
+    let closing = frame.phase == "paused" || frame.phase == "disconnected"
+    if !same_subscription(row,token) || !subscription_matches(db,row) || !BotConnections.supported() ||
+        (!closing && !BotConnections.current(root,bot,token.proof)) { fail bad("This subscription is no longer current.") }
+    if frame.stream.is_empty() || frame.stream.len() > 200 { fail bad("Invalid app event stream.") }
+    if frame.phase != "active" && frame.phase != "opening" &&
+        (bw.text(row,"stream") != frame.stream || (!closing && bw.text(row,"status") != "Listening")) {
+        fail bad("This app stream is not active.")
+    }
+    let when = bw.raw(row,"when")
+    let snapshot = if token.proof.snapshot.is_empty() { "null" } else { frame.snapshot.clone() }
+    let current = event_snapshot(bot,when,snapshot) catch { Error { .. } => BotSnapshot {} }
+    match frame.phase {
+        "opening" => {
+            row = bw.put(row,"stream",bw.q(frame.stream))
+            row = bw.put(row,"status",bw.q("Connecting"))
+        }
+        "active" => {
+            let missing = has(row,"cursor") && bw.raw(row,"cursor") == "null"
+            row = bw.put(row,"stream",bw.q(frame.stream))
+            row = bw.put(row,"status",bw.q("Listening"))
+            row = bw.put(row,"since","${frame.since}")
+            if frame.gap || missing { row = event_reconcile(row,current,frame.stream,now)? }
+            if !has(row,"cursor") { row = bw.put(row,"cursor","null") }
+        }
+        "event" => { row = event_arrived(row,bot,frame,now)? }
+        "heartbeat" | "idle" => ()
+        "paused" | "disconnected" => {
+            let status = if frame.phase == "paused" { "Paused: check app permissions and account" } else { "Disconnected" }
+            row = bw.put(row,"status",bw.q(status))
+        }
+        _ => fail bad("Unknown app stream action.")
+    }
+    if bw.text(row,"status") == "Listening" {
+        row = event_cursor(row,frame.cursor)?
+        row = drain_bot_events(mut db,row,bot,current,now)?
+    }
+    upsert(mut rows,row)
+    save_subscriptions(mut db,rows)
+}
+
+priv fn subscription_frame(root: str, token: BotSubscription, frame: BotEventFrame)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, BotConnections } fails { Error } {
+    let path = std.path.join(root,"tasks.json")
+    let lock = acquire(root,path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let raw = read_document(path,encode_state(initial()))?
+    let db = decode_state(raw)?
+    apply_bot_event(mut db,root,token,frame,bw.now())?
+    verify_queue(db)?
+    persist(path,raw,encode_state(db))?
+}
+
+/// Only the authenticated connector worker calls this entry. It is not a
+/// method in either the public RPC catalog or the tasksEvent adapter.
+pub fn deliver_bot_event(root: str, token: BotSubscription, frame: BotEventFrame) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, BotConnections } {
+    if !bw.local_path(root) || frame.event.len() > 4_194_304 || frame.snapshot.len() > 16_777_216 ||
+        !bw.unique_json(frame.event) || !bw.unique_json(frame.snapshot) { return bw.err("Invalid app event.") }
+    subscription_frame(root,token,frame) catch { Error { message, .. } => return bw.err(message) }
+    bw.ok("null")
+}
+
+priv fn read_subscription_state(root: str) -> State needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(root,"tasks.json")
+    let lock = acquire(root,path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    decode_state(read_document(path,encode_state(initial()))?)?
+}
+
+/// Read-only worker tickets. Providers and renderers never see source hashes,
+/// revisions, cursor data, or the contents of another bot's private inbox.
+pub fn bot_subscriptions(root: str) -> Vec<BotSubscription> needs { std.sys.Fs } {
+    let result: Vec<BotSubscription> = []
+    let db = read_subscription_state(root) catch { Error { .. } => return [] }
+    for row in subscriptions(db) {
+        if !subscription_matches(db,row) { continue }
+        let token = bot_subscription(row)
+        if token.pending && !busy(db,token.thread) && bw.items(bw.raw(thread_meta(db,token.thread),"queued")).is_empty() {
+            let bot = by_id(db.bots,token.bot)
+            let trigger = by_id(bw.items(bw.raw(bot,"triggers")),token.trigger)
+            let first = bw.at(bw.raw(row,"pending"),0)
+            token.drain_at = bw.num(first,"at").saturating_add(bw.num(trigger,"gather").saturating_mul(60_000))
+        }
+        result.push(token)
+    }
+    result
+}
+
+priv fn active_bot_delivery(db: State, root: str, token: BotSubscription, delivery: str, dispatch: str)
+    -> str needs { BotConnections } {
+    let row = by_id(subscriptions(db),token.trigger)
+    if !same_subscription(row,token) || !subscription_matches(db,row) || !BotConnections.supported() ||
+        !BotConnections.current(root,by_id(db.bots,token.bot),token.proof) || bw.text(row,"status") != "Listening" { return "null" }
+    let record = by_id(bw.items(bw.raw(row,"deliveries")),delivery)
+    if bw.text(row,"stream") != bw.text(record,"stream") { return "null" }
+    for job in db.queue {
+        if !dispatch.is_empty() && bw.text(job,"id") == dispatch && bw.text(job,"botId") == token.bot && bw.text(job,"triggerId") == token.trigger &&
+            bw.text(job,"status") != "queued" && !has(job,"workerTicket") &&
+            bw.text(bw.raw(job,"intent"),"deliveryId") == delivery { return record }
+    }
+    "null"
+}
+
+pub fn bot_delivery(root: str, token: BotSubscription, delivery: str, dispatch: str) -> str needs { std.sys.Fs, BotConnections } {
+    let db = read_subscription_state(root) catch { Error { .. } => return "null" }
+    active_bot_delivery(db,root,token,delivery,dispatch)
+}
+
+/// Consume one exact approval before transport I/O. A crash cannot turn a
+/// resumed card or a detached process into a second write to the app.
+priv fn consume_bot_approval(root: str, token: BotSubscription, delivery: str, dispatch: str, approval: str)
+    needs { std.sys.Fs, BotConnections } fails { Error } {
+    let path = std.path.join(root,"tasks.json")
+    let lock = acquire(root,path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let raw = read_document(path,encode_state(initial()))?
+    let db = decode_state(raw)?
+    let record = active_bot_delivery(db,root,token,delivery,dispatch)
+    let used = bw.items(bw.raw(record,"used"))
+    if record == "null" || bw.flag(record,"reportOnly") || approval.len() != 64 || !std.enc.is_lower_hex(approval) ||
+        used.contains(bw.q(approval)) || used.len() >= 128 { fail bad("This app write is no longer approved.") }
+    used.push(bw.q(approval))
+    let rows = subscriptions(db)
+    let row = by_id(rows,token.trigger)
+    let deliveries = bw.items(bw.raw(row,"deliveries"))
+    upsert(mut deliveries,bw.put(record,"used",array(used)))
+    upsert(mut rows,bw.put(row,"deliveries",array(deliveries)))
+    save_subscriptions(mut db,rows)
+    persist(path,raw,encode_state(db))?
+}
+
+pub fn consume_bot_write(root: str, token: BotSubscription, delivery: str, dispatch: str, approval: str)
+    -> bool needs { std.sys.Fs, BotConnections } {
+    (try consume_bot_approval(root,token,delivery,dispatch,approval)).is_ok()
+}
+
+pub fn bot_event_relevant(token: BotSubscription, record: str, snapshot: str) -> bool {
+    if record == "null" || bw.flag(record,"reportOnly") { return false }
+    if !has(token.proof.condition,"recovery") { return true }
+    let bot = "{\"id\":${bw.q(token.bot)},\"threadId\":${bw.q(token.thread)}}"
+    let current = event_snapshot(bot,token.proof.condition,snapshot) catch { Error { .. } => return false }
+    let keys = bw.items(bw.raw(record,"keys"))
+    if !current.available || keys.is_empty() { return false }
+    for key in keys { if !current.values.contains(bw.unquote(key)) { return false } }
+    true
+}
