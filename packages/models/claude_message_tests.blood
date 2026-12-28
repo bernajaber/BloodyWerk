@@ -1,0 +1,122 @@
+namespace models
+
+test "Werk assembles nonstreaming Messages, returns SSE on request and surfaces truncation and dropped streams" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let prefix = "${cli_start("msg_test")}${cli_text("hello")}"
+        let full = "$prefix${cli_complete()}"
+        let input = r#"{"model":"claude-sonnet-4-6","max_tokens":64,"temperature":0.2,"stop_sequences":["STOP"],"tool_choice":{"type":"auto"},"messages":[{"role":"user","content":"hi"}]}"#
+        let once = cli_round_trip(ClaudeMessage { body: input }, [cli_reply(full)])?
+        let response = cli_response(once)?
+        assert response.status == 200 && bw.text(response.headers, "content-type") == "application/json"
+        let assembled = response.text()?
+        assert bw.text(assembled, "id") == "msg_test"
+        assert bw.text(bw.at(bw.raw(assembled, "content"), 0), "text") == "hello"
+        assert bw.text(assembled, "stop_reason") == "end_turn"
+        assert bw.num(bw.raw(assembled, "usage"), "output_tokens") == 5 && bw.num(bw.raw(assembled, "usage"), "input_tokens") == 10
+        assert once.requests.len() == 1
+        let sent = request_body(once.requests[0])
+        assert bw.raw(sent, "temperature") == "0.2" && bw.raw(sent, "stop_sequences") == r#"["STOP"]"#
+        assert bw.raw(sent, "tool_choice") == r#"{"type":"auto"}"#
+        let stream = ClaudeMessage { body: bw.put(CLI_USER, "stream", "true") }
+        let live = cli_round_trip(stream, [cli_reply(full)])?
+        let streamed = cli_response(live)?
+        assert streamed.status == 200 && bw.text(streamed.headers, "content-type") == "text/event-stream"
+        assert streamed.text()?.contains("message_stop")
+        let truncated = cli_round_trip(ClaudeMessage { body: CLI_USER }, [cli_reply(prefix)])?
+        let .Err(err) = truncated.response else { fail problem("Accepted incomplete events.") }
+        assert err.message.contains("ended unexpectedly")
+        let dropped = cli_round_trip(stream, [cli_reply(prefix, "", true)])?
+        let broken = cli_response(dropped)?
+        assert broken.status == 200 && (try broken.text()).is_err()
+    }
+}
+
+test "Werk drops sampling for enabled or adaptive CLI thinking and keeps all three settings when explicitly disabled" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let body = r#"{"model":"claude-haiku-4-5","max_tokens":4000,"stream":true,"temperature":0.3,"top_p":0.9,"top_k":40,"messages":[{"role":"user","content":"hi"}]}"#
+        for inferred in [r#"{"type":"enabled","budget_tokens":3999}"#, r#"{"type":"adaptive"}"#] {
+            let result = cli_round_trip(ClaudeMessage { body: body.clone(), inferred_thinking: inferred.clone() }, [cli_reply(CLI_STOP)])?
+            let response = cli_response(result)?
+            assert response.status == 200 && response.text()?.contains("message_stop")
+            let captured = request_body(result.requests[0])
+            assert bw.raw(captured, "thinking") == inferred && bw.num(captured, "max_tokens") == 4000
+            for key in ["temperature", "top_p", "top_k"] { assert !bw.keys(captured).contains(key) }
+        }
+        let disabled = bw.put(body, "thinking", r#"{"type":"disabled"}"#)
+        let call = ClaudeMessage { body: disabled, inferred_thinking: r#"{"type":"adaptive"}"# }
+        let result = cli_round_trip(call, [cli_reply(CLI_STOP)])?
+        let response = cli_response(result)?
+        assert response.status == 200 && response.text()?.contains("message_stop")
+        let captured = request_body(result.requests[0])
+        assert bw.raw(captured, "temperature") == "0.3" && bw.raw(captured, "top_p") == "0.9"
+        assert bw.num(captured, "top_k") == 40
+    }
+}
+
+test "Werk remaps forced tool names, maps SSE rate limits and rejects unfinished tool arguments" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tools = r#"[{"name":"read_file","description":"Read a file","input_schema":{"type":"object","properties":{}}}]"#
+        let body = bw.put(bw.put(CLI_USER, "tools", tools), "tool_choice", r#"{"type":"tool","name":"read_file"}"#)
+        let limit = cli_event(r#"{"type":"error","error":{"type":"rate_limit_error","message":"Slow down"}}"#)
+        let fake = CliScript { before: cli_plan("alice@example.com", "max"), version: "" }
+        let rate = cli_round_trip(ClaudeMessage { body }, [cli_reply(limit)], false, .Some(fake.clone()))?
+        let response = cli_response(rate)?
+        assert response.status == 429
+        let choice = bw.raw(request_body(rate.requests[0]), "tool_choice")
+        assert choice == r#"{"type":"tool","name":"mcp__loop__read_file"}"#
+        let broken = cli_start("msg_1", 1)
+        broken.push(cli_event(r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"mcp__loop__read_file","input":{}}}"#))
+        broken.push(cli_event(r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#))
+        broken.push(cli_event(r#"{"type":"content_block_stop","index":0}"#))
+        broken.push(CLI_STOP)
+        let failure = cli_round_trip(ClaudeMessage { body: CLI_USER }, [cli_reply(broken)], false, .Some(fake))?
+        let .Err(err) = failure.response else { fail problem("Accepted malformed tool JSON.") }
+        assert err.message.contains("malformed tool_use input JSON")
+    }
+}
+
+test "Werk preserves output schema, strict client tools and server tools across multiline SSE" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let sse = "event: message_start\ndata: {\"type\":\"message_start\",\ndata: \"message\":{\"id\":\"msg_ml\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":2,\"output_tokens\":3}}}\n\n"
+        sse.push(cli_text("multiline ok"))
+        sse.push(cli_event(r#"{"type":"content_block_stop","index":0}"#))
+        sse.push(CLI_STOP)
+        let format = r#"{"type":"json_schema","schema":{"type":"object"}}"#
+        let server_tool = r#"{"type":"web_search_20250305","name":"web_search","max_uses":3}"#
+        let local = r#"{"name":"read_file","description":"Read a file","input_schema":{"type":"object","properties":{}},"strict":true}"#
+        let body = r#"{"model":"claude-sonnet-4-6","max_tokens":128,"top_p":0.9,"top_k":40,"messages":[{"role":"user","content":"hi"}]}"#
+        let request = bw.put(bw.put(body, "output_format", format), "tools", "[$local,$server_tool]")
+        let round = cli_round_trip(ClaudeMessage { body: request }, [cli_reply(sse)])?
+        let response = cli_response(round)?
+        let json = response.text()?
+        assert response.status == 200 && bw.text(bw.at(bw.raw(json, "content"), 0), "text") == "multiline ok"
+        let captured = request_body(round.requests[0])
+        assert bw.raw(captured, "top_p") == "0.9" && bw.num(captured, "top_k") == 40
+        assert bw.raw(captured, "output_format") == format
+        let sent = bw.items(bw.raw(captured, "tools"))
+        assert sent.len() == 2 && bw.text(sent[0], "name") == "mcp__loop__read_file"
+        assert bw.flag(sent[0], "strict") && bw.flag(sent[0], "eager_input_streaming") && sent[1] == server_tool
+    }
+}
+
+test "Werk merges only allowed beta options and preserves retry and rate limit stream headers" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let body = r#"{"model":"claude-opus-4-6","stream":true,"messages":[{"role":"user","content":"hi"}]}"#
+        let request = ClaudeMessage {
+            body, native_betas: "claude-code-20250219,oauth-2025-04-20", requested_betas: "fast-mode-2026-02-01,disallowed-beta-1",
+        }
+        let opening = r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-opus-4-6","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}}"#
+        let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}"#
+        let sse = "${cli_event(opening)}${cli_event(delta)}$CLI_STOP"
+        let headers = "retry-after: 5\r\nanthropic-ratelimit-requests-remaining: 42\r\n"
+        let status = r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max","email":"u@example.com","accountId":"acc-1"}"#
+        let round = cli_round_trip(request, [cli_reply(sse, headers)], false, .Some(CliScript { before: status }))?
+        let response = cli_response(round)?
+        assert response.status == 200 && bw.text(response.headers, "retry-after") == "5"
+        assert bw.text(response.headers, "anthropic-ratelimit-requests-remaining") == "42"
+        assert response.text()?.contains("message_stop")
+        assert round.requests.len() == 1
+        assert round.requests[0].contains("\r\nanthropic-beta: claude-code-20250219,oauth-2025-04-20,fast-mode-2026-02-01\r\n")
+        assert !round.requests[0].contains("disallowed-beta-1")
+    }
+}

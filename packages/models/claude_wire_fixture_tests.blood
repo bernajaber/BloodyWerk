@@ -1,0 +1,173 @@
+/// Native transport for the fixtures only. The destination is a freshly
+/// bound loopback socket. No process environment or provider client is used.
+namespace models
+
+priv const CLI_USER: str = r#"{"model":"claude-sonnet-4-6","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#
+priv const CLI_STOP: str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+priv const CLI_UNAUTHORIZED: str = r#"{"type":"error","error":{"type":"authentication_error","message":"token expired"}}"#
+
+priv fn cli_event(raw: str) -> str { "event: ${bw.text(raw, "type")}\ndata: $raw\n\n" }
+
+priv fn cli_start(id: str, input: u64 = 10) -> str {
+    cli_event("{\"type\":\"message_start\",\"message\":{\"id\":${bw.q(id)},\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":$input,\"output_tokens\":1}}}")
+}
+
+priv fn cli_text(text: str) -> str {
+    let chunks = cli_event(r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#)
+    chunks.push(cli_event("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${bw.q(text)}}}"))
+    chunks
+}
+
+priv fn cli_complete(output: u64 = 5) -> str {
+    let events = cli_event("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":$output}}")
+    "$events$CLI_STOP"
+}
+
+priv fn cli_reply(body: str, extra: str = "", dropped: bool = false) -> str {
+    let length = body.len() + (if dropped { 1 } else { 0 })
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: $length\r\n${extra}Connection: close\r\n\r\n$body"
+}
+
+priv fn cli_closed() -> ClaudePacket { ClaudePacket { status: 0, frames: [.Reset] } }
+
+priv struct FixtureWire {
+    port: u16,
+    attempts: bool = false,
+    stall_dir: str = "",
+    child_dir: str = "",
+}
+
+priv fn cli_stop_child(dir: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/cat")
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(["LC_ALL=C"])
+    cmd.timeout_ns = 3_000_000_000
+    let child = std.sys.spawn_stdin(cmd)?
+    let stop = r#"{"type":"stream_event","event":{"type":"message_stop"}}"#
+    child.write_all(stop) catch { e => { child.abort(); fail e } }
+    let output = child.close()?
+    output.status is .Code(0) && output.stdout == stop && bw.save("$dir/child-stop", output.stdout)
+}
+
+priv fn cli_packet(wire: FixtureWire, post: ClaudePost) -> ClaudePacket
+    needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(wire.port), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    let request = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:${wire.port}\r\nContent-Type: application/json\r\n"
+    if wire.attempts { request.push("Authorization: Bearer attempt-${post.attempt}\r\n") }
+    if !post.betas.is_empty() { request.push("anthropic-beta: ${post.betas}\r\n") }
+    request.push("Content-Length: ${post.body.len()}\r\nConnection: close\r\n\r\n${post.body}")
+    std.sys.Net.send(client, request)?
+    std.sys.Net.set_nonblocking(client, true)?
+    let deadline = std.sys.Clock.now() + 4_000_000_000
+    let bytes = std.bytes.Bytes.new()
+    let frames: Vec<ClaudeFrame> = []
+    let status: u64 = 0
+    let headers = "{}"
+    let length: u64 = 0
+    let read: u64 = 0
+    let at: u64 = 0
+    let exited = false
+    while std.sys.Clock.now() < deadline && bytes.len() < 2_000_000 {
+        let n = std.sys.Net.recv(client, mut bytes) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)); continue }
+                break
+            }
+        }
+        if n == 0 { break }
+        let raw = bytes.to_str() ?? continue
+        if status == 0 {
+            let end = raw.find("\r\n\r\n") ?? continue
+            let lines = raw[..end].clone().lines()
+            if lines.is_empty() { return cli_closed() }
+            let first = lines[0].split(" ")
+            if first.len() < 2 { return cli_closed() }
+            status = std.num.parse_u64(first[1]) ?? 0
+            for i in 1..lines.len() {
+                let pair = lines[i].split_once(":") ?? continue
+                headers = bw.put(headers, std.text.ascii_lower_str(pair.before), bw.q(pair.after.trim()))
+            }
+            length = std.num.parse_u64(bw.text(headers, "content-length")) ?? 0
+            at = end + 4
+        }
+        if raw.len() > at {
+            frames.push(.Bytes(raw[at..].clone()))
+            read += raw.len() - at
+            at = raw.len()
+        }
+        if !exited && !wire.child_dir.is_empty() && read > 0 {
+            if !cli_stop_child(wire.child_dir)? { return cli_closed() }
+            frames.push(.ChildExited)
+            exited = true
+        }
+        if read >= length { break }
+    }
+    frames.push(if status > 0 && length == read { .End } else { .Reset })
+    ClaudePacket { status, headers, frames }
+}
+
+// An inert pipe reader with no input models a child that never emits a
+// second request. A failure to start, wait or record the timeout fails the test.
+priv fn cli_stalled_child(dir: str, budget: u64) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    if budget > 4_000 { return false }
+    let cmd = std.sys.command("/bin/cat")
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(["LC_ALL=C"])
+    cmd.timeout_ns = 5_000_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer child.abort()
+    let pid = child.pid()
+    if child.wait_within(budget * 1_000_000)? is .None {
+        std.sys.Fs.write_atomic("$dir/stalled.pid", "$pid")?
+        std.sys.Fs.write_atomic("$dir/budget", "$budget")?
+        return false
+    }
+    true
+}
+
+priv layer TraceWire(wire: FixtureWire): ClaudeMessages needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    fn exchange(post: ClaudePost) -> ClaudePacket { cli_packet(wire, post) ?? cli_closed() }
+    fn retry_within(timeout_ms: u64) -> bool {
+        if wire.stall_dir.is_empty() { return timeout_ms > 0 }
+        cli_stalled_child(wire.stall_dir, timeout_ms) ?? false
+    }
+}
+
+priv fn cli_review_reply(mut cache: ClaudeCache, mut turn: ClaudeTurn, now: u64 = 1000) -> ClaudeResponse
+    needs { ClaudeTranscript, ClaudeMessages } fails { ClaudeWireError } {
+    recorded_claude_reply(mut cache, mut turn, now) catch {
+        ClaudeCliError { message, .. } => fail bad_claude_wire(message),
+        ClaudeWireError { message } => fail ClaudeWireError { message },
+    }
+}
+
+priv struct WireResult {
+    response: Result<ClaudeResponse, ClaudeWireError>,
+    requests: Vec<str>,
+}
+
+priv fn cli_round_trip(call: ClaudeMessage, replies: Vec<str>, attempts: bool = false, script: Option<CliScript> = .None) -> WireResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let wire = FixtureWire { port: std.sys.Net.local_port(listener)?, attempts }
+    let version = if attempts { "9.9.9 (Claude Code)" } else { "2.1.280 (Claude Code)" }
+    let fixture = script ?? CliScript { before: cli_plan("user@example.com", "max"), version }
+    let turn = ClaudeTurn { request: call.clone(), start_timeout_ms: 10_000 }
+    let cache = ClaudeCache {}
+    provide { RecordedCli(fixture), TraceWire(wire) } {
+        scope {
+            let server = fork { serve(listener, replies) }
+            let response = try cli_review_reply(mut cache, mut turn)
+            WireResult { response, requests: server.join_ok() }
+        }
+    }
+}
+
+priv fn cli_response(value: WireResult) -> ClaudeResponse fails { ClaudeWireError } {
+    match value.response {
+        .Ok(response) => response.clone(),
+        .Err(err) => fail err.clone(),
+    }
+}

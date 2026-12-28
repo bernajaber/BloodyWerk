@@ -1,0 +1,154 @@
+/// Assemble recorded Messages events independently of the live provider
+/// adapter. JSON and streamed callers share the wire name translation.
+namespace models
+
+priv struct ClaudeBlock {
+    index: u64,
+    body: str,
+    text: str = "",
+    thinking: str = "",
+    signature: str = "",
+    tool_input: str = "",
+}
+
+priv struct ClaudeAssembly {
+    message: str = "",
+    stopped: bool = false,
+    failed: str = "",
+    indexes: Map<u64, u64> = Map.new(),
+    blocks: Vec<ClaudeBlock> = [],
+}
+
+priv fn cli_response_status(event: str) -> u64 {
+    match bw.text(bw.raw(event, "error"), "type") {
+        "invalid_request_error" => 400,
+        "authentication_error" => 401,
+        "permission_error" => 403,
+        "not_found_error" => 404,
+        "request_too_large" => 413,
+        "rate_limit_error" => 429,
+        "overloaded_error" => 529,
+        _ => 502,
+    }
+}
+
+priv fn cli_update_message(mut state: ClaudeAssembly, event: str) {
+    if state.message.is_empty() { return }
+    let delta = bw.raw(event, "delta")
+    for entry in fields(delta, 64) {
+        if entry.key == "stop_reason" || entry.key == "stop_sequence" {
+            state.message = bw.put(state.message, entry.key, entry.value)
+        }
+    }
+    let usage = bw.raw(state.message, "usage")
+    let counts = fields(bw.raw(event, "usage"), 64)
+    if !counts.is_empty() {
+        if usage == "null" { usage = "{}" }
+        for entry in counts { usage = bw.put(usage, entry.key, entry.value) }
+        state.message = bw.put(state.message, "usage", usage)
+    }
+}
+
+priv fn cli_flush_input(mut block: ClaudeBlock) fails { ClaudeWireError } {
+    if bw.text(block.body, "type") != "tool_use" { return }
+    if !block.tool_input.is_empty() {
+        if !object_args(block.tool_input) {
+            fail bad_claude_wire("Claude upstream returned malformed tool_use input JSON.")
+        }
+        block.body = bw.put(block.body, "input", block.tool_input)
+        block.tool_input.clear()
+    } else if bw.raw(block.body, "input") == "null" {
+        block.body = bw.put(block.body, "input", "{}")
+    }
+}
+
+priv fn cli_append_delta(mut block: ClaudeBlock, delta: str) fails { ClaudeWireError } {
+    match bw.text(delta, "type") {
+        "text_delta" => block.text.push(bw.text(delta, "text")),
+        "thinking_delta" => block.thinking.push(bw.text(delta, "thinking")),
+        "signature_delta" => block.signature.push(bw.text(delta, "signature")),
+        "input_json_delta" => {
+            block.tool_input.push(bw.text(delta, "partial_json"))
+            if block.tool_input.len() > MAX_ARGS { fail bad_claude_wire("Recorded tool input exceeded the size limit.") }
+        }
+        _ => (),
+    }
+}
+
+priv fn cli_restore_name(event: str, names: ClaudeNames) -> str {
+    if bw.text(event, "type") != "content_block_start" { return event.clone() }
+    let block = bw.raw(event, "content_block")
+    if bw.text(block, "type") != "tool_use" { return event.clone() }
+    let .Some(name) = names.original.lookup(bw.text(block, "name")) else { return event.clone() }
+    bw.put(event, "content_block", bw.put(block, "name", bw.q(name)))
+}
+
+priv fn cli_collect(mut state: ClaudeAssembly, event: str) fails { ClaudeWireError } {
+    let kind = bw.text(event, "type")
+    match kind {
+        "error" => state.failed = event.clone(),
+        "message_start" => {
+            let message = bw.raw(event, "message")
+            if message.starts_with("{") { state.message = bw.put(message, "content", "[]") }
+        }
+        "message_delta" => cli_update_message(mut state, event),
+        "message_stop" => state.stopped = true,
+        "content_block_start" | "content_block_delta" | "content_block_stop" => {
+            let index = std.num.parse_u64(bw.raw(event, "index")) catch { std.Malformed { .. } | std.Overflow { .. } => return }
+            if kind == "content_block_start" {
+                if state.blocks.len() >= MAX_PARTS || state.indexes.contains(index) {
+                    fail bad_claude_wire("Too many or repeated recorded content blocks.")
+                }
+                let body = bw.raw(event, "content_block")
+                if !body.starts_with("{") { return }
+                state.indexes.insert(index, state.blocks.len())
+                state.blocks.push(ClaudeBlock { index, body })
+            } else if state.indexes.lookup(index) is .Some(slot) {
+                if kind == "content_block_delta" { cli_append_delta(mut state.blocks[slot], bw.raw(event, "delta"))? }
+                else { cli_flush_input(mut state.blocks[slot])? }
+            }
+        }
+        _ => (),
+    }
+}
+
+priv fn cli_finish_json(mut state: ClaudeAssembly) -> (u64, str) fails { ClaudeWireError } {
+    if !state.failed.is_empty() { return (cli_response_status(state.failed), state.failed.clone()) }
+    if state.message.is_empty() || !state.stopped {
+        fail bad_claude_wire("Claude upstream stream ended unexpectedly before completion.")
+    }
+    state.blocks.sort_by { a, b => a.index.cmp(b.index) }
+    let content: Vec<str> = []
+    for block in mut state.blocks {
+        cli_flush_input(mut block)?
+        for (key, value) in [("text", block.text.clone()), ("thinking", block.thinking.clone()), ("signature", block.signature.clone())] {
+            if !value.is_empty() {
+                let combined = "${bw.text(block.body, key)}$value"
+                block.body = bw.put(block.body, key, bw.q(combined))
+            }
+        }
+        content.push(block.body.clone())
+    }
+    (200, bw.put(state.message, "content", array(content)))
+}
+
+priv fn cli_assemble(sse: str, names: ClaudeNames) -> (u64, str) fails { ClaudeWireError } {
+    let data = ""
+    let state = ClaudeAssembly {}
+    let offset: u64 = 0
+    loop {
+        let end = sse.find_from("\n", offset) ?? sse.len()
+        let line = sse[offset..end].trim_end()
+        if line.starts_with("data:") {
+            if !data.is_empty() { data.push("\n") }
+            data.push(if line.starts_with("data: ") { line[6..] } else { line[5..] })
+        }
+        if (line.is_empty() || end == sse.len()) && !data.is_empty() {
+            if data != "[DONE]" && bw.unique_json(data) { cli_collect(mut state, cli_restore_name(data, names))? }
+            data.clear()
+        }
+        if end == sse.len() { break }
+        offset = end + 1
+    }
+    cli_finish_json(mut state)?
+}

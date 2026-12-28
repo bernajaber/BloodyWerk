@@ -1,0 +1,136 @@
+namespace models
+
+test "Recorded error events preserve the provider classification and never imply a completed message" {
+    for (code, expected) in [("invalid_request_error",400u64),("authentication_error",401),("permission_error",403),
+        ("not_found_error",404),("request_too_large",413),("rate_limit_error",429),("overloaded_error",529),("other",502)] {
+        let raw = "{\"type\":\"error\",\"error\":{\"type\":${bw.q(code)}}}"
+        let (status, response) = cli_assemble(cli_event(raw), ClaudeNames {})?
+        assert status == expected && response == raw
+    }
+    assert (try cli_assemble(CLI_STOP, ClaudeNames {})).is_err()
+    assert (try cli_assemble(cli_complete(), ClaudeNames {})).is_err()
+}
+
+test "Recorded tool events round trip long names and fragmented arguments in index order" {
+    let long_name = std.text.repeat("a", 64)
+    let tools = "[{\"name\":${bw.q(long_name)}}]"
+    let call = ClaudeMessage { body: bw.put(CLI_USER, "tools", tools) }
+    let names = ClaudeNames {}
+    let post = cli_post(call, mut names)?
+    let wire = bw.text(bw.at(bw.raw(post.body, "tools"), 0), "name")
+    assert wire.starts_with("mcp__loop__") && wire.len() == 61
+    let stream = cli_start("msg_tools")
+    let block = "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":${bw.q(wire)},\"input\":{}}"
+    stream.push(cli_event("{\"type\":\"content_block_start\",\"index\":2,\"content_block\":$block}"))
+    for piece in ["{\"path\":", "\"one\"}"] {
+        stream.push(cli_event("{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${bw.q(piece)}}}"))
+    }
+    stream.push(cli_event(r#"{"type":"content_block_stop","index":2}"#))
+    stream.push(cli_text("before"))
+    stream.push(CLI_STOP)
+    let (status, body) = cli_assemble(stream.replace("\n", "\r\n"), names)?
+    let content = bw.items(bw.raw(body, "content"))
+    assert status == 200 && content.len() == 2 && bw.text(content[0], "text") == "before"
+    assert bw.text(content[1], "name") == long_name && bw.raw(content[1], "input") == r#"{"path":"one"}"#
+    let rewritten = cli_stream_names(stream, names)
+    assert rewritten.contains(long_name) && !rewritten.contains(wire)
+}
+
+test "Recorded inputs exclude unrelated fields, reject incomplete history and ignore unapproved beta values" {
+    let request = bw.put(bw.put(CLI_USER, "private", bw.q("excluded")), "base_url", bw.q("excluded"))
+    let names = ClaudeNames {}
+    let message = ClaudeMessage { body: request, native_betas: "native-a,native-a", requested_betas: "other,fast-mode-a,fast-mode-a" }
+    let post = cli_post(message, mut names)?
+    assert !post.body.contains("excluded") && post.betas == "native-a,fast-mode-a"
+    let assistant = r#"{"messages":[{"role":"assistant","content":"done"}]}"#
+    assert (try cli_post(ClaudeMessage { body: assistant }, mut names)).is_err()
+    assert (try cli_post(ClaudeMessage { body: r#"{"messages":[],"messages":[]}"# }, mut names)).is_err()
+    let headers = cli_public_headers(r#"{"retry-after":"3","set-cookie":"private","authorization":"private","server":"private"}"#, "text/event-stream")
+    assert !headers.contains("private") && bw.text(headers, "retry-after") == "3"
+}
+
+test "Recorded account checks expire at thirty seconds and are scoped to the source and expected account" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("claude-check-lifetime-")?
+        defer temp.close_quiet()
+        let counter = "${temp.path()}/status-count"
+        let cache = ClaudeCache { source: "private-one", config_dir: "one" }
+        provide { AccountReports(counter.clone(), "2.1.280") } {
+            cli_check_trace(mut cache, 100)?
+            cli_check_trace(mut cache, 30_099)?
+            assert bw.load(counter, "") == "1"
+            cli_check_trace(mut cache, 30_100)?
+            assert bw.load(counter, "") == "2"
+            cache.source = "private-two"
+            cli_check_trace(mut cache, 30_101)?
+            cache.config_dir = "two"
+            cli_check_trace(mut cache, 30_102)?
+            assert bw.load(counter, "") == "4"
+            cache.expected_account = "other-user"
+            let .Err(err) = try cli_check_trace(mut cache, 30_103) else { fail problem("Changed account accepted.") }
+            assert err.problem == .WrongAccount && cache.checked is .None
+        }
+    }
+}
+
+test "Offline Claude recordings require ordered phases and do not consume an unrelated success" {
+    let version = ClaudeCapture { stdout: "2.1.280 (Claude Code)" }
+    let status = ClaudeCapture { stdout: cli_plan("recorded@example.com", "pro") }
+    let verified = ClaudeCapture { stdout: CLI_GOOD }
+    let recording: Vec<ClaudeRecord> = [
+        .Capture(.Version, version.clone()), .Capture(.Status, status.clone()), .Capture(.Verify, verified.clone()),
+        .Capture(.Version, version.clone()), .Capture(.Status, status.clone()),
+        .Reply(ClaudePacket { status: 200, frames: [.Bytes(cli_start("test")), .ChildExited, .Bytes(CLI_STOP), .End] }),
+    ]
+    provide { ClaudeRecording(recording) } {
+        let label = review_claude_connection(ClaudeReview {})?
+        assert label.email == "recorded@example.com"
+        let cache = ClaudeCache { expected_account: label.account_id }
+        let turn = ClaudeTurn { request: ClaudeMessage { body: CLI_USER } }
+        let response = recorded_claude_reply(mut cache, mut turn, 1)?
+        assert response.status == 200 && bw.text(response.text()?, "id") == "test"
+    }
+    let wrong: Vec<ClaudeRecord> = [.Capture(.Status, status), .Capture(.Version, version), .Capture(.Verify, verified)]
+    provide { ClaudeRecording(wrong) } {
+        let .Err(err) = try review_claude_connection(ClaudeReview {}) else { fail problem("Unexpected phase.") }
+        assert err.problem == .Missing
+    }
+    let cancelled: Vec<ClaudeRecord> = [.Cancel]
+    provide { ClaudeRecording(cancelled) } {
+        let .Err(err) = try review_claude_connection(ClaudeReview {}) else { fail problem("Expected pre-abort.") }
+        assert err.problem == .Canceled
+    }
+}
+
+test "A recorded retry must appear before the admission deadline and follow a matching rejection" {
+    for (elapsed, expected) in [(999u64, 200u64), (1000, 401), (1001, 401)] {
+        let status = cli_plan("user@example.com", "max")
+        let recorded: Vec<ClaudeRecord> = [
+            .Capture(.Version, ClaudeCapture { stdout: "2.1.280" }),
+            .Capture(.Status, ClaudeCapture { stdout: status }),
+            .Reply(ClaudePacket { status: 401, frames: [.Bytes(CLI_UNAUTHORIZED), .End] }),
+            .RetryAfter(elapsed),
+            .Reply(ClaudePacket { status: 200, frames: [.Bytes(cli_start("ok")), .Bytes(CLI_STOP), .End] }),
+        ]
+        provide { ClaudeRecording(recorded) } {
+            let turn = ClaudeTurn { request: ClaudeMessage { body: CLI_USER }, start_timeout_ms: 1000 }
+            let cache = ClaudeCache {}
+            let response = recorded_claude_reply(mut cache, mut turn, 1000)?
+            assert response.status == expected
+            assert cache.checked.is_some() == (expected == 200)
+        }
+    }
+    let other: Vec<ClaudeRecord> = [
+        .Capture(.Version, ClaudeCapture { stdout: "2.1.280" }),
+        .Capture(.Status, ClaudeCapture { stdout: cli_plan("user@example.com", "max") }),
+        .Reply(ClaudePacket { status: 401, frames: [.Bytes(r#"{"error":{"type":"different"}}"#), .End] }),
+        .RetryAfter(0),
+        .Reply(ClaudePacket { status: 200, frames: [.Bytes(cli_start("wrong")), .Bytes(CLI_STOP), .End] }),
+    ]
+    provide { ClaudeRecording(other) } {
+        let turn = ClaudeTurn { request: ClaudeMessage { body: CLI_USER } }
+        let cache = ClaudeCache {}
+        assert recorded_claude_reply(mut cache, mut turn, 1000)?.status == 401
+        assert cache.checked is .None
+    }
+}

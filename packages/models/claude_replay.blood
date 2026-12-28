@@ -1,0 +1,164 @@
+/// Review a bounded, synthetic exchange. Admission belongs to one turn.
+/// A trace contains only ordinary Messages payloads and response events.
+/// Supplying an endpoint or credentials is intentionally impossible here.
+namespace models
+
+pub enum ClaudeFrame {
+    Bytes(str),
+    ChildExited,
+    End,
+    Reset,
+}
+
+pub struct ClaudePacket {
+    pub status: u64,
+    pub headers: str = "{}",
+    pub frames: Vec<ClaudeFrame>,
+}
+
+pub service ClaudeMessages {
+    fn exchange(post: ClaudePost) -> ClaudePacket from {}
+    // A second attempt requires a fresh recorded event before the deadline.
+    fn retry_within(timeout_ms: u64) -> bool
+}
+
+pub struct ClaudeCache {
+    pub source: str = "",
+    pub config_dir: str = "",
+    pub expected_account: str = "",
+    priv source_at_check: str = "",
+    priv expected_at_check: str = "",
+    priv checked: Option<ClaudeAccountLabel> = .None,
+}
+
+pub struct ClaudeTurn {
+    pub request: ClaudeMessage,
+    pub start_timeout_ms: u64 = 90_000,
+    priv used: bool = false,
+}
+
+pub struct ClaudeResponse {
+    pub status: u64,
+    pub headers: str,
+    priv body: str,
+    priv dropped: bool = false,
+}
+
+pub fn ClaudeCache.new() -> ClaudeCache { ClaudeCache {} }
+
+pub fn ClaudeTurn.new(request: ClaudeMessage, start_timeout_ms: u64 = 90_000) -> ClaudeTurn {
+    ClaudeTurn { request: request.clone(), start_timeout_ms }
+}
+
+pub fn ClaudeResponse.text(value: ClaudeResponse) -> str fails { ClaudeWireError } {
+    if value.dropped { fail bad_claude_wire("Claude upstream stream ended unexpectedly before completion.") }
+    value.body.clone()
+}
+
+priv fn cli_check_trace(mut cache: ClaudeCache, now: u64) needs { ClaudeTranscript } fails { ClaudeCliError } {
+    let version = read_cli(ClaudeRead { phase: .Version, timeout_ms: 8000 })?
+    check_cli_version(version.stdout)?
+    if cache.checked is .Some(label) && now >= label.checked_at && now - label.checked_at < 30_000 &&
+        cache.source == cache.source_at_check && label.config_dir == cache.config_dir && cache.expected_at_check == cache.expected_account {
+        return
+    }
+    cache.checked = .None
+    let next = cli_account(cli_status()?, cache.config_dir, now)?
+    if !cache.expected_account.is_empty() && next.account_id != cache.expected_account {
+        fail cli_problem(.WrongAccount, "Claude Code is signed in to a different account. Reconnect your Claude subscription in Settings → Models.")
+    }
+    cache.checked = .Some(next)
+    cache.source_at_check = cache.source.clone()
+    cache.expected_at_check = cache.expected_account.clone()
+}
+
+priv fn cli_public_headers(raw: str, kind: str) -> str {
+    let out = bw.put("{}", "content-type", bw.q(kind))
+    if raw.len() > 64*1024 || !bw.unique_json(raw) { return out }
+    for field in fields(raw, 256) {
+        let key = std.text.ascii_lower_str(field.key)
+        if key != "retry-after" && key != "retry-after-ms" && !key.starts_with("anthropic-ratelimit-") { continue }
+        let value = bw.unquote(field.value)
+        if value.len() <= 256 && !value.contains("\r") && !value.contains("\n") { out = bw.put(out, key, field.value) }
+    }
+    out
+}
+
+priv fn cli_body(packet: ClaudePacket) -> (str, bool) fails { ClaudeWireError } {
+    let wire = ""
+    for frame in packet.frames {
+        match frame {
+            .Bytes(data) => {
+                if data.len() > MAX_RESPONSE - wire.len() { fail bad_claude_wire("The recorded stream exceeded the size limit.") }
+                wire.push(data)
+            }
+            // The replaying child can announce completion before the source
+            // has delivered its final bytes. Only upstream EOF settles it.
+            .ChildExited => continue,
+            .End => return (wire, false),
+            .Reset => return (wire, true),
+        }
+    }
+    (wire, true)
+}
+
+priv fn cli_stream_names(sse: str, names: ClaudeNames) -> str {
+    if names.original.is_empty() { return sse.clone() }
+    let out = ""
+    let pos: u64 = 0
+    while pos < sse.len() {
+        let end = sse.find_from("\n", pos) ?? sse.len()
+        let line = sse[pos..end]
+        if line.starts_with("data:") && bw.valid(line[5..]) {
+            let raw = line[5..].trim()
+            let named = cli_restore_name(raw, names)
+            if named != raw { out.push("data: $named") } else { out.push(line) }
+        } else { out.push(line) }
+        if end < sse.len() { out.push("\n") }
+        pos = end + 1
+    }
+    out
+}
+
+pub fn recorded_claude_reply(mut cache: ClaudeCache, mut turn: ClaudeTurn, now_ms: u64) -> ClaudeResponse
+    needs { ClaudeTranscript, ClaudeMessages } fails { ClaudeCliError, ClaudeWireError } {
+    if turn.used {
+        return ClaudeResponse {
+            status: 400, headers: r#"{"content-type":"application/json"}"#,
+            body: r#"{"type":"error","error":{"type":"invalid_request_error","message":"LOOP_CLAUDE_ADMISSION_CONSUMED"}}"#,
+        }
+    }
+    turn.used = true
+    cli_check_trace(mut cache, now_ms)?
+    let names = ClaudeNames {}
+    let post = cli_post(turn.request, mut names)?
+    let json = r#"{"content-type":"application/json"}"#
+    loop {
+        let packet = ClaudeMessages.exchange(post)
+        let (body, dropped) = cli_body(packet)?
+        if packet.status == 0 { fail bad_claude_wire("No response in the recorded exchange.") }
+        if packet.status == 401 {
+            let reason = bw.text(bw.raw(body, "error"), "type")
+            if post.attempt == 1 && !dropped && reason == "authentication_error" &&
+                ClaudeMessages.retry_within(turn.start_timeout_ms) {
+                post.attempt += 1
+                continue
+            }
+            cache.checked = .None
+        }
+        if packet.status != 200 {
+            let kind = if bw.text(packet.headers, "content-type") == "text/plain" { "text/plain" } else { "application/json" }
+            return ClaudeResponse { status: packet.status, headers: cli_public_headers(packet.headers, kind), body, dropped }
+        }
+        if bw.flag(turn.request.body, "stream") {
+            return ClaudeResponse {
+                status: 200, headers: cli_public_headers(packet.headers, "text/event-stream"),
+                body: cli_stream_names(body, names), dropped,
+            }
+        }
+        if dropped { fail bad_claude_wire("Claude upstream stream ended unexpectedly before completion.") }
+        let (status, assembled) = cli_assemble(body, names)?
+        if status == 401 { cache.checked = .None }
+        return ClaudeResponse { status, headers: json, body: assembled }
+    }
+}
