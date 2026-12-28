@@ -1,0 +1,260 @@
+namespace forge
+
+priv fn plan_action(ctx: Context, mode: str = "", gid: str = "release") -> str needs { IssueIO } {
+    let args = if mode.is_empty() { "[\"p1\",${bw.q(gid)}]" } else { "[\"p1\",${bw.q(gid)},${bw.q(mode)}]" }
+    handle(ctx, "projectTicketPlan", args)
+}
+
+priv fn test_view(mode: str = "") -> str needs { IssueIO, std.r#test.Asserts } {
+    success(plan_action(fixture_ctx(), mode))
+}
+
+priv fn view_issues(view: str) -> Vec<str> { bw.items(bw.raw(bw.raw(view, "links"), "issues")) }
+
+priv fn ticket_for(plan: str, id: str) -> str {
+    for ticket in bw.items(bw.raw(plan, "tickets")) {
+        if bw.text(bw.raw(ticket, "issue"), "id") == id { return ticket.clone() }
+    }
+    "null"
+}
+
+priv fn view_state(view: str, id: str) -> str { bw.text(ticket_for(bw.raw(view, "plan"), id), "state") }
+
+priv fn view_title(view: str, id: str) -> str { bw.text(by_id(view_issues(view), id), "title") }
+
+priv fn validate_id(ctx: Context, id: str) -> str needs { IssueIO } {
+    handle(ctx, "validateProjectTicket", "[\"p1\",\"release\",${bw.q(id)}]")
+}
+
+priv layer ConcurrentPlans = {
+    std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test, std.sys.Random.Live,
+    LinearHost,
+}
+
+// The control thread uses real time for synchronization. Each request gets
+// an independent synthetic wall clock and environment, as in separate hosts.
+priv fn plan_at(root: str, time: i64, mode: str = "") -> str needs { std.sys.Fs, Local } {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, RecordedCommands } {
+        std.sys.Env.Test.set("BLOODYWERK_LINEAR_ACCOUNT", "one")
+        std.sys.Clock.Test.advance(std.time.millis(time))
+        plan_action(Context { root: root.clone(), cwd: "/fixture" }, mode)
+    }
+}
+
+priv fn wait_for_issue_reads(count: u64) -> bool needs { std.sys.Clock, LinearScript } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if fetched_ids().len() >= count { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+test "Concurrent project reads share one snapshot and a restart still validates selected tickets live" {
+    provide { ConcurrentPlans, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("forge-concurrent-plan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let sample = plan_case()
+        sample.wait_for_readers = 2
+        LinearScript.load(sample)
+        let (overlap, one, two) = scope {
+            let first = fork { plan_at(root, 1000) }
+            let joined = wait_for_issue_reads(3)
+            let second = plan_at(root, 1000)
+            (joined, first.join_ok(), second)
+        }
+        assert overlap && one == two
+        let first = success(one)
+        assert !has(first, "warning") && view_issues(first).len() == 3
+        assert provider_tools().filter { name => name == "get_project" }.len() == 1
+        let count = provider_calls().len()
+        sample.wait_for_readers = 0
+        sample.threads = r#"[{"id":"t2","projectId":"p1","issue":{"id":"CET-2","source":"user"}}]"#
+        LinearScript.load(sample)
+        let restored = success(plan_at(root, 1000))
+        assert view_issues(restored).len() == 3 && view_state(restored, "CET-2") == "ready"
+        assert provider_calls().len() == count
+        provide { RecordedCommands } {
+            let ctx = Context { root: root.clone(), cwd: "/fixture" }
+            let plan = live_plan(ctx, "p1", sample.group, ["CET-3"])?
+            assert bw.raw(plan, "tickets") == "[${ticket_for(bw.raw(restored, "plan"), "CET-3")}]"
+            assert fetched_ids(count) == ["CET-3"]
+            sample.records.insert("CET-3", fixture_issue("CET-3", r#"{"statusType":"completed"}"#))
+            LinearScript.load(sample)
+            let result = validate_id(ctx, "CET-3")
+            assert !bw.flag(result, "ok") && bw.text(result, "error").contains("not ready")
+            assert provider_calls().len() > count
+        }
+        assert view_state(success(plan_at(root, 1000, "refresh")), "CET-3") == "done"
+    }
+}
+
+test "Project expiry refreshes titles and an outage preserves the last good links and warning on disk" {
+    provide { LinearTest } {
+        let sample = plan_case()
+        connect_case(sample)
+        let good = test_view()
+        std.sys.Clock.Test.advance(std.time.millis(300000))
+        sample.records.insert("CET-3", fixture_issue("CET-3", r#"{"title":"Latest"}"#))
+        LinearScript.load(sample)
+        let saved = test_view("cached")
+        assert bw.raw(saved, "links") == bw.raw(good, "links") && view_title(saved, "CET-3") != "Latest"
+        let next = test_view()
+        assert !bw.flag(next, "refreshing") && view_title(next, "CET-3") == "Latest"
+        let n = provider_calls().len()
+        assert test_view("cached") == next && provider_calls().len() == n
+        sample.offline = true
+        LinearScript.load(sample)
+        let fallback = test_view("refresh")
+        assert bw.text(fallback, "warning").contains("saved tickets")
+        assert bw.raw(fallback, "links") == bw.raw(next, "links")
+        let restored = test_view()
+        assert bw.raw(restored, "links") == bw.raw(next, "links")
+        assert bw.text(restored, "warning").contains("saved tickets")
+    }
+}
+
+test "A partial project refresh persists good edits and a warning until missing details recover" {
+    provide { LinearTest } {
+        let sample = plan_case()
+        connect_case(sample)
+        assert view_issues(test_view()).len() == 3
+        let _ = sample.records.remove("CET-3")
+        sample.records.insert("CET-2", fixture_issue("CET-2", r#"{"title":"Latest"}"#))
+        LinearScript.load(sample)
+        let partial = test_view("refresh")
+        assert view_title(partial, "CET-2") == "Latest"
+        assert bw.text(partial, "warning") == "Could not read details for CET-3."
+        let count = provider_calls().len()
+        let restored = test_view()
+        assert view_title(restored, "CET-2") == "Latest"
+        assert bw.text(restored, "warning") == "Could not read details for CET-3."
+        assert provider_calls().len() == count
+        sample.records.insert("CET-3", fixture_issue("CET-3"))
+        LinearScript.load(sample)
+        std.sys.Clock.Test.advance(std.time.millis(300000))
+        let updated = test_view()
+        let healed = test_view("cached")
+        assert healed == updated && !has(healed, "warning") && view_issues(healed).len() == 3
+    }
+}
+
+test "A failed Linear listing retains tickets while a successful empty listing removes them" {
+    provide { LinearTest } {
+        let sample = plan_case()
+        sample.group = bw.put(sample.group, "issueIds", "[]")
+        connect_case(sample)
+        let good = test_view()
+        assert bw.items(bw.raw(bw.raw(good, "plan"), "tickets")).len() == 2
+        sample.pages = "{}"
+        LinearScript.load(sample)
+        let kept = test_view("refresh")
+        assert bw.raw(kept, "links") == bw.raw(good, "links")
+        assert bw.raw(bw.raw(kept, "plan"), "tickets") == bw.raw(bw.raw(good, "plan"), "tickets")
+        assert bw.text(kept, "warning") == "Could not list issues for P-ENG-1."
+        let restored = test_view()
+        assert bw.raw(restored, "links") == bw.raw(good, "links")
+        assert bw.text(restored, "warning") == bw.text(kept, "warning")
+        assert !bw.flag(validate_id(fixture_ctx(), "CET-2"), "ok")
+        sample.pages = r#"{"P-ENG-1":{"issues":[]}}"#
+        LinearScript.load(sample)
+        let emptied = test_view("refresh")
+        let projects = bw.raw(bw.raw(emptied, "links"), "projects")
+        assert bw.raw(bw.at(projects, 0), "issueIds") == "[]"
+        assert view_issues(emptied).is_empty() && !has(emptied, "warning")
+    }
+}
+
+priv fn two_projects() -> LinearCase {
+    let sample = plan_case()
+    sample.group = bw.put(bw.put(sample.group, "issueIds", "[]"), "linearProjectIds", r#"["P-A","P-B"]"#)
+    sample.headers = r#"{"P-A":{"id":"P-A","name":"P-A","description":"Goal of P-A"},"P-B":{"id":"P-B","name":"P-B","description":"Goal of P-B"}}"#
+    let second = bw.put(TOOL_NODE, "id", bw.q("CET-2"))
+    let third = bw.put(TOOL_NODE, "id", bw.q("CET-3"))
+    sample.pages = "{\"P-A\":{\"issues\":[$TOOL_NODE,$second]},\"P-B\":{\"issues\":[$third]}}"
+    sample
+}
+
+test "Project rows and membership recover independently and unlinking removes all retained Linear rows" {
+    provide { LinearTest } {
+        let sample = two_projects()
+        connect_case(sample)
+        let good = test_view()
+        let links = bw.raw(good, "links")
+        assert bw.raw(links, "projects") == r#"[{"id":"P-A","name":"P-A","issueIds":["CET-1296","CET-2"]},{"id":"P-B","name":"P-B","issueIds":["CET-3"]}]"#
+        let headers = sample.headers.clone()
+        sample.headers = pick(headers, ["P-B"])
+        sample.pages = pick(sample.pages, ["P-B"])
+        LinearScript.load(sample)
+        let kept = test_view("refresh")
+        assert bw.raw(kept, "links") == links
+        for key in ["projects","tickets"] { assert bw.raw(bw.raw(kept, "plan"), key) == bw.raw(bw.raw(good, "plan"), key) }
+        assert bw.text(kept, "warning") == "Could not read Linear project P-A."
+        let restored = test_view()
+        assert bw.raw(restored, "links") == links && bw.text(restored, "warning") == bw.text(kept, "warning")
+        sample.pages = bw.put(sample.pages, "P-A", "{\"issues\":[$TOOL_NODE]}")
+        LinearScript.load(sample)
+        let relisted = test_view("refresh")
+        let live = bw.raw(relisted, "links")
+        assert bw.raw(live, "projects") == r#"[{"id":"P-A","name":"P-A","issueIds":["CET-1296"]},{"id":"P-B","name":"P-B","issueIds":["CET-3"]}]"#
+        assert bw.raw(bw.raw(relisted, "plan"), "projects") == bw.raw(bw.raw(good, "plan"), "projects")
+        assert fixture_ids(bw.raw(live, "issues")) == ["CET-1296","CET-3"]
+        assert bw.text(relisted, "warning") == "Could not read Linear project P-A."
+        sample.headers = headers.clone()
+        sample.pages = pick(sample.pages, ["P-B"])
+        LinearScript.load(sample)
+        let unlisted = test_view("refresh")
+        assert bw.raw(unlisted, "links") == live
+        assert bw.text(unlisted, "warning") == "Could not list issues for P-A."
+        sample.group = bw.put(sample.group, "linearProjectIds", r#"["P-B"]"#)
+        sample.headers = pick(headers, ["P-B"])
+        LinearScript.load(sample)
+        let unlinked = test_view("refresh")
+        assert fixture_ids(bw.raw(bw.raw(unlinked, "links"), "projects")) == ["P-B"]
+        assert fixture_ids(bw.raw(bw.raw(unlinked, "links"), "issues")) == ["CET-3"]
+        assert !has(unlinked, "warning")
+    }
+}
+
+test "Explicit project refresh waits for an older fetch then fetches its own current status" {
+    provide { ConcurrentPlans, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("forge-forced-plan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let sample = plan_case()
+        LinearScript.load(sample)
+        assert view_state(success(plan_at(root, 1000)), "CET-3") == "ready"
+        sample.wait_for_readers = 3
+        LinearScript.load(sample)
+        let (overlap, stale, forced) = scope {
+            let old = fork { plan_at(root, 301000) }
+            let waiting = wait_for_issue_reads(6)
+            sample.wait_for_readers = 0
+            sample.records.insert("CET-3", fixture_issue("CET-3", r#"{"statusType":"completed"}"#))
+            LinearScript.load(sample)
+            let refresh = plan_at(root, 301000, "refresh")
+            (waiting, old.join_ok(), refresh)
+        }
+        assert overlap && view_state(success(stale), "CET-3") == "ready"
+        assert view_state(success(forced), "CET-3") == "done"
+        assert view_state(success(plan_at(root, 301000, "cached")), "CET-3") == "done"
+        assert fetched_ids().len() == 9
+    }
+}
+
+test "A link change or Linear account switch isolates saved tickets during an outage" {
+    provide { LinearTest } {
+        let sample = plan_case()
+        connect_case(sample)
+        assert view_issues(test_view()).len() == 3
+        sample.offline = true
+        sample.group = bw.put(sample.group, "issueIds", "[]")
+        LinearScript.load(sample)
+        assert view_issues(test_view()).is_empty()
+        sample.group = TOOL_GROUP.clone()
+        LinearScript.load(sample)
+        std.sys.Env.Test.set("BLOODYWERK_LINEAR_ACCOUNT", "two")
+        assert view_issues(test_view()).is_empty()
+    }
+}
