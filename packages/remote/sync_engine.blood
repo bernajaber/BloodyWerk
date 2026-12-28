@@ -1,0 +1,194 @@
+/// The background worker is the sole owner of one Engine. A pass is
+/// serialized with manual transfers and account changes. Workspace, task and
+/// settings locks are acquired only for snapshots or compare-and-swap commits.
+namespace remote
+
+priv const ACCOUNT_BUSY: str = "An account operation is in progress."
+priv const FLUSH_DEBOUNCE: u64 = 2500
+priv const RETRY_MIN: u64 = 15_000
+priv const RETRY_MAX: u64 = 60_000
+
+priv fn active_engine(e: Engine) -> bool needs { std.sys.Fs } {
+    live_binding(e.client)
+}
+
+priv fn transfer_manifest(mut e: Engine) -> Manifest needs { Sync } fails { Error } {
+    let raw = fetch_json(e.client, "/api/sync/manifest", "")?
+    if !bw.unique_json(raw) { fail problem(MANIFEST_ERROR) }
+    let remote = parse_manifest(raw)?
+    for info in remote.threads.values_view() {
+        if info.version > MAX_RECORD_TIME || info.events > MAX_RECORD_TIME ||
+            (info.updated_at ?? 0) > MAX_RECORD_TIME { fail problem(MANIFEST_ERROR) }
+    }
+    e.data.removed_threads.clear()
+    e.data.removed_projects.clear()
+    for id in remote.deleted.keys_view() {
+        if !remote.threads.contains(id) {
+            e.data.removed_threads.insert(id.clone(), remote.deleted.get_cloned(id) ?? 0)
+        }
+    }
+    for id in remote.projects_deleted.keys_view() {
+        e.data.removed_projects.insert(id.clone(), remote.projects_deleted.get_cloned(id) ?? 0)
+    }
+    if !valid_removals(e.data.removed_threads) || !valid_removals(e.data.removed_projects) {
+        fail problem(MANIFEST_ERROR)
+    }
+    if !remote.blobs.is_empty() && e.cache.is_empty() {
+        e.cache = download_base(e.client.dir, e.client.session)?
+    }
+    remote
+}
+
+priv fn reconcile_all(mut e: Engine, mut op: Operation) needs { Background } fails { Error } {
+    let local = local_index(e.root)?
+    retire_purged(mut e, local)?
+    read_documents(e.root, mut local)?
+    set_progress(e.client, mut op, "meta", 0, 1, 0, 0)?
+    let raw = fetch_json(e.client, "/api/sync/meta", "")?
+    let meta = incoming_meta(raw)?
+    // Tombstones come from the manifest. Respect them before either
+    // direction of the metadata merge to avoid resurrecting a deletion.
+    let remote = transfer_manifest(mut e)?
+    checkpoint(e.client.marker)?
+    receive_rows(mut e, mut local, meta)?
+    receive_documents(mut e, mut local, meta)?
+    send_delta(mut e, local, mut op)?
+    let files = inventory(mut e, local)?
+    sync_files(mut e, files, remote, true, mut op)?
+    let plan = full_threads(mut e, local, meta, remote)
+    receive_threads(mut e, local, meta, mut plan, mut op)?
+    send_threads(mut e, local, plan, mut op)?
+    sync_files(mut e, files, remote, false, mut op)?
+    if !active_engine(e) { fail problem(CANCELLED) }
+    e.data.ready = true
+    save_engine(e)?
+    if !e.client.config.synced {
+        let cfg = e.client.config.clone()
+        cfg.synced = true
+        save_config(e.client.dir, cfg)?
+        e.client.config = cfg
+    }
+}
+
+/// Re-read deferred changes only after all dirty chunks have been acknowledged.
+/// A local edit between the upload and this read changes the revision and is
+/// deferred again. Active turns are retried on the next workspace commit.
+priv fn drain_updates(mut e: Engine, mut op: Operation) needs { Sync } fails { Error } {
+    if e.deferred.is_empty() { return }
+    let index = local_index(e.root)?
+    let ready: Vec<str> = []
+    let gone: Vec<str> = []
+    for id in e.deferred.items_view() {
+        if index.busy.contains(id) || e.pending.contains(id) { continue }
+        let .Some(item) = index.threads.get_view(id) else { gone.push(id.clone()); continue }
+        if synced_log(e, item) { ready.push(id.clone()) }
+        else { e.rescan = true }
+    }
+    for id in gone { let _ = e.deferred.remove(id) }
+    if ready.is_empty() { return }
+    let plan = ThreadPlan { total: ready.len(), pull: ready }
+    receive_threads(mut e, index, CloudMeta {}, mut plan, mut op)?
+}
+
+priv fn flush_files(mut e: Engine, files: Inventory, mut op: Operation) needs { Sync } fails { Error } {
+    if files.dirty {
+        // A freshly changed local file must not silently replace an edit
+        // pushed by a different device since the last watcher event.
+        let remote = transfer_manifest(mut e)?
+        sync_files(mut e, files, remote, true, mut op)?
+        sync_files(mut e, files, remote, false, mut op)?
+    }
+    if !active_engine(e) { fail problem(CANCELLED) }
+    if files.reindexed || files.dirty { save_engine(e)? }
+}
+
+priv fn flush_changes(mut e: Engine, mut op: Operation) needs { Background } fails { Error } {
+    let local = local_index(e.root)?
+    retire_purged(mut e, local)?
+    read_documents(e.root, mut local)?
+    let files = inventory(mut e, local)?
+    flush_files(mut e, files, mut op)?
+    let plan = local_threads(e, local)
+    send_threads(mut e, local, plan, mut op)?
+    send_delta(mut e, local, mut op)?
+    drain_updates(mut e, mut op)?
+}
+
+priv fn execute_pass(mut e: Engine, scope: SyncScope) needs { Background } fails { Error } {
+    if !active_engine(e) { fail problem(CANCELLED) }
+    let dir = e.client.dir.clone()
+    let lock = std.sys.Fs.try_lock_path(op_path(dir)) catch { _ => fail problem(STORAGE_ERROR) }
+    let .Some(guard) = move lock else { fail problem(ACCOUNT_BUSY) }
+    defer std.sys.Fs.Lock.release(move guard)
+    if !active_engine(e) { fail problem(CANCELLED) }
+    remove_crash_files(dir)?
+    let files = Inventory {}
+    if e.data.ready && scope is .Files {
+        files = inventory(mut e, local_index(e.root)?)?
+        // A quiet inventory should not touch the operation or status files,
+        // rewrite a large checkpoint or advance the last transfer timestamp.
+        if !files.dirty && e.retries == 0 && e.status.state == "idle" {
+            if files.reindexed && active_engine(e) { save_engine(e)? }
+            return
+        }
+    }
+    let op = Operation { id: e.client.config.sync_grant.clone(), kind: "sync", direction: "sync" }
+    write_operation(dir, op)?
+    defer finish(dir, op)
+    e.status.state = "syncing"
+    e.status.retry_at = 0
+    e.status.reason = ""
+    publish_status(dir, e.client.config, e.status)
+    if !e.data.ready || scope is .Initial || scope is .All || scope is .Workspace || scope is .Documents {
+        e.rescan = false
+        e.catch_up = false
+        reconcile_all(mut e, mut op)?
+    } else if scope is .Thread(id) {
+        receive_one(mut e, id, mut op)?
+    } else if scope is .Files {
+        flush_files(mut e, files, mut op)?
+    } else {
+        if scope is .Local { e.rescan = false }
+        flush_changes(mut e, mut op)?
+    }
+    if !active_engine(e) { fail problem(CANCELLED) }
+    e.status.state = "idle"
+    if op.stage != "preparing" { e.status.last_sync_at = bw.now() }
+    e.status.pending_conflicts = e.pending.len()
+    if !e.pending.is_empty() { e.status.reason = "conflict" }
+    e.retries = 0
+    publish_status(dir, e.client.config, e.status)
+}
+
+priv fn retry_delay(attempt: u64) -> u64 {
+    if attempt == 0 { RETRY_MIN } else if attempt == 1 { 2 * RETRY_MIN } else { RETRY_MAX }
+}
+
+priv fn retry_reason(message: str) -> str {
+    if message == NETWORK_ERROR { return "offline" }
+    if message == LOCKED { return "locked" }
+    if message == CLOUD_STORAGE || message == CLOUD_WORKSPACE || message == CLOUD_DOCUMENT ||
+        message == BLOB_IO || message == STORAGE_ERROR || message == SYNC_SIZE_ERROR { return "storage" }
+    if message.contains("account session") || message.contains("authorize this request") { return "auth" }
+    "server"
+}
+
+/// The next attempt reloads durable checkpoints. It must never trust an
+/// in-memory mark from an unsuccessful disk commit or a cancelled request.
+priv fn mark_failure(mut e: Engine, message: str, now: u64) -> u64 needs { std.sys.Fs } {
+    if message == ACCOUNT_BUSY { return 1000 }
+    let delay = retry_delay(e.retries)
+    e.retries = std.num.min(e.retries + 1, 2u64)
+    e.status.reason = retry_reason(message)
+    e.status.state = if e.status.reason == "offline" { "offline" } else { "error" }
+    e.status.retry_at = now.saturating_add(delay)
+    publish_status(e.client.dir, e.client.config, e.status)
+    delay
+}
+
+priv fn reload_engine(mut e: Engine) needs { std.sys.Fs } fails { Error } {
+    let fresh = open_engine(e.root, e.client)?
+    e.data = fresh.data
+    e.pending = fresh.pending
+    e.status.pending_conflicts = e.pending.len()
+}

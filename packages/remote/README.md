@@ -1,6 +1,6 @@
 # Remote account and cloud client
 
-This Blood package implements the 13 Werk account RPCs and 7 cloud RPCs. The only public functions are `remote.methods()` and `remote.call(name, args, root, cwd)`. The latter accepts a JSON array encoded as a string and returns a serialized `{"ok":true,"value":…}` or `{"ok":false,"error":"…"}`. Method names are case sensitive.
+This Blood package implements the 13 Werk account RPCs and 7 cloud RPCs. Discover methods with `remote.methods()`. Invoke them with `remote.call(name, args, root, cwd)`, which accepts a JSON array encoded as a string and returns a serialized `{"ok":true,"value":…}` or `{"ok":false,"error":"…"}`. Method names are case sensitive. The [background sync worker](SYNC.md) has a separate local host entry point.
 
 Supply an absolute, trusted, user-specific application state directory as `root` and the active project directory as `cwd`. The caller supplies `std.sys.Fs`, `std.sys.Env`, `std.sys.Clock`, `std.sys.Process`, `std.sys.Random`, `std.sys.Net` and `std.os.Libc`. The package depends on `bw`, `workspace`, `gitops`, `knowledge` and `cloudproject`. It uses Blood's directory descriptor APIs and declares no custom externs.
 
@@ -10,14 +10,14 @@ Supply an absolute, trusted, user-specific application state directory as `root`
 | --- | --- | --- |
 | `accountStatus` | `[]` | Local account status, optional progress and unexpected sign-out notice. May read the OS keyring. |
 | `accountSetServerUrl` | `["https://host.example/team"]` | Save an HTTPS base URL. Sign out before changing the origin or path. |
-| `accountSetAutoSync` | `[true]` or `[false]` | Save the preference. The client always reports `manualSyncOnly: true` and requires separate explicit sync calls. |
+| `accountSetAutoSync` | `[true,connectionTag]`, `[true]` or `[false]` | Authorize background sync for the signed-in session or pause future transfers. The desktop supplies the reviewed login tag. A signed-out preference cannot authorize a future login. |
 | `accountSignIn` | `[]` or `["https://host.example"]` | Browser sign-in with PKCE. Returns `pendingInitialSync: true` after saving a session. |
 | `accountCancelSignIn` | `[]` | Signal the current interactive login to stop and return status. |
 | `accountSignOut` | `[]` | Request server revocation and erase the OS keyring entry. Reports a warning if revocation could not be confirmed. |
 | `accountDismissUnexpectedSignOut` | `[]` | Dismiss the notice without erasing a locked session. |
 | `accountSyncUpload` | `[]` | Merge the portable workspace and eligible blobs into the chosen account. Enables this client's cloud RPCs after the server acknowledges metadata. |
 | `accountSyncDownload` | `[]` | Merge remote projects and thread event logs and separately cache verified blobs. Returns status and a `syncResult` with merge counts and conflict IDs. |
-| `accountCancelSync` | `[]` | Signal the active transfer to stop at a cancellation checkpoint. |
+| `accountCancelSync` | `[]` | Cancel the manual transfer in progress. Otherwise stop background sync and clear its authorization. |
 | `accountStorageUsage` | `[]` | Return `{"bytes":n}` for eligible local attachments, staged blobs and downloads across accounts. |
 | `accountOptimizeStorage` | `[]` | Return before, after and saved bytes, migration and compression counts, removed asset count and elapsed milliseconds. |
 | `syncGhToken` | `[]` | Explicitly read the local GitHub CLI token and send it to the connected host's `updateSettings` RPC. Returns `{"status":"synced"}` or `{"status":"missing"}`. |
@@ -29,15 +29,15 @@ Supply an absolute, trusted, user-specific application state directory as `root`
 | `sendWorktreeToCloud` | `["project-id","worktree-id"]` | Send a registered linked tree to a new cloud worktree and return its `WorktreeResult`. |
 | `openCloudWorktreeLocally` | `["project-id","worktree-id"]` | Bring cloud commits into the linked local tree or a new one and return its `WorktreeResult`. |
 
-A caller can poll `accountStatus` or request cancellation from a second execution context. Other mutations use a nonblocking exclusive lock. Transfers run synchronously. Cancellation stops future work and cannot undo requests the server already committed. Repeat an explicit sync to resume from the latest manifest. There is no background transfer, sign-in upload, sign-out download, implicit GitHub credential submission or automatic retry after restarting the app.
+A caller can poll `accountStatus` or request cancellation from a second execution context. Manual transfers and background passes take the same exclusive lock. Cancellation stops future work and cannot undo requests the server already committed. Manual sync resumes by comparing the latest manifest. Opted-in background sync resumes from durable checkpoints when the desktop reopens. Signing in, signing out and sending a GitHub credential are independent actions.
 
 ## Connection and session security
 
-The saved server URL takes precedence. Before first configuration the client checks `BLOODYWERK_ACCOUNT_SERVER`, `N8N_WERK_ACCOUNT_SERVER`, then `N8N_LOOP_ACCOUNT_SERVER`. The upstream default is `https://n8n-loop-804240560056.europe-west1.run.app`. Check the URL before signing in or sending data. Status and preference changes do not contact it.
+The saved server URL takes precedence. Before first configuration the client checks `BLOODYWERK_ACCOUNT_SERVER`, `N8N_WERK_ACCOUNT_SERVER`, then `N8N_LOOP_ACCOUNT_SERVER`. The upstream default is `https://n8n-loop-804240560056.europe-west1.run.app`. Check the URL before signing in or sending data. Reading status is local. Enabling background sync allows the desktop to start transferring data immediately.
 
 - The system browser opens `/auth/start`. The client binds only `127.0.0.1` on an ephemeral port, validates a fresh state nonce and callback authority, and exchanges the code and verifier at `/auth/token`. The callback expires after three minutes. The bearer and verifier stay out of browser URLs and process arguments.
 - HTTPS requests use `/usr/bin/curl` with system certificate verification, TLS 1.2 or later, a restricted environment, disabled user configuration, no redirects and bounded output and runtime. Headers and JSON travel on stdin. `/usr/bin/openssl` computes SHA-256 from stdin. Only the browser callback uses plaintext loopback HTTP.
-- Interactive login requires macOS Keychain and `open`, or Linux Secret Service with `secret-tool` and `xdg-open`. Session credentials and account identity are stored together under a random OS vault entry and bound to the canonical server URL. An unavailable keyring fails closed. A protected endpoint's 401 must be confirmed by a second 401 from `/api/me` before removing the session.
+- Interactive login requires macOS Keychain and `open`, or Linux Secret Service with `secret-tool` and `xdg-open`. Session credentials and account identity are stored together under a random OS vault entry and bound to the canonical server URL. An unavailable keyring fails closed. A protected endpoint's 401 must be confirmed by a 401 or 403 from `/api/me` before removing the session.
 - For the Blood server's protected browser routes, configure a trusted TLS reverse proxy to supply the server's dedicated login-only credential on `/auth/*`, including the token exchange. A direct operator bearer in a browser URL is unsupported. The desktop client does not configure the proxy.
 - The `syncGhToken` RPC requires the initial upload and explicitly targets the selected server. Like Werk's forced sync action, each invocation sends the locally available token. A host must support protected credential storage for this action.
 
@@ -45,10 +45,10 @@ The saved server URL takes precedence. Before first configuration the client che
 
 The account directory `<root>/remote` is private (0700). `account.json` records the URL, preferences, lifecycle state and opaque vault slot. `host-id` holds a stable generated host identifier. Progress, cancellation and temporary request bodies are scoped to an operation. Binary and compressed request bodies use exclusive 0600 files removed after the request or during cleanup on the next locked operation.
 
-The client uses the version 1 sync endpoints under `/api/sync/` for `manifest`, `threads`, `threads/fetch`, `meta`, `blobs-batch` and `blob`.
+Manual transfers use the version 1 sync endpoints under `/api/sync/` for `manifest`, `threads`, `threads/fetch`, `meta`, `blobs-batch` and `blob`. The following rules describe the manual actions. See [background sync](SYNC.md) for the incremental protocol, additional data and conflict handling.
 
 - `workspace.snapshot` supplies portable projects, thread metadata and event logs. Account credentials, settings, arbitrary documents, queue entries and other host logs are excluded. Conversation text and attachments can still contain sensitive material. Review the selected account and local content before uploading.
-- Merge skips destination threads with equal or higher event counts and respects destination tombstones. Before replacing a shorter log, the client checks its event prefix and preserves legacy host history when the local messages array is empty. This guards against known divergence. The upstream protocol has no conditional write for concurrent edits between the check and commit. Equal-length divergent histories are skipped by count.
+- Manual merge skips destination threads with equal or higher event counts and respects destination tombstones. Before replacing a shorter log, the client checks its event prefix and preserves legacy host history when the local messages array is empty. A concurrent edit can still race this manual check. Equal-length divergent histories are skipped by count.
 - Downloads validate requested IDs, counts and metadata before `workspace.restore` merges under the workspace lock. Conflicting local threads are preserved. The local workspace uses events and does not reconstruct a separate model context from legacy history. Imported folders must be rebound locally. Downloading alone leaves a pending initial upload pending.
 - Files come from `<root>/threads/<id>/attachments` for eligible threads and the explicitly staged `<root>/remote/blobs` tree. Staging accepts `threads`, `themes`, `skills`, `bots` and `preview-assets`. The client excludes links, legacy logs, browser caches, thumbnail caches and common credential filenames. This filter cannot identify every secret in arbitrary files.
 - Downloads require exact length and SHA-256 and stay inert under `<root>/remote/downloads/<account-and-server-digest>`. The client never installs downloaded skills, opens downloaded paths or replaces active attachments. Signing out retains the isolated cache.

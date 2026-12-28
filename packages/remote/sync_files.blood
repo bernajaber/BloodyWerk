@@ -1,0 +1,192 @@
+namespace remote
+
+priv struct FilePlan {
+    download: Vec<str> = [],
+    upload: Vec<UploadFile> = [],
+    conflicts: Set<str> = Set.new(),
+    pull_bytes: u64 = 0,
+    send_bytes: u64 = 0,
+}
+
+priv fn conflict_key(key: str, suffix: str = "") -> str fails { Error } {
+    if !blob_key(key) { fail problem(BLOB_IO) }
+    let dot = key.len()
+    let start: u64 = 0
+    for i in 0..key.len() {
+        if key.byte(i) == '/' { start = i + 1; dot = key.len() }
+        if key.byte(i) == '.' && i > start { dot = i }
+    }
+    let result = "${key[..dot]}.cloud-conflict$suffix${key[dot..]}"
+    if !blob_key(result) { fail problem(BLOB_IO) }
+    result
+}
+
+priv fn known_download(e: Engine, base: FileBase, hash: str, size: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    if base.cached.is_empty() || hash != base.cloud { return false }
+    let .Some(info) = local_file_stat(e.cache, base.cached)? else { return false }
+    info.len == size && file_stamp(info) == base.cache_stamp
+}
+
+/// Construct a two-way transfer plan without reading the contents of any
+/// unchanged local file. Cloud-only files are cached by authenticated owner
+/// and cannot turn into a script, active Skill or an upload for another login.
+priv fn plan_files(mut e: Engine, local: Inventory, remote: Manifest, eager: bool) -> FilePlan
+    needs { std.sys.Fs } fails { Error } {
+    let plan = FilePlan {}
+    let seen = Set.new<str>()
+    for key in remote.blobs.keys_view() {
+        if eager_file(key) != eager { continue }
+        if !seen.insert(std.text.lower(key)) { fail problem(BLOB_IO) }
+        let .Some(info) = remote.blobs.get_view(key) else { fail problem(MANIFEST_ERROR) }
+        let .Some(hash) = info.sha256 else { fail problem(MANIFEST_ERROR) }
+        let base = e.data.files.get(key) ?? FileBase {}
+        let current = local.files.get_view(key)
+        if current is .Some(item) && item.hash == hash && item.file.size == info.size {
+            if base.cloud != hash {
+                base.cached = ""
+                base.cache_stamp = ""
+            }
+            base.cloud = hash.clone()
+            base.synced = hash.clone()
+            e.data.files.insert(key.clone(), base)
+            continue
+        }
+        let dirty = current.is_some() && base.hash != base.synced
+        if (dirty && hash == base.cloud && !base.synced.is_empty()) || known_download(e, base, hash, info.size)? {
+            continue
+        }
+        if dirty || local.excluded.contains(key) { let _ = plan.conflicts.insert(key.clone()) }
+        plan.download.push(key.clone())
+        plan.pull_bytes = plan.pull_bytes.saturating_add(info.size)
+        if plan.pull_bytes > SYNC_BLOB_LIMIT { fail problem(SYNC_SIZE_ERROR) }
+    }
+    for key in local.files.keys_view() {
+        if eager_file(key) != eager { continue }
+        let .Some(item) = local.files.get_view(key) else { continue }
+        let .Some(base) = e.data.files.get_view(key) else { fail problem(CLOUD_STORAGE) }
+        if base.hash == base.synced && remote.blobs.contains(key) { continue }
+        plan.upload.push(item.to_owned())
+        plan.send_bytes = plan.send_bytes.saturating_add(item.file.size)
+        if plan.send_bytes > SYNC_BLOB_LIMIT { fail problem(SYNC_SIZE_ERROR) }
+    }
+    plan.download.sort_by { a, b => a.cmp(b) }
+    plan.upload.sort_by { a, b => a.file.key.cmp(b.file.key) }
+    plan
+}
+
+priv fn matching_file(base: str, key: str, hash: str, length: u64) -> bool
+    needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(info) = local_file_stat(base, key)? else { return false }
+    if info.len != length || info.len > MAX_BLOB { return false }
+    std.enc.hex_str(std.crypto.sha256(blob_read(base, key, MAX_BLOB)?)) == hash
+}
+
+priv fn save_download(mut e: Engine, key: str, hash: str, data: [u8], conflict: bool)
+    needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let previous = e.data.files.get(key) ?? FileBase {}
+    let target = if conflict { conflict_key(key)? } else { key.clone() }
+    let stored = for i in 0..3 {
+        let existing = local_file_stat(e.cache, target)?
+        if existing.is_none() {
+            checkpoint(e.client.marker)?
+            blob_save(e.cache, target, data)?
+            break true
+        }
+        if matching_file(e.cache, target, hash, data.len())? {
+            break true
+        }
+        // Never overwrite an untracked, oversized or locally edited copy,
+        // even when the previous checkpoint recorded a different key.
+        if existing is .Some(info) && !conflict && target == previous.cached &&
+            previous.cache_stamp == file_stamp(info) && info.len <= MAX_BLOB {
+            checkpoint(e.client.marker)?
+            blob_save(e.cache, target, data)?
+            break true
+        }
+        target = if i == 0 && !conflict { conflict_key(key)? } else { conflict_key(key, "-${hash[..12]}")? }
+    } else { false }
+    if !stored { fail problem(BLOB_IO) }
+    let .Some(saved) = local_file_stat(e.cache, target)? else { fail problem(BLOB_IO) }
+    if saved.len != data.len() { fail problem(BLOB_IO) }
+    previous.cloud = hash.clone()
+    previous.cached = target
+    previous.cache_stamp = file_stamp(saved)
+    e.data.files.insert(key.clone(), previous)
+    if e.data.files.len() > FILE_LIMIT { fail problem(SYNC_SIZE_ERROR) }
+}
+
+priv fn receive_files(mut e: Engine, remote: Manifest, plan: FilePlan, mut op: Operation)
+    needs { Sync } fails { Error } {
+    if plan.download.is_empty() { return }
+    op.direction = "download"
+    let done: u64 = 0
+    let bytes: u64 = 0
+    for key in plan.download {
+        set_progress(e.client, mut op, "blobs", done, plan.download.len(), bytes, plan.pull_bytes)?
+        let .Some(info) = remote.blobs.get_cloned(key) else { fail problem(MANIFEST_ERROR) }
+        let .Some(hash) = info.sha256 else { fail problem(MANIFEST_ERROR) }
+        let req = signed_request(e.client, "/api/sync/blob?key=${component(key)}")
+        req.limit = std.num.max(1u64, info.size)
+        let reply = sync_request(e.client, req)?
+        if reply.status == 404 { fail problem(CHANGED) }
+        if reply.status != 200 { fail http_error(reply.status) }
+        guard_payload(e.client, reply.body)?
+        if reply.body.len() != info.size || std.enc.hex_str(std.crypto.sha256(reply.body)) != hash { fail problem(BLOB_IO) }
+        checkpoint(e.client.marker)?
+        save_download(mut e, key, hash, reply.body, plan.conflicts.contains(key))?
+        done += 1
+        bytes += info.size
+        if done % 25 == 0 { save_engine(e)? }
+    }
+    save_engine(e)?
+    set_progress(e.client, mut op, "blobs", done, plan.download.len(), bytes, plan.pull_bytes)?
+    invalidate(e.client.dir, "files")?
+    op.direction = "sync"
+}
+
+priv fn send_files(mut e: Engine, plan: FilePlan, mut op: Operation) needs { Sync } fails { Error } {
+    if plan.upload.is_empty() { return }
+    op.direction = "upload"
+    let i: u64 = 0
+    let bytes: u64 = 0
+    let count = plan.upload.len()
+    while i < count {
+        set_progress(e.client, mut op, "blobs", i, count, bytes, plan.send_bytes)?
+        let end = i
+        let size: u64 = 0
+        if e.batches && plan.upload[i].file.size < SMALL_BLOB {
+            while end < count && end - i < 500 && plan.upload[end].file.size < SMALL_BLOB &&
+                size + plan.upload[end].file.size <= BLOB_BATCH {
+                size += plan.upload[end].file.size
+                end += 1
+            }
+            e.batches = put_many(e.client, plan.upload, i, end)?
+        }
+        if !e.batches || end == i {
+            put_blob(e.client, plan.upload[i])?
+            end = i + 1
+            size = plan.upload[i].file.size
+        }
+        for j in i..end {
+            let key = plan.upload[j].file.key
+            let .Some(base) = e.data.files.get_cloned(key) else { fail problem(CLOUD_STORAGE) }
+            base.cloud = plan.upload[j].hash.clone()
+            base.synced = base.cloud.clone()
+            base.cached = ""
+            base.cache_stamp = ""
+            e.data.files.insert(key.clone(), base)
+        }
+        save_engine(e)?
+        bytes += size
+        i = end
+    }
+    set_progress(e.client, mut op, "blobs", count, count, bytes, plan.send_bytes)?
+    op.direction = "sync"
+}
+
+priv fn sync_files(mut e: Engine, local: Inventory, remote: Manifest, eager: bool, mut op: Operation)
+    needs { Sync } fails { Error } {
+    let plan = plan_files(mut e, local, remote, eager)?
+    receive_files(mut e, remote, plan, mut op)?
+    send_files(mut e, plan, mut op)?
+}

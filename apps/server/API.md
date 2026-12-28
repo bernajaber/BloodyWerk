@@ -41,7 +41,7 @@ See `portable` and `workspace_mutation` in [rpc.blood](rpc.blood) and `scratchpa
 
 Subscribe to `GET /api/events` using a client that supports bearer headers. The server starts a `text/event-stream` with `: connected` and sends `data: {"name":"workspaceChanged","payload":…}` frames for native workspace changes. Other names include `sessionChanged`, `settingsChanged` and `scratchpadChanged`. A scratchpad change identifies the affected `padId` or sends an empty object after expiry cleanup. Refresh the entries after receiving the notice. A nonempty session event history is replaced with `events:[]` and `eventsOmitted:true`. Use `threadEventsSince` or `getSession` to refresh it.
 
-In account modes, `GET /api/sync/events` carries change notices such as `data: {"scope":"thread","threadId":"t1","origin":"laptop"}`. Scopes include `workspace`, `thread`, `documents` and `all`. Send a stable non-secret `X-Loop-Origin` header on the stream and writes to suppress the writer’s own notices. Each account sees only its own changes. Streams emit comment heartbeats about every 25 seconds. Reconnect and refresh state or the manifest after a disconnect. There is no event replay cursor.
+In account modes, `GET /api/sync/events` carries change notices such as `data: {"scope":"thread","threadId":"t1","origin":"laptop"}`. Scopes include `workspace`, `thread`, `documents` and `all`. Send the same non-secret `X-Werk-Origin` on the stream and writes to suppress the writer’s own notices. The server also accepts `X-Loop-Origin`. Both headers must agree when present. Each account sees only its own changes. Streams emit comment heartbeats about every 25 seconds. Reconnect and refresh state or the manifest after a disconnect. There is no event replay cursor.
 
 ## Text-only turns
 
@@ -68,8 +68,8 @@ These routes require a signed-in account session. Sync protocol version 1 is sep
 | `GET /api/sync/manifest` | Returns `version:1`, `recordCounts`, `threads` keyed by ID with `version`, `events` count and `updatedAt`, `blobs` keyed by path with `size` and `sha256`, and optional `tombstones` grouped by collection and ID. |
 | `GET /api/sync/meta` | Returns `version:1`, `collections` with `projects` and `threads` arrays, `documents` mapping names to strings and `logs` mapping names to entry arrays. |
 | `POST /api/sync/meta` | Send `version:1` and `collections`, optionally `documents`, `logs` and `mode`. Returns counts named `records`, `documents` and `logEntries`. |
-| `POST /api/sync/threads` | Send `version:1` and `threads` keyed by ID, each with `history` and `events` arrays. The input also accepts `messages` in place of `history`. Returns `written` and `skipped` counts. |
-| `POST /api/sync/threads/fetch` | Send `{"ids":["t1","t2"]}`, up to 500 IDs. Returns `{"version":1,"threads":{…}}`, omitting missing IDs. Limit each response to 96 MiB of thread data. |
+| `POST /api/sync/threads` | Send `version:1` and `threads` keyed by ID, each with `history` and `events` arrays. The input also accepts `messages` in place of `history`. Returns counts `written` and `skipped`, ID arrays `writtenIds`, `skippedIds`, `unchangedIds`, `conflictedIds`, and per-thread `versions`. |
+| `POST /api/sync/threads/fetch` | Send `{"ids":["t1","t2"]}`, up to 500 IDs. Returns `{"version":1,"threads":{…},"versions":{…}}` from the same read, omitting missing IDs. Limit each response to 96 MiB of thread data. |
 | `PUT /api/sync/blob?key=<encoded-key>` | Send raw bytes to create or replace a blob. Returns `{"ok":true,"bytes":…}`. |
 | `GET /api/sync/blob?key=<encoded-key>` | Returns raw bytes or 404. |
 | `POST /api/sync/blobs-batch` | Send `{"version":1,"blobs":{"themes/demo/icon.png":"AQID"}}`. Returns `written` and `bytes`. Base64 must use the standard alphabet. |
@@ -85,7 +85,11 @@ A minimal merge can send these two requests in order.
 {"version":1,"mode":"merge","collections":{"projects":[{"id":"p1","name":"Sample"}],"threads":[{"id":"t1","projectId":"p1","title":"First thread","updatedAt":1000}]},"documents":{},"logs":{}}
 ```
 
-Merge is the default. Metadata updates compare `updatedAt` and respect tombstones. Existing records without timestamps, existing documents, and histories or logs of equal or greater length win ties. A merged history cannot revive a tombstoned thread. `mode:"replace"` on metadata replaces each supplied collection and tombstones missing rows in that collection. Supplied documents and nonempty logs overwrite their counterparts. On the thread route, replace overwrites supplied histories only. A snapshot import always merges.
+Merge is the default. Metadata updates compare `updatedAt` and respect tombstones. Existing records without timestamps win ties. Collection documents such as bots, todos and MCP servers merge independently by ID or key, preserving newer items. `preferIncoming:true` allows concurrent settings changes to update display fields. Recovery files, local sync state and caches are excluded from portable documents and logs. Ordinary logs keep the longer entry list.
+
+Thread merges keep an existing history of equal or greater length by default. For an edit, send `preferIncoming:true` and an object `baseEventCounts` with the previously observed count for each ID. A shorter incoming log requires that count to match. The Blood server also supports `baseVersions`, an optional object mapping each ID to the revision last read, with zero meaning absent. Use it to detect concurrent writes of any length. A stale version or tombstone prevents the write. Each skipped ID is classified as unchanged or conflicted. The unchanged classification compares counts, so clients with an uncertain base should fetch and compare the events.
+
+`mode:"replace"` on metadata replaces each supplied collection and tombstones missing rows in that collection. Supplied documents and nonempty logs overwrite their counterparts. On the thread route, replace overwrites supplied histories only. A snapshot import always merges.
 
 Blob keys must be safe relative paths under `threads/`, `themes/`, `skills/`, `bots/` or `preview-assets/`. Hidden components, traversal, credential filenames, thread browser data, thumbnail caches and top-level thread JSON or journal files are refused. Documents such as `auth.json` and `mod-secrets.json` are rejected. The server cannot identify arbitrary secrets in free text. Exclude credentials and machine-specific data before uploading.
 
@@ -93,7 +97,9 @@ The server publishes immutable SHA-256 objects before replacing the index atomic
 
 ### Native workspace integration
 
-On the next host workspace request, the server offers portable project and thread metadata plus event arrays to `workspace.restore`. Uploaded folder paths are never bound to the host. Model history, credentials, unrelated documents and scripts remain passive. Import is a merge. Deleting a synced row or replacing a collection does not command the native host to delete its own workspace or files. On incompatible records or divergent histories, reads show the existing workspace with `X-Bloodywerk-Workspace: conflict`. Workspace mutations are blocked until the uploaded data is reconciled. Inspect and preserve both histories before replacing any conflicting entry.
+The first host workspace request imports portable project and thread metadata plus event arrays. Once a native workspace exists, a committed metadata or thread change also refreshes it and publishes workspace and session notices. Document-only writes never invoke the host. A conditional edit can rewind an existing native thread only if its public events still match the previous server history and it has no outstanding local work. The server computes and stores this comparison privately. Uploaded folder paths are never bound to the host. Model history, credentials, unrelated documents and scripts remain passive.
+
+Deleting a synced row or replacing a collection does not command the native host to delete its own workspace or files. A failed local refresh leaves a durable pending marker for the next workspace request. `X-Bloodywerk-Workspace: pending` on a successful upload means the transport commit succeeded. On incompatible records or divergent histories, reads show the existing workspace with `X-Bloodywerk-Workspace: conflict`. Workspace mutations are blocked until the uploaded data is reconciled. Inspect and preserve both histories before replacing any conflicting entry.
 
 Successful native workspace mutations export only changed rows and event histories to sync, retaining existing model history. The native workspace and the account index are separate commits. A storage failure after a native mutation can require reconciliation. Re-read the workspace and manifest before retrying a write.
 

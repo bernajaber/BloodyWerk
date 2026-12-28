@@ -1,0 +1,188 @@
+namespace remote
+
+priv struct ThreadPage {
+    logs: std.SecureMap<str, str>,
+    versions: Map<str, u64>,
+}
+
+priv fn fetch_page(c: Client, ids: Vec<str>) -> ThreadPage needs { Sync } fails { Error } {
+    if ids.is_empty() || ids.len() > 500 { fail problem(SNAPSHOT_ERROR) }
+    let req = signed_request(c, "/api/sync/threads/fetch")
+    req.limit = MAX_RESPONSE
+    req.method = "POST"
+    req.json = "{\"ids\":${std.json.encode(ids)}}"
+    let reply = sync_request(c, req)?
+    if reply.status == 413 { fail problem(TOO_LARGE) }
+    let raw = checked_json(reply)?
+    guard_json(c, raw)?
+    if bw.num(raw, "version") != 1 || !bw.unique_json(raw) { fail problem(SNAPSHOT_ERROR) }
+    let logs = log_entries(bw.raw(raw, "threads"))?
+    let expected = Set.new<str>()
+    for id in ids { let _ = expected.insert(id.clone()) }
+    for id in logs.keys_view() { if !expected.contains(id) { fail problem(SNAPSHOT_ERROR) } }
+    ThreadPage { logs, versions: reply_versions(raw, expected)? }
+}
+
+priv fn cloud_version(plan: ThreadPlan, page: ThreadPage, id: str, count: u64) -> u64 fails { Error } {
+    let version = page.versions.lookup(id) ?? 0
+    if plan.remotes.lookup(id) is .Some(info) {
+        // If a live update landed between the manifest and this page,
+        // re-diff. Never pair a stale revision with the new bytes.
+        if (version != 0 && version != info.version) || count != info.events { fail problem(CHANGED) }
+        return info.version
+    }
+    version
+}
+
+priv fn has_context(log: str) -> bool {
+    !bw.items(bw.raw(log, "history")).is_empty() || !bw.items(bw.raw(log, "messages")).is_empty()
+}
+
+priv fn remember_log(mut e: Engine, item: workspace.CloudThread, version: u64, context: bool) {
+    let base = LogBase { revision: item.revision.clone(), events: item.events, version, verified: true, context }
+    e.data.threads.insert(item.id.clone(), base)
+    e.data.rows.insert(item.id.clone(), row_base(item.row, 0))
+    let _ = e.deferred.remove(item.id)
+}
+
+/// A rejected upload is never destructive. Save the competing history as
+/// a separate, deterministic local thread before advancing the base. A
+/// crash between these two commits simply discovers that same fork again.
+priv fn preserve_log(mut e: Engine, id: str, data: str, version: u64) needs { Sync } fails { Error } {
+    checkpoint(e.client.marker)?
+    let count = event_count(data)?
+    let context = has_context(data)
+    let converted = portable_log(data, false)?
+    let fork = workspace.fork_cloud(e.root, id, converted) catch { _ => fail problem(CLOUD_WORKSPACE) }
+    if fork.id.is_empty() {
+        let base = LogBase { revision: fork.revision.clone(), events: count, version, verified: true, context }
+        e.data.threads.insert(id.clone(), base)
+        save_engine(e)?
+        if e.pending.remove(id).is_some() { save_pending(mut e)? }
+        let _ = e.deferred.remove(id)
+        return
+    }
+    let pending = PendingConflict { base: count, version, fork: fork.id.clone(), context }
+    e.pending.insert(id.clone(), pending)
+    save_pending(mut e)?
+    if fork.created { invalidate(e.client.dir, "all")? }
+    e.rescan = true
+    e.status.reason = "conflict"
+}
+
+priv fn compare_local(mut e: Engine, mut plan: ThreadPlan, item: workspace.CloudThread, data: str, version: u64)
+    needs { Sync } fails { Error } {
+    let base = log_base(e, item)
+    let count = event_count(data)?
+    if !base.verified && count < item.events {
+        // First sync to an older copy. Only fast-forward it after proving
+        // its event log is a prefix of the exact revision being uploaded.
+        let logs = workspace.cloud_logs(e.root, [item.id.clone()]) catch { _ => fail problem(CLOUD_WORKSPACE) }
+        if logs.len() != 1 || logs[0].revision != item.revision {
+            let _ = e.deferred.insert(item.id.clone())
+            e.rescan = true
+            return
+        }
+        if extends_history(bw.raw(data, "events"), bw.raw(logs[0].data, "events"))? {
+            let seed = LogBase { revision: item.revision.clone(), events: count, version, verified: true, context: has_context(data) }
+            plan.seeds.insert(item.id.clone(), seed)
+            plan.send.push(item.id.clone())
+            plan.total += 1
+            return
+        }
+    }
+    preserve_log(mut e, item.id, data, version)?
+}
+
+priv fn receive_page(mut e: Engine, local: LocalIndex, meta: CloudMeta, mut plan: ThreadPlan, ids: Vec<str>, page: ThreadPage)
+    needs { Sync } fails { Error } {
+    let batch = workspace.CloudBatch {}
+    let versions = Map.new<str, u64>()
+    for id in ids {
+        checkpoint(e.client.marker)?
+        let .Some(data) = page.logs.get_view(id) else {
+            if plan.remotes.contains(id) { fail problem(CHANGED) }
+            e.catch_up = true
+            continue
+        }
+        let version = cloud_version(plan, page, id, event_count(data)?)?
+        versions.insert(id.clone(), version)
+        if plan.compare.contains(id) {
+            let .Some(item) = local.threads.get_view(id) else { fail problem(CLOUD_WORKSPACE) }
+            compare_local(mut e, mut plan, item, data, version)?
+            continue
+        }
+        let revision = ""
+        let row = ""
+        let rewrite = false
+        if local.threads.get_view(id) is .Some(item) {
+            revision = item.revision.clone()
+            row = item.row.clone()
+            rewrite = synced_log(e, item)
+        }
+        let record = meta.threads.get(id) ?? row.clone()
+        if record.is_empty() { fail problem(CHANGED) }
+        batch.logs.push(workspace.CloudWrite {
+            id: id.clone(), row: record, revision, rewrite, data: portable_log(data, false)?, expected: row,
+        })
+    }
+    if batch.logs.is_empty() { return }
+    checkpoint(e.client.marker)?
+    let result = workspace.apply_cloud(e.root, batch) catch { _ => fail problem(CLOUD_WORKSPACE) }
+    for item in result.accepted {
+        let .Some(data) = page.logs.get_view(item.id) else { fail problem(SNAPSHOT_ERROR) }
+        remember_log(mut e, item, versions.lookup(item.id) ?? 0, has_context(data))
+    }
+    for id in result.deferred {
+        let _ = e.deferred.insert(id.clone())
+        e.rescan = true
+    }
+    for id in result.conflicts {
+        let .Some(data) = page.logs.get_view(id) else { fail problem(SNAPSHOT_ERROR) }
+        preserve_log(mut e, id, data, versions.lookup(id) ?? 0)?
+    }
+    save_engine(e)?
+    if result.changed {
+        if result.accepted.len() == 1 { invalidate(e.client.dir, "thread", result.accepted[0].id)? }
+        else { invalidate(e.client.dir, "all")? }
+    }
+}
+
+priv fn receive_threads(mut e: Engine, local: LocalIndex, meta: CloudMeta, mut plan: ThreadPlan, mut op: Operation)
+    needs { Sync } fails { Error } {
+    let at: u64 = 0
+    let size = ENGINE_PAGE
+    while at < plan.pull.len() {
+        thread_progress(e.client, plan, at, 0, mut op)?
+        let end = std.num.min(at + size, plan.pull.len())
+        let ids = plan.pull.slice(at, end)
+        let page = fetch_page(e.client, ids) catch {
+            Error { message } => {
+                if message == TOO_LARGE && ids.len() > 1 {
+                    size = ids.len() / 2
+                    continue
+                }
+                fail problem(message)
+            }
+        }
+        receive_page(mut e, local, meta, mut plan, ids, page)?
+        at = end
+    }
+}
+
+priv fn receive_one(mut e: Engine, id: str, mut op: Operation) needs { Sync } fails { Error } {
+    if !valid_id(id) { fail problem(SNAPSHOT_ERROR) }
+    let local = local_index(e.root)?
+    let .Some(item) = local.threads.get_view(id) else {
+        if local.busy.contains(id) { let _ = e.deferred.insert(id.clone()) }
+        else { e.catch_up = true }
+        return
+    }
+    if !synced_log(e, item) || !allowed_row(e.data, item.row) {
+        let _ = e.deferred.insert(id.clone())
+        e.rescan = true
+        return
+    }
+    let plan = ThreadPlan { pull: [id.clone()], total: 1 }
+    receive_threads(mut e, local, CloudMeta {}, mut plan, mut op)?
+}

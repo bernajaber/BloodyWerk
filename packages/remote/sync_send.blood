@@ -1,0 +1,144 @@
+namespace remote
+
+priv struct Outgoing {
+    ids: Vec<str> = [],
+    entries: Vec<str> = [],
+    bases: Map<str, u64> = Map.new(),
+    versions: Map<str, u64> = Map.new(),
+    sent: Map<str, LogBase> = Map.new(),
+    bytes: u64 = 0,
+    prefer: bool = false,
+}
+
+priv fn outgoing_base(e: Engine, plan: ThreadPlan, item: workspace.CloudThread) -> LogBase {
+    plan.seeds.get(item.id) ?? log_base(e, item)
+}
+
+priv fn choose_chunk(e: Engine, local: LocalIndex, plan: ThreadPlan, start: u64) -> Vec<str> fails { Error } {
+    let ids: Vec<str> = []
+    let size: u64 = 0
+    let prefer = false
+    for i in start..plan.send.len() {
+        let id = plan.send[i]
+        let .Some(item) = local.threads.get_view(id) else { fail problem(CLOUD_WORKSPACE) }
+        let base = outgoing_base(e, plan, item)
+        if !ids.is_empty() && (size.saturating_add(item.bytes) > THREAD_BATCH || ids.len() >= 500 ||
+            prefer != base.verified || base.context) { break }
+        prefer = base.verified
+        ids.push(id.clone())
+        size = size.saturating_add(item.bytes + item.id.len() + 64)
+        if base.context || size >= THREAD_BATCH { break }
+    }
+    ids
+}
+
+/// Legacy model context is opaque to the native event store. Keep it only
+/// on the same thread and account, and only if the cloud revision still
+/// matches the base that authorized this edit.
+priv fn existing_context(mut e: Engine, id: str, base: LogBase, data: str) -> str needs { Sync } fails { Error } {
+    if !base.context { return data.clone() }
+    let page = fetch_page(e.client, [id.clone()])?
+    let .Some(raw) = page.logs.get_view(id) else { fail problem(CHANGED) }
+    let previous = portable_log(raw, true)?
+    let version = page.versions.lookup(id) ?? 0
+    if (version != 0 && base.version != 0 && version != base.version) || event_count(previous)? != base.events {
+        preserve_log(mut e, id, previous, version)?
+        fail problem(CHANGED)
+    }
+    let combined = bw.put(data, "history", bw.raw(previous, "history"))
+    if combined.len() > THREAD_LIMIT { fail problem(SYNC_SIZE_ERROR) }
+    combined
+}
+
+priv fn add_entry(mut e: Engine, mut out: Outgoing, item: workspace.CloudThread, base: LogBase, log: workspace.CloudLog)
+    needs { Sync } fails { Error } {
+    checkpoint(e.client.marker)?
+    if log.revision != item.revision {
+        e.rescan = true
+        return
+    }
+    if log.data.len() > THREAD_LIMIT || event_count(log.data)? != item.events { fail problem(CLOUD_WORKSPACE) }
+    let data = existing_context(mut e, item.id, base, log.data)?
+    guard_payload(e.client, data)?
+    let entry = "${bw.q(log.id)}:$data"
+    out.bytes += entry.len() + 1
+    out.ids.push(log.id.clone())
+    out.entries.push(entry)
+    out.prefer = base.verified
+    if base.verified { out.bases.insert(log.id.clone(), base.events) }
+    if !base.verified || base.version != 0 { out.versions.insert(log.id.clone(), base.version) }
+    let sent = LogBase { revision: log.revision.clone(), events: item.events, verified: true, context: base.context }
+    out.sent.insert(log.id.clone(), sent)
+}
+
+priv fn confirm_submitted(mut e: Engine, out: Outgoing, ack: ThreadAck) needs { Sync } fails { Error } {
+    let clear: Vec<str> = []
+    for id in ack.accepted {
+        let .Some(sent) = out.sent.get_cloned(id) else { fail problem(BAD_ACK) }
+        sent.version = ack.versions.lookup(id) ?? 0
+        e.data.threads.insert(id.clone(), sent)
+        if e.pending.contains(id) { clear.push(id.clone()) }
+    }
+    // Never remove a recovery base before the replacement checkpoint is
+    // durable. A replay after a crash compares histories before forking.
+    if !ack.accepted.is_empty() { save_engine(e)? }
+    if !clear.is_empty() {
+        for id in clear { let _ = e.pending.remove(id) }
+        save_pending(mut e)?
+    }
+    let at: u64 = 0
+    let size = ENGINE_PAGE
+    while at < ack.verify.len() {
+        let end = std.num.min(at + size, ack.verify.len())
+        let ids = ack.verify.slice(at, end)
+        let page = fetch_page(e.client, ids) catch {
+            Error { message } => {
+                if message == TOO_LARGE && ids.len() > 1 { size = ids.len() / 2; continue }
+                fail problem(message)
+            }
+        }
+        for id in ids {
+            let .Some(data) = page.logs.get_view(id) else { fail problem(CHANGED) }
+            let version = page.versions.lookup(id) ?? (ack.versions.lookup(id) ?? 0)
+            preserve_log(mut e, id, data, version)?
+        }
+        at = end
+    }
+}
+
+priv fn submit_logs(mut e: Engine, out: Outgoing) needs { Sync } fails { Error } {
+    if out.ids.is_empty() { return }
+    let payload = "{\"version\":1,\"mode\":\"merge\",\"threads\":${members(out.entries)}}"
+    if out.prefer { payload = bw.put(payload, "preferIncoming", "true") }
+    if !out.bases.is_empty() { payload = bw.put(payload, "baseEventCounts", std.json.encode(out.bases)) }
+    if !out.versions.is_empty() { payload = bw.put(payload, "baseVersions", std.json.encode(out.versions)) }
+    let raw = checked_json(send_gzip(e.client, "/api/sync/threads", payload)?)?
+    let ack = thread_ack(raw, out.ids)?
+    confirm_submitted(mut e, out, ack)?
+}
+
+priv fn send_threads(mut e: Engine, local: LocalIndex, plan: ThreadPlan, mut op: Operation)
+    needs { Sync } fails { Error } {
+    let at: u64 = 0
+    while at < plan.send.len() {
+        thread_progress(e.client, plan, plan.pull.len(), at, mut op)?
+        let ids = choose_chunk(e, local, plan, at)?
+        if ids.is_empty() { fail problem(CLOUD_WORKSPACE) }
+        let logs = workspace.cloud_logs(e.root, ids) catch { _ => fail problem(CLOUD_WORKSPACE) }
+        if logs.len() != ids.len() { e.rescan = true }
+        let out = Outgoing {}
+        for log in logs {
+            let .Some(item) = local.threads.get_view(log.id) else { fail problem(CLOUD_WORKSPACE) }
+            let base = outgoing_base(e, plan, item)
+            if !out.ids.is_empty() && out.bytes + log.data.len() + log.id.len() + 4 > THREAD_BATCH {
+                submit_logs(mut e, out)?
+                out = Outgoing {}
+            }
+            add_entry(mut e, mut out, item, base, log)?
+        }
+        submit_logs(mut e, out)?
+        at += ids.len()
+    }
+    if plan.total > 0 { thread_progress(e.client, plan, plan.pull.len(), at, mut op)? }
+    op.direction = "sync"
+}

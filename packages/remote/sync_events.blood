@@ -1,0 +1,140 @@
+/// Incremental UTF-8 SSE decoder. Only complete, bounded frames are
+/// interpreted. Server fields select a fixed scope, never a method or path.
+namespace remote
+
+priv const STREAM_LINE: u64 = 65_536
+priv const STREAM_FRAME: u64 = 262_144
+priv const STREAM_DELAY: u64 = 200
+
+priv struct Notices {
+    pending: Option<SyncScope> = .None,
+    due: u64 = 0,
+}
+
+priv struct EventStream {
+    line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    header_bytes: u64 = 0,
+    status: u64 = 0,
+    content_type: bool = false,
+    connected: bool = false,
+    event: str = "",
+    data: str = "",
+    ignored: bool = false,
+}
+
+priv fn merge_scope(old: SyncScope, next: SyncScope) -> SyncScope {
+    if old is .Workspace && next is .Workspace { return .Workspace }
+    if old is .Documents && next is .Documents { return .Documents }
+    if old is .Thread(a) && next is .Thread(b) && a == b { return .Thread(a.clone()) }
+    .All
+}
+
+priv fn hint(mut queue: Notices, scope: SyncScope, now: u64) {
+    if queue.pending is .Some(prior) {
+        queue.pending = .Some(merge_scope(prior, scope))
+    } else {
+        queue.pending = .Some(scope.clone())
+        queue.due = now.saturating_add(STREAM_DELAY)
+    }
+}
+
+priv fn legacy_scope(name: str) -> Option<SyncScope> {
+    match name {
+        "workspace" | "workspaceChanged" => .Some(.Workspace)
+        "settings" | "settingsChanged" => .Some(.Documents)
+        "session" | "sessionChanged" | "sync" => .Some(.All)
+        _ => .None
+    }
+}
+
+priv fn event_scope(c: Client, event: str, raw: str) -> Option<SyncScope> {
+    if !raw.is_empty() && raw.trim_start_view().starts_with("{") && bw.unique_json(raw) {
+        if bw.text(raw, "origin") == c.origin && !c.origin.is_empty() { return .None }
+        match bw.text(raw, "scope") {
+            "workspace" => return .Some(.Workspace)
+            "documents" => return .Some(.Documents)
+            "all" => return .Some(.All)
+            "thread" => {
+                let id = bw.text(raw, "threadId")
+                if !valid_id(id) || (try guard_payload(c, id)).is_err() { return .None }
+                return .Some(.Thread(id))
+            }
+            _ => (),
+        }
+        let name = bw.text(raw, "name")
+        if !name.is_empty() { return legacy_scope(name) }
+    }
+    legacy_scope(event)
+}
+
+priv fn accept_header(mut stream: EventStream, line: str) fails { Error } {
+    stream.header_bytes += line.len() + 1
+    if stream.header_bytes > STREAM_LINE { fail problem(TOO_LARGE) }
+    if stream.status == 0 {
+        if !line.starts_with("HTTP/") { fail problem(NETWORK_ERROR) }
+        let parts = line.split(" ")
+        if parts.len() < 2 || parts[1].len() != 3 { fail problem(NETWORK_ERROR) }
+        stream.status = std.num.parse_u64(parts[1]) ?? 0
+        if stream.status < 100 || stream.status > 599 { fail problem(NETWORK_ERROR) }
+        return
+    }
+    if line.is_empty() {
+        if stream.status < 200 {
+            stream.status = 0
+            stream.content_type = false
+            return
+        }
+        if stream.status != 200 { fail http_error(stream.status) }
+        if !stream.content_type { fail problem(NETWORK_ERROR) }
+        stream.connected = true
+        return
+    }
+    let lower = std.text.ascii_lower_str(line)
+    if lower.starts_with("content-type:") {
+        let value = lower[13..].trim()
+        stream.content_type = value == "text/event-stream" || value.starts_with("text/event-stream;")
+    }
+}
+
+priv fn decode_event_line(c: Client, mut stream: EventStream, mut notices: Notices, line: str, now: u64)
+    fails { Error } {
+    if !stream.connected { accept_header(mut stream, line)?; return }
+    if line.is_empty() {
+        if !stream.ignored && (!stream.data.is_empty() || !stream.event.is_empty()) {
+            if event_scope(c, stream.event, stream.data) is .Some(scope) { hint(mut notices, scope, now) }
+        }
+        stream.event = ""
+        stream.data = ""
+        stream.ignored = false
+        return
+    }
+    if stream.ignored || line.starts_with(":") { return }
+    if line.starts_with("event:") {
+        if line.len() > 128 { stream.ignored = true; return }
+        stream.event = line[6..].trim()
+    } else if line.starts_with("data:") {
+        if stream.data.len() + line.len() > STREAM_FRAME {
+            stream.ignored = true
+            stream.data = ""
+            return
+        }
+        if !stream.data.is_empty() { stream.data.push("\n") }
+        stream.data.push(line[5..].trim_start_view())
+    }
+}
+
+priv fn decode_stream(c: Client, mut stream: EventStream, mut notices: Notices, chunk: [u8], now: u64)
+    fails { Error } {
+    for b in chunk {
+        if b != '\n' {
+            if stream.line.len() >= STREAM_LINE { fail problem(TOO_LARGE) }
+            stream.line.push_byte(b)
+            continue
+        }
+        let n = stream.line.len()
+        if n > 0 && stream.line.view_of()[n - 1] == '\r' { stream.line.truncate(n - 1) }
+        let line = stream.line.to_str() catch { _ => fail problem(NETWORK_ERROR) }
+        stream.line.clear()
+        decode_event_line(c, mut stream, mut notices, line, now)?
+    }
+}

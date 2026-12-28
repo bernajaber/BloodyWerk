@@ -1,0 +1,127 @@
+namespace remote
+
+priv struct Inventory {
+    files: Map<str, UploadFile> = Map.new(),
+    excluded: Set<str> = Set.new(),
+    dirty: bool = false,
+    reindexed: bool = false,
+}
+
+priv fn eager_file(key: str) -> bool {
+    key.starts_with("themes/") || key.starts_with("skills/") || key.starts_with("bots/")
+}
+
+priv fn local_file_stat(base: str, key: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
+    if !blob_key(key) { fail problem(BLOB_IO) }
+    if !directory_exists(base)? { return .None }
+    let path = base.clone()
+    let parts = key.split("/")
+    for i in 0..parts.len() - 1 {
+        path = std.path.join(path, parts[i])
+        if !directory_exists(path)? { return .None }
+    }
+    let info = maybe_stat(std.path.join(path, parts[parts.len() - 1]))?
+    if info is .Some(file) && (!(file.kind is .File) || file.nlink != 1) { fail problem(BLOB_IO) }
+    info
+}
+
+priv fn file_stamp(info: std.sys.Stat) -> str {
+    "${info.dev}/${info.inode}/${info.inode_hi}/${info.len}/${info.modified.ns}/${info.changed.ns}"
+}
+
+priv fn shared_files(e: Engine, local: LocalIndex) -> Vec<Blob> needs { std.sys.Fs } fails { Error } {
+    // The account-specific downloads directory is intentionally NOT scanned.
+    let files = blob_files("${e.client.dir}/blobs")?
+    if directory_exists("${e.root}/threads")? {
+        for id in local.threads.keys_view() {
+            let .Some(item) = local.threads.get_view(id) else { continue }
+            if !safe_path(id) || !allowed_row(e.data, item.row) || !directory_exists("${e.root}/threads/$id")? { continue }
+            collect_blobs(e.root, "threads/$id/attachments", 3, mut files)?
+            for name in item.attachments {
+                let key = "threads/$id/$name"
+                if !blob_key(key) { continue }
+                let .Some(info) = local_file_stat(e.root, key)? else { continue }
+                files.push(Blob { base: e.root.clone(), key, size: info.len, modified: info.modified.ns })
+            }
+        }
+    }
+    // Include only app-owned appearance and learned Skill data. Do not
+    // traverse a checkout, global skill installation or a home directory.
+    let native: Vec<Blob> = []
+    collect_blobs(e.root, "themes", 1, mut native)?
+    collect_blobs(e.root, "preview-assets", 1, mut native)?
+    if directory_exists("${e.root}/knowledge")? {
+        collect_blobs("${e.root}/knowledge", "skills", 1, mut native)?
+    }
+    for file in move native {
+        let key = file.key
+        if key.starts_with("themes/") && ((key.ends_with(".json") && key.split("/").len() == 2) ||
+            (key.ends_with("/theme.css") && key.split("/").len() == 3)) {
+            files.push(file)
+        } else if key.starts_with("skills/") && key.ends_with("/SKILL.md") {
+            files.push(file)
+        } else if key.starts_with("preview-assets/") && key.ends_with(".gz") && key.len() == 82 &&
+            key.is_char_boundary(79) && valid_hash(key[15..79].clone()) {
+            files.push(file)
+        }
+    }
+    if files.len() > FILE_LIMIT { fail problem(SYNC_SIZE_ERROR) }
+    files
+}
+
+priv fn check_file_bytes(c: Client, key: str, data: [u8]) fails { Error } {
+    guard_payload(c, data)?
+    if !eager_file(key) { return }
+    let text = std.bytes.to_str(data) ?? return
+    let lower = std.text.ascii_lower_str(text)
+    // Staged assets are data, never an alternate route for credential
+    // documents or account slots. Do not transmit obvious embedded secrets.
+    if lower.contains("bearer ") || lower.contains("authorization: basic ") || lower.contains("private key-----") ||
+        lower.contains("\"apikey\":") || lower.contains("\"password\":") || lower.contains("\"accesstoken\":") ||
+        lower.contains("\"refreshtoken\":") || lower.contains("\"gittoken\":") ||
+        text.contains(c.config.slot) || text.contains(c.config.sync_grant) {
+        fail problem(BLOB_IO)
+    }
+}
+
+priv fn inventory(mut e: Engine, local: LocalIndex) -> Inventory
+    needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let result = Inventory {}
+    let seen = Set.new<str>()
+    for file in shared_files(e, local)? {
+        checkpoint(e.client.marker)?
+        let key = file.key.clone()
+        if key.starts_with("threads/") {
+            let .Some(item) = local.threads.get_view(blob_thread(key)) else { continue }
+            if !allowed_row(e.data, item.row) { continue }
+        }
+        if !seen.insert(std.text.lower(key)) { fail problem(BLOB_IO) }
+        let .Some(info) = local_file_stat(file.base, key)? else { e.rescan = true; continue }
+        if info.len > MAX_BLOB {
+            let _ = result.excluded.insert(key)
+            continue
+        }
+        if info.len != file.size || file.modified != info.modified.ns { e.rescan = true; continue }
+        let base = e.data.files.get(key) ?? FileBase {}
+        let source = if file.base == e.root { "app" } else if file.base == "${e.root}/knowledge" { "skill" } else { "staged" }
+        if base.hash.is_empty() || base.size != info.len || base.modified != info.modified.ns ||
+            base.inode != info.inode || base.changed != info.changed.ns || base.source != source {
+            let data = blob_read(file.base, key, MAX_BLOB)?
+            let .Some(after) = local_file_stat(file.base, key)? else { e.rescan = true; continue }
+            if file_stamp(after) != file_stamp(info) || data.len() != info.len { e.rescan = true; continue }
+            check_file_bytes(e.client, key, data)?
+            base.hash = std.enc.hex_str(std.crypto.sha256(data))
+            base.source = source
+            base.size = data.len()
+            base.modified = info.modified.ns
+            base.changed = info.changed.ns
+            base.inode = info.inode
+            e.data.files.insert(key.clone(), base.clone())
+            result.reindexed = true
+        }
+        if base.hash != base.synced { result.dirty = true }
+        result.files.insert(key, UploadFile { file: file.clone(), hash: base.hash.clone() })
+    }
+    if e.data.files.len() > FILE_LIMIT { fail problem(SYNC_SIZE_ERROR) }
+    result
+}

@@ -1,0 +1,215 @@
+namespace remote
+
+priv const CLOUD_STORAGE: str = "Could not update the local sync checkpoint safely."
+priv const CLOUD_WORKSPACE: str = "Could not reconcile the local workspace safely."
+priv const CLOUD_DOCUMENT: str = "Could not reconcile local preferences or tasks safely."
+priv const MAX_CHECKPOINT: u64 = 96 * 1024 * 1024
+priv const MAX_RECORD_TIME: u64 = 9_007_199_254_740_990
+
+/// Only revisions, sizes, safe IDs and content fingerprints are durable.
+/// Thread text, bearer credentials, OAuth profiles and request bodies never
+/// enter this document.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct LogBase {
+    revision: str,
+    events: u64,
+    version: u64 = 0,
+    verified: bool = false,
+    context: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RowBase {
+    hash: str,
+    at: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct FileBase {
+    hash: str = "",
+    source: str = "",
+    synced: str = "",
+    size: u64 = 0,
+    modified: i64 = 0,
+    inode: u64 = 0,
+    changed: i64 = 0,
+    cloud: str = "",
+    cached: str = "",
+    cache_stamp: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SyncCheckpoint {
+    version: u64 = 1,
+    ready: bool = false,
+    projects: Map<str, RowBase> = Map.new(),
+    rows: Map<str, RowBase> = Map.new(),
+    threads: Map<str, LogBase> = Map.new(),
+    documents: Map<str, str> = Map.new(),
+    files: Map<str, FileBase> = Map.new(),
+    removed_threads: Map<str, u64> = Map.new(),
+    removed_projects: Map<str, u64> = Map.new(),
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PendingConflict {
+    base: u64,
+    version: u64,
+    fork: str,
+    context: bool = false,
+}
+
+priv enum SyncScope { Initial, All, Workspace, Documents, Thread(str), Local, Files }
+
+priv struct Engine {
+    root: str,
+    home: str,
+    client: Client,
+    data: SyncCheckpoint,
+    pending: Map<str, PendingConflict>,
+    status: EngineStatus,
+    deferred: Set<str> = Set.new(),
+    rescan: bool = false,
+    catch_up: bool = false,
+    batches: bool = true,
+    cache: str = "",
+    retries: u64 = 0,
+}
+
+priv fn fingerprint(value: str) -> str { std.enc.hex_str(std.crypto.sha256(value)) }
+priv fn valid_hash(value: str) -> bool { value.len() == 64 && std.enc.is_lower_hex(value) }
+
+priv fn engine_home(c: Client) -> str needs { std.sys.Fs } fails { Error } {
+    let owner = fingerprint("${c.session.server_url}\n${c.session.account_id}")
+    let base = "${c.dir}/sync"
+    ensure_dir(base)?
+    let path = "$base/$owner"
+    ensure_dir(path)?
+    path
+}
+
+priv fn load_checkpoint<T: std.Json>(path: str, move empty: T) -> T needs { std.sys.Fs } fails { Error } {
+    let .Some(info) = maybe_stat(path)? else { return move empty }
+    if !(info.kind is .File) || info.nlink != 1 || info.len > MAX_CHECKPOINT { fail problem(CLOUD_STORAGE) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CHECKPOINT) catch { _ => fail problem(CLOUD_STORAGE) }
+    let raw = bytes.to_str() catch { _ => fail problem(CLOUD_STORAGE) }
+    if !bw.unique_json(raw) { fail problem(CLOUD_STORAGE) }
+    std.json.decode<T>(raw) catch { _ => fail problem(CLOUD_STORAGE) }
+}
+
+priv fn valid_row_bases(rows: Map<str, RowBase>) -> bool {
+    if rows.len() > FILE_LIMIT { return false }
+    for id in rows.keys_view() {
+        let .Some(row) = rows.get_view(id) else { return false }
+        if !valid_id(id) || !valid_hash(row.hash) || row.at > MAX_RECORD_TIME { return false }
+    }
+    true
+}
+
+priv fn valid_removals(rows: Map<str, u64>) -> bool {
+    if rows.len() > FILE_LIMIT { return false }
+    for id in rows.keys_view() {
+        if !valid_id(id) || (rows.lookup(id) ?? std.u64.MAX) > MAX_RECORD_TIME { return false }
+    }
+    true
+}
+
+priv fn valid_file_base(key: str, base: FileBase) -> bool {
+    if !blob_key(key) || base.size > MAX_BLOB || base.cache_stamp.len() > 160 { return false }
+    for hash in [base.hash.clone(), base.synced.clone(), base.cloud.clone()] {
+        if !hash.is_empty() && !valid_hash(hash) { return false }
+    }
+    if !base.hash.is_empty() && base.source != "app" && base.source != "skill" && base.source != "staged" {
+        return false
+    }
+    if base.cached.is_empty() { return base.cache_stamp.is_empty() }
+    if base.cloud.is_empty() || base.cache_stamp.is_empty() || !blob_key(base.cached) { return false }
+    base.cached == key || base.cached == (conflict_key(key) ?? "") ||
+        base.cached == (conflict_key(key, "-${base.cloud[..12]}") ?? "")
+}
+
+priv fn open_engine(root: str, c: Client) -> Engine needs { std.sys.Fs } fails { Error } {
+    if !valid_slot(c.config.sync_grant) || !valid_slot(c.origin) || !live_binding(c) ||
+        c.marker != stop_path(c.dir, c.config.sync_grant) { fail problem(CANCELLED) }
+    checkpoint(c.marker)?
+    let home = engine_home(c)?
+    let data = load_checkpoint("$home/checkpoint.json", SyncCheckpoint {})?
+    let pending = load_checkpoint("$home/sync-pending-conflicts.json", Map.new<str, PendingConflict>())?
+    if data.version != 1 || data.threads.len() > FILE_LIMIT || data.files.len() > FILE_LIMIT ||
+        !valid_row_bases(data.projects) || !valid_row_bases(data.rows) || pending.len() > FILE_LIMIT ||
+        !valid_removals(data.removed_threads) || !valid_removals(data.removed_projects) {
+        fail problem(CLOUD_STORAGE)
+    }
+    for name in data.documents.keys_view() {
+        if (name != "settings.json" && name != "bots.json" && name != "todos.json") ||
+            !valid_hash(data.documents.get(name) ?? "") { fail problem(CLOUD_STORAGE) }
+    }
+    for id in pending.keys_view() {
+        let .Some(entry) = pending.get_view(id) else { fail problem(CLOUD_STORAGE) }
+        if !valid_id(id) || !valid_id(entry.fork) || id == entry.fork || entry.base > MAX_RECORD_TIME ||
+            entry.version > MAX_RECORD_TIME {
+            fail problem(CLOUD_STORAGE)
+        }
+    }
+    for id in data.threads.keys_view() {
+        let .Some(entry) = data.threads.get_view(id) else { fail problem(CLOUD_STORAGE) }
+        if !valid_id(id) || !valid_hash(entry.revision) || entry.events > MAX_RECORD_TIME ||
+            entry.version > MAX_RECORD_TIME { fail problem(CLOUD_STORAGE) }
+    }
+    for key in data.files.keys_view() {
+        let .Some(file) = data.files.get_view(key) else { fail problem(CLOUD_STORAGE) }
+        if !valid_file_base(key, file) { fail problem(CLOUD_STORAGE) }
+    }
+    let status = stored_status(c.dir, c.config)
+    status.pending_conflicts = pending.len()
+    Engine { root: root.clone(), home, client: c.clone(), data, pending, status }
+}
+
+priv fn save_checkpoint(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    if text.len() > MAX_CHECKPOINT { fail problem(CLOUD_STORAGE) }
+    std.sys.Fs.write_durable(path, text, .Stable) catch { _ => fail problem(CLOUD_STORAGE) }
+}
+
+priv fn save_engine(e: Engine) needs { std.sys.Fs } fails { Error } {
+    save_checkpoint("${e.home}/checkpoint.json", std.json.encode(e.data))?
+}
+
+priv fn save_pending(mut e: Engine) needs { std.sys.Fs } fails { Error } {
+    save_checkpoint("${e.home}/sync-pending-conflicts.json", std.json.encode(e.pending))?
+    e.status.pending_conflicts = e.pending.len()
+}
+
+/// Only a durable local purge can retire recovery state for a missing
+/// original. A running thread or a partial inventory never counts as a
+/// deletion. Keep a separate conflict copy and downloaded assets intact.
+priv fn retire_purged(mut e: Engine, local: LocalIndex) needs { std.sys.Fs } fails { Error } {
+    let changed = false
+    let pending = false
+    for id in local.purged.keys_view() {
+        if local.threads.contains(id) || local.busy.contains(id) { continue }
+        if e.data.rows.remove(id).is_some() { changed = true }
+        if e.data.threads.remove(id).is_some() { changed = true }
+        if e.pending.remove(id).is_some() { pending = true }
+        let _ = e.deferred.remove(id)
+    }
+    if changed { save_engine(e)? }
+    if pending { save_pending(mut e)? }
+}
+
+/// An atomic update observed by every live desktop window. The monotonically
+/// increasing sequence lets a slow reader detect that it missed one or more
+/// targeted invalidations, in which case it reloads the complete view.
+priv fn invalidate(dir: str, scope: str, id: str = "") needs { std.sys.Fs } fails { Error } {
+    let path = "$dir/sync-invalidation.json"
+    let previous = private_text(path) ?? "{}"
+    let last = bw.num(previous, "seq")
+    let seq = if last >= MAX_RECORD_TIME { 1u64 } else { last + 1 }
+    let notice = "{\"seq\":$seq,\"scope\":${bw.q(scope)}}"
+    if !id.is_empty() { notice = bw.put(notice, "threadId", bw.q(id)) }
+    if !bw.save(path, notice) { fail problem(CLOUD_STORAGE) }
+}

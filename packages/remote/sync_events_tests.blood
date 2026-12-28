@@ -1,0 +1,155 @@
+namespace remote
+
+priv const HEADERS: str = "HTTP/2 200\r\ncontent-type: text/event-stream; charset=utf-8\r\n\r\n"
+
+priv fn event_client() -> Client fails { Error } {
+    let origin = "4939a25d-22ef-4cc1-8b31-2917f58a84b1"
+    Client {
+        dir: "/synthetic", config: Config { server_url: FIXTURE_BASE }, origin,
+        session: parse_session(FIXTURE_BASE, LOGIN_REPLY)?,
+    }
+}
+
+test "Engine SSE decoder accepts fragmented headers and UTF-8, filters self echoes and coalesces scopes over 200 ms" {
+    let c = event_client()?
+    let stream = EventStream {}
+    let notices = Notices {}
+    let first = "$HEADERS: connected\r\n\r\ndata: {\"scope\":\"workspace\",\"origin\":\"${c.origin}\"}\r\n\r\n"
+    let tokens = "data: {\"name\":\"event\",\"payload\":{\"type\":\"assistant.delta\"}}\n\n"
+    decode_stream(c, mut stream, mut notices, "$first$tokens", 2000)?
+    assert stream.connected && notices.pending.is_none()
+    let event = "event: change\ndata: {\"scope\":\"thread\",\ndata: \"threadId\":\"ábc\"}\n\n"
+    for b in std.bytes.of_str(event) { decode_stream(c, mut stream, mut notices, [b], 2100)? }
+    assert notices.due == 2300 && notices.pending is .Some(.Thread(id)) && id == "ábc"
+    decode_stream(c, mut stream, mut notices, event, 2160)?
+    assert notices.due == 2300 && notices.pending is .Some(.Thread(_))
+    decode_stream(c, mut stream, mut notices, "data: {\"scope\":\"documents\"}\n\n", 2180)?
+    assert notices.due == 2300 && notices.pending is .Some(.All)
+    for name in ["event", "debug", "unknown"] {
+        assert event_scope(c, "sync", "{\"name\":\"$name\"}").is_none()
+    }
+    for bad in ["../escape", "fixture.bearer", ""] {
+        assert event_scope(c, "", "{\"scope\":\"thread\",\"threadId\":${bw.q(bad)}}").is_none()
+    }
+    assert event_scope(c, "settings", "not-json") is .Some(.Documents)
+    assert event_scope(c, "", r#"{"name":"workspaceChanged"}"#) is .Some(.Workspace)
+    assert event_scope(c, "session", "") is .Some(.All)
+}
+
+test "Engine SSE reconnect keeps auth on stdin, validates headers and catches up after a dropped or legacy stream" {
+    let c = event_client()?
+    let args = std.text.join(stream_command().args, " ")
+    assert !args.contains(c.session.token) && !args.contains(c.session.server_url) && args.contains("--config -")
+    let config = stream_config(c, false)?
+    assert config.contains("/api/sync/events") && config.contains("x-loop-origin: ${c.origin}")
+    assert stream_config(c, true)?.contains("/api/events")
+    let state = Schedule {}
+    stream_connected(mut state, 100)
+    assert state.notices.pending.is_none()
+    reconnect(mut state, 300)
+    assert state.reconnect_at == 1300 && state.reconnect_delay == 2000
+    for i in 0..10 { reconnect(mut state, 300 + i) }
+    assert state.reconnect_delay == 30_000
+    stream_connected(mut state, 5000)
+    assert state.notices.pending is .Some(.All) && state.notices.due == 5200
+    assert state.reconnect_delay == 1000 && state.reconnect_at == 0
+    for status in [401u64, 404u64, 503u64] {
+        let stream = EventStream {}
+        let seen = Notices {}
+        let input = "HTTP/1.1 $status rejected\r\n\r\ndata: {\"scope\":\"all\"}\r\n\r\n"
+        assert (try decode_stream(c, mut stream, mut seen, input, 0)).is_err()
+        assert stream.status == status && !stream.connected && seen.pending.is_none()
+    }
+    let invalid = EventStream {}
+    let seen = Notices {}
+    assert (try decode_stream(c, mut invalid, mut seen, "HTTP/2 200\nContent-Type: application/json\n\n", 0)).is_err()
+    let large = EventStream {}
+    let line = "data: "
+    while line.len() <= STREAM_LINE { line.push("xxxxxxxxxxxxxxxx") }
+    assert (try decode_stream(c, mut large, mut seen, "$HEADERS$line", 0)).is_err()
+}
+
+test "Engine storage observation debounces native writes, ignores private state and gives retries priority over SSE hints" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory, FixtureDocuments } {
+        let temp = std.r#test.TempDir.with_prefix("engine-debounce")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let e = synthetic_engine(root)?
+        let state = Schedule {}
+        observe_storage(mut state, root, 1000)?
+        assert next_scope(mut state, e, 1000) is .Some(.Initial)
+        state.initialized = true
+        assert bw.save("$root/remote/sync-status.json", "{}")
+        observe_storage(mut state, root, 1500)?
+        assert state.flush_at == 0
+        assert bw.save("$root/tasks.json", "{\"revision\":1}")
+        observe_storage(mut state, root, 2000)?
+        assert state.flush_at == 4500 && next_scope(mut state, e, 4499).is_none()
+        assert bw.save("$root/tasks.json", "{\"revision\":2}")
+        observe_storage(mut state, root, 2500)?
+        assert state.flush_at == 5000 && next_scope(mut state, e, 4500).is_none()
+        assert next_scope(mut state, e, 5000) is .Some(.Local)
+        hint(mut state.notices, .Thread("demo"), 5200)
+        state.retry_at = 9000
+        state.retry = .Some(.All)
+        assert next_scope(mut state, e, 5400).is_none()
+        assert next_scope(mut state, e, 9000) is .Some(.All)
+        assert next_scope(mut state, e, 9001) is .Some(.Thread(_))
+        assert next_scope(mut state, e, 35_001) is .Some(.Files)
+        assert Fixture.requests().is_empty()
+    }
+}
+
+test "Engine worker with no grant or only legacy consent never touches the vault or starts a network request" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory, FixtureDocuments, Standalone } {
+        let temp = std.r#test.TempDir.with_prefix("engine-dormant")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        Fixture.lock_vault(true)
+        worker_start(root)?
+        assert !std.sys.Fs.exists("$root/remote")?
+        let dir = directory(root, true)?
+        let config = Config { server_url: FIXTURE_BASE, auto_sync: true, slot: bw.id(), synced: true }
+        save_config(dir, config)?
+        worker_start(root)?
+        assert !std.sys.Fs.exists("$dir/sync")? && !std.sys.Fs.exists("$dir/sync-status.json")?
+        assert Fixture.requests().is_empty() && Fixture.vault_size() == 0 && Fixture.gh_reads() == 0
+    }
+}
+
+test "Engine fallback rechecks the cloud when a proxy blocks both event endpoints and stops polling on reconnect" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory, FixtureDocuments } {
+        let temp = std.r#test.TempDir.with_prefix("engine-fallback")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let e = synthetic_engine(temp.path())?
+        let s = Schedule { initialized: true }
+        reconnect(mut s, 100)
+        reconnect(mut s, 5000)
+        assert s.fallback_at == 60_100 && next_scope(mut s, e, 60_099).is_none()
+        assert next_scope(mut s, e, 60_100) is .Some(.All)
+        assert s.fallback_at == 120_100
+        stream_connected(mut s, 70_000)
+        assert s.fallback_at == 0 && next_scope(mut s, e, 70_200) is .Some(.All)
+        assert next_scope(mut s, e, 300_000).is_none() && Fixture.requests().is_empty()
+    }
+}
+
+test "Engine quiet storage scans leave the durable checkpoint, progress and last transfer time alone" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory, FixtureDocuments } {
+        let temp = std.r#test.TempDir.with_prefix("engine-quiet")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let e = synthetic_engine(temp.path())?
+        Fixture.serve_replica()
+        execute_pass(mut e, .Initial)?
+        let path = "${e.home}/checkpoint.json"
+        let status = "${e.client.dir}/sync-status.json"
+        let before = file_stamp(std.sys.Fs.stat(path)?)
+        let state = file_stamp(std.sys.Fs.stat(status)?)
+        let when = e.status.last_sync_at
+        execute_pass(mut e, .Files)?
+        assert before == file_stamp(std.sys.Fs.stat(path)?) && state == file_stamp(std.sys.Fs.stat(status)?)
+        assert !std.sys.Fs.exists(op_path(e.client.dir))?
+        execute_pass(mut e, .Local)?
+        assert when == e.status.last_sync_at && Fixture.requests().len() == 2
+    }
+}

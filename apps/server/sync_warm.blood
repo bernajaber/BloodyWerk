@@ -1,0 +1,131 @@
+/// Account sync edits a single account's portable store. A running native
+/// host can adopt an intentional rewind or an equal-size edit only if it
+/// still has exactly the old portable events. No document, account input,
+/// credential, caller-supplied path or arbitrary host method reaches here.
+namespace server
+
+priv fn warm_history_base(store: Store, id: str, count: Option<u64>, revision: Option<u64>) -> str
+    needs { DataIO } fails { Problem } {
+    let .Some(prior) = store.db.threads.get_view(id) else { return "" }
+    if revision != .Some(prior.version) && count != .Some(prior.events) { return "" }
+    if store.db.pending_workspace && !prior.native_base.is_empty() { return prior.native_base.clone() }
+    // Legacy histories can contain message context which the native host
+    // never installs. Hash only the normalized and validated public events.
+    let data = thread_data(store, id)?
+    let input = "{\"version\":1,\"messages\":[],\"events\":${bw.raw(data, "events")}}"
+    workspace.cloud_history_digest(id, input) ?? ""
+}
+
+priv fn clear_warm_bases(mut store: Store) {
+    let ids: Vec<str> = []
+    for id in store.db.threads.keys_view() {
+        if store.db.threads.get_view(id) is .Some(item) && !item.native_base.is_empty() { ids.push(id.clone()) }
+    }
+    for id in ids {
+        let .Some(item) = store.db.threads.get_cloned(id) else { continue }
+        item.native_base = ""
+        store.db.threads.insert(id.clone(), item)
+    }
+}
+
+priv fn apply_warm_batch(root: str, batch: workspace.CloudBatch) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let result = workspace.apply_cloud(root, batch) ?? return false
+    result.deferred.is_empty() && result.conflicts.is_empty()
+}
+
+priv fn apply_warm_histories(store: Store, root: str, payload: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let marked = Set.new<str>()
+    for id in store.db.threads.keys_view() {
+        if store.db.threads.get_view(id) is .Some(item) && !item.native_base.is_empty() {
+            let _ = marked.insert(id.clone())
+        }
+    }
+    if marked.is_empty() { return true }
+    let .Some(rows) = store.db.collections.get_view("threads") else { return true }
+    let native = workspace.cloud_index(root) ?? return false
+    for id in native.busy { if marked.contains(id) { return false } }
+    let logs = fields(bw.raw(payload, "threads")) ?? return false
+    let batch = workspace.CloudBatch {}
+    for item in native.threads {
+        if !marked.contains(item.id) { continue }
+        let .Some(meta) = rows.get_view(item.id) else { continue }
+        let .Some(log) = logs.get_view(item.id) else { return false }
+        let .Some(base) = store.db.threads.get_view(item.id) else { return false }
+        let write = workspace.CloudWrite {
+            id: item.id.clone(), row: meta.to_owned(), data: log.to_owned(), rewrite: true,
+            revision: item.revision.clone(), expected: item.row.clone(), prior_events: base.native_base.clone(),
+        }
+        batch.logs.push(write)
+        if batch.logs.len() == 25 {
+            if !apply_warm_batch(root, batch) { return false }
+            batch = workspace.CloudBatch {}
+        }
+    }
+    batch.logs.is_empty() || apply_warm_batch(root, batch)
+}
+
+/// In addition to the initial import, refresh safe presentation fields on
+/// records already in memory. The workspace adapter compares each row again
+/// under its own lock and never copies folders, machine leases or commands.
+priv fn apply_warm_metadata(store: Store, root: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let index = workspace.cloud_index(root) ?? return false
+    let batch = workspace.CloudBatch {}
+    if store.db.collections.get_view("projects") is .Some(projects) {
+        for row in index.projects {
+            let .Some(incoming) = projects.get_view(bw.text(row, "id")) else { continue }
+            if bw.num(incoming, "updatedAt") <= bw.num(row, "updatedAt") { continue }
+            batch.projects.push(workspace.CloudRow { incoming: incoming.to_owned(), expected: row.clone() })
+        }
+    }
+    if store.db.collections.get_view("threads") is .Some(threads) {
+        for item in index.threads {
+            let .Some(incoming) = threads.get_view(item.id) else { continue }
+            if incoming == item.row || bw.num(incoming, "updatedAt") < bw.num(item.row, "updatedAt") { continue }
+            batch.threads.push(workspace.CloudRow { incoming: incoming.to_owned(), expected: item.row.clone() })
+        }
+    }
+    (batch.projects.is_empty() && batch.threads.is_empty()) || apply_warm_batch(root, batch)
+}
+
+priv fn publish_warm_change(config: Config, account: str, now: u64, mut reply: Response)
+    needs { DataIO, std.sys.Clock, std.sys.Random, Dispatch } fails { Problem } {
+    if !valid_id(account) { fail server_error() }
+    let root = account_root(config, account)
+    let info = std.sys.Fs.stat("$root/workspace/index.json") catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        std.sys.IoError { .. } => fail server_error(),
+    }
+    if !(info.kind is .File) || info.nlink != 1 { fail server_error() }
+    let (_, cwd) = host_paths(config, account)?
+    let store = open_store(config, account, now)?
+    if !store.db.pending_workspace { return }
+    if !restore_workspace(mut store, root)? {
+        reply.headers.push("X-Bloodywerk-Workspace: conflict\r\n")
+        return
+    }
+    commit_store(store)?
+    workspace_push(mut reply, account, root, cwd)
+    if cloud_allowed(config, account) { overlay_response(mut reply, store, "", "[]") }
+}
+
+priv fn account_sync_route(config: Config, who: Principal, req: Request, body: [u8], now: u64) -> Response
+    needs { DataIO, std.sys.Clock, std.sys.Random, Dispatch } fails { Problem } {
+    if who.operator || config.sign_in == "pairing" || !valid_id(who.account) {
+        fail problem(403, "An account session is required.")
+    }
+    let reply = sync_route(config, who, req, body, now)?
+    if req.method == "POST" && !reply.pushes.is_empty() &&
+        (req.path == "/api/sync/threads" ||
+            (req.path == "/api/sync/meta" && bw.num(body_text(reply.body)?, "records") > 0)) {
+        // The transport is already committed. A local cache or subscriber
+        // failure must not encourage a replay. Its durable pending bit makes
+        // the next native request retry the refresh.
+        publish_warm_change(config, who.account, now, mut reply) catch {
+            Problem { .. } => reply.headers.push("X-Bloodywerk-Workspace: pending\r\n")
+        }
+    }
+    reply
+}

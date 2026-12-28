@@ -15,7 +15,8 @@ priv fn event_count(raw: str) -> u64 fails { Problem } {
 
 /// Thread logs use the upstream history/events shape. The Blood workspace also
 /// calls the history array "messages", so accept that spelling on import.
-priv fn put_thread(mut store: Store, id: str, raw: str, replace: bool) -> bool fails { Problem } {
+priv fn put_thread(mut store: Store, id: str, raw: str, replace: bool,
+    prefer: bool = false, base: Option<u64> = .None, prior: str = "") -> bool fails { Problem } {
     if !record_id(id) || !raw.starts_with("{") { fail invalid_storage() }
     let events = bw.raw(raw, "events")
     let count = event_count(events)?
@@ -28,12 +29,14 @@ priv fn put_thread(mut store: Store, id: str, raw: str, replace: bool) -> bool f
             if removed.contains(id) { return false }
         }
         if store.db.threads.get_view(id) is .Some(old) {
-            if old.events >= count { return false }
+            if old.events == count && !prefer { return false }
+            if old.events > count && (!prefer || base != .Some(old.events)) { return false }
         }
     }
     let normalized = "{\"history\":$history,\"events\":$events}"
     if normalized.len() > MAX_THREAD_BYTES { fail too_large() }
     let entry = stage(mut store, std.bytes.of_str(normalized), count)?
+    entry.native_base = prior.clone()
     if store.db.threads.remove(id) is .Some(old) { let _ = store.obsolete.insert(old.sha256.clone()) }
     store.db.threads.insert(id.clone(), move entry)
     changed(mut store, "thread", id)
@@ -51,14 +54,68 @@ priv fn thread_data(store: Store, id: str) -> str needs { DataIO } fails { Probl
     text
 }
 
-priv fn import_threads(mut store: Store, data: str, replace: bool) -> (u64, u64) fails { Problem } {
-    let entries = fields(data)?
-    let written: u64 = 0
+priv fn sync_prefer(raw: str) -> bool fails { Problem } {
+    let value = bw.raw(raw, "preferIncoming")
+    if value == "null" && !bw.keys(raw).contains("preferIncoming") { return false }
+    std.json.decode<bool>(value) catch { _ => fail invalid_storage() }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BatchResult {
+    written: u64 = 0
+    skipped: u64 = 0
+    written_ids: Vec<str> = []
+    skipped_ids: Vec<str> = []
+    unchanged_ids: Vec<str> = []
+    conflicted_ids: Vec<str> = []
+    // Optional in the v1 wire format. Peers without a version still use
+    // baseEventCounts when sending an intentional earlier-message edit.
+    versions: Map<str, u64> = Map.new()
+}
+
+priv fn revision_map(data: str, key: str, entries: Map<str, str>) -> Map<str, u64> fails { Problem } {
+    let result = Map.new<str, u64>()
+    if !bw.keys(data).contains(key) { return result }
+    let raw = fields(bw.raw(data, key))?
+    for id in raw.keys_view() {
+        if !entries.contains(id) { fail invalid_storage() }
+        let count = uint_arg(raw.get(id) ?? "null")?
+        if count > MAX_SAFE_INTEGER { fail invalid_storage() }
+        result.insert(id.clone(), count)
+    }
+    result
+}
+
+priv fn import_threads(mut store: Store, data: str, replace: bool) -> BatchResult needs { DataIO } fails { Problem } {
+    let entries = fields(bw.raw(data, "threads"))?
+    let prefer = sync_prefer(data)?
+    let bases = revision_map(data, "baseEventCounts", entries)?
+    let versions = revision_map(data, "baseVersions", entries)?
+    let result = BatchResult {}
     for id in entries.keys_view() {
         let .Some(value) = entries.get_view(id) else { fail invalid_storage() }
-        if put_thread(mut store, id, value, replace)? { written += 1 }
+        if !record_id(id) { fail invalid_storage() }
+        let (version, _) = thread_meta(store.db, id)
+        let stale = !replace && versions.lookup(id) is .Some(base) && base != version
+        let prior = if !stale && prefer && !replace {
+            warm_history_base(store, id, bases.lookup(id), versions.lookup(id))?
+        } else { "" }
+        if !stale && put_thread(mut store, id, value, replace, prefer, bases.lookup(id), prior)? {
+            result.written_ids.push(id.clone())
+        } else {
+            let count = event_count(bw.raw(value, "events"))?
+            result.skipped_ids.push(id.clone())
+            if !stale && !prefer && store.db.threads.get_view(id) is .Some(old) && old.events == count {
+                result.unchanged_ids.push(id.clone())
+            } else { result.conflicted_ids.push(id.clone()) }
+        }
+        let (after, _) = thread_meta(store.db, id)
+        result.versions.insert(id.clone(), after)
     }
-    (written, entries.len() - written)
+    result.written = result.written_ids.len()
+    result.skipped = result.skipped_ids.len()
+    result
 }
 
 priv fn fetch_threads(store: Store, ids: [str], limit: u64) -> str needs { DataIO } fails { Problem } {
@@ -85,9 +142,10 @@ priv fn export_snapshot(store: Store) -> str needs { DataIO } fails { Problem } 
     result
 }
 
-priv fn import_snapshot(mut store: Store, data: str) -> str fails { Problem } {
+priv fn import_snapshot(mut store: Store, data: str) -> str needs { DataIO } fails { Problem } {
     let count = import_meta(mut store, data, false)?
-    let (threads, _) = import_threads(mut store, bw.raw(data, "threads"), false)?
+    let logs = bw.raw(data, "threads")
+    let threads = import_threads(mut store, "{\"threads\":$logs}", false)?.written
     let payload = bw.raw(data, "blobs")
     let blobs: u64 = 0
     if payload != "null" {
@@ -113,7 +171,14 @@ priv fn sync_request(mut store: Store, req: Request, body: [u8]) -> Response nee
         let ids = std.json.decode<Vec<str>>(bw.raw(data, "ids")) catch { _ => fail invalid_storage() }
         if ids.len() > 500 { fail problem(400, "Expected ids array (max 500).") }
         let threads = fetch_threads(store, ids, 96 * MIB)?
-        return json(200, "{\"version\":1,\"threads\":$threads}")
+        // Pair each returned log with the revision from this same read.
+        // Older v1 clients consume only threads. Live subscribers can use
+        // these versions even without a fresh, expensive manifest request.
+        let versions = Map.new<str, u64>()
+        for id in ids {
+            if store.db.threads.get_view(id) is .Some(entry) { versions.insert(id.clone(), entry.version) }
+        }
+        return json(200, "{\"version\":1,\"threads\":$threads,\"versions\":${std.json.encode(versions)}}")
     }
     if bw.raw(data, "version") != "1" { fail problem(400, "Expected sync version 1.") }
     let mode = bw.text(data, "mode")
@@ -126,8 +191,7 @@ priv fn sync_request(mut store: Store, req: Request, body: [u8]) -> Response nee
             json(200, "{\"records\":${count.records},\"documents\":${count.documents},\"logEntries\":${count.logs}}")
         }
         "/api/sync/threads" => {
-            let (written, skipped) = import_threads(mut store, bw.raw(data, "threads"), replace)?
-            json(200, "{\"written\":$written,\"skipped\":$skipped}")
+            json(200, std.json.encode(import_threads(mut store, data, replace)?))
         }
         "/api/sync/blobs-batch" => {
             let (written, bytes) = import_blobs(mut store, bw.raw(data, "blobs"), false)?

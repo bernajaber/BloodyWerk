@@ -1,0 +1,182 @@
+namespace remote
+
+priv const NO_META: str = r#"{"version":1,"collections":{"projects":[],"threads":[]},"documents":{},"logs":{}}"#
+
+priv fn fake_doc_path(root: str, kind: SyncDocument) -> str {
+    let label = match kind { .Preferences => "preferences", .Bots => "bots", .Todos => "todos" }
+    "$root/fixture-$label.json"
+}
+
+priv layer FixtureDocuments: SyncDocuments needs { std.sys.Fs } {
+    fn read(root: str, kind: SyncDocument) -> str fails { DocumentError } {
+        bw.load(fake_doc_path(root, kind), "")
+    }
+    fn merge(root: str, kind: SyncDocument, expected: str, incoming: str, prefer: bool) -> Option<str>
+        fails { DocumentError } {
+        let path = fake_doc_path(root, kind)
+        let current = bw.load(path, "")
+        if current != expected { return .None }
+        if !prefer && !current.is_empty() { return .Some(current) }
+        if !bw.save(path, incoming) { fail DocumentError {} }
+        .Some(incoming.clone())
+    }
+}
+
+priv fn synthetic_engine(root: str) -> Engine needs { System, Desktop } fails { Error } {
+    let dir = directory(root, true)?
+    if !bw.save("$root/synthetic-sync-fixture", "1") { fail problem(STORAGE_ERROR) }
+    let cfg = Config { server_url: FIXTURE_BASE, slot: bw.id(), connection_tag: bw.id() }
+    let session = parse_session(FIXTURE_BASE, LOGIN_REPLY)?
+    Desktop.put(cfg.slot, std.json.encode(session))?
+    save_config(dir, cfg)?
+    let signed = set_background(dir, cfg, true)?
+    open_engine(root, authorized_client(dir, signed, bw.id())?)?
+}
+
+priv fn saved_thread(id: str, version: u64) -> str {
+    "{\"written\":1,\"skipped\":0,\"writtenIds\":[${bw.q(id)}],\"versions\":{${bw.q(id)}:$version}}"
+}
+
+priv fn example_page(id: str, data: str, version: u64) -> str {
+    "{\"version\":1,\"threads\":{${bw.q(id)}:$data},\"versions\":{${bw.q(id)}:$version}}"
+}
+
+priv fn example_manifest(id: str, count: u64, version: u64) -> str {
+    let info = "{\"version\":$version,\"events\":$count}"
+    bw.put(EMPTY_MANIFEST, "threads", bw.put("{}", id, info))
+}
+
+priv fn initial_upload(id: str) needs { Fixture } {
+    Fixture.enqueue(200, NO_META)
+    Fixture.enqueue(200, EMPTY_MANIFEST)
+    Fixture.enqueue(200, META_OK)
+    Fixture.enqueue(200, saved_thread(id, 4))
+}
+
+test "Engine initial upload starts only after consent and a second local pass transmits no unchanged rows, logs or documents" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory, FixtureDocuments } {
+        let temp = std.r#test.TempDir.with_prefix("engine-initial")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let (_, thread) = sample_project(root)
+        let e = synthetic_engine(root)?
+        assert Fixture.requests().is_empty()
+        assert bw.save("$root/fixture-preferences.json", r#"{"theme":"dark"}"#)
+        assert bw.save("$root/fixture-todos.json", r#"[{"id":"one","title":"Local item"}]"#)
+        assert bw.save("$root/remote/auth.json", "never-upload")
+        initial_upload(thread)
+        execute_pass(mut e, .Initial)?
+        assert e.data.ready && e.client.config.synced
+        assert Fixture.requests().len() == 4 && Fixture.gh_reads() == 0
+        let sent = uploaded_json(2)?
+        assert bw.text(bw.raw(sent, "documents"), "settings.json").contains("dark")
+        assert bw.text(bw.raw(sent, "documents"), "todos.json").contains("Local item")
+        assert !sent.contains("never-upload") && !sent.contains(root) && !sent.contains(e.client.session.token)
+        let request = uploaded_json(3)?
+        assert bw.raw(request, "threads").contains("Demo question")
+        assert bw.raw(bw.raw(request, "baseVersions"), thread) == "0"
+        for item in Fixture.requests() { assert item.origin == e.client.origin }
+        assert bw.raw(Fixture.operation(3), "syncingThreadIds") == "[${bw.q(thread)}]"
+        assert !std.sys.Fs.exists(op_path(e.client.dir))?
+        let status = rpc_value(root, "accountStatus", "[]")
+        assert bw.flag(status, "cloudActive") && bw.text(status, "syncState") == "idle" && bw.num(status, "lastSyncAt") > 0
+        assert !status.contains(e.client.config.sync_grant) && !status.contains(e.client.session.token)
+        execute_pass(mut e, .Local)?
+        assert Fixture.requests().len() == 4
+        let _ = local_value(root, "renameThread", "[${bw.q(thread)},\"New heading\"]")
+        Fixture.enqueue(200, META_OK)
+        execute_pass(mut e, .Local)?
+        assert Fixture.requests().len() == 5
+        let edit = uploaded_json(4)?
+        assert bw.flag(edit, "preferIncoming") && bw.raw(edit, "documents") == "{}" && edit.contains("New heading")
+        assert bw.raw(bw.raw(edit, "collections"), "projects") == "[]"
+        assert bw.save("$root/fixture-preferences.json", r#"{"theme":"light"}"#)
+        Fixture.enqueue(200, META_OK)
+        execute_pass(mut e, .Local)?
+        assert Fixture.requests().len() == 6
+        let prefs = uploaded_json(5)?
+        assert bw.keys(bw.raw(prefs, "documents")) == ["settings.json"] && !prefs.contains("Local item")
+        assert bw.raw(bw.raw(prefs, "collections"), "threads") == "[]"
+        let state = bw.load("${e.home}/checkpoint.json", "")
+        assert !state.contains(e.client.session.token) && !state.contains("Demo question") && !state.contains("Local item")
+        let restarted = open_engine(root, authorized_client(e.client.dir, read_config(e.client.dir)?, bw.id())?)?
+        assert restarted.data.ready && restarted.data.threads.get(thread)?.version == 4
+    }
+}
+
+test "Engine defers an edit racing a live fetch and an edit racing the subsequent upload stays dirty" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory, FixtureDocuments } {
+        let temp = std.r#test.TempDir.with_prefix("engine-racing")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let (_, id) = sample_project(root)
+        let e = synthetic_engine(root)?
+        initial_upload(id)
+        execute_pass(mut e, .Initial)?
+        let cloud = bw.raw(bw.raw(uploaded_json(3)?, "threads"), id).replace("Demo reply", "Other reply")
+        Fixture.enqueue(200, example_page(id, cloud, 5))
+        Fixture.edit_on(4, id)
+        execute_pass(mut e, .Thread(id.clone()))?
+        let current = local_value(root, "getSession", "[${bw.q(id)}]")
+        assert current.contains("Concurrent edit") && !current.contains("Other reply") && e.deferred.contains(id)
+        assert !synced_log(e, workspace.cloud_index(root)?.threads[0])
+        Fixture.enqueue(200, saved_thread(id, 6))
+        Fixture.edit_on(5, id)
+        Fixture.enqueue(200, META_OK)
+        execute_pass(mut e, .Local)?
+        assert Fixture.requests().len() == 7
+        let posted = uploaded_json(5)?
+        assert bw.flag(posted, "preferIncoming") && bw.num(bw.raw(posted, "baseEventCounts"), id) == 3
+        assert bw.num(bw.raw(posted, "baseVersions"), id) == 4
+        let next = workspace.cloud_index(root)?.threads[0].clone()
+        assert next.events == 7 && !synced_log(e, next) && e.rescan
+        Fixture.enqueue(200, saved_thread(id, 7))
+        Fixture.enqueue(200, META_OK)
+        Fixture.enqueue(200, example_page(id, workspace.cloud_logs(root, [id.clone()])?[0].data, 7))
+        execute_pass(mut e, .Local)?
+        assert e.deferred.is_empty() && synced_log(e, next)
+        assert bw.num(bw.raw(uploaded_json(7)?, "baseEventCounts"), id) == 5
+        assert Fixture.requests()[9].path == "/api/sync/threads/fetch"
+    }
+}
+
+test "Engine targets one SSE thread, imports equal-size edits, resumes with version checkpoints and publishes invalidation" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory, FixtureDocuments } {
+        let temp = std.r#test.TempDir.with_prefix("engine-live")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let (_, id) = sample_project(root)
+        let e = synthetic_engine(root)?
+        initial_upload(id)
+        execute_pass(mut e, .Initial)?
+        let cloud = bw.raw(bw.raw(uploaded_json(3)?, "threads"), id).replace("Demo reply", "Edited answer")
+        Fixture.enqueue(200, example_page(id, cloud, 5))
+        execute_pass(mut e, .Thread(id.clone()))?
+        assert Fixture.requests().len() == 5 && Fixture.requests()[4].json == "{\"ids\":[${bw.q(id)}]}"
+        let updated = local_value(root, "getSession", "[${bw.q(id)}]")
+        assert updated.contains("Edited answer") && !updated.contains("Demo reply")
+        let notice = bw.load("${e.client.dir}/sync-invalidation.json", "")
+        assert bw.text(notice, "threadId") == id && bw.num(notice, "seq") == 1
+        let restart = open_engine(root, authorized_client(e.client.dir, read_config(e.client.dir)?, bw.id())?)?
+        Fixture.enqueue(200, uploaded_json(2)?)
+        Fixture.enqueue(200, example_manifest(id, 3, 5))
+        execute_pass(mut restart, .Initial)?
+        assert Fixture.requests().len() == 7
+        assert bw.load("${e.client.dir}/sync-invalidation.json", "") == notice
+    }
+}
+
+test "Engine rejects inconsistent ack partitions and accepts v1 count-only confirmations" {
+    let ids: Vec<str> = ["a", "b"]
+    let good = r#"{"written":1,"skipped":1,"writtenIds":["b"],"skippedIds":["a"],"unchangedIds":[],"conflictedIds":["a"],"versions":{"a":4,"b":5}}"#
+    let ack = thread_ack(good, ids)?
+    assert ack.verify == ["a"] && ack.accepted == ["b"] && ack.versions.lookup("b") == .Some(5)
+    assert thread_ack(r#"{"written":2,"skipped":0}"#, ids)?.accepted == ids
+    assert thread_ack(r#"{"written":1,"skipped":1}"#, ids)?.verify == ids
+    for bad in [good.replace("[\"b\"]", "[\"a\"]"), good.replace("[\"a\"]", "[\"x\"]"),
+        good.replace("\"a\":4", "\"missing\":4"), good.replace("\"skipped\":1", "\"skipped\":2"),
+        good.replace("\"unchangedIds\":[]", "\"unchangedIds\":[\"a\"]"),
+        good.replace("\"written\":1", "\"written\":0,\"written\":1")] {
+        assert (try thread_ack(bad, ids)).is_err()
+    }
+}

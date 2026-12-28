@@ -12,6 +12,9 @@ priv struct Config {
     version: u64 = 1,
     server_url: str,
     auto_sync: bool = false,
+    // An old autoSync preference is never authority to transfer data.
+    sync_grant: str = "",
+    connection_tag: str = "",
     slot: str = "",
     synced: bool = false,
     expired: bool = false,
@@ -29,6 +32,8 @@ priv struct Operation {
     bytes_done: u64 = 0,
     bytes_total: u64 = 0,
     already_synced: u64 = 0,
+    direction: str = "",
+    syncing_thread_ids: Vec<str> = [],
 }
 
 priv fn default_config() -> Config needs { std.sys.Env } fails { Error } {
@@ -77,11 +82,23 @@ priv fn read_config(dir: str) -> Config needs { std.sys.Fs, std.sys.Env } fails 
     let path = std.path.join(dir, "account.json")
     if maybe_stat(path)?.is_none() { return default_config()? }
     let raw = private_text(path)?
+    if !bw.unique_json(raw) { fail problem(INVALID_STATE) }
     let cfg = std.json.decode<Config>(raw) catch { _ => fail problem(INVALID_STATE) }
     if cfg.version != 1 || cfg.server_url.is_empty() || (cfg.slot.is_empty() && cfg.synced) ||
         (!cfg.slot.is_empty() && (!valid_slot(cfg.slot) || cfg.expired)) ||
+        (!cfg.connection_tag.is_empty() && (!valid_slot(cfg.connection_tag) || cfg.slot.is_empty() ||
+            cfg.connection_tag == cfg.slot || cfg.connection_tag == cfg.sync_grant)) ||
+        (!cfg.sync_grant.is_empty() && (!cfg.auto_sync || cfg.slot.is_empty() ||
+            cfg.slot == cfg.sync_grant || !valid_slot(cfg.sync_grant))) ||
         (normalize_server(cfg.server_url) ?? "") != cfg.server_url {
         fail problem(INVALID_STATE)
+    }
+    // Pre-engine profiles could remember an account before its first sync.
+    // As in the desktop migration, keep the server choice and require a
+    // fresh sign-in. Merely observing that file must neither read nor erase
+    // an unverified keyring entry. A new login replaces the old reference.
+    if !cfg.slot.is_empty() && !cfg.synced && cfg.sync_grant.is_empty() && field_count(raw, "connectionTag") == 0 {
+        return Config { server_url: cfg.server_url.clone(), expired: true }
     }
     cfg
 }
@@ -130,24 +147,35 @@ priv fn active_operation(dir: str) -> Option<Operation> needs { std.sys.Fs } fai
     }
     let raw = private_text(path) catch { Error { .. } => return .None }
     let op = std.json.decode<Operation>(raw) catch { std.json.Bad { .. } => return .None }
-    if !valid_slot(op.id) || cancelled(marker_path(dir, op.id)) { return .None }
+    if !valid_slot(op.id) || cancelled(operation_marker(dir, op)) { return .None }
     .Some(op)
 }
 
 priv fn cancel_operation(dir: str, login: bool) needs { std.sys.Fs } fails { Error } {
     let .Some(op) = active_operation(dir)? else { return }
-    let matches = if login { op.kind == "signing-in" } else { op.kind == "upload" || op.kind == "download" }
-    if matches && !bw.save(marker_path(dir, op.id), "1") { fail problem(STORAGE_ERROR) }
+    let matches = if login { op.kind == "signing-in" } else { op.kind == "upload" || op.kind == "download" || op.kind == "sync" }
+    if matches && !bw.save(operation_marker(dir, op), "1") { fail problem(STORAGE_ERROR) }
 }
 
 priv fn progress(op: Operation) -> str {
-    let label = if op.kind == "upload" { "Uploading" } else { "Downloading" }
-    let p = "{\"direction\":${bw.q(op.kind)},\"stage\":${bw.q(op.stage)},\"done\":${op.done},\"total\":${op.total},\"bytesDone\":${op.bytes_done},\"bytesTotal\":${op.bytes_total},\"alreadySynced\":${op.already_synced}}"
+    let direction = if op.direction.is_empty() { op.kind.clone() } else { op.direction.clone() }
+    let label = match direction { "upload" => "Uploading", "download" => "Downloading", _ => "Syncing" }
+    let p = "{\"direction\":${bw.q(direction)},\"stage\":${bw.q(op.stage)},\"done\":${op.done},\"total\":${op.total},\"bytesDone\":${op.bytes_done},\"bytesTotal\":${op.bytes_total},\"alreadySynced\":${op.already_synced}}"
+    if op.kind == "sync" {
+        p = bw.put(p, "background", "true")
+        p = bw.put(p, "syncingThreadIds", std.json.encode(op.syncing_thread_ids))
+    }
     bw.put(p, "label", bw.q("$label ${op.stage} (${op.done} / ${op.total})"))
 }
 
+priv fn login_tag(cfg: Config, s: Session) -> str {
+    if cfg.connection_tag.is_empty() { fingerprint("account-login\n${cfg.slot}\n${s.session_id}") }
+    else { cfg.connection_tag.clone() }
+}
+
 priv fn account_status(cfg: Config, active: Option<Operation>) -> str needs { Desktop } {
-    let result = "{\"signedIn\":false,\"cloudActive\":false,\"serverUrl\":${bw.q(cfg.server_url)},\"autoSync\":${cfg.auto_sync},\"manualSyncOnly\":true}"
+    let enabled = cfg.auto_sync && (cfg.slot.is_empty() || !cfg.sync_grant.is_empty())
+    let result = "{\"signedIn\":false,\"cloudActive\":false,\"serverUrl\":${bw.q(cfg.server_url)},\"autoSync\":$enabled,\"manualSyncOnly\":true,\"supportsBackgroundSync\":true}"
     let notice = ""
     if cfg.expired { notice = "Your cloud session is no longer active. Sign in again to reconnect." }
     if !cfg.slot.is_empty() {
@@ -156,6 +184,13 @@ priv fn account_status(cfg: Config, active: Option<Operation>) -> str needs { De
                 let user = "{\"id\":${bw.q(s.account_id)},\"email\":${bw.q(s.email)},\"name\":${bw.q(s.name)}}"
                 result = bw.put(result, "signedIn", "true")
                 result = bw.put(result, "account", user)
+                // Earlier profiles lack a display-only login identifier.
+                // Distinguish a re-login even if the email is unchanged.
+                result = bw.put(result, "connectionTag", bw.q(login_tag(cfg, s)))
+                if enabled {
+                    result = bw.put(result, "manualSyncOnly", "false")
+                    result = bw.put(result, "syncState", "\"syncing\"")
+                }
                 if cfg.synced { result = bw.put(result, "cloudActive", "true") }
                 else { result = bw.put(result, "pendingInitialSync", "true") }
             },
@@ -168,7 +203,7 @@ priv fn account_status(cfg: Config, active: Option<Operation>) -> str needs { De
     if !notice.is_empty() { result = bw.put(result, "unexpectedSignOut", bw.put("{}", "reason", bw.q(notice))) }
     if active is .Some(op) {
         if op.kind == "signing-in" || op.kind == "signing-out" { result = bw.put(result, "busy", bw.q(op.kind)) }
-        if op.kind == "upload" || op.kind == "download" {
+        if op.kind == "upload" || op.kind == "download" || (op.kind == "sync" && op.id == cfg.sync_grant && bw.flag(result, "signedIn")) {
             if op.kind == "upload" { result = bw.put(result, "busy", "\"uploading\"") }
             result = bw.put(result, "syncProgress", progress(op))
         }

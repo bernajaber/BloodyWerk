@@ -1,0 +1,140 @@
+namespace remote
+
+priv bundle WorkerServices = { Background, Owner, std.sys.Env }
+
+priv fn stream_command() -> std.sys.Command {
+    system_tool("/usr/bin/curl", [
+        "-q", "--globoff", "--silent", "--proto", "=https", "--proto-redir", "=https",
+        "--tlsv1.2", "--connect-timeout", "10", "--max-time", "1800", "--no-buffer",
+        "--include", "--config", "-"
+    ], 1810)
+}
+
+priv fn stream_config(c: Client, legacy: bool) -> str fails { Error } {
+    let route = if legacy { "/api/events" } else { "/api/sync/events" }
+    curl_config(signed_request(c, route))?
+}
+
+/// Curl receives its entire configuration on stdin. No server-supplied
+/// stream URL, retry directive or payload is ever used as a command, request
+/// path or credential. Both the stream and regular transfers observe stop.
+priv fn connected_worker(mut state: Schedule, mut e: Engine) -> u64 needs { WorkerServices } fails { Error } {
+    if Owner.closed() || !active_engine(e) { fail problem(CANCELLED) }
+    let config = stream_config(e.client, state.legacy)?
+    let child = std.sys.spawn_stdin(stream_command()) catch { std.sys.IoError { .. } => return 0 }
+    defer std.sys.PipeChild.abort(move child)
+    child.write_all(config) catch { std.sys.IoError { .. } => return 0 }
+    child.close_stdin()
+    let stream = EventStream {}
+    let last = monotonic_ms()
+    loop {
+        if Owner.closed() || !active_engine(e) { fail problem(CANCELLED) }
+        let now = monotonic_ms()
+        // Register first so we cannot miss an edit between the initial
+        // manifest read and the stream subscription. While disconnected the
+        // outer loop continues to process pending work between retries.
+        if stream.connected { schedule_pass(mut state, mut e, now)? }
+        if Owner.closed() || !active_engine(e) { fail problem(CANCELLED) }
+        let chunk = std.bytes.Bytes.new()
+        let n = child.read_within(mut chunk, 120_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                let timeout: u64 = if stream.connected { 90_000 } else { 15_000 }
+                if monotonic_ms().saturating_sub(last) > timeout { return 0 }
+                continue
+            },
+            std.sys.IoError { .. } => return 0,
+        }
+        if n == 0 { return 0 }
+        last = monotonic_ms()
+        let was_connected = stream.connected
+        decode_stream(e.client, mut stream, mut state.notices, chunk.view_of(), last) catch {
+            Error { .. } => return stream.status
+        }
+        if stream.connected && !was_connected { stream_connected(mut state, last) }
+    }
+}
+
+priv fn verify_stream(mut state: Schedule, mut e: Engine) needs { WorkerServices } fails { Error } {
+    let lock = std.sys.Fs.try_lock_path(op_path(e.client.dir)) catch { _ => fail problem(STORAGE_ERROR) }
+    let .Some(guard) = move lock else { return }
+    defer std.sys.Fs.Lock.release(move guard)
+    if Owner.closed() || !active_engine(e) { fail problem(CANCELLED) }
+    confirm_rejection(e.client) catch {
+        Error { message } => {
+            if !active_engine(e) || message == CANCELLED { fail problem(CANCELLED) }
+            postpone(mut state, mut e, .All, message)
+            state.reconnect_at = state.retry_at
+        }
+    }
+}
+
+priv fn watch_account(mut e: Engine) needs { WorkerServices } fails { Error } {
+    let schedule = Schedule {}
+    while !Owner.closed() && active_engine(e) {
+        let now = monotonic_ms()
+        if now < schedule.reconnect_at {
+            schedule_pass(mut schedule, mut e, now)?
+            std.sys.Clock.sleep(std.time.millis(120))
+            continue
+        }
+        let status = connected_worker(mut schedule, mut e)?
+        if status == 404 && !schedule.legacy {
+            schedule.legacy = true
+            continue
+        }
+        reconnect(mut schedule, monotonic_ms())
+        if status == 401 { verify_stream(mut schedule, mut e)? }
+    }
+}
+
+priv fn worker_start(root: str) needs { WorkerServices } fails { Error } {
+    if Owner.closed() { return }
+    let dir = directory(root, false)?
+    if !directory_exists(dir)? { return }
+    let config = read_config(dir)?
+    if !config.auto_sync || config.sync_grant.is_empty() || cancelled(stop_path(dir, config.sync_grant)) { return }
+    // Multiple desktop windows share one watcher and one checkpoint writer.
+    let guard = std.sys.Fs.try_lock_path("$dir/sync-owner") catch { _ => fail problem(STORAGE_ERROR) }
+    let .Some(owned) = move guard else { fail problem(ACCOUNT_BUSY) }
+    defer std.sys.Fs.Lock.release(move owned)
+    let client = authorized_client(dir, config, bw.id()) catch {
+        Error { message } => {
+            if message != CANCELLED {
+                let status = EngineStatus {
+                    generation: config.sync_grant.clone(), state: "error", reason: "locked",
+                    retry_at: bw.now().saturating_add(RETRY_MIN),
+                }
+                publish_status(dir, config, status)
+            }
+            fail problem(message)
+        }
+    }
+    let engine = open_engine(root, client) catch {
+        Error { message } => {
+            if message != CANCELLED {
+                let status = EngineStatus {
+                    generation: config.sync_grant.clone(), state: "error", reason: "storage",
+                    retry_at: bw.now().saturating_add(RETRY_MIN),
+                }
+                publish_status(dir, config, status)
+            }
+            fail problem(message)
+        }
+    }
+    watch_account(mut engine)?
+}
+
+/// Local CLI helper only. A missing grant exits without opening a vault or
+/// network connection. The desktop supervises retries for unavailable local
+/// resources and never supplies credentials or a server URL to this worker.
+pub fn account_sync(root: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, SyncDocuments } {
+    provide { DesktopLive, DesktopOwner } {
+        provide { BackgroundHttp } {
+            worker_start(root) catch {
+                Error { message } => return message == CANCELLED
+            }
+            true
+        }
+    }
+}

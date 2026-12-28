@@ -1,0 +1,256 @@
+/// Only the host's native, passive projections can supply documents. This
+/// interface never accepts paths, opaque filenames or account configuration.
+namespace remote
+
+@derive(Copy)
+pub enum SyncDocument { Preferences, Todos, Bots }
+
+@derive(Copy)
+pub struct DocumentError {}
+
+pub service SyncDocuments {
+    fn read(root: str, kind: SyncDocument) -> str from {} fails { DocumentError }
+    fn merge(root: str, kind: SyncDocument, expected: str, incoming: str, prefer: bool) -> Option<str>
+        from {} fails { DocumentError }
+}
+
+priv bundle Background = { Sync, SyncDocuments }
+
+priv struct LocalIndex {
+    projects: Map<str, str> = Map.new(),
+    threads: Map<str, workspace.CloudThread> = Map.new(),
+    busy: Set<str> = Set.new(),
+    purged: Map<str, u64> = Map.new(),
+    docs: Map<str, str> = Map.new(),
+}
+
+priv struct CloudMeta {
+    projects: Map<str, str> = Map.new(),
+    threads: Map<str, str> = Map.new(),
+    docs: Map<str, str> = Map.new(),
+}
+
+priv fn document_kinds() -> Vec<(str, SyncDocument)> {
+    [("settings.json", .Preferences), ("todos.json", .Todos), ("bots.json", .Bots)]
+}
+
+priv fn local_index(root: str) -> LocalIndex needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let index = workspace.cloud_index(root) catch { _ => fail problem(CLOUD_WORKSPACE) }
+    let result = LocalIndex { purged: move index.purged_threads }
+    for project in move index.projects { result.projects.insert(bw.text(project, "id"), project) }
+    for item in move index.threads { result.threads.insert(item.id.clone(), item) }
+    for id in move index.busy { let _ = result.busy.insert(id) }
+    result
+}
+
+priv fn read_documents(root: str, mut local: LocalIndex) needs { SyncDocuments } fails { Error } {
+    for (name, kind) in document_kinds() {
+        let data = SyncDocuments.read(root, kind) catch { _ => fail problem(CLOUD_DOCUMENT) }
+        if data.is_empty() { continue }
+        if data.len() > 16 * 1024 * 1024 || !bw.unique_json(data) { fail problem(CLOUD_DOCUMENT) }
+        local.docs.insert(name.clone(), data)
+    }
+}
+
+priv fn incoming_meta(raw: str) -> CloudMeta needs { std.sys.Random } fails { Error } {
+    if !bw.unique_json(raw) || bw.num(raw, "version") != 1 { fail problem(SNAPSHOT_ERROR) }
+    let collections = bw.raw(raw, "collections")
+    if !object(collections) { fail problem(SNAPSHOT_ERROR) }
+    let result = CloudMeta {}
+    for kind in ["projects", "threads"] {
+        if bw.raw(collections, kind) == "null" { continue }
+        for record in rows(collections, kind)? {
+            let id = bw.text(record, "id")
+            if bw.num(record, "updatedAt") > MAX_RECORD_TIME { fail problem(SNAPSHOT_ERROR) }
+            if kind == "projects" { result.projects.insert(id, record.clone()) }
+            else { result.threads.insert(id, record.clone()) }
+        }
+    }
+    let docs = bw.raw(raw, "documents")
+    if docs != "null" {
+        if !object(docs) { fail problem(SNAPSHOT_ERROR) }
+        for (name, _) in document_kinds() {
+            let value = bw.raw(docs, name)
+            if value == "null" { continue }
+            let data = std.json.decode<str>(value) catch { _ => fail problem(SNAPSHOT_ERROR) }
+            if data.len() > 16 * 1024 * 1024 || !bw.unique_json(data) { fail problem(SNAPSHOT_ERROR) }
+            result.docs.insert(name.clone(), data)
+        }
+    }
+    result
+}
+
+priv fn row_base(row: str, at: u64) -> RowBase {
+    RowBase { hash: fingerprint(row), at: std.num.max(at, bw.num(row, "updatedAt")) }
+}
+
+priv fn same_row(bases: Map<str, RowBase>, id: str, row: str) -> bool {
+    let .Some(previous) = bases.get_view(id) else { return false }
+    previous.hash == fingerprint(row)
+}
+
+priv fn consider_row(mut bases: Map<str, RowBase>, id: str, current: str, incoming: str) -> bool {
+    let at = bw.num(incoming, "updatedAt")
+    if current == incoming {
+        bases.insert(id.clone(), row_base(current, at))
+        return false
+    }
+    if bases.get_view(id) is .Some(previous) {
+        if previous.hash != fingerprint(current) || previous.at >= at { return false }
+    }
+    at > bw.num(current, "updatedAt")
+}
+
+/// Compare the public row again under the workspace lock. No lock is held
+/// while awaiting a network request. An edit during that wait stays dirty.
+priv fn receive_rows(mut e: Engine, mut local: LocalIndex, incoming: CloudMeta)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let batch = workspace.CloudBatch {}
+    for id in incoming.projects.keys_view() {
+        let .Some(row) = incoming.projects.get_view(id) else { continue }
+        if e.data.removed_projects.lookup(id) is .Some(at) && at >= bw.num(row, "updatedAt") { continue }
+        let prior = local.projects.get(id) ?? ""
+        if prior.is_empty() || consider_row(mut e.data.projects, id, prior, row) {
+            batch.projects.push(workspace.CloudRow { incoming: row.to_owned(), expected: prior })
+        }
+    }
+    for id in incoming.threads.keys_view() {
+        let .Some(item) = local.threads.get_view(id) else { continue }
+        let .Some(row) = incoming.threads.get_view(id) else { continue }
+        if e.pending.contains(id) || !allowed_row(e.data, row) { continue }
+        if consider_row(mut e.data.rows, id, item.row, row) {
+            batch.threads.push(workspace.CloudRow { incoming: row.to_owned(), expected: item.row.clone() })
+        }
+    }
+    if batch.projects.is_empty() && batch.threads.is_empty() { return }
+    checkpoint(e.client.marker)?
+    let report = workspace.apply_cloud(e.root, batch) catch { _ => fail problem(CLOUD_WORKSPACE) }
+    for row in move report.projects {
+        let id = bw.text(row, "id")
+        let .Some(source) = incoming.projects.get_view(id) else { fail problem(CLOUD_WORKSPACE) }
+        e.data.projects.insert(id.clone(), row_base(row, bw.num(source, "updatedAt")))
+        local.projects.insert(id, row)
+    }
+    for row in move report.threads {
+        let id = bw.text(row, "id")
+        let .Some(item) = local.threads.remove(id) else { fail problem(CLOUD_WORKSPACE) }
+        e.data.rows.insert(id.clone(), row_base(row, 0))
+        item.row = row
+        local.threads.insert(id, item)
+    }
+    if report.changed { invalidate(e.client.dir, "workspace")? }
+}
+
+priv fn receive_documents(mut e: Engine, mut local: LocalIndex, incoming: CloudMeta)
+    needs { std.sys.Fs, SyncDocuments } fails { Error } {
+    for (name, kind) in document_kinds() {
+        let .Some(data) = incoming.docs.get_cloned(name) else { continue }
+        let old = local.docs.get(name) ?? ""
+        if old == data {
+            e.data.documents.insert(name.clone(), fingerprint(old))
+            continue
+        }
+        let prior = e.data.documents.get(name) ?? ""
+        let dirty = !prior.is_empty() && prior != fingerprint(old)
+        let prefer = !dirty && (!prior.is_empty() || old.is_empty())
+        checkpoint(e.client.marker)?
+        let result = SyncDocuments.merge(e.root, kind, old, data, prefer) catch { _ => fail problem(CLOUD_DOCUMENT) }
+        let .Some(merged) = result else {
+            // A concurrent local write won. Defer both directions to the next
+            // pass, without marking that write as delivered.
+            let _ = local.docs.remove(name)
+            e.rescan = true
+            e.catch_up = true
+            continue
+        }
+        if merged.len() > 16 * 1024 * 1024 || (!merged.is_empty() && !bw.unique_json(merged)) {
+            fail problem(CLOUD_DOCUMENT)
+        }
+        if merged != old { invalidate(e.client.dir, if kind is .Preferences { "settings" } else { "tasks" })? }
+        if merged.is_empty() { let _ = local.docs.remove(name) }
+        else {
+            // On first contact a merge may contain additional local items.
+            // Send the projection once without preferring it over the cloud.
+            if merged == data || (!dirty && !prior.is_empty() && merged != old) {
+                e.data.documents.insert(name.clone(), fingerprint(merged))
+            }
+            local.docs.insert(name.clone(), merged)
+        }
+    }
+}
+
+priv fn allowed_row(data: SyncCheckpoint, row: str) -> bool {
+    if data.removed_threads.lookup(bw.text(row, "id")) is .Some(at) && at >= bw.num(row, "updatedAt") { return false }
+    !data.removed_projects.contains(bw.text(row, "projectId"))
+}
+
+priv struct MetaDelta {
+    projects: Vec<str> = [],
+    threads: Vec<str> = [],
+    docs: Map<str, str> = Map.new(),
+    project_bases: Map<str, RowBase> = Map.new(),
+    thread_bases: Map<str, RowBase> = Map.new(),
+}
+
+priv fn local_delta(data: SyncCheckpoint, local: LocalIndex, now: u64) -> MetaDelta fails { Error } {
+    let delta = MetaDelta {}
+    for id in local.projects.keys_view() {
+        let .Some(row) = local.projects.get_view(id) else { continue }
+        if same_row(data.projects, id, row) { continue }
+        if data.removed_projects.lookup(id) is .Some(tomb) && tomb >= bw.num(row, "updatedAt") { continue }
+        let at = bw.num(row, "updatedAt")
+        if data.projects.get_view(id) is .Some(base) {
+            if base.at >= MAX_RECORD_TIME { fail problem(SNAPSHOT_ERROR) }
+            // Portable project rows have no independent modification time.
+            // Advance it only for a genuinely different native projection.
+            at = std.num.max(now, std.num.max(at, base.at + 1))
+        }
+        delta.projects.push(bw.put(row, "updatedAt", "$at"))
+        delta.project_bases.insert(id.clone(), row_base(row, at))
+    }
+    for id in local.threads.keys_view() {
+        let .Some(item) = local.threads.get_view(id) else { continue }
+        if same_row(data.rows, id, item.row) || !allowed_row(data, item.row) { continue }
+        let at = bw.num(item.row, "updatedAt")
+        if data.rows.get_view(id) is .Some(base) && base.at >= at {
+            if base.at >= MAX_RECORD_TIME { fail problem(SNAPSHOT_ERROR) }
+            at = std.num.max(now, base.at + 1)
+        }
+        delta.threads.push(bw.put(item.row, "updatedAt", "$at"))
+        delta.thread_bases.insert(id.clone(), row_base(item.row, at))
+    }
+    for name in local.docs.keys_view() {
+        let .Some(text) = local.docs.get_view(name) else { continue }
+        if (data.documents.get(name) ?? "") != fingerprint(text) { delta.docs.insert(name.clone(), text.to_owned()) }
+    }
+    delta
+}
+
+priv fn send_delta(mut e: Engine, local: LocalIndex, mut op: Operation)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Desktop, Http } fails { Error } {
+    let delta = local_delta(e.data, local, bw.now())?
+    if delta.projects.is_empty() && delta.threads.is_empty() && delta.docs.is_empty() { return }
+    set_progress(e.client, mut op, "meta", 0, 1, 0, 0)?
+    let collections = project_data(delta.projects, delta.threads)
+    let docs = std.json.encode(delta.docs)
+    let host = host_id(e.client.dir)?
+    let prefer = e.data.ready
+    let body = "{\"version\":1,\"mode\":\"merge\",\"preferIncoming\":$prefer,\"collections\":$collections,\"documents\":$docs,\"logs\":{},\"hostId\":${bw.q(host)}}"
+    guard_payload(e.client, body)?
+    let reply = checked_json(send_gzip(e.client, "/api/sync/meta", body)?)?
+    if acknowledge(reply, "records")? > delta.projects.len() + delta.threads.len() ||
+        acknowledge(reply, "documents")? > delta.docs.len() || acknowledge(reply, "logEntries")? != 0 {
+        fail problem(BAD_ACK)
+    }
+    for id in delta.project_bases.keys_view() {
+        if delta.project_bases.get_view(id) is .Some(base) { e.data.projects.insert(id.clone(), base.to_owned()) }
+    }
+    for id in delta.thread_bases.keys_view() {
+        if delta.thread_bases.get_view(id) is .Some(base) { e.data.rows.insert(id.clone(), base.to_owned()) }
+    }
+    for name in delta.docs.keys_view() {
+        if delta.docs.get_view(name) is .Some(text) { e.data.documents.insert(name.clone(), fingerprint(text)) }
+    }
+    save_engine(e)?
+    set_progress(e.client, mut op, "meta", 1, 1, 0, 0)?
+}

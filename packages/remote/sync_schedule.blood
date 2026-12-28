@@ -1,0 +1,144 @@
+namespace remote
+
+priv const OBSERVE_INTERVAL: u64 = 350
+priv const INVENTORY_INTERVAL: u64 = 30_000
+priv const STREAM_RETRY: u64 = 1_000
+priv const STREAM_MAX: u64 = 30_000
+priv const FALLBACK_REFRESH: u64 = 60_000
+
+priv struct Schedule {
+    initialized: bool = false,
+    notices: Notices = Notices {},
+    observed: str = "",
+    check_at: u64 = 0,
+    files_at: u64 = 0,
+    flush_at: u64 = 0,
+    retry_at: u64 = 0,
+    retry: Option<SyncScope> = .None,
+    reconnect_at: u64 = 0,
+    reconnect_delay: u64 = STREAM_RETRY,
+    fallback_at: u64 = 0,
+    connected_before: bool = false,
+    legacy: bool = false,
+}
+
+priv fn monotonic_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+/// Observe only atomic native commit points. Account status, checkpoint
+/// updates, reads and changes to unrelated project files are never dirty
+/// signals. A cheap stat also catches a replacement with equal size and mtime.
+priv fn storage_stamp(root: str) -> str needs { std.sys.Fs } fails { Error } {
+    let value = ""
+    for name in ["workspace/index.json", "settings/settings.json", "tasks.json"] {
+        let info = maybe_stat("$root/$name")?
+        if info is .Some(item) {
+            if !(item.kind is .File) || item.nlink != 1 { fail problem(CLOUD_STORAGE) }
+            value.push(file_stamp(item))
+        }
+        value.push("\n")
+    }
+    value
+}
+
+priv fn observe_storage(mut state: Schedule, root: str, now: u64) needs { std.sys.Fs } fails { Error } {
+    if state.check_at > now { return }
+    let current = storage_stamp(root)?
+    if !state.observed.is_empty() && state.observed != current {
+        state.flush_at = now.saturating_add(FLUSH_DEBOUNCE)
+    }
+    state.observed = current
+    state.check_at = now.saturating_add(OBSERVE_INTERVAL)
+    if state.files_at == 0 { state.files_at = now.saturating_add(INVENTORY_INTERVAL) }
+}
+
+priv fn next_scope(mut state: Schedule, e: Engine, now: u64) -> Option<SyncScope> {
+    if state.retry_at > now { return .None }
+    if state.retry is .Some(scope) {
+        let next = scope.clone()
+        state.retry = .None
+        state.retry_at = 0
+        return .Some(next)
+    }
+    if !state.initialized { return .Some(.Initial) }
+    if e.rescan && state.flush_at == 0 { state.flush_at = now.saturating_add(FLUSH_DEBOUNCE) }
+    if state.flush_at > 0 && state.flush_at <= now {
+        state.flush_at = 0
+        state.files_at = now.saturating_add(INVENTORY_INTERVAL)
+        return .Some(.Local)
+    }
+    if e.catch_up {
+        state.notices = Notices {}
+        return .Some(.All)
+    }
+    if state.notices.due <= now && state.notices.pending is .Some(scope) {
+        let next = scope.clone()
+        state.notices = Notices {}
+        return .Some(next)
+    }
+    if state.fallback_at != 0 && state.fallback_at <= now {
+        // A proxy or legacy server can reject both event routes while
+        // continuing to serve normal transfers. Keep receiving changes.
+        state.fallback_at = now.saturating_add(FALLBACK_REFRESH)
+        return .Some(.All)
+    }
+    if state.files_at > 0 && state.files_at <= now {
+        state.files_at = now.saturating_add(INVENTORY_INTERVAL)
+        return .Some(.Files)
+    }
+    .None
+}
+
+priv fn reconnect(mut state: Schedule, now: u64) {
+    if state.fallback_at == 0 { state.fallback_at = now.saturating_add(FALLBACK_REFRESH) }
+    state.reconnect_at = now.saturating_add(state.reconnect_delay)
+    state.reconnect_delay = std.num.min(state.reconnect_delay * 2, STREAM_MAX)
+}
+
+priv fn stream_connected(mut state: Schedule, now: u64) {
+    if state.connected_before || state.reconnect_delay != STREAM_RETRY {
+        hint(mut state.notices, .All, now)
+    }
+    state.connected_before = true
+    state.fallback_at = 0
+    state.reconnect_delay = STREAM_RETRY
+    state.reconnect_at = 0
+}
+
+priv fn postpone(mut state: Schedule, mut e: Engine, scope: SyncScope, message: str)
+    needs { std.sys.Clock, std.sys.Fs } {
+    let delay = mark_failure(mut e, message, bw.now())
+    state.retry_at = monotonic_ms().saturating_add(delay)
+    state.retry = .Some(if message == CHANGED { .All } else { scope.clone() })
+}
+
+priv fn schedule_pass(mut state: Schedule, mut e: Engine, now: u64) needs { Background } fails { Error } {
+    // A retry delay is a hard lower bound, including when the event stream
+    // reports new hints. This avoids a tight reconnect or failure loop.
+    if state.retry_at > now { return }
+    observe_storage(mut state, e.root, now) catch {
+        Error { message } => {
+            postpone(mut state, mut e, .All, message)
+            return
+        }
+    }
+    let retrying = state.retry.is_some()
+    let .Some(scope) = next_scope(mut state, e, now) else { return }
+    if retrying {
+        reload_engine(mut e) catch {
+            Error { message } => {
+                postpone(mut state, mut e, scope, message)
+                return
+            }
+        }
+    }
+    execute_pass(mut e, scope) catch {
+        Error { message } => {
+            if message == CANCELLED || !active_engine(e) { fail problem(CANCELLED) }
+            postpone(mut state, mut e, scope, message)
+            return
+        }
+    }
+    state.initialized = true
+}
