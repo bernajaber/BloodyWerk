@@ -2,12 +2,15 @@
 /// names below ever reach the filesystem. The catalog supplies no filenames.
 namespace files
 
+@derive(Copy)
 priv struct IndexLimits {
     roots: u64 = 3,
     files: u64 = 150_000,
     idle_ms: u64 = 120_000,
     ttl_ms: u64 = 15_000,
     pre_lower: u64 = 50_000,
+    refresh_wait_ms: u64 = 150,
+    large_repo: u64 = 20_000,
 }
 
 @derive(std.Json)
@@ -104,12 +107,19 @@ priv fn index_subtree(mut index: Index, scope: str) -> bool needs { std.os.Libc 
     true
 }
 
-priv fn read_cached_index(root: str, slot: IndexSlot, scope: str, limits: IndexLimits) -> Option<IndexView>
-    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+priv fn stored_index(root: str, slot: IndexSlot) -> Option<Index> needs { std.sys.Fs, std.os.Libc } {
     let raw = load_state(root, slot_name(slot.slot), "") ?? ""
     if raw.is_empty() || std.enc.hex_32(std.crypto.sha256(raw)) != slot.digest { return .None }
     let index = std.json.decode<Index>(raw) catch { std.json.Bad { .. } => return .None }
-    if slot.count != index.paths.len() || !cache_valid(slot.cwd, slot.scope, index, limits.ttl_ms) ||
+    if slot.count != index.paths.len() || index.cwd != slot.cwd || index.scope != slot.scope ||
+        (!index.lower.is_empty() && index.lower.len() != slot.count) { return .None }
+    .Some(index)
+}
+
+priv fn read_cached_index(root: str, slot: IndexSlot, scope: str, limits: IndexLimits) -> Option<IndexView>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let .Some(index) = stored_index(root, slot) else { return .None }
+    if !cache_valid(slot.cwd, slot.scope, index, limits.ttl_ms) ||
         !index_subtree(mut index, scope) { return .None }
     .Some(IndexView { index, revision: "${slot.digest}/$scope" })
 }
@@ -141,17 +151,45 @@ priv fn publish_index(root: str, mut slots: Vec<IndexSlot>, mut index: Index, li
     "$digest/${index.scope}"
 }
 
-priv fn index_view(root: str, cwd: str, scope: str, warm: bool, limits: IndexLimits) -> IndexView
+priv fn index_view(root: str, cwd: str, scope: str, warm: bool, limits: IndexLimits, query: str = "") -> IndexView
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Error } {
     if std.tasks.scope_cancelled() { fail problem("File search cancelled.") }
     // The edit lock is for initialization only. An expensive recursive scan
     // shares a separate gate with other searches and warmups of this profile.
     let state = state_lock(root)?
     state.release()
-    let lock = std.sys.Fs.lock_path_within("$root/files/index.lock", std.time.millis(30_000)) catch {
+    let gate = "$root/files/index.lock"
+    let probe = std.sys.Fs.try_lock_path(gate) catch {
         std.sys.IoError { .. } => fail problem("Could not lock the file index.")
     }
-    defer lock.release()
+    if move probe is .Some(lock) {
+        defer lock.release()
+        return locked_index(root, cwd, scope, warm, limits, query)?
+    }
+    // Only a search that overlaps another scan may use the last published
+    // table. A cold miss and a warmup always wait for the committed result.
+    if !warm && !query.is_empty() {
+        if pending_slot(root, cwd, scope, limits) is .Some(slot) {
+            if slot.count <= limits.large_repo && limits.refresh_wait_ms != 0 {
+                let ready = join_refresh(gate, limits.refresh_wait_ms)?
+                if move ready is .Some(lock) {
+                    defer lock.release()
+                    return locked_index(root, cwd, scope, warm, limits, query)?
+                }
+            }
+            if previous_hits(root, slot, query) is .Some(view) { return view }
+        }
+    }
+    if move join_refresh(gate, 30_000)? is .Some(held) {
+        defer held.release()
+        return locked_index(root, cwd, scope, warm, limits, query)?
+    }
+    fail problem("Could not lock the file index.")
+}
+
+priv fn locked_index(root: str, cwd: str, scope: str, warm: bool, limits: IndexLimits, query: str) -> IndexView
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Error } {
+    if std.tasks.scope_cancelled() { fail problem("File search cancelled.") }
     let now = bw.now()
     let slots = index_catalog(root)
     let before = slots.len()
@@ -172,7 +210,16 @@ priv fn index_view(root: str, cwd: str, scope: str, warm: bool, limits: IndexLim
         }
         return view
     }
-    let index = scan_tree(cwd, scope, .IndexFiles)?
+    let index = scan_tree(cwd, scope, .IndexFiles) catch {
+        failure => {
+            if !warm && !query.is_empty() && !std.tasks.scope_cancelled() {
+                if pending_slot(root, cwd, scope, limits) is .Some(prior) {
+                    if previous_hits(root, prior, query) is .Some(view) { return view }
+                }
+            }
+            fail failure
+        }
+    }
     // Rules and directory stamps were collected before descending. Retry
     // once when the disk changed during enumeration. Never cache a moving
     // target or a partial scan after cancellation.

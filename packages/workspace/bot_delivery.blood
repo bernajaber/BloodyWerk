@@ -1,0 +1,128 @@
+namespace workspace
+
+priv fn reply_receipt(mut thread: Thread, post: BotPost) fails { Error } {
+    for ticket in mut thread.bot_receipts {
+        if ticket.id != post.reply_to { continue }
+        let expected = if post.sender.work { "task" } else { "bot" }
+        if ticket.started.is_none() || ticket.answered || bw.text(ticket.intent,"kind") != expected ||
+            std.json.encode(ticket.sender) != std.json.encode(post.target) ||
+            std.json.encode(ticket.target) != std.json.encode(post.sender) {
+            fail problem("The original bot request changed or was already answered.")
+        }
+        ticket.answered = true
+        return
+    }
+    fail problem("The original bot request is missing.")
+}
+
+priv fn post_bot_message(mut db: Store, mut journal: Journal, root: str, post: BotPost)
+    -> str needs { Access } fails { Error } {
+    let source = peer_index(db,root,post.sender)?
+    let dest = peer_index(db,root,post.target)?
+    let answering = !post.reply_to.is_empty()
+    let expected = if answering { "idle" } else { "running" }
+    if source == dest || db.threads[source].meta.status != expected || db.threads[source].next_seq != post.sequence ||
+        !db.threads[source].approvals.is_empty() || !bw.unique_json(post.message) {
+        fail problem("The sending conversation changed.")
+    }
+    require_object(post.message,["text","intent","attachments"])?
+    let by = bw.raw(post.message,"intent")
+    let kind = bw.text(by,"kind")
+    let work = post.sender.work || post.target.work
+    let valid = if work {
+        post.sender.bot == post.target.bot && post.sender.work != post.target.work &&
+            (if post.sender.work {
+                answering && kind == "task-reply" && bw.text(by,"threadId") == post.sender.thread
+            } else { !answering && kind == "task" && bw.text(by,"fromId") == post.sender.bot })
+    } else {
+        post.sender.bot != post.target.bot && (kind == "bot-reply" || (!answering && kind == "bot")) &&
+            bw.text(by,"fromId") == post.sender.bot
+    }
+    if !valid || bw.raw(post.message,"attachments") != "[]" {
+        fail problem("Invalid attributed bot message.")
+    }
+    if answering { reply_receipt(mut db.threads[source],post)? }
+    let request = bw.put(post.message,"threadId",bw.q(post.target.thread))
+    let queued = enqueue(mut db,mut journal,root,request)?
+    let ticket = BotReceipt {
+        id: bw.text(queued,"id"), sender: post.sender.clone(), target: post.target.clone(),
+        intent: bw.raw(queued,"intent"), body: bot_message_body(bw.text(queued,"text")),
+        refused: post.refused.clone(),
+    }
+    let records = live_bot_receipts(db.threads[dest])
+    records.push(ticket.clone())
+    db.threads[dest].bot_receipts = records
+    db.threads[dest].meta.unread = true
+    std.json.encode(ticket)
+}
+
+/// Consume the proof and the queue entry in the same append that records
+/// turn.started. A public appendEvents can never bless an attributed turn.
+priv fn begin_bot_delivery(mut db: Store, mut journal: Journal, root: str, ticket: BotReceipt, events: str)
+    -> str needs { Access } fails { Error } {
+    let _ = peer_index(db,root,ticket.sender)?
+    let dest = peer_index(db,root,ticket.target)?
+    let t = db.threads[dest]
+    let records = live_bot_receipts(t)
+    let found = for record in records {
+        if record.id == ticket.id && std.json.encode(record) == std.json.encode(ticket) { break true }
+    } else { false }
+    let start = bw.at(events,0)
+    if !found || ticket.answered || bw.text(start,"type") != "turn.started" ||
+        bw.raw(start,"seq") != std.json.encode(t.next_seq) || !bw.items(bw.raw(start,"attachments")).is_empty() {
+        fail problem("This bot delivery changed.")
+    }
+    // The host verified the original request against this exact history.
+    // A continuation keeps its original receipt and must still pass both
+    // owner checks and the expected event sequence under the same locks.
+    if bw.text(bw.raw(start,"intent"),"kind") == "resume" {
+        if ticket.started.is_none() || t.meta.status != "idle" {
+            fail problem("This bot message cannot be resumed.")
+        }
+        return append_events(mut db,mut journal,[bw.q(ticket.target.thread),events.clone()])?
+    }
+    if ticket.started.is_some() || t.meta.last_turn_status == .Some("context-full") ||
+        bw.text(start,"queueId") != ticket.id || bw.raw(start,"intent") != ticket.intent ||
+        bot_message_body(bw.text(start,"text")) != ticket.body {
+        fail problem("This delivery no longer matches the queued bot message.")
+    }
+    let active = ticket.clone()
+    active.started = .Some(t.next_seq)
+    let result = append_events(mut db,mut journal,[bw.q(ticket.target.thread),events.clone()])?
+    // Keep one proven request per sender for a later explicit answer and
+    // only the latest other delivery for an interrupted turn's resumption.
+    let keep = bw.text(ticket.intent,"kind") == "bot"
+    records.retain { record =>
+        if record.started.is_none() { record.id != ticket.id }
+        else { bw.text(record.intent,"kind") == "bot" && (!keep || record.sender.bot != ticket.sender.bot) }
+    }
+    records.push(active)
+    db.threads[dest].bot_receipts = records
+    result
+}
+
+priv fn bot_commit(root: str, op: BotMutation) -> str needs { Access } fails { Error, std.sys.IoError } {
+    let dir = store_dir(root)?
+    let lock = lock_store(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = load_store(dir)?
+    let journal = Journal { dir }
+    let before = workspace_view(db)
+    let previous = file_keys(db)
+    let reply = match op {
+        .Queue { post } => post_bot_message(mut db,mut journal,root,post)?
+        .Start { ticket, events } => begin_bot_delivery(mut db,mut journal,root,ticket,events)?
+    }
+    advance(mut db,before)?
+    commit(db,journal,previous)?
+    reply
+}
+
+/// Only the host calls this operation, while holding the task-store lock.
+pub fn commit_bot_delivery(root: str, op: BotMutation) -> str needs { Access } {
+    let result = bot_commit(root,op) catch {
+        Error { message } => return bw.err(message)
+        std.sys.IoError { .. } => return bw.err("Could not persist the bot delivery.")
+    }
+    bw.ok(result)
+}

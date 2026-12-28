@@ -1,0 +1,124 @@
+/// Each tick advances a bounded number of statements on the host owner.
+/// There are no worker callbacks, JS promises or process IDs in this state.
+namespace scriptkit
+
+priv fn pending_value(session: SessionState, mut job: AsyncScript) -> Option<str>
+    needs { std.sys.Clock, std.sys.Process } fails { Fault } {
+    if job.waiting == "delay" {
+        if std.sys.Clock.now() < job.wake_ns { return .None }
+        return .Some("")
+    }
+    let running = job.waiting == "command"
+    let report = if running { poll_command(session,job.target) }
+        else {
+            let note = if std.sys.Clock.now() >= job.wake_ns { "timeout" } else { "" }
+            background_result(session,"wait",job.target,note)
+        }
+    if report.is_empty() { return .None }
+    if !bw.flag(report,"ok") { fail stopped(bw.text(report,"error")) }
+    let value = bw.raw(report,"value")
+    bounded(value.len())?
+    if running {
+        let outcome = command_result(CatalogReply { value:value.clone() })?
+        remember_job(mut job.runtime,outcome.value)
+    }
+    .Some(value)
+}
+
+priv fn start_pending(mut job: AsyncScript, operation: u64, launch: |str,CatalogCall| -> CatalogReply)
+    needs { SandboxServices } fails { Fault } {
+    let call = job.program.nodes[operation]
+    let callee = job.program.nodes[call.kids[0]]
+    step(mut job.runtime,callee.at)?
+    let now = std.sys.Clock.now()
+    if callee.kind is .Name && callee.word == "new Promise" {
+        job.waiting = "delay"
+        job.wake_ns = now.saturating_add(timer_ms(job.program,call)? * 1_000_000)
+        return
+    }
+    if job.runtime.calls >= MAX_CALLS { fail stopped("Script exceeded maximum of 300 tool calls") }
+    let args = values(job.program,mut job.runtime,no_catalog,call,1,2)?
+    job.runtime.calls += 1
+    if callee.kind is .Name && callee.word == "sh" {
+        let item = command_input(job.runtime,args)?
+        job.runtime.command_calls += 1
+        let result = launch(job.call_id,item)
+        if result.stop || result.denied || !result.error.is_empty() { fail stopped(result.error) }
+        let id = bw.unquote(result.value)
+        if !id.starts_with("job_") { fail stopped("Unable to start a supervised command.") }
+        job.waiting = "command"
+        job.target = id
+        return
+    }
+    arity("bg.wait",args.len(),1,2)?
+    let id = text_arg(args,0,"bg.wait")?
+    if id.len() > 128 || id == job.id { fail problem("Invalid background wait target.") }
+    let ms = natural(argument(args,1),60000,0,300000,"bg.wait duration")?
+    job.waiting = "other"
+    job.target = id
+    job.wake_ns = now.saturating_add(ms * 1_000_000)
+}
+
+priv fn background_return(mut job: AsyncScript, value: str) needs { std.sys.Clock } fails { Fault } {
+    if value.len() > STATE_BYTES { fail problem("Background script result exceeds 256 KiB. Return fewer fields.") }
+    if !value.is_empty() && !bw.valid(value) { fail problem("Invalid background script result.") }
+    finish_background(mut job,"completed",value)
+}
+
+priv fn advance_script(session: SessionState, mut job: AsyncScript, launch: |str,CatalogCall| -> CatalogReply)
+    needs { SandboxServices } fails { Fault } {
+    for _ in 0..16 {
+        check_time(mut job.runtime)?
+        if job.cursor >= job.statements.len() { background_return(mut job,"")?; return }
+        let id = job.statements[job.cursor]
+        let statement = job.program.nodes[id]
+        if !job.waiting.is_empty() {
+            let .Some(value) = pending_value(session,mut job)? else { return }
+            job.waiting = ""
+            job.target = ""
+            job.wake_ns = 0
+            charge(mut job.runtime,value.len())?
+            if statement.kind is .Return { background_return(mut job,value)?; return }
+            if statement.kind is .Bind {
+                bind_pattern(job.program,mut job.runtime,statement.kids[0],value,statement.word == "const")?
+            }
+        } else if statement_operation(job.program,statement) is .Some(operation) {
+            start_pending(mut job,operation,launch)?
+            continue
+        } else {
+            let flow = execute_node(job.program,mut job.runtime,no_catalog,id)?
+            if flow.control is .Return { background_return(mut job,flow.value)?; return }
+        }
+        job.cursor += 1
+    }
+}
+
+priv fn stop_inflight(session: SessionState, job: AsyncScript) needs { std.sys.Clock, std.sys.Process } {
+    if job.waiting == "command" && !job.target.is_empty() {
+        release_commands(session,job.target)
+    }
+}
+
+// The host serializes starts, stops and polls. Remove just this record while
+// advancing so a wait can inspect another script without reentering the lock.
+pub fn advance_background(session: SessionState, launch: |str,CatalogCall| -> CatalogReply) needs { SandboxServices } {
+    let count = session.scripts.with { rows => rows.len() }
+    for _ in 0..count {
+        let entry = session.scripts.with { rows => try rows.remove(0) }
+        let .Ok(job) = entry else { return }
+        if job.status == "running" {
+            advance_script(session,mut job,launch) catch {
+                Fault { message, .. } => {
+                    stop_inflight(session,job)
+                    let where = location(job.source,job.runtime.at)
+                    finish_background(mut job,"failed","$message$where")
+                }
+            }
+            refresh_commands(session,mut job.runtime)
+        }
+        let pending: Option<AsyncScript> = .Some(move job)
+        session.scripts.with { rows =>
+            if pending.take() is .Some(saved) { rows.push(move saved) }
+        }
+    }
+}

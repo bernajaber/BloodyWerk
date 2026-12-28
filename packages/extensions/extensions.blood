@@ -44,20 +44,8 @@ priv fn enabled(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { Prob
     !has(config, "mods") || bw.flag(config, "mods")
 }
 
-/// Guard desktop integration explicitly. Reveal a file in its containing
-/// folder, without invoking its associated application or a mod entry point.
-priv fn reveal(path: str, file: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
-    require((std.sys.Env.var("BLOODYWERK_ALLOW_DESKTOP") ?? "") == "1", "Desktop reveal disabled. Prepared path: $path")?
-    require(if file { regular(path) } else { directory(path) }, "Cannot reveal an unsafe path.")?
-    require(std.os.macos() || std.os.linux(), "Desktop reveal is unavailable on this platform.")?
+priv fn desktop_command() -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command(if std.os.macos() { "/usr/bin/open" } else { "/usr/bin/xdg-open" })
-    if std.os.macos() {
-        cmd.args = ["-R", "--", path.clone()]
-    } else {
-        let parent = if file { std.path.parent(path) ?? "" } else { path.clone() }
-        require(std.path.is_abs(parent) && directory(parent), "Expected a folder to reveal.")?
-        cmd.args = [move parent]
-    }
     cmd.cwd = "/"
     cmd.timeout_ns = 5000000000
     let env: Vec<str> = ["PATH=/usr/bin:/bin"]
@@ -65,6 +53,23 @@ priv fn reveal(path: str, file: bool) -> str needs { std.sys.Fs, std.sys.Env, st
         if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
     }
     cmd.env = .Some(move env)
+    cmd
+}
+
+/// Guard desktop integration explicitly. Reveal a file in its containing
+/// folder, without invoking its associated application or a mod entry point.
+priv fn reveal(path: str, file: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    require((std.sys.Env.var("BLOODYWERK_ALLOW_DESKTOP") ?? "") == "1", "Desktop reveal disabled. Prepared path: $path")?
+    require(if file { regular(path) } else { directory(path) }, "Cannot reveal an unsafe path.")?
+    require(std.os.macos() || std.os.linux(), "Desktop reveal is unavailable on this platform.")?
+    let cmd = desktop_command()
+    if std.os.macos() {
+        cmd.args = ["-R", "--", path.clone()]
+    } else {
+        let parent = if file { std.path.parent(path) ?? "" } else { path.clone() }
+        require(std.path.is_abs(parent) && directory(parent), "Expected a folder to reveal.")?
+        cmd.args = [move parent]
+    }
     let _ = std.sys.Process.run(cmd) catch { _ => fail Problem { message: "Could not reveal $path in the desktop file manager." } }
     "null"
 }
@@ -73,11 +78,6 @@ priv fn appearance(name: str, root: str) -> str needs { std.sys.Fs, std.sys.Env,
     match name {
         "themes" => themes("$root/themes", false),
         "iconThemes" => themes("$root/icon-themes", true),
-        "keymap" => keymap("$root/keymap.json"),
-        "openKeymap" => {
-            ensure_keymap(root)?
-            reveal("$root/keymap.json", true)?
-        },
         "openThemes" | "openIconThemes" => {
             let icons = name == "openIconThemes"
             let path = if icons { "$root/icon-themes" } else { "$root/themes" }
@@ -93,7 +93,7 @@ priv fn prune_sessions(mut store: Store, catalog: Catalog, now: u64) {
     store.prompts.retain { prompt =>
         // The store is shared by every window. Only this project's scan can
         // determine whether one of its workspace installations disappeared.
-        let other_project = prompt.project_id != "" && prompt.project_id != catalog.workspace_id
+        let other_project = prompt.project_id != "" && prompt.project_id != catalog.checkout_id
         let keep = other_project || for item in catalog.mods {
             if item.identity == prompt.identity && item.hash == prompt.fingerprint {
                 break true
@@ -103,9 +103,13 @@ priv fn prune_sessions(mut store: Store, catalog: Catalog, now: u64) {
     }
 }
 
-priv fn dispatch(name: str, args: Vec<str>, root: str, cwd: str) -> str
+priv fn dispatch(name: str, args: Vec<str>, root: str, cwd: str, servers: Map<str, str>, workspaces: WorkspaceIndex,
+    actor: ModActor = ModActor {}) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Problem } {
     require(std.path.is_abs(root) && std.path.is_abs(cwd) && !root.contains("\x00") && !cwd.contains("\x00"), "Expected absolute host and project directories.")?
+    if name == "keymap" || name == "openKeymap" {
+        provide { NativeKeymapDesktop } { return keymap_request(name, root)? }
+    }
     if !exists(root) && !name.starts_with("open") && !name.starts_with("mods") { return appearance(name, root)? }
     if !exists(root) {
         std.sys.Fs.make_dir_all(root) catch { _ => fail Problem { message: "Could not create the app state directory." } }
@@ -122,10 +126,17 @@ priv fn dispatch(name: str, args: Vec<str>, root: str, cwd: str) -> str
     let store = load_store(dir)?
     let before = std.json.encode(store)
     let sessions = store.imports.clone()
-    let catalog = scan(root, cwd)?
+    let catalog = scan(root, cwd, servers, workspaces)?
+    migrate_checkout(mut store, catalog)
     prune_sessions(mut store, catalog, bw.now())
     register(mut store, catalog)?
     let input = args.get(0) ?? "null"
+    // A targeted retry or reload starts the selected installation itself.
+    // Do not count a second activation when the files also changed.
+    let restart = if name == "modsRetry" { bw.unquote(input) }
+        else if name == "modsTool" && bw.text(input, "action") == "reload" { bw.text(input, "id") }
+        else { "" }
+    sync_runs(mut store, catalog, name == "modsRefresh", restart)
     let result = match name {
         "modsOpenFolder" => {
             let target = if input == "null" {
@@ -142,7 +153,18 @@ priv fn dispatch(name: str, args: Vec<str>, root: str, cwd: str) -> str
             discard_bundle(mut store, bw.unquote(input))?
             "null"
         },
-        _ => manage(mut store, catalog, name, args, cwd)?,
+        _ => managed_call(mut store, catalog, name, args, cwd, actor) catch {
+            err => {
+                // A failing operation has not applied its own changes. Save
+                // only the health transition of this reviewed installation.
+                if !err.installation.is_empty() {
+                    record_mod_failure(mut store, err)
+                    save("$dir/mods.json", state_text(store)?)?
+                    cleanup_sessions(dir, sessions, store.imports)
+                }
+                fail err
+            }
+        },
     }
     if name != "modsApplyImport" && name != "modsRemove" {
         errdefer { cleanup_sessions(dir, store.imports, sessions) }
@@ -153,12 +175,26 @@ priv fn dispatch(name: str, args: Vec<str>, root: str, cwd: str) -> str
     result
 }
 
-pub fn call(name: str, args: str, root: str, cwd: str) -> str
+priv fn managed_call(mut store: Store, catalog: Catalog, name: str, args: Vec<str>, cwd: str, actor: ModActor)
+    -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Problem } {
+    if name == "modsTool" { return run_mod_tool(mut store, catalog, actor, args[0])? }
+    if name == "modsActivity" { return deliver_activity(mut store, catalog, args[0])? }
+    if name == "modsMcpChanged" { return notify_mcp(mut store, catalog)? }
+    if name == "modsTriggerCatalog" { return trigger_sources(store, catalog) }
+    if name == "modsContributions" { return mod_contributions(store, catalog, actor)? }
+    if name == "modsCreatedThread" { return complete_mod_thread(mut store, catalog, args[0], args[1])? }
+    if name == "modsCustomReview" || name == "modsCustomRun" {
+        return use_mod_tool(mut store, catalog, actor, args[0], name == "modsCustomRun")?
+    }
+    manage(mut store, catalog, name, args, cwd)?
+}
+
+pub fn call(name: str, args: str, root: str, cwd: str, servers: Map<str, str> = Map.new(), workspaces: WorkspaceIndex = WorkspaceIndex {}) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
     if !methods().contains(name) { return bw.err("Unknown method") }
     let parsed = arguments(name, args) catch { err => return bw.err(err.message) }
     let state = std.path.normalize(root)
     let project = std.path.normalize(cwd)
-    let result = dispatch(name, parsed, state, project) catch { err => return bw.err(err.message) }
+    let result = dispatch(name, parsed, state, project, servers, workspaces) catch { err => return bw.err(err.message) }
     bw.ok(result)
 }

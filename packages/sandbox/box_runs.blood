@@ -1,0 +1,213 @@
+/// A foreground invocation uses an injected provider handle. This module
+/// has no native process launcher, shell parser, numeric PID or signal API.
+namespace sandbox
+
+pub enum BoxInvocation {
+    Command(str)
+    Program { file: str, args: Vec<str> }
+}
+
+@derive(Copy)
+pub enum BoxShell { Sh, Zsh }
+
+pub struct BoxRun {
+    pub invocation: BoxInvocation
+    pub cwd: str = ""
+    pub env: Map<str, str> = Map.new<str, str>()
+    pub timeout_ms: u64 = 120_000
+    pub max_output_bytes: u64 = 65_536
+    pub shell: BoxShell = .Sh
+}
+
+pub enum BoxFrame { Waiting, Out(str), Err(str), Exit(i32), Timeout }
+
+pub struct BoxOutput {
+    pub exit_code: Option<i32>
+    pub stdout: str
+    pub stderr: str
+    pub output: str
+    pub timed_out: bool
+    pub truncated: bool
+}
+
+/// A handle is scoped to this provider instance. Zero is never live.
+/// A poll returns within its budget even when no bytes arrive.
+pub service BoxProcesses {
+    fn open(id: str, request: BoxRun) -> u64 fails { BoxError }
+    fn poll(handle: u64, budget_ms: u64) -> BoxFrame fails { BoxError }
+    fn cancel(handle: u64)
+    fn release(handle: u64)
+    fn now_ms() -> u64
+}
+
+pub service BoxListener {
+    fn aborted() -> bool
+    fn chunk(text: str)
+}
+
+pub layer QuietBoxListener: BoxListener {
+    fn aborted() -> bool { std.tasks.scope_cancelled() }
+    fn chunk(_text: str) {}
+}
+
+priv fn aborted_run() -> BoxError {
+    BoxError { kind: .Cancelled, message: "The operation was aborted" }
+}
+
+priv fn check_box_env(env: Map<str, str>) -> u64 fails { BoxError } {
+    if env.len() > 256 { fail box_limit() }
+    let total: u64 = 0
+    for name in env.keys_view() {
+        let value = env.get_view(name) ?? fail invalid_box("Invalid box environment")
+        if name.is_empty() || name.contains("=") || !printable(name) || value.contains("\0") {
+            fail invalid_box("Invalid box environment")
+        }
+        total += name.len() + value.len()
+    }
+    if total > 1_048_576 { fail box_limit() }
+    total
+}
+
+priv fn run_size(request: BoxRun) -> u64 fails { BoxError } {
+    let limit = request.max_output_bytes
+    if limit < 2 || limit > MAX_FILE { fail box_limit() }
+    let total = check_box_env(request.env)?
+    match request.invocation {
+        .Command(command) => {
+            if command.contains("\0") { fail invalid_box("Invalid box command") }
+            total += command.len()
+        }
+        .Program { file, args } => {
+            if file.is_empty() || file.contains("\0") || args.len() > 1024 { fail invalid_box("Invalid box program") }
+            total += file.len()
+            for arg in args {
+                if arg.contains("\0") { fail invalid_box("Invalid box argument") }
+                total += arg.len()
+            }
+        }
+    }
+    if total > 1_048_576 { fail box_limit() }
+    limit
+}
+
+// Keep a bounded tail per channel and a combined prefix and suffix in the
+// order in which frames arrived. Trim in batches to amortize tiny frames.
+priv struct BoxCapture {
+    prefix: str = ""
+    suffix: str = ""
+    stdout: str = ""
+    stderr: str = ""
+    bytes: u64 = 0
+    dropped: u64 = 0
+}
+
+priv fn retain_tail(mut text: str, limit: u64) -> u64 {
+    if text.len() <= limit { return 0 }
+    let start = text.len() - limit
+    while start < text.len() && !text.is_char_boundary(start) { start += 1 }
+    text = text[start..].clone()
+    start
+}
+
+priv fn collect_frame(mut capture: BoxCapture, text: str, stderr: bool, limit: u64)
+    needs { BoxListener } fails { BoxError } {
+    capture.bytes += text.len()
+    if capture.bytes > 32 * 1024 * 1024 { fail box_limit() }
+    if stderr {
+        capture.stderr.push(text)
+        if capture.stderr.len() > 2 * limit { let _ = retain_tail(mut capture.stderr, limit) }
+    } else {
+        capture.stdout.push(text)
+        if capture.stdout.len() > 2 * limit { let _ = retain_tail(mut capture.stdout, limit) }
+    }
+    let head: u64 = 0
+    if capture.suffix.is_empty() && capture.dropped == 0 && capture.prefix.len() < limit / 2 {
+        head = text.floor_char_boundary(std.num.min<u64>(text.len(), limit / 2 - capture.prefix.len()))
+        capture.prefix.push(text[0..head])
+    }
+    capture.suffix.push(text[head..])
+    if capture.suffix.len() > 2 * limit {
+        capture.dropped += retain_tail(mut capture.suffix, limit - capture.prefix.len())
+    }
+    if !text.is_empty() { BoxListener.chunk(text) }
+}
+
+priv fn collected(move capture: BoxCapture, exit_code: Option<i32>, limit: u64) -> BoxOutput {
+    let out = move capture
+    let _ = retain_tail(mut out.stdout, limit)
+    let _ = retain_tail(mut out.stderr, limit)
+    out.dropped += retain_tail(mut out.suffix, limit - out.prefix.len())
+    let gap = if out.dropped == 0 { "" } else { "\n\n[... ${out.dropped} bytes omitted ...]\n\n" }
+    let output = "${out.prefix}$gap${out.suffix}"
+    BoxOutput {
+        exit_code, stdout: out.stdout, stderr: out.stderr, output, timed_out: exit_code.is_none(), truncated: out.dropped != 0,
+    }
+}
+
+priv fn run_provider(id: str, request: BoxRun) -> BoxOutput
+    needs { BoxProcesses, BoxListener } fails { BoxError } {
+    if BoxListener.aborted() { fail aborted_run() }
+    let limit = run_size(request)?
+    let start = BoxProcesses.now_ms()
+    let handle = BoxProcesses.open(id, request)?
+    if handle == 0 { fail invalid_box("Provider returned no process handle") }
+    defer BoxProcesses.release(handle)
+    let running = true
+    defer { if running { BoxProcesses.cancel(handle) } }
+    let capture = BoxCapture {}
+    for _ in 0..131072 {
+        if BoxListener.aborted() {
+            if request.invocation is .Program { fail aborted_run() }
+            return collected(move capture, .Some(137), limit)
+        }
+        let elapsed = BoxProcesses.now_ms().saturating_sub(start)
+        if request.timeout_ms > 0 && elapsed >= request.timeout_ms { return collected(move capture, .None, limit) }
+        let budget = if request.timeout_ms == 0 { 50 } else { std.num.min<u64>(50, request.timeout_ms - elapsed) }
+        // Losing the stream after acceptance is ambiguous. Never replay
+        // an invocation that might have already changed its workspace.
+        let next = BoxProcesses.poll(handle, budget) catch {
+            BoxError { status, message, .. } => fail BoxError { kind: .InFlight, status, message },
+        }
+        match next {
+            .Waiting => ()
+            .Out(text) => collect_frame(mut capture, text, false, limit)?
+            .Err(text) => collect_frame(mut capture, text, true, limit)?
+            .Exit(code) => {
+                running = false
+                if code == 127 && capture.stdout.is_empty() && request.invocation is .Program { file, .. } {
+                    fail BoxError { kind: .FileMissing, message: "$file is not installed" }
+                }
+                return collected(move capture, .Some(code), limit)
+            }
+            .Timeout => {
+                running = false
+                return collected(move capture, .None, limit)
+            }
+        }
+    }
+    fail box_limit()
+}
+
+pub fn local_box_run(id: str, request: BoxRun, inherited: Map<str, str> = Map.new<str, str>()) -> BoxOutput
+    needs { BoxProvider, BoxProcesses, BoxListener } fails { BoxError } {
+    if BoxListener.aborted() { fail aborted_run() }
+    let info = BoxProvider.info()
+    let call = request.clone()
+    if call.cwd == "" { call.cwd = info.workdir.clone() }
+    if !box_path(info.workdir, call.cwd) { fail invalid_box("Path is outside the box workspace") }
+    let .Some(st) = BoxProvider.stat(id, call.cwd)? else { fail no_file(call.cwd) }
+    if !st.directory { fail invalid_box("Expected a box directory") }
+    call.env = machine_env(inherited, request.env)
+    run_provider(id, call)?
+}
+
+pub fn cloud_run(mut session: CloudSession, request: BoxRun, selected: CloudView = .Main) -> BoxOutput
+    needs { CloudAccess, BoxProcesses, BoxListener } fails { BoxError } {
+    if BoxListener.aborted() { fail aborted_run() }
+    let _ = run_size(request)?
+    let roots = view_roots(session, selected)?
+    let call = request.clone()
+    call.cwd = if request.cwd == "" { roots[0].path.clone() } else { guest_location(roots, request.cwd)? }
+    if call.invocation is .Command { call.shell = .Zsh }
+    with_box<BoxOutput>(mut session, roots) { id => try run_provider(id, call) }?
+}

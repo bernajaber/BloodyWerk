@@ -1,0 +1,396 @@
+namespace host
+
+priv fn job_script_step(h: Home, mut r: Run, scripts: scriptkit.SessionState, code: str, timeout: u64 = 120000)
+    needs { Runtime } fails { Problem } {
+    let input = bw.put(script_input(code),"timeout_ms","$timeout")
+    job_tool_step(h,mut r,scripts,"run_script",input)?
+}
+
+priv fn job_tool_step(h: Home, mut r: Run, scripts: scriptkit.SessionState, name: str, input: str)
+    needs { Runtime } fails { Problem } {
+    let id = "command-step-${r.turn.steps}"
+    let value = "{\"toolCalls\":[{\"id\":${bw.q(id)},\"name\":${bw.q(name)},\"arguments\":$input}]}"
+    core.receive(mut r.turn,value,bw.now())
+    let .Some(call) = core.current(r.turn) else { fail problem("Missing fixture tool request.") }
+    let outputs = turn_outputs(.None)
+    defer close_turn_outputs(move outputs)
+    tool_step_with_state(h,mut r,call,scripts,outputs)?
+    publish(h,mut r)?
+}
+
+priv fn command_states(r: Run, id: str) -> Vec<str> {
+    let states: Vec<str> = []
+    for row in r.turn.events {
+        if bw.text(row,"type") == "job.updated" && bw.text(row,"jobId") == id { states.push(bw.text(row,"state")) }
+    }
+    states
+}
+
+test "A timed command hands off once and bg.wait observes its terminal status in the same script" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-wait")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            let body = r"const start=await sh('sleep 2',{timeoutMs:1000});
+                const listed=bg.list();
+                const waited=await bg.wait(start.job,10000);
+                return {start,listed,waited,after:bg.list()};"
+            job_script_step(h,mut r,scripts,body)?
+            let value = script_value(r)
+            let first = bw.raw(value,"start")
+            let job = bw.text(first,"job")
+            assert !bw.flag(first,"ok") && bw.flag(first,"running") && script_job_id(job)
+            assert bw.raw(first,"exitCode") == "null" && bw.text(first,"output") == ""
+            let listed = bw.items(bw.raw(value,"listed"))
+            assert listed.len() == 1 && bw.text(listed[0],"id") == job
+            let waited = bw.raw(value,"waited")
+            assert bw.text(waited,"status") == "exited" && bw.raw(waited,"exitCode") == "0"
+            assert bw.raw(value,"after") == "[]" && command_states(r,job) == ["running","exited"]
+            assert !app_test_success(r).contains("backgroundJobs")
+            let messages = core.array(r.turn.messages)
+            script_job_notices(mut r,scripts)
+            assert core.array(r.turn.messages) == messages
+            assert !std.sys.Fs.exists(turn_path(h.root,r.turn.id,job))?
+        }
+    }
+}
+
+test "The script deadline hands off early, exposes the job and accepts a later stop in the owning turn" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-near-timeout")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            let code = "const r=await sh('sleep 30'); state.job=r.job; return {running:r.running,job:r.job}"
+            job_script_step(h,mut r,scripts,code,4500)?
+            let output = app_test_success(r)
+            let result = bw.raw(output,"result")
+            let id = bw.text(result,"job")
+            assert bw.flag(result,"running") && script_job_id(id) && !bw.flag(output,"timedOut")
+            let listed = bw.items(bw.raw(output,"backgroundJobs"))
+            assert listed.len() == 1 && bw.text(listed[0],"id") == id && bw.text(listed[0],"command") == "sleep 30"
+            assert command_states(r,id) == ["running"]
+            job_script_step(h,mut r,scripts,"return await bg.stop(state.job)")?
+            let ended = script_value(r)
+            assert bw.text(ended,"status") == "stopped" && bw.text(ended,"stoppedBy") == "agent"
+            assert command_states(r,id) == ["running","stopped"]
+            job_script_step(h,mut r,scripts,"return await bg.wait(state.job)")?
+            assert bw.text(script_value(r),"status") == "stopped" && command_states(r,id).len() == 2
+        }
+    }
+}
+
+priv fn delayed_user_stop(h: Home, thread: str, id: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    std.sys.Clock.sleep(std.time.millis(250))
+    stop_script_job(h,thread,id) ?? "failed"
+}
+
+test "A user stop belongs to the active turn, returns once and warns the script against restarting a command" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-user-stop")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"yolo")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            let token = turn_path(h.root,r.turn.id,"active")
+            assert bw.save(token,r.token)
+            job_script_step(h,mut r,scripts,"const r=await sh('sleep 30',{timeoutMs:100}); state.id=r.job; return r.job")?
+            let id = bw.unquote(script_value(r))
+            assert script_job_id(id)
+            assert (try stop_script_job(h,bw.id(),id)).is_err()
+            assert (try stop_script_job(h,r.turn.id,"job_../other")).is_err()
+            assert bw.save(token,"another-turn")
+            assert (try stop_script_job(h,r.turn.id,id)).is_err()
+            assert bw.save(token,r.token)
+            let thread = r.turn.id.clone()
+            scope {
+                let user = fork { delayed_user_stop(h,thread,id) }
+                let attempt = try job_script_step(h,mut r,scripts,"return await bg.wait(state.id,10000)")
+                assert user.join_ok() == "null"
+                if attempt is .Err(e) { fail e }
+            }
+            let result = script_value(r)
+            assert bw.text(result,"status") == "stopped" && bw.text(result,"stoppedBy") == "user"
+            assert bw.text(result,"note").contains("The user stopped it: don't restart")
+            assert command_states(r,id) == ["running","stopped"]
+            assert (try stop_script_job(h,r.turn.id,id)).is_err()
+            assert !std.sys.Fs.exists(turn_path(h.root,r.turn.id,"stop-$id"))?
+            job_script_step(h,mut r,scripts,"return await sh('sleep 30',{timeoutMs:100})")?
+            let next = bw.text(script_value(r),"job")
+            let msg = "[${bw.q(r.turn.id)},{\"type\":\"job.stop\",\"jobId\":${bw.q(next)}}]"
+            assert send_message(h,"sendToThread",msg)? == "null"
+            publish_step(h,mut r,scripts)?
+            assert command_states(r,next) == ["running","stopped"]
+            assert bw.text(app_last(r),"stoppedBy") == "user"
+            assert (try send_message(h,"sendToThread",msg)).is_err()
+        }
+    }
+}
+
+test "Six foreground commands overlap and preserve order without consuming background capacity" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-parallel")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            let body = r"const all=await Promise.all([1,2,3,4,5,6].map(i=>sh(['sleep','1'])));
+                const text=await Promise.all([1,2,3,4,5,6].map(i=>sh(['printf','ok-%s',''+i])));
+                return {all,text:text.map(x=>x.output),jobs:bg.list()};"
+            let start = std.sys.Clock.now()
+            job_script_step(h,mut r,scripts,body)?
+            let value = script_value(r)
+            assert std.sys.Clock.now() - start < 5_000_000_000
+            let all = bw.items(bw.raw(value,"all"))
+            assert all.len() == 6
+            for item in all { assert bw.flag(item,"ok") && bw.raw(item,"exitCode") == "0" }
+            assert bw.raw(value,"text") == r#"["ok-1","ok-2","ok-3","ok-4","ok-5","ok-6"]"#
+            assert bw.raw(value,"jobs") == "[]" && !core.array(r.turn.events).contains("job.updated")
+        }
+    }
+}
+
+test "Four background slots leave foreground room and a fifth timeout cannot leak a process" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-job-limit")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            let code = r"const group=await Promise.all([1,2,3,4].map(i=>sh('sleep 30',{timeoutMs:100})));
+                const short=await sh('echo ready');
+                const fifth=await sh('sleep 30',{timeoutMs:100});
+                return {group,short,fifth};"
+            job_script_step(h,mut r,scripts,code)?
+            let value = script_value(r)
+            let group = bw.items(bw.raw(value,"group"))
+            assert group.len() == 4 && bw.items(bw.raw(app_test_success(r),"backgroundJobs")).len() == 4
+            for item in group { assert bw.flag(item,"running") }
+            let short = bw.raw(value,"short")
+            assert bw.flag(short,"ok") && bw.text(short,"output") == "ready\n"
+            let fifth = bw.raw(value,"fifth")
+            assert !bw.flag(fifth,"ok") && bw.flag(fifth,"timedOut") && !bw.flag(fifth,"running")
+            assert bw.text(fifth,"note").contains("4 commands") && bw.text(fifth,"note").contains("bg.stop(id)")
+            job_script_step(h,mut r,scripts,"for(const job of bg.list()) await bg.stop(job.id); return bg.list();")?
+            assert script_value(r) == "[]"
+        }
+    }
+}
+test "Detached jobs remain visible after ignored results, oversized output or a script exception" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-job-report")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            for tail in ["return {done:true}","return 'z'.repeat(30000)","throw new Error('boom after detach')",
+                "await new Promise(r=>setTimeout(r,10000))"] {
+                let code = "await sh('sleep 30',{timeoutMs:1000}); $tail"
+                job_script_step(h,mut r,scripts,code,4500)?
+                let last = app_last(r)
+                let output = bw.text(last,"output")
+                let listed = bw.items(bw.raw(scriptkit.command_job(scripts,"list",""),"value"))
+                assert listed.len() == 1
+                let id = bw.text(listed[0],"id")
+                if tail.starts_with("throw") {
+                    assert !bw.flag(last,"ok") && output.contains("boom after detach") && output.contains(id)
+                    assert output.contains("Background commands still running") && output.contains("bg.wait(id)")
+                } else {
+                    let jobs = bw.items(bw.raw(output,"backgroundJobs"))
+                    assert bw.flag(last,"ok") && jobs.len() == 1 && bw.text(jobs[0],"id") == id
+                    assert bw.flag(output,"truncated") == tail.contains("repeat")
+                    assert bw.flag(output,"timedOut") == tail.contains("setTimeout")
+                    if tail.contains("done") { assert bw.flag(bw.raw(output,"result"),"done") }
+                }
+                job_script_step(h,mut r,scripts,"return await bg.stop(${bw.q(id)})")?
+                assert bw.text(script_value(r),"status") == "stopped"
+            }
+        }
+    }
+}
+
+test "A short script starts an immediate command and refuses another launch near the deadline" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-short")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            job_script_step(h,mut r,scripts,"return (await sh('echo short-ok')).output.trim()",3500)?
+            assert script_value(r) == "\"short-ok\""
+            job_script_step(h,mut r,scripts,"await new Promise(r=>setTimeout(r,1500)); await sh('sleep 30')",3500)?
+            let last = app_last(r)
+            assert !bw.flag(last,"ok") && bw.text(last,"output").contains("Not enough time left before run_script timeout_ms")
+            assert bw.raw(scriptkit.command_job(scripts,"list",""),"value") == "[]"
+        }
+    }
+}
+test "An already steered wait replies immediately and a missing script explains restart loss" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-steered")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            job_script_step(h,mut r,scripts,"const r=await sh('sleep 30',{timeoutMs:100}); state.id=r.job; return r")?
+            let id = bw.text(script_value(r),"job")
+            let queued = queue_input(r.turn.id,"Use the new file","steer")
+            let _ = unwrap(workspace.queue_for_host(h.root,"queueMessage",queued,.Steer))?
+            assert workspace.delivery(h.root,r.turn.id).steer != "null"
+            let start = std.sys.Clock.now()
+            job_script_step(h,mut r,scripts,"return await bg.wait(state.id,30000)")?
+            let waited = script_value(r)
+            assert std.sys.Clock.now() - start < 2_000_000_000
+            assert bw.text(waited,"id") == id && bw.text(waited,"status") == "running"
+            assert bw.text(waited,"note").contains("user sent a message")
+            job_script_step(h,mut r,scripts,"return await bg.wait('scr_missing',1000)")?
+            let missing = app_last(r)
+            assert !bw.flag(missing,"ok") && bw.text(missing,"output").contains("app restart or settings change")
+            assert workspace.delivery(h.root,r.turn.id).steer != "null"
+        }
+    }
+}
+
+test "A partly launched command group is reaped on failure, denial or cancellation" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-partial")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            let group = "return await Promise.all([sh('sleep 30'),sh('cat missing.txt')])"
+            let start = std.sys.Clock.now()
+            job_script_step(h,mut r,scripts,group)?
+            assert !bw.flag(app_last(r),"ok") && bw.text(app_last(r),"output").contains("not found")
+            let rule = r#"{"decision":"deny","match":{"kind":"exec","command":"echo *"}}"#
+            let _ = verified(settings.call("settings","[{\"type\":\"settings.addRule\",\"rule\":$rule}]",h.root,h.cwd))
+            let denied = "return await Promise.all([sh('sleep 30'),sh('echo denied')])"
+            job_script_step(h,mut r,scripts,denied)?
+            let last = app_last(r)
+            assert !bw.flag(last,"ok") && bw.text(bw.at(bw.raw(last,"scriptSteps"),0),"status") == "denied"
+            let cancel = "return await Promise.all([sh('sleep 30'),sh('sleep 30')])"
+            provide { ScriptCommandStop(std.sys.Clock.now()+250_000_000) } {
+                job_script_step(h,mut r,scripts,cancel)?
+            }
+            assert r.turn.status == "cancelled" && std.sys.Clock.now() - start < 5_000_000_000
+            assert bw.raw(scriptkit.command_job(scripts,"list",""),"value") == "[]"
+            assert !core.array(r.turn.events).contains("job.updated")
+        }
+    }
+}
+
+test "A foreground turn closes live commands before publishing a resumable approval" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-job-pause")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME",tmp.path())
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let options = bw.put(loop_prompt(std.sys.Net.local_port(listener)?,"Inspect a fixture"),"policy","\"auto\"")
+            let path = "${h.cwd}/fixture"
+            std.sys.write_text(path,"original")?
+            let first = tool_reply("run_script",script_input("return await sh('sleep 30',{timeoutMs:100})"))
+            let second = tool_reply("run_script",script_input("return await sh('rm fixture')"),"step_02")
+            let (response,wire) = model_fixture(h,listener,options,[first,second])
+            let paused = verified(response)
+            assert bw.text(paused,"status") == "awaiting-approval" && wire.len() == 2
+            let id = bw.text(paused,"threadId")
+            let pending = load_pending(h,id)?
+            let last = app_last(pending)
+            assert bw.text(last,"type") == "approval.request" && bw.text(last,"callId") == "step_02"
+            assert bw.text(pending.turn.action,"command") == "rm fixture"
+            let rows = pending.turn.events
+            let stopped = rows[rows.len()-2]
+            let job = bw.text(stopped,"jobId")
+            assert script_job_id(job) && command_states(pending,job) == ["running","stopped"]
+            assert bw.text(stopped,"callId") == "step_01" && bw.text(stopped,"stoppedBy") == "agent"
+            assert bw.num(stopped,"seq") + 1 == bw.num(last,"seq") && pending.turn.sequence == bw.num(last,"seq") + 1
+            assert !std.sys.Fs.exists(turn_path(h.root,id,job))? && (try stop_script_job(h,id,job)).is_err()
+            let (result,_) = model_fixture(h,listener,loop_answer(paused,"reject",""),[text_reply("Left it alone.")])
+            assert bw.text(verified(result),"status") == "completed" && std.sys.Fs.read_text(path)? == "original"
+        }
+    }
+}
+test "Model context announces live commands only when they change and reports a user stop once" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-command-notes")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            assert bw.save(turn_path(h.root,r.turn.id,"active"),r.token)
+            job_script_step(h,mut r,scripts,"return 1")?
+            script_job_notices(mut r,scripts)
+            assert !core.array(r.turn.messages).contains("# Background commands")
+            job_script_step(h,mut r,scripts,"const job=await sh('sleep 30',{timeoutMs:100}); state.id=job.job; return state.id")?
+            let id = bw.unquote(script_value(r))
+            script_job_notices(mut r,scripts)
+            let first = bw.text(r.turn.messages[r.turn.messages.len()-1],"content")
+            assert first.contains("# Background commands\n") && first.contains("bg.wait(id)") && first.contains("bg.stop(id)")
+            assert first.contains("- $id: `sleep 30` (since ") && !first.contains("command_output")
+            job_script_step(h,mut r,scripts,"return bg.status(state.id)")?
+            script_job_notices(mut r,scripts)
+            let same = bw.text(r.turn.messages[r.turn.messages.len()-1],"content")
+            assert !same.contains("# Background commands")
+            let _ = stop_script_job(h,r.turn.id,id)?
+            script_user_stops(h,r,scripts)
+            script_job_events(h,mut r,scripts)
+            job_script_step(h,mut r,scripts,"return 2")?
+            script_job_notices(mut r,scripts)
+            let ended = bw.text(r.turn.messages[r.turn.messages.len()-1],"content")
+            assert ended.contains("No commands remain") && ended.contains("was stopped by the user")
+            assert ended.contains("Don't restart") && ended.contains("bg.status(${bw.q(id)})")
+            job_script_step(h,mut r,scripts,"return 3")?
+            script_job_notices(mut r,scripts)
+            let after = bw.text(r.turn.messages[r.turn.messages.len()-1],"content")
+            assert !after.contains("Background commands") && !after.contains("Don't restart")
+            assert !core.array(r.turn.events).contains("# Background commands")
+        }
+    }
+}

@@ -103,21 +103,25 @@ Writes can create pads implicitly using `padTitle`, `padDescription`, `padKind` 
 | `todosPostComment` | `[taskId,body]` | Inner `{ok,error?,transport?,type?}` result inside the RPC envelope |
 | `todosUpdateSource` | `[{id,enabled?,scope?,commentMode?,autoRunSection?,defaultList?}]` | Saved source status |
 
-Local tasks support CRUD without a connector. Seven external sources accept **local data only**. Supply a read-only `tasks-source-<id>.json` under the application root and call `todosSync`. The regular file must be UTF-8 JSON up to 16 MiB. Final-component symlinks are refused. A feed may be an array or an object containing an `items` array. Common list wrappers and selected provider field names are also recognized. Use `externalId` or `id` and `title`, with optional `notes`, `url`, `key`, `labels`, `remoteDue`, `completed`, `remoteStatus`, `statusOptions`, `assignee`, `team`, `priority`, `sourceMeta`, `updatedAt` and scope hints. Supply prefiltered data for scopes without local hints. Duplicate IDs keep the first occurrence. A failed refresh reports the source error and retains cached tasks and overlays.
+Local tasks support CRUD without a connector. All seven external sources support local file imports. Supply a read-only `tasks-source-<id>.json` under the application root and call `todosSync`. The regular file must be UTF-8 JSON up to 16 MiB. Final-component symlinks are refused. A feed may be an array or an object containing an `items` array. Common list wrappers and selected provider field names are also recognized. Use `externalId` or `id` and `title`, with optional `notes`, `url`, `key`, `labels`, `remoteDue`, `completed`, `remoteStatus`, `statusOptions`, `assignee`, `team`, `priority`, `sourceMeta`, `updatedAt` and scope hints. Supply prefiltered data for scopes without local hints. Duplicate IDs keep the first occurrence. A failed refresh reports the source error and keeps overlays. Plain removes cached assignments when it cannot verify the current user.
 
 | Source ID | Supported local behavior |
 | --- | --- |
 | `todoist` | Personal tasks, checkbox, due date and comment records |
 | `reminders` | Personal tasks and default-list filtering |
 | `linear` | Tracker statuses, private planning and comment records |
-| `plain` | Triage statuses, customer metadata and comment records |
+| `plain` | Triage statuses, customer metadata, assignment filtering and internal notes |
 | `github` | Global issue IDs, repository-qualified keys, local dismissal, read-only comments |
 | `notion` | Workflow transitions derived from verified local schema options or an explicit `statusProperty:{name,checkbox}` with options |
 | `gmail` | Email thread links, local dismissal and local draft records |
 
 Notion files may include `rows` and a `schema` keyed by column name. Each column declares its `type`. Status and select columns accept named `options`, group lists or a `groups` object containing `to_do`, `in_progress` and `complete` lists. Checkbox fields must have a completion-related name. Read-only columns and columns without options expose no writable transitions. When attaching a mirror, supply `schema` alongside `items`. Plain exports accept GraphQL `node` and `data.thread` wrappers, numeric ticket references, labels, customer context and timeline entries.
 
-The host can instead call `tasksSource` with `[{id,items,writable:true}]` to attach a writable local mirror. Mirrors take precedence over files and default to read-only. `[{id}]` reads the local mirror and its comment records. `[{id,detach:true}]` detaches it. Successful local comments carry `transport:"local-mirror"`. No comment, draft or update reaches a provider. Workflow options require `{id,label,type}`, with type backlog, unstarted, started, completed or canceled. Personal source dates use UTC today and tomorrow. Source overlays keep local plans, dismissals, checklists and task links through refreshes. Auto-run and automatic comment preferences are stored only.
+The host can instead call `tasksSource` with `[{id,items,writable:true}]` to attach a writable local mirror. Mirrors take precedence over files and default to read-only. `[{id}]` reads the local mirror and its comment records. `[{id,detach:true}]` detaches it. Successful local comments carry `transport:"local-mirror"`. Mirror edits stay local. Workflow options require `{id,label,type}`, with type backlog, unstarted, started, completed or canceled. Personal source dates use UTC today and tomorrow. Source overlays keep local plans, dismissals, checklists and task links through refreshes. Auto-run and automatic comment preferences are stored only.
+
+For Plain, include the current user in a file or mirror as `user` with an `id` or display name. The assigned scope prefers exact IDs and uses a name only when an ID is missing. A capture can include a `tools` array with the current user and thread list operations. When a mirror declares its tools, notes require an internal note operation.
+
+The integrated host also supports a saved Plain connection. Sync requests the current identity for **Assigned to me**, filters results locally, and clears stale rows when the scope changes. Posting an internal note requires an explicit write grant for `add_note`, `create_note`, `addNote` or `createNote` on the same account. Customer replies are never used.
 
 ## Host integration
 
@@ -155,7 +159,12 @@ The following names are available directly via `tasks.call`. They are absent fro
 | `tasksContext` | `[context]` | Merge selected settings and workspace metadata, returning the count of updated threads |
 | `tasksCommitted` | `[receipt]` | Deliver a private turn, archive or restore receipt with the workspace revision and committed thread sequence |
 | `tasksEvent` | `[event]` | Match an inbound Loop or enabled mod event and return `{matched}` |
+| `tasksModEvent` | `[{modTriggers,event}]` | Refresh the reviewed registry and enqueue a scoped event in the same transaction |
+| `tasksModBindings` | `[{target,triggers}]` | Replace reviewed mod subscriptions only if the bot and previous definitions still match |
+| `tasksModMessage` | `[message]` | Queue a message from an active channel with the bot’s current grants and a read-only policy |
 | `tasksSource` | `[mirror]` | Attach, read or detach a local source mirror |
+| `tasksLinkedTodo` | `[{source,id}]` | Look up a saved task outside the visible board for an explicitly linked thread |
+| `tasksClearOverlay` | `[{source,threadId,id?,keepId?}]` | Clear the removed task link and preserve planning details and unrelated links |
 | `tasksSnapshot` | `[]` | Read boards, cards, routines, threads, queue and history without raw runner results or event logs |
 | `tasksDue` | `[nowMs?]` | Claim work with diagnostic errors in the RPC envelope |
 | `tasksNext` | `[dispatchId?]` | Claim one ready dispatch and issue a private worker ticket |

@@ -1,0 +1,222 @@
+namespace host
+
+priv const MCP_DASHBOARD: str = r#"{
+    "id":"dashboard","name":"Personal Dashboard","description":"Reads calendar and leave.",
+    "permissions":["mcp.read"],
+    "mcp":{"google-calendar":["list_events","slow_read"],"hibob":["*"],"todoist":["list_tasks"]},
+    "rpc":{"servers":{"op":"mcp.servers"},"status":{"op":"mcp.status"},"call":{"op":"mcp.call"},
+        "changes":{"op":"mcp.changes"},"unsub":{"op":"mcp.unsubscribe"}}
+}"#
+
+priv const MCP_NO_PERMISSION: str = r#"{
+    "id":"no-mcp","name":"No MCP","description":"Missing mcp.read","permissions":[],
+    "mcp":{"google-calendar":["list_events"]},
+    "rpc":{"servers":{"op":"mcp.servers"},"call":{"op":"mcp.call","server":"google-calendar","tool":"list_events"}}
+}"#
+
+priv const PORTABLE_MCP: str = r#"{
+    "id":"portable-mcp-mod","name":"Portable MCP Mod","description":"Uses mcpSlots, mcp.write, and MCP resources.",
+    "permissions":["mcp.read","mcp.write"],
+    "mcpSlots":[{"id":"workflow-engine","label":"n8n","match":["n8n"],"tools":["*"],"write":true}],
+    "rpc":{"slots":{"op":"mcp.slot","slot":"workflow-engine"},
+        "exec":{"op":"mcp.call","slot":"workflow-engine","tool":"execute_workflow"},
+        "resources":{"op":"mcp.resources","slot":"workflow-engine"}}
+}"#
+
+priv fn mcp_mod_calls(home: Home) -> Vec<str> needs { std.sys.Fs } {
+    bw.items(bw.load("${home.root}/test-calls.json", "[]"))
+}
+
+/// A private in-process substitute for the upstream synthetic MCP callbacks.
+/// The fake sees only the host's checked work. No transport or keyring.
+priv layer LocalModMcp: ModMcpWire needs { Services } {
+    fn exchange(home: Home, request: str) -> str {
+        let calls = mcp_mod_calls(home)
+        calls.push(copy_into(request, ["op", "server", "tool", "args", "readOnlyOnly", "uri"], "{}"))
+        if !bw.save("${home.root}/test-calls.json", core.array(calls)) { return "{}" }
+        let op = bw.text(request, "op")
+        let server = bw.text(request, "server")
+        let tool = bw.text(request, "tool")
+        if op == "mcp.listResources" {
+            return "{\"ok\":true,\"resources\":[{\"uri\":${bw.q("$server://context")},\"name\":\"Context\"}]}"
+        }
+        if op == "mcp.readResource" {
+            let item = r#"{"ok":true,"mimeType":"application/json","text":"{\"version\":1}"}"#
+            return bw.put(item, "uri", bw.raw(request, "uri"))
+        }
+        if tool == "slow_read" {
+            provide { ModMcpStop(home.root, request) } {
+                if connectors.Cancellation.cancelled() { return "{}" }
+                std.sys.Clock.sleep(std.time.millis(10))
+                let halted = extensions.call("modsSetPaused", "[true]", home.root, home.cwd)
+                if bw.flag(halted, "ok") && connectors.Cancellation.cancelled() {
+                    let _ = bw.save("${home.root}/aborted", "true")
+                    return r#"{"ok":false,"text":"","error":"aborted"}"#
+                }
+                return r#"{"ok":true,"text":"done"}"#
+            }
+        }
+        if server == "hibob" { return r#"{"ok":false,"text":"","needsAuth":true,"error":"Needs sign-in"}"# }
+        if server == "google-calendar" {
+            return r#"{"ok":true,"text":"{\"events\":[\"Standup\"]}","structuredContent":{"events":["Standup"]}}"#
+        }
+        "{\"ok\":true,\"text\":${bw.q("ran $server/$tool")}}"
+    }
+}
+
+priv struct ModMcpFixture {
+    home: Home
+    id: str
+    servers: Map<str, str> = Map.new()
+}
+
+priv fn mod_fixture_mcp(f: ModMcpFixture, method: str, payload: str = "") -> str needs { Services } {
+    let index = mod_workspaces(f.home) catch { Problem { message } => return bw.err(message) }
+    let input = "{\"id\":${bw.q(f.id)},\"method\":${bw.q(method)}}"
+    if !payload.is_empty() { input = bw.put(input, "payload", payload) }
+    let name = if method == "respond" { "modsPromptRespond" } else { "modsRpc" }
+    let data = if method == "respond" { payload.clone() } else { input.clone() }
+    provide { LocalModMcp } {
+        mod_method_call(f.home, index, name, "[$data]", f.servers) catch { Problem { message } => bw.err(message) }
+    }
+}
+
+priv fn mod_fixture_error(f: ModMcpFixture, method: str, payload: str = "") -> str needs { Services, std.r#test.Asserts } {
+    let result = mod_fixture_mcp(f, method, payload)
+    std.r#test.assert_msg(!bw.flag(result, "ok"), "Expected rejection for $method")
+    bw.text(result, "error")
+}
+
+priv fn portable_fixture(home: Home) -> ModMcpFixture {
+    let f = ModMcpFixture { home: home.clone(), id: "portable-mcp-mod" }
+    f.servers.insert("n8n-internal", r#"{"state":"connected","signedIn":true,"tools":[
+        {"name":"list_workflows","readOnly":true},{"name":"execute_workflow","readOnly":false}]}"#)
+    f.servers.insert("slack", r#"{"state":"connected","signedIn":true,"tools":[{"name":"slack_read_channel","readOnly":true}]}"#)
+    f
+}
+
+test "Portable MCP binds the n8n wildcard, checks each write decision and reads the first listed resource" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test, std.sys.Process.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("portable-mcp")?
+            defer { tmp.close_quiet() }
+            let h = trigger_test_host(tmp.path(), PORTABLE_MCP)?
+            let f = portable_fixture(h)
+            let view = verified(extensions.call("modsList", "[]", h.root, h.cwd, f.servers, mod_workspaces(h)?))
+            let row = app_find(bw.raw(view, "mods"), "portable-mcp-mod")
+            let slots = bw.items(bw.raw(row, "mcpSlots"))
+            assert slots.len() == 1 && bw.text(bw.raw(slots[0], "spec"), "id") == "workflow-engine"
+            assert bw.raw(slots[0], "boundServers") == r#"["n8n-internal"]"#
+            let info = verified(mod_fixture_mcp(f, "slots"))
+            assert bw.raw(info, "bound") == r#"["n8n-internal"]"#
+            let servers = bw.items(bw.raw(info, "servers"))
+            assert servers.len() == 1 && bw.text(servers[0], "name") == "n8n-internal"
+            assert bw.raw(servers[0], "tools") == r#"["list_workflows","execute_workflow"]"#
+            let prompt = verified(mod_fixture_mcp(f, "exec", r#"{"id":"42"}"#))
+            assert bw.text(prompt, "kind") == "confirm" && !bw.text(prompt, "requestId").is_empty()
+            assert bw.text(prompt, "title") == "Allow Portable MCP Mod to run execute_workflow?"
+            assert bw.raw(prompt, "args") == r#"{"id":"42"}"# && mcp_mod_calls(h).is_empty()
+            let pending = bw.items(bw.raw(bw.load("${h.root}/extensions/mods.json", "{}"), "prompts"))
+            assert pending.len() == 1 && bw.text(pending[0], "requestId") == bw.text(prompt, "requestId")
+            let answer = bw.put(r#"{"cancelled":false,"value":true}"#, "requestId", bw.raw(prompt, "requestId"))
+            let ran = verified(mod_fixture_mcp(f, "respond", answer))
+            assert bw.flag(ran, "ok") && bw.text(ran, "text") == "ran n8n-internal/execute_workflow"
+            let calls = mcp_mod_calls(h)
+            assert calls.len() == 1 && bw.raw(calls[0], "readOnlyOnly") == "false"
+            assert bw.raw(calls[0], "args") == r#"{"id":"42"}"#
+            let next = verified(mod_fixture_mcp(f, "exec", r#"{"id":"43"}"#))
+            assert bw.text(next, "requestId") != bw.text(prompt, "requestId")
+            let no = bw.put(r#"{"cancelled":true,"value":false}"#, "requestId", bw.raw(next, "requestId"))
+            let denied = verified(mod_fixture_mcp(f, "respond", no))
+            assert bw.raw(denied, "ok") == "false" && bw.text(denied, "error").contains("User denied")
+            assert mcp_mod_calls(h).len() == 1
+            let result = verified(mod_fixture_mcp(f, "resources"))
+            assert bw.flag(bw.raw(result, "list"), "ok") && bw.flag(bw.raw(result, "item"), "ok")
+            assert bw.text(bw.raw(result, "item"), "text") == r#"{"version":1}"#
+            assert bw.text(bw.raw(result, "item"), "uri") == "n8n-internal://context"
+            assert mcp_mod_calls(h).len() == 3
+        }
+    }
+}
+
+test "Dashboard filters calendar tools, blocks undeclared requests, forwards reads, observes changes and aborts on stop" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("dashboard-mcp")?
+            defer { tmp.close_quiet() }
+            let h = trigger_test_host(tmp.path(), MCP_DASHBOARD)?
+            assert bw.save("${h.root}/mods/no-mcp/mod.json", MCP_NO_PERMISSION)
+            let f = ModMcpFixture { home: h.clone(), id: "dashboard" }
+            f.servers.insert("google-calendar", r#"{"state":"connected","signedIn":true,"tools":[
+                {"name":"list_events","description":"List events","readOnly":true},
+                {"name":"get_event","description":"Get event","readOnly":true},
+                {"name":"create_event","description":"Create event","readOnly":false}]}"#)
+            f.servers.insert("hibob", r#"{"state":"needs-auth","signedIn":false,"tools":[]}"#)
+            let no_perm = ModMcpFixture { home: h.clone(), id: "no-mcp", servers: f.servers.clone() }
+            for method in ["servers", "call"] {
+                assert mod_fixture_error(no_perm, method).contains("requires the \"mcp.read\" permission")
+            }
+            let view = verified(call("modsList", "[]", h.root, h.cwd))
+            let dashboard = app_find(bw.raw(view, "mods"), "dashboard")
+            assert bw.raw(dashboard, "mcp") == r#"{"google-calendar":["list_events","slow_read"],"hibob":["*"],"todoist":["list_tasks"]}"#
+            let servers = bw.items(verified(mod_fixture_mcp(f, "servers")))
+            let shape: Vec<str> = []
+            for server in servers {
+                let info = copy_into(server, ["name","state","signedIn"], "{}")
+                let tools: Vec<str> = []
+                for entry in bw.items(bw.raw(server, "tools")) { tools.push(bw.text(entry, "name")) }
+                shape.push(bw.put(info, "tools", std.json.encode(tools)))
+            }
+            assert shape == [
+                r#"{"name":"google-calendar","state":"connected","signedIn":true,"tools":["list_events"]}"#,
+                r#"{"name":"hibob","state":"needs-auth","signedIn":false,"tools":[]}"#,
+                r#"{"name":"todoist","state":"not-configured","signedIn":false,"tools":[]}"#
+            ]
+            assert mod_fixture_error(f, "status", bw.q("slack")).contains("must declare \"slack\" in mod.json \"mcp\"")
+            for tool in ["get_event", "create_event"] {
+                let input = "{\"server\":\"google-calendar\",\"tool\":${bw.q(tool)}}"
+                assert mod_fixture_error(f, "call", input).contains("must declare \"google-calendar/$tool\" in mod.json \"mcp\"")
+            }
+            let fetch = r#"{"server":"google-calendar","tool":"list_events","args":{"calendarId":"primary"}}"#
+            let response = verified(mod_fixture_mcp(f, "call", fetch))
+            assert response == r#"{"ok":true,"text":"{\"events\":[\"Standup\"]}","structuredContent":{"events":["Standup"]}}"#
+            let calls = mcp_mod_calls(h)
+            assert calls.len() == 1 && copy_into(calls[0], ["server", "tool", "args"], "{}") == fetch
+            assert bw.flag(calls[0], "readOnlyOnly")
+            let auth = verified(mod_fixture_mcp(f, "call", r#"{"server":"hibob","tool":"timeoff_getOutOfOffice"}"#))
+            assert auth == r#"{"ok":false,"text":"","needsAuth":true,"error":"Needs sign-in"}"#
+            let index = mod_workspaces(h)?
+            assert bw.flag(extensions.mod_mcp_changed(h.root, h.cwd, index, f.servers), "ok")
+            assert verified(mod_fixture_mcp(f, "changes")) == "1"
+            assert verified(mod_fixture_mcp(f, "unsub")) == "true"
+            assert bw.flag(extensions.mod_mcp_changed(h.root, h.cwd, index, f.servers), "ok")
+            assert verified(mod_fixture_mcp(f, "changes")) == "1"
+            let slow = r#"{"server":"google-calendar","tool":"slow_read"}"#
+            let start = bw.now()
+            assert mod_fixture_error(f, "call", slow).contains("stopped")
+            assert bw.now() == start + 10 && bw.load("${h.root}/aborted", "false") == "true"
+            assert mcp_mod_calls(h).len() == 3
+        }
+    }
+}
+
+test "An MCP allow in the mod cannot override a saved deny or permit a write under read-only policy" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test, std.sys.Process.Test } {
+            let temp = std.r#test.TempDir.with_prefix("mod-mcp-policy")?
+            defer { temp.close_quiet() }
+            let h = trigger_test_host(temp.path(), PORTABLE_MCP)?
+            let f = portable_fixture(h)
+            let prompt = verified(mod_fixture_mcp(f, "exec", r#"{"id":"42"}"#))
+            let answer = bw.put(r#"{"cancelled":false,"value":true}"#, "requestId", bw.raw(prompt, "requestId"))
+            let _ = verified(call("updateSettings", r#"[{"policy":"read-only"}]"#, h.root, h.cwd))
+            assert mod_fixture_error(f, "respond", answer).contains("policy")
+            assert mcp_mod_calls(h).is_empty()
+            let _ = verified(call("updateSettings", r#"[{"policy":"ask"}]"#, h.root, h.cwd))
+            let forbidden = r#"[{"type":"settings.addRule","rule":{"decision":"deny","match":{"kind":"mcp","server":"n8n-internal","tool":"list_resources"}}}]"#
+            let _ = verified(call("settings", forbidden, h.root, h.cwd))
+            assert mod_fixture_error(f, "resources").contains("policy")
+            assert mcp_mod_calls(h).is_empty()
+        }
+    }
+}

@@ -1,0 +1,161 @@
+/// Werk session/thinking.test.ts (Apache-2.0). The embedding supplies
+/// recorded SDK steps and reopens its private history. The observer and
+/// the turn journal use the normal host and the checked loopback endpoint.
+namespace host
+
+priv fn recorded_parts(sig: str, part: str) -> str {
+    let thought = "{\"type\":\"reasoning\",\"text\":\"thinking $sig\",\"providerOptions\":{\"anthropic\":{\"signature\":\"$sig\"}}}"
+    "[$thought,$part]"
+}
+
+priv fn observed_signatures(rows: str) -> Vec<str> {
+    let sigs: Vec<str> = []
+    for row in bw.items(rows) {
+        if bw.text(row,"role") != "assistant" { continue }
+        for part in bw.items(bw.raw(row,"content")) {
+            if bw.text(part,"type") == "reasoning" {
+                sigs.push(bw.text(bw.raw(bw.raw(part,"providerOptions"),"anthropic"),"signature"))
+            }
+        }
+    }
+    sigs
+}
+
+priv fn recovered_signed_run(h: Home, listener: std.os.Fd, previous: Run, text: str, ttl: u64)
+    -> Run needs { Runtime } fails { Problem, std.sys.IoError } {
+    let r = saved_run(h,listener,text,previous.turn.id)?
+    let message = r.turn.messages[r.turn.messages.len()-1].clone()
+    let start = r.turn.events[0]
+    r.turn = core.start(previous.turn.id,previous.turn.project,r.options,core.array(previous.turn.messages),
+        message,bw.num(start,"seq"),bw.now(),bw.raw(start,"runtime"))
+    r.memory.policy = context.MemoryPolicy { after_percent:0, fresh_percent:100, cache_ttl_ms:ttl }
+    publish(h,mut r)?
+    if r.memory.awaiting_resume { resume_cached_observation(h,mut r,"{}") }
+    r
+}
+
+priv fn signed_read(mut r: Run, sig: str, id: str)
+    needs { std.os.Libc, std.sys.Clock, std.r#test.Asserts } {
+    let part = "{\"type\":\"tool-call\",\"toolCallId\":\"$id\",\"toolName\":\"read_file\",\"input\":{\"path\":\"a.txt\"}}"
+    assert core.receive_recorded(mut r.turn,recorded_parts(sig,part),bw.now())
+    let call = core.current(r.turn)
+    assert call.is_some()
+    let read = call ?? core.Call { id:"",name:"",input:"{}" }
+    assert read.name == "read_file" && read.id == id
+    core.begin_tool(mut r.turn,bw.now())
+    let result = sandbox.read_text(bw.text(read.input,"path"),r.cwd,r.turn.policy,false,1,0)
+    assert bw.flag(result,"ok") && bw.text(result,"value").contains("alpha")
+    core.tool_result(mut r.turn,true,"a.txt",bw.text(result,"value"),bw.now())
+}
+
+test "A cached resume preserves covered signed steps and all new steps after the replay boundary" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-resume-signatures")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        assert bw.save(std.path.join(h.cwd,"a.txt"),"alpha\n")
+        let first = saved_run(h,listener,"hello")?
+        first.memory.policy = context.MemoryPolicy { after_percent:0, fresh_percent:100, cache_ttl_ms:60000 }
+        publish(h,mut first)?
+        assert core.may_call_model(mut first.turn)
+        assert core.receive_recorded(mut first.turn,recorded_parts("s1",r#"{"type":"text","text":"Hello."}"#),bw.now())
+        let result = finalize_run(h,mut first)?
+        assert bw.text(result,"status") == "completed" && !result.contains("thinking s1")
+        let stop = std.sync.Atomic.new<u32>(0)
+        let requests = scope {
+            let server = fork { serve_steps(listener,[cached_notes("(10:00) User said hello")],stop) }
+            settle_observation(h,mut first)
+            stop.store(1,std.sync.Ordering.Release)
+            server.join_ok()
+        }
+        assert requests.len() == 1 && observer_request(request_body(requests[0]))
+        assert !requests[0].contains("thinking s1") && bw.num(first.memory.record,"covers") == 2
+        let second = recovered_signed_run(h,listener,first,"read a.txt",60000)?
+        assert bw.num(second.memory.active,"covers") == 0 && core.may_call_model(mut second.turn)
+        signed_read(mut second,"s2","c1")
+        assert core.may_call_model(mut second.turn)
+        assert observed_signatures(visible_history(second)) == ["s1","s2"]
+        assert core.receive_recorded(mut second.turn,recorded_parts("s3",r#"{"type":"text","text":"It says alpha."}"#),bw.now())
+        let _ = finalize_run(h,mut second)?
+        assert second.turn.status == "completed"
+        assert !wants_final_observation(second,"{}")
+        settle_observation(h,mut second)
+        let third = recovered_signed_run(h,listener,second,"and now?",0)?
+        assert core.may_call_model(mut third.turn)
+        let prompt = core.prompt_messages(third.turn,visible_history(third))
+        assert prompt.contains("<observations>") && prompt.contains("\"toolCallId\":\"c1\"")
+        assert observed_signatures(prompt).is_empty()
+        signed_read(mut third,"s4","c2")
+        assert core.may_call_model(mut third.turn)
+        assert observed_signatures(visible_history(third)) == ["s4"]
+        assert core.receive_recorded(mut third.turn,recorded_parts("s5",r#"{"type":"text","text":"Still alpha."}"#),bw.now())
+        let final = finalize_run(h,mut third)?
+        assert bw.text(final,"status") == "completed" && !final.contains("thinking s")
+        assert observed_signatures(core.array(third.turn.messages)) == ["s1","s4","s5"]
+        assert observed_signatures(core.array(second.turn.messages)) == ["s1","s2","s3"]
+    }
+}
+
+test "A mid turn observation drops signatures only from the tool step completed in the meantime" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-mid-signatures")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let r = saved_run(h,listener,"do the big thing")?
+        r.options = bw.put(r.options,"contextLimit","50000")
+        r.tools = core.array([core.describe("dump","dumps","{}","[]"),core.describe("ping","pings","{}","[]")])
+        r.system_prompt = context.system(r.options,h.cwd,"{}",r.tools)
+        r.memory.policy = context.MemoryPolicy { after_percent:100, wait_percent:78 }
+        publish(h,mut r)?
+        let conn = begin_model(h,mut r)
+        assert !conn.is_empty()
+        let dump = r#"{"type":"tool-call","toolCallId":"c1","toolName":"dump","input":{}}"#
+        assert core.receive_recorded(mut r.turn,recorded_parts("s1",dump),bw.now())
+        core.begin_tool(mut r.turn,bw.now())
+        core.tool_result(mut r.turn,true,"dumped","y".repeat(120000),bw.now())
+        let (ahead,_) = memory_plan(r,"{}")
+        assert ahead.covers == 3 && !ahead.resume && ahead.mid_turn
+        assert begin_observation(h,mut r,ahead.covers)
+        let job = observation_job(r,conn,ahead.covers,true)
+        assert !core.array(job.rows).contains("thinking s1")
+        let env = models.session_environment(conn)
+        let done = std.sync.Atomic.new<u32>(0)
+        let stop = std.sync.Atomic.new<u32>(0)
+        let (received,requests,admitted,signatures) = scope {
+            let task = fork { observe_in_flight(conn,job,env,done,stop) }
+            let ready = core.may_call_model(mut r.turn)
+            let sigs = observed_signatures(visible_history(r))
+            let ping = r#"{"type":"tool-call","toolCallId":"c2","toolName":"ping","input":{}}"#
+            let accepted = core.receive_recorded(mut r.turn,recorded_parts("s2",ping),bw.now(),r#"{"input":40000}"#)
+            r.memory.measured_at = r.turn.messages.len()
+            core.begin_tool(mut r.turn,bw.now())
+            std.sys.Clock.sleep(std.time.millis(30))
+            core.tool_result(mut r.turn,true,"pinged","pong",bw.now())
+            let note = cached_notes("(10:00) User said hello")
+            let requests = serve_steps(listener,[note.clone(),note.clone(),note],done)
+            (task.join_ok(),requests,ready && accepted,sigs)
+        }
+        assert admitted && signatures == ["s1"] && !requests.is_empty()
+        for request in requests {
+            assert observer_request(request_body(request))
+            assert !request.contains("thinking s") && !request.contains("pong")
+        }
+        charge_observation(h,mut r,conn,received)
+        assert finish_observation(h,mut r,conn,job,received)
+        let (plan,before) = memory_plan(r,"{}")
+        assert plan.resume && plan.mid_turn && plan.covers == 3
+        assert apply_memory_plan(h,mut r,conn,"{}",plan,before,false)
+        assert core.may_call_model(mut r.turn)
+        let prompt = core.prompt_messages(r.turn,visible_history(r))
+        assert prompt.contains("<observations>") && prompt.contains("\"toolCallId\":\"c2\"")
+        assert observed_signatures(prompt).is_empty() && prompt.contains("pong")
+        assert core.receive_recorded(mut r.turn,recorded_parts("s3",r#"{"type":"text","text":"Done."}"#),bw.now())
+        let final = finalize_run(h,mut r)?
+        assert bw.text(final,"status") == "completed" && !final.contains("thinking s")
+        assert observed_signatures(core.array(r.turn.messages)) == ["s1","s3"]
+    }
+}

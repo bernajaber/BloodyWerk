@@ -1,0 +1,197 @@
+namespace server
+
+/// Count actual reads of the immutable thread objects, leaving reads of
+/// authentication, registry and index files out of the measurement.
+priv layer ObjectReads(files: Vec<std.sys.Stat>, reads: std.sync.Shared<std.sync.Mutex<Vec<u64>>>):
+    std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if at == 0 && n > 0 {
+            let current = std.sys.Fs.stat_fd(fd)?.file_id()
+            for i in 0..files.len() {
+                if current.is_none() || current != files[i].file_id() { continue }
+                let _ = std.sync.Shared.with_mutex<Vec<u64>, u64>(reads, |mut order: Vec<u64>| {
+                    order.push(i)
+                    order.len()
+                })
+                break
+            }
+        }
+        n
+    }
+    ..
+}
+
+priv fn read_order(reads: std.sync.Shared<std.sync.Mutex<Vec<u64>>>) -> Vec<u64> {
+    std.sync.Shared.with_mutex<Vec<u64>, Vec<u64>>(reads, |mut order: Vec<u64>| { order.clone() })
+}
+
+priv fn logged_in(config: Config, mut state: State, name: str) -> (str, Request)
+    needs { DataIO, std.sys.Random } fails { Problem } {
+    let address = "$name@example.test"
+    let user = Login { issuer: "local", subject: address.clone(), email: address, name: name.clone() }
+    let login = response_text(sign_in(config, mut state.registry, user, "Test", 1000)?)
+    let req = Request { method: "POST", path: "/api/storage", bearer_hash: digest(bw.text(login, "token")), version: "2" }
+    (bw.text(bw.raw(login, "account"), "id"), req)
+}
+
+priv bundle EventReadTest = { DataIO, std.sys.Random, std.sys.Clock, std.os.Libc, Dispatch, OAuthTransport }
+
+priv fn routed_log(config: Config, mut state: State, req: Request, op: str, args: str) -> str
+    needs { EventReadTest } fails { Problem } {
+    let payload = "{\"op\":\"threadLog.$op\",\"args\":$args}"
+    let response = route(config, mut state, req, payload, 1001)?
+    let body = response_text(response)
+    if response.status != 200 || !bw.flag(body, "ok") { fail problem(500, bw.text(body, "error")) }
+    bw.raw(body, "value")
+}
+
+priv fn evict_message(i: u64) -> str {
+    "[{\"type\":\"assistant.delta\",\"sessionId\":\"s\",\"seq\":0,\"text\":\"hello $i\"}]"
+}
+
+priv fn drop_fixture(config: Config, mut state: State, req: Request, account: str)
+    -> Vec<std.sys.Stat> needs { EventReadTest } fails { Problem, std.sys.IoError } {
+    let specs: Vec<str> = []
+    let batch: Vec<str> = []
+    for i in 0..18 {
+        specs.push("{\"id\":\"t$i\",\"projectId\":\"p\",\"title\":\"t$i\"}")
+        batch.push("{\"id\":\"t$i\",\"data\":{\"history\":[],\"events\":${evict_message(i)}}}")
+    }
+    let project = "{\"id\":\"p\",\"name\":\"p\",\"sources\":[{\"kind\":\"folder\",\"path\":${bw.q(config.data)}}]}"
+    let edit = "{\"projects\":{\"put\":[$project],\"delete\":[]},\"threads\":{\"put\":${raw_rows(specs)},\"delete\":[]}}"
+    let response = route(config, mut state, req, "{\"op\":\"workspace.write\",\"args\":[$edit]}", 1001)?
+    if !bw.flag(response_text(response), "ok") { fail problem(500, response_text(response)) }
+    let _ = routed_log(config, mut state, req, "writeBatch", "[${raw_rows(batch)}]")?
+    let store = open_store(config, account, 1001)?
+    let files: Vec<std.sys.Stat> = []
+    for i in 0..18 {
+        let .Some(row) = store.db.threads.lookup("t$i") else { fail corrupt_store() }
+        files.push(std.sys.Fs.stat("${store.dir}/objects/${row.sha256}")?)
+    }
+    files
+}
+
+test "Eighteen authenticated thread reads keep the newest warm and reload the oldest exact events from disk" {
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch, TestOAuth } {
+        let temp = std.r#test.TempDir.with_prefix("thread-read-cache")?
+        defer temp.close_quiet()
+        let config = test_config("local")
+        config.data = temp.path()
+        let state = State { registry: open_registry(config)? }
+        let (account, req) = logged_in(config, mut state, "local")?
+        let files = drop_fixture(config, mut state, req, account)?
+        let reads = std.sync.Shared.new_mutex<Vec<u64>>([])
+        defer std.sync.Shared.release_mutex(move reads)
+        let order: Vec<u64> = []
+        provide { ObjectReads(files, reads) } {
+            for i in 0..18 {
+                let events = routed_log(config, mut state, req, "readEvents", "[\"t$i\"]")?
+                assert events == evict_message(i)
+                order.push(i)
+            }
+            assert read_order(reads) == order && state.event_cache.recent.len() == 16
+            assert state.event_cache.recent[0].id == "t2" && state.event_cache.recent[15].id == "t17"
+            assert routed_log(config, mut state, req, "readEvents", "[\"t17\"]")? == evict_message(17)
+            assert read_order(reads) == order
+            assert routed_log(config, mut state, req, "readEvents", "[\"t0\"]")? == evict_message(0)
+            order.push(0)
+            assert read_order(reads) == order && state.event_cache.recent.len() == 16
+            assert state.event_cache.recent[0].id == "t3" && state.event_cache.recent[15].id == "t0"
+            let _ = routed_log(config, mut state, req, "readEvents", "[\"t3\"]")?
+            let _ = routed_log(config, mut state, req, "readEvents", "[\"t1\"]")?
+            order.push(1)
+            assert read_order(reads) == order && state.event_cache.recent[0].id == "t5"
+            assert state.event_cache.recent[14].id == "t3"
+        }
+    }
+}
+
+test "Event reuse follows equal-length sync replacements, journal changes, account switches and committed removal" {
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch, TestOAuth } {
+        let temp = std.r#test.TempDir.with_prefix("thread-read-cache")?
+        defer temp.close_quiet()
+        let config = test_config("local")
+        config.data = temp.path()
+        let state = State { registry: open_registry(config)? }
+        let (account, req) = logged_in(config, mut state, "local")?
+        let before = evict_message(1)
+        let after = evict_message(2)
+        let other = evict_message(3)
+        let key = r#"["t"]"#
+        let _ = routed_log(config, mut state, req, "write", "[\"t\",{\"history\":[],\"events\":$before}]")?
+        assert routed_log(config, mut state, req, "readEvents", key)? == before
+        let first = state.event_cache.recent[0].clone()
+        let replacement = "{\"version\":1,\"preferIncoming\":true,\"threads\":{\"t\":{\"history\":[],\"events\":$after}}}"
+        let updated = sync_test(config, account, "POST", "/api/sync/threads", replacement)?
+        assert bw.raw(response_text(updated), "written") == "1"
+        assert routed_log(config, mut state, req, "readEvents", key)? == after
+        let latest = state.event_cache.recent[0].clone()
+        assert latest.version > first.version && latest.hash != first.hash && latest.file.len == first.file.len
+        let journal = r#"{"events":[{"type":"turn.started","seq":1,"sessionId":"s","text":"now"}]}"#
+        let _ = routed_log(config, mut state, req, "appendJournal", "[\"t\",$journal]")?
+        let page = routed_log(config, mut state, req, "readEventTail", r#"["t",10]"#)?
+        assert bw.flag(page, "hasJournal") && bw.num(page, "version") == latest.version && bw.num(page, "size") == latest.file.len
+        let view = routed_log(config, mut state, req, "readEventsWithMeta", key)?
+        assert bw.raw(view, "events") == after && bw.raw(view, "journal") == "[$journal]"
+        let _ = routed_log(config, mut state, req, "clearJournal", key)?
+        assert !bw.flag(routed_log(config, mut state, req, "readEventTail", r#"["t",10]"#)?, "hasJournal")
+        assert routed_log(config, mut state, req, "readEventsBySeqs", r#"["t",[0]]"#)? == after
+        assert routed_log(config, mut state, req, "readEventsBySeqs", r#"["t",[1]]"#)? == "[]"
+        let (b, second) = logged_in(config, mut state, "second")?
+        assert b != account && routed_log(config, mut state, second, "readEvents", key)? == "[]"
+        let _ = routed_log(config, mut state, second, "write", "[\"t\",{\"history\":[],\"events\":$other}]")?
+        assert routed_log(config, mut state, second, "readEvents", key)? == other && state.event_cache.owner == b
+        assert routed_log(config, mut state, req, "readEvents", key)? == after && state.event_cache.owner == account
+        let _ = routed_log(config, mut state, req, "remove", key)?
+        assert state.event_cache.recent.is_empty() && routed_log(config, mut state, req, "readEvents", key)? == "[]"
+        assert routed_log(config, mut state, second, "readEvents", key)? == other
+        let logout = second.clone()
+        logout.path = "/api/sign-out"
+        assert route(config, mut state, logout, "{}", 1002)?.status == 200 && state.event_cache.recent.is_empty()
+        assert (try routed_log(config, mut state, second, "readEvents", key)).is_err()
+    }
+}
+
+test "Cache hits do not conceal corrupted missing or linked objects and the byte cap accounts for saved history" {
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch, TestOAuth } {
+        let temp = std.r#test.TempDir.with_prefix("thread-read-cache")?
+        defer temp.close_quiet()
+        let config = test_config("local")
+        config.data = temp.path()
+        let state = State { registry: open_registry(config)? }
+        let (account, req) = logged_in(config, mut state, "local")?
+        let key = r#"["t"]"#
+        let event = evict_message(4)
+        let info = "H".repeat(1024)
+        let input = "[\"t\",{\"history\":[{\"role\":\"user\",\"content\":\"$info\"}],\"events\":$event}]"
+        let _ = routed_log(config, mut state, req, "write", input)?
+        assert routed_log(config, mut state, req, "readEvents", key)? == event
+        let row = state.event_cache.recent[0]
+        let path = "${state.event_cache.dir}/objects/${row.hash}"
+        assert row.file.len > event.len() + 1024 && !row.events.contains(info)
+        let small = EventCache {}
+        remember_events(mut small, row.clone(), row.file.len - 1)
+        assert small.recent.is_empty()
+        remember_events(mut small, row.clone(), row.file.len)
+        assert small.recent.len() == 1
+        let other = row.clone()
+        other.id = "second"
+        remember_events(mut small, move other, row.file.len * 2 - 1)
+        assert small.recent.len() == 1 && small.recent[0].id == "second"
+        let original = std.sys.Fs.read_text(path)?
+        let changed = original.replace("hello 4", "hello 5")
+        assert changed.len() == original.len() && changed != original
+        std.sys.write_text(path, changed)?
+        assert (try routed_log(config, mut state, req, "readEvents", key)).is_err() && state.event_cache.recent.is_empty()
+        std.sys.write_text(path, original)?
+        assert routed_log(config, mut state, req, "readEvents", key)? == event
+        std.sys.Fs.remove(path)?
+        assert (try routed_log(config, mut state, req, "readEvents", key)).is_err()
+        let replacement = "${config.data}/outside"
+        std.sys.write_text(replacement, original)?
+        std.sys.Fs.symlink(replacement, path)?
+        assert (try routed_log(config, mut state, req, "readEvents", key)).is_err()
+        assert std.sys.Fs.read_text(replacement)? == original && state.event_cache.recent.is_empty()
+    }
+}

@@ -1,0 +1,156 @@
+/// The host receives an adapter question as a typed result. Loopback peers
+/// here deliberately lack a Google origin and cannot mint such a result.
+namespace host
+
+priv const MCP_FAKE_FORM: str = r#"{"kind":"question","questions":[{"type":"choice","prompt":"Send the fixture?","options":[{"label":"Allow once"},{"label":"Decline"}]}]}"#
+priv const MCP_QUESTION_ARGS: str = r#"{"namespace":"gmail","tool":"get_issue","arguments":{"id":"sample"}}"#
+
+priv fn stage_mcp_question(home: Home, mut run: Run, first: bool)
+    -> str needs { Runtime, std.test.Asserts } fails { Problem } {
+    if first {
+        let msg = "{\"toolCalls\":[{\"id\":\"q-tool\",\"name\":\"call_tool\",\"arguments\":$MCP_QUESTION_ARGS}]}"
+        core.receive(mut run.turn,msg,bw.now())
+        core.begin_tool_as(mut run.turn,bw.now(),"gmail.get_issue")
+        publish(home,mut run)?
+    }
+    let .Some(call) = core.current(run.turn) else { fail problem("Missing fixture call.") }
+    let turn = mcp_form_input(run,call)?
+    let ticket = std.enc.hex_32(std.crypto.sha256(turn.request))
+    let step = connectors.FormStep { question: MCP_FAKE_FORM.clone(), ticket: ticket.clone() }
+    let result = mcp_form_result(home,mut run,call,turn,"",step)
+    assert bw.flag(result,"ok") && !run.turn.approved && run.turn.status == "awaiting-approval"
+    let card = app_last(run)
+    assert bw.text(card,"type") == "approval.request" && bw.text(card,"callId") == call.id
+    assert bw.raw(card,"suggest") == "null" && bw.raw(card,"action") == MCP_FAKE_FORM
+    let view = finalize_run(home,mut run)?
+    assert !view.contains(ticket) && !view.contains("requestState")
+    let action = bw.put(MCP_FAKE_FORM,"answers",r#"[{"choices":["Allow once"]}]"#)
+    let answer = bw.put(r#"{"decision":"approve"}"#,"requestId",bw.q(turn.request))
+    bw.put(answer,"revised",action)
+}
+
+test "MCP foreground questions survive two approvals without publishing the answer as a tool result or grant" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("mcp-form-resume")?
+            defer tmp.close_quiet()
+            let home = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let run = app_live(home,"ask")?
+            let original = run.grants.clone()
+            let first = stage_mcp_question(home,mut run,true)?
+            let thread = run.turn.id.clone()
+            assert (try resume(home,thread,bw.put(first,"requestId",bw.q("stale")),bw.id())).is_err()
+            let next = resume(home,thread,first,bw.id())?
+            assert !next.turn.approved && next.turn.cursor == 0 && next.grants == original
+            assert (try resume(home,thread,first,bw.id())).is_err()
+            publish(home,mut next)?
+            let .Some(call) = core.current(next.turn) else { fail problem("Missing resumed tool.") }
+            let form = mcp_form_input(next,call)?
+            assert form.previous == bw.text(first,"requestId") && form.answer == bw.raw(first,"revised")
+            let other = call.clone()
+            other.input = bw.put(call.input,"arguments","{}")
+            assert (try mcp_form_input(next,other)).is_err()
+            let second = stage_mcp_question(home,mut next,false)?
+            assert bw.text(second,"requestId") != bw.text(first,"requestId")
+            assert (try resume(home,thread,first,bw.id())).is_err()
+            let last = resume(home,thread,second,bw.id())?
+            publish(home,mut last)?
+            assert !last.turn.approved && last.grants == original && last.turn.calls[0].input == MCP_QUESTION_ARGS
+            assert !std.json.encode(last.turn.messages).contains("Allow once")
+            let .Some(live) = core.current(last.turn) else { fail problem("Missing second resumed tool.") }
+            // The fixture has no grant. Two submitted choices still confer none.
+            tool_step(home,mut last,live)?
+            assert last.mcp_question.is_none() && !last.turn.approved && !bw.flag(app_last(last),"ok")
+            assert bw.text(app_last(last),"output").contains("not available")
+            let starts: u64 = 0
+            let finishes: u64 = 0
+            for event in last.turn.events {
+                if bw.text(event,"type") == "tool.started" { starts += 1 }
+                if bw.text(event,"type") == "tool.finished" { finishes += 1 }
+            }
+            assert starts == 1 && finishes == 1
+        }
+    }
+}
+
+test "MCP foreground questions discard declined skipped and stale answers without resending" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("mcp-form-reject")?
+            defer tmp.close_quiet()
+            let base = std.sys.Fs.resolve(tmp.path())?
+            for mode in ["reject","skip","alter"] {
+                let home = isolated_home(std.path.join(base,mode))?
+                let run = app_live(home,"ask")?
+                let original = stage_mcp_question(home,mut run,true)?
+                let answer = if mode == "reject" { bw.put(original,"decision",bw.q("reject")) }
+                    else if mode == "skip" { bw.put(original,"revised",r#"{"skipped":true}"#) }
+                    else { bw.put(original,"revised",r#"{"answers":[{"choices":["Not offered"]}]}"#) }
+                let finished = resume(home,run.turn.id,answer,bw.id())?
+                assert finished.mcp_question.is_none() && !finished.turn.approved && finished.turn.cursor == 1
+                assert bw.text(app_last(finished),"summary") == "Rejected by user"
+                assert (try resume(home,run.turn.id,original,bw.id())).is_err()
+            }
+        }
+    }
+}
+
+test "MCP foreground questions expire on a changed call and leave the next app tool independent" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("mcp-form-scope")?
+            defer tmp.close_quiet()
+            let home = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let run = app_live(home,"ask")?
+            let answer = stage_mcp_question(home,mut run,true)?
+            let active = resume(home,run.turn.id,answer,bw.id())?
+            publish(home,mut active)?
+            let alias = r#"{"namespace":"loop","tool":"werk_settings","arguments":{"action":"show"}}"#
+            active.turn.calls[0].input = alias.clone()
+            let .Some(call) = core.current(active.turn) else { fail problem("Missing fixture call.") }
+            tool_step(home,mut active,call)?
+            assert active.mcp_question.is_none() && !active.turn.approved
+            assert bw.text(app_last(active),"summary") == "MCP question expired"
+            app_step(home,mut active,"call_tool",alias,"")?
+            assert bw.text(bw.raw(app_test_success(active),"thread"),"threadPolicy") == "ask"
+        }
+    }
+}
+
+priv fn form_alias_attempt(home: Home) needs { Runtime, std.test.Asserts } fails { Problem } {
+    let run = app_live(home,"yolo")?
+    assert run.grants.contains("gmail") && run.grants.contains("get_issue")
+    let user = stage_mcp_question(home,mut run,true)?
+    let suspended = resume(home,run.turn.id,user,bw.id())?
+    publish(home,mut suspended)?
+    let .Some(call) = core.current(suspended.turn) else { fail problem("Missing alias tool.") }
+    tool_step(home,mut suspended,call)?
+    assert !bw.flag(app_last(suspended),"ok") && bw.text(app_last(suspended),"output").contains("connection changed")
+    assert suspended.mcp_question.is_none()
+    app_step(home,mut suspended,"call_tool",MCP_QUESTION_ARGS,"")?
+    assert app_test_success(suspended).contains("ENG-42")
+}
+
+test "MCP foreground questions cannot turn a local Gmail alias into a Google endpoint" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("mcp-form-alias")?
+            defer tmp.close_quiet()
+            let home = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            assert bw.save(std.path.join(home.root,"mcp.json"),gate_manifest(std.sys.Net.local_port(listener)?,"gmail"))
+            let stop = std.sync.Atomic.new<u32>(0)
+            let (outcome,seen) = scope {
+                let server = fork { workflow_server(listener,stop) }
+                let attempt = try form_alias_attempt(home)
+                stop.store(1,std.sync.Ordering.Release)
+                (attempt,server.join_ok())
+            }
+            if outcome is .Err(e) { fail e }
+            assert seen.len() == 1 && bw.text(seen[0],"name") == "get_issue"
+            assert !seen[0].contains("inputResponses") && !seen[0].contains("elicitation")
+        }
+    }
+}

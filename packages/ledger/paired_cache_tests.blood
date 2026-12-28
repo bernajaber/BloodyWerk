@@ -1,0 +1,182 @@
+namespace ledger
+
+@derive(Copy)
+priv struct StreamTrace {
+    reads: u64 = 0,
+    attempts: u64 = 0,
+    fail_next: bool = false,
+}
+
+// Count real log reads and allow the next append to fail at the storage
+// boundary. Everything else, including the cache, uses its usual adapter.
+priv layer CountStreams(trace: std.sync.Mutex<StreamTrace>): UsageStreams needs { UsageStreams } {
+    fn read(path: str, version: str, cutoff: u64) -> Option<Month> {
+        trace.with { mut t => t.reads += 1 }
+        UsageStreams.read(path, version, cutoff)
+    }
+
+    fn append(path: str, line: str) -> bool {
+        let reject = trace.with { mut t =>
+            t.attempts += 1
+            let pending = t.fail_next
+            t.fail_next = false
+            pending
+        }
+        !reject && UsageStreams.append(path, line)
+    }
+}
+
+priv fn reads_since(trace: std.sync.Mutex<StreamTrace>) -> u64 {
+    trace.with { mut t =>
+        let count = t.reads
+        t.reads = 0
+        count
+    }
+}
+
+priv fn recent_calls(root: str, hour: u64, twice: bool) needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } {
+    write_call(root, sonnet(hour - 72 * HOUR_MS + 300_000, "boundary"))
+    write_call(root, sonnet(hour - 2 * HOUR_MS + 10_000))
+    if twice { write_call(root, sonnet(hour - 2 * HOUR_MS + 50_000)) }
+    write_call(root, sonnet(hour + 5_000))
+}
+
+priv fn two_hours(entries: Vec<Entry>, hour: u64, earlier_calls: u64, earlier_cost: f64)
+    needs { std.r#test.Asserts } {
+    let seen: u64 = 0
+    for e in entries {
+        if e.scope.thread_id != .Some("t1") { continue }
+        assert e.scope.day.is_none()
+        if seen == 0 {
+            assert e.scope.hour_start_ms == .Some(hour - 2 * HOUR_MS)
+            assert e.calls == earlier_calls && entry_cost(e) == earlier_cost
+        } else {
+            assert e.scope.hour_start_ms == .Some(hour)
+            assert e.calls == 1 && entry_cost(e) == 4.5
+        }
+        seen += 1
+    }
+    assert seen == 2
+}
+
+test "Ledger cold cache supplies spend and hourly buckets without rescanning unchanged streams" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, LocalStreams } {
+        let trace = std.sync.Mutex.new<StreamTrace>(StreamTrace {})
+        defer { let _ = trace.into_inner() }
+        check_cache_reads(trace)?
+    }
+}
+
+priv fn check_cache_reads(trace: std.sync.Mutex<StreamTrace>)
+    needs { UsageStreams, std.sys.Fs, std.sys.Clock, std.r#test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let root = "/data"
+    let now = fixture_ms("2026-11-29T14:25:00Z")?
+    let hour = fixture_ms("2026-11-29T14:00:00Z")?
+    let cache = "/data/usage-cache/2026-11.json"
+    let owners = ownership("[]", "[]")
+    recent_calls(root, hour, false)
+    provide { CountStreams(trace) } {
+        assert calls_in(read_entries(report_from(root, false, now, owners))?) == 3
+        assert bw.num(spend_at(root, "t1", now), "calls") == 2
+        assert read_entries(report_from(root, true, now, owners))?.len() == 3
+        assert reads_since(trace) == 1 && std.sys.Fs.exists(cache)?
+    }
+    // New readers have no in-memory state to share with their predecessors.
+    provide { CountStreams(trace) } {
+        assert bw.num(spend_at(root, "t1", now), "calls") == 2
+        let cold = read_entries(report_from(root, true, now, owners))?
+        two_hours(cold, hour, 1, 4.5)
+        assert calls_in(cold, "boundary") == 1 && reads_since(trace) == 0
+    }
+    let next = now + HOUR_MS
+    provide { CountStreams(trace) } {
+        let aged = read_entries(report_from(root, true, next, owners))?
+        assert calls_in(aged, "boundary") == 0 && calls_in(aged, "t1") == 2
+        assert reads_since(trace) == 0
+    }
+    // Retain the matching revision, spend and daily data, as an old v1
+    // writer would. A cache with no hourly field must be rebuilt.
+    let legacy = std.json.decode<Map<str, std.json.Value>>(std.sys.Fs.read_text(cache)?)?
+    assert legacy.remove("hourlyEntries").is_some()
+    assert bw.save(cache, std.json.encode(legacy))
+    provide { CountStreams(trace) } {
+        assert calls_in(read_entries(report_from(root, true, next, owners))?, "t1") == 2
+        assert reads_since(trace) == 1
+    }
+    write_call(root, sonnet(hour + HOUR_MS + 1000))
+    provide { CountStreams(trace) } {
+        assert bw.num(spend_at(root, "t1", next), "calls") == 3
+        assert calls_in(read_entries(report_from(root, true, next, owners))?, "t1") == 3
+        assert reads_since(trace) == 1
+    }
+}
+
+test "Ledger daily groups keep old calls while hourly groups prune beyond the inclusive 72 hour boundary" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let root = "/data"
+        let now = fixture_ms("2026-11-29T14:25:00Z")?
+        let hour = fixture_ms("2026-11-29T14:00:00Z")?
+        write_call(root, sonnet(hour - 10 * 24 * HOUR_MS, "old-thread"))
+        recent_calls(root, hour, true)
+        let daily = read_entries(report_at(root, false, now))?
+        assert daily.len() == 3 && calls_in(daily, "old-thread") == 1
+        assert calls_in(daily, "t1") == 3 && calls_in(daily, "boundary") == 1
+        for entry in daily { assert entry.scope.hour_start_ms.is_none() && entry.scope.day.is_some() }
+        let hourly = read_entries(report_at(root, true, now))?
+        assert calls_in(hourly, "old-thread") == 0 && calls_in(hourly, "boundary") == 1
+        two_hours(hourly, hour, 2, 9.0)
+        let next = now + HOUR_MS
+        assert calls_in(read_entries(report_at(root, true, next))?, "boundary") == 0
+        let cold = read_entries(report_at(root, true, next))?
+        assert calls_in(cold, "boundary") == 0 && calls_in(cold, "t1") == 3
+    }
+}
+
+test "Ledger cannot persist a phantom in the month cache after an append failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, LocalStreams } {
+        let at = fixture_ms("2026-11-29T14:25:00Z")?
+        let trace = std.sync.Mutex.new<StreamTrace>(StreamTrace { fail_next: true })
+        let attempt = try check_failed_append(trace, at)
+        let final_trace = trace.into_inner()
+        if attempt is .Err(error) { fail error }
+        assert final_trace.attempts == 2 && final_trace.reads == 1
+        let calls = bw.items(rows("/data", "t1"))
+        assert calls.len() == 1 && bw.num(calls[0], "at") == at + 1000
+    }
+}
+
+priv fn check_failed_append(trace: std.sync.Mutex<StreamTrace>, at: u64)
+    needs { UsageStreams, std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    provide { CountStreams(trace) } {
+        assert !persist("/data", std.json.encode(sonnet(at)))
+        assert persist("/data", std.json.encode(sonnet(at + 1000)))
+        assert !std.sys.Fs.exists("/data/usage-cache/2026-11.json")?
+    }
+    provide { CountStreams(trace) } {
+        assert bw.num(spend_at("/data", "t1", at), "calls") == 1
+    }
+}
+
+test "Ledger combines monthly spend with plan and unreported calls before and after cache reuse" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let at = fixture_ms("2026-11-21T10:00:00Z")?
+        let older = sonnet(fixture_ms("2026-10-21T10:00:00Z")?)
+        older.subscription = .Some(true)
+        older.approximate = .Some(true)
+        older.calls = .Some(3)
+        write_call("/data", older)
+        write_call("/data", sonnet(at))
+        let stopped = sonnet(at)
+        stopped.usage = .None
+        stopped.cost = .None
+        stopped.status = "aborted"
+        write_call("/data", stopped)
+        let first = spend("/data", "t1")
+        let balance = std.json.decode<Spend>(first)?
+        assert balance.calls == 5 && balance.approximate && balance.unreported == 1
+        assert balance.plan_cost == .Some(4.5) && balance.cost == 9.0
+        assert balance.usage.input_tokens == 2_000_000 && balance.usage.output_tokens == 200_000
+        assert spend("/data", "t1") == first
+    }
+}

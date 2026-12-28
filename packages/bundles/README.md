@@ -55,6 +55,7 @@ The workspace aliases `threadId` and `modelId` also work. The exporter accepts o
 - RPC export uses `workspace.call` with `getSession`, `getWorkspace`, `resolveCwd` and `threadEventsSince [id,-1]` to obtain the complete compacted log. Import uses `newThread`, `appendEvents`, `renameThread` and `workspace.change_settings`. It allocates a fresh ID, restores placeholders and retags events. Failed imports attempt to roll back the thread and newly created files. The local model is the matching enabled model or a local fallback. With no enabled model a thread can still be opened for offline review. Its model selection stays empty.
 - `root/bundles/threads/<id>` holds imported history, original bundle bytes, projected manifest and import metadata, including inherited turn count. Pages, legacy previews, subagents and turn files stay inert in this private area. Imported pages never write into the checkout. The workspace has no public setter for inherited usage or bundle provenance, so those remain in the sidecar for re-export. Sequence numbers track the original boundary across compaction. Rewinding into those inherited turns detaches the old history and archive files from future exports.
 - When packing saves space, local `history.json` stores repeated context sections and observation text using `contextSame` and `observationsDelta`. The local `import.json` records `historyPacking` version 1. Re-export restores the complete messages before building the archive. Older histories and provider data that already uses these field names remain readable as written.
+- For a local Claude import, `import.json` keeps the original session file path and working directory. The portable manifest uses `$project` for that directory and omits the session file path. Re-export reads the portable manifest.
 - The shared `files` and `context` attachment contract is `root/threads/<threadId>/<attachmentId>`. Only attachment IDs referenced by user events are eligible for reading or publishing, with a 20 MiB per-file limit. A fresh directory is published by rename. Arbitrary attachment `path` fields and neighboring thread directories are never followed. Other archive attachments remain private to the bundle.
 
 ## Format, privacy and limits
@@ -68,6 +69,16 @@ The scrubber replaces recognized project, thread and home prefixes with `$projec
 The host exports the available event log, settings display metadata and referenced attachments. Full prompt context is available only when supplied by the caller. Live application logs, memory stores, page trees and agent folders are not collected. Repository matching requires folder-source `repo.remote` metadata. Missing repository identities produce no match. No Git command or remote lookup is performed. Unknown manifest and runtime fields are dropped when projecting data for display or re-export.
 
 ## Local session and setup sources
+
+To convert a single Claude Code transcript without creating a workspace, run this command from the repository root.
+
+```sh
+blood --frozen run claudeloop.main -- session.jsonl -o converted.loopthread
+```
+
+The converter reads the supplied file only. It omits sidechains and injected instructions, scrubs paths and sensitive text, and writes a private archive. `--no-tools` leaves only tool summaries in the message history. `--max-tool-output N` caps each result at N UTF-16 code units, with a default of 8,000. If the output is a directory or omitted, the converter derives a filename from the title and session ID.
+
+The conversion test calls the command directly by default. Set `BLOODYWERK_CLAUDELOOP_BIN` to the absolute path of a built `claudeloop` executable to run the same case as a child process with a temporary home.
 
 The default source is `root/bundles/home`. The host can explicitly select another absolute directory with `BLOODYWERK_IMPORT_HOME`. Discovery never defaults to the ambient user home. `HOME` is used for path placeholders during export and restoration. The selected root and application state should be trusted local directories. Paths are checked for normalization, containment and links. Keep these directories private and stable during an operation, since path checks do not lock out another process changing parent directories.
 

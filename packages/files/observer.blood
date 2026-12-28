@@ -1,0 +1,213 @@
+/// An optional local observer for long-lived hosts. Supply only authorized,
+/// absolute checkout folders. The caller owns the event loop and must release
+/// the observer before changing account. Immediate polling RPCs are separate.
+namespace files
+
+pub struct WatchFolder {
+    pub cwd: str
+    pub name: str
+}
+
+pub struct FolderChanges {
+    pub dirs: Vec<str> = []
+    pub checkout: bool = false
+    pub failed: bool = false
+}
+
+priv const OBSERVER_LIMIT: u64 = 16
+
+priv struct ObservedFolder {
+    cwd: str
+    id: std.sys.FileId
+    dir: std.os.DirFd
+    mounts: Vec<str> = []
+    retire_at: Option<u64> = .None
+    stamps: Vec<Stamp> = []
+}
+
+pub struct FolderObserver {
+    priv held: Vec<ObservedFolder>
+    priv generation: u64 = 0
+    priv opened: u64 = 0
+    priv active: bool = false
+    priv adaptive: bool
+    priv pending: FolderBatch = FolderBatch {}
+    priv checkout: CheckoutDelay = CheckoutDelay {}
+}
+
+pub fn folder_observer(adaptive: bool = true) -> FolderObserver {
+    FolderObserver { held: Vec.new_linear<ObservedFolder>(), adaptive }
+}
+
+priv fn close_observed(move folder: ObservedFolder) needs { std.os.Libc } {
+    let ObservedFolder { dir, .. } = move folder
+    std.os.DirFd.close_quiet(move dir)
+}
+
+pub fn close_folder_observer(move observer: FolderObserver) needs { std.os.Libc } {
+    let FolderObserver { held, .. } = move observer
+    Vec.drain_with(move held) { move folder => close_observed(move folder) }
+}
+
+priv fn retire_folder(mut observer: FolderObserver, i: u64) needs { std.os.Libc } {
+    let folder = observer.held.remove(i) catch { NotFound => return }
+    close_observed(move folder)
+}
+
+priv fn retire_due(mut observer: FolderObserver, now: u64) needs { std.os.Libc } {
+    let i = observer.held.len()
+    while i > 0 {
+        i -= 1
+        if observer.held[i].retire_at is .Some(due) && now >= due { retire_folder(mut observer, i) }
+    }
+}
+
+/// Cancel all pending events immediately. A subsequent start on the same
+/// folder can reuse the pinned directory, with a fresh baseline and labels.
+pub fn stop_observing(mut observer: FolderObserver) needs { std.sys.Clock } {
+    observer.active = false
+    observer.pending = FolderBatch {}
+    observer.checkout = CheckoutDelay {}
+    let due = observer_ms().saturating_add(RELEASE_MS)
+    for i in 0..observer.held.len() {
+        if observer.held[i].retire_at.is_some() { continue }
+        observer.held[i].retire_at = .Some(due)
+        observer.held[i].mounts.clear()
+        observer.held[i].stamps = []
+    }
+}
+
+priv fn folder_id(cwd: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Error } {
+    let meta = std.sys.Fs.lstat(cwd) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { .. } => fail problem("Cannot inspect the watched folder.")
+    }
+    if meta.kind is .File { return .None }
+    if !(meta.kind is .Dir) || meta.file_id().is_none() { fail outside() }
+    meta.file_id()
+}
+
+priv fn take_folder(mut observer: FolderObserver, item: WatchFolder)
+    needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let cwd = root_path(item.cwd)?
+    if item.name.is_empty() || relative_name(item.name)? != item.name { fail outside() }
+    let .Some(id) = folder_id(cwd)? else { return }
+    let oldest: Option<u64> = .None
+    for i in 0..observer.held.len() {
+        if observer.held[i].cwd == cwd {
+            if observer.held[i].id != id {
+                if observer.held[i].retire_at.is_none() { fail outside() }
+                retire_folder(mut observer, i)
+                break
+            }
+            observer.held[i].retire_at = .None
+            if !observer.held[i].mounts.contains(item.name) { observer.held[i].mounts.push(item.name.clone()) }
+            return
+        }
+        if observer.held[i].retire_at is .Some(due) {
+            if oldest is .Some(prior) && (observer.held[prior].retire_at ?? 0) <= due { continue }
+            oldest = .Some(i)
+        }
+    }
+    if observer.held.len() >= OBSERVER_LIMIT {
+        let .Some(i) = oldest else { fail problem("Too many watched folders.") }
+        retire_folder(mut observer, i)
+    }
+    let dir = open_root(cwd)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    let raw = dir.borrow().fstat() catch { std.os.Errno { code } => fail io_failure(code) }
+    if std.sys.stat_meta(raw).file_id() != .Some(id) { fail outside() }
+    observer.opened += 1
+    observer.held.push_linear(ObservedFolder { cwd, id, dir: move dir, mounts: [item.name.clone()] })
+}
+
+priv fn check_observed(folder: ObservedFolder) needs { std.sys.Fs } fails { Error } {
+    if folder_id(folder.cwd)? != .Some(folder.id) { fail outside() }
+}
+
+/// Use an independent cursor on the original directory. The recursive walk,
+/// exclusions and change comparison are shared with pollFiles.
+priv fn read_observed(folder: ObservedFolder, mut budget: u64)
+    -> Vec<Stamp> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    check_observed(folder)?
+    let cursor = folder.dir.open_dir_at_nofollow(".") catch { std.os.Errno { code } => fail io_failure(code) }
+    defer std.os.DirFd.close_quiet(move cursor)
+    let scan = Scan { mode: .Watch, hidden: true, budget,
+        index: Index { cwd: folder.cwd.clone(), scope: "", built: 0 } }
+    let rules: Vec<Rule> = []
+    walk_dir(cursor, "", "", 0, mut rules, mut scan)?
+    check_observed(folder)?
+    budget = scan.budget
+    scan.index.stamps
+}
+
+priv fn update_observed(mut observer: FolderObserver, prime: bool, scan: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Error } {
+    let budget: u64 = 12_582_912
+    for i in 0..observer.held.len() {
+        if observer.held[i].retire_at.is_some() { continue }
+        if !scan { check_observed(observer.held[i])?; continue }
+        let next = read_observed(observer.held[i], mut budget)?
+        if !prime {
+            let changed = watch_diff(observer.held[i].stamps, next, "")
+            let now = observer_ms()
+            for mount in observer.held[i].mounts {
+                for path in changed { add_folder(mut observer.pending, child(mount, path), now)? }
+            }
+        }
+        observer.held[i].stamps = next
+    }
+}
+
+/// Returns the generation for delivering checkout changes, or zero if every
+/// root was missing. Starting a new selection invalidates older callbacks.
+pub fn observe_folders(mut observer: FolderObserver, roots: Vec<WatchFolder>) -> Result<u64, str>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    stop_observing(mut observer)
+    retire_due(mut observer, observer_ms())
+    observer.generation += 1
+    if roots.len() > OBSERVER_LIMIT { return .Err("Too many watched folders.") }
+    let attempt = try {
+        for item in roots { take_folder(mut observer, item)? }
+        update_observed(mut observer, true, true)?
+    }
+    if attempt is .Err(Error { message }) {
+        stop_observing(mut observer)
+        return .Err(message)
+    }
+    for i in 0..observer.held.len() {
+        if observer.held[i].retire_at.is_none() { observer.active = true; break }
+    }
+    .Ok(if observer.active { observer.generation } else { 0 })
+}
+
+/// A successful pollCheckout change belongs to the generation that launched it.
+pub fn checkout_changed(mut observer: FolderObserver, generation: u64) needs { std.sys.Clock } {
+    if observer.active && generation == observer.generation {
+        schedule_checkout(mut observer.checkout, observer_ms())
+    }
+}
+
+/// Call with scan=true on the host's filesystem polling interval. In between,
+/// advance deadlines with scan=false. A failed root cancels the whole batch.
+pub fn observer_changes(mut observer: FolderObserver, scan: bool) -> FolderChanges
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    retire_due(mut observer, observer_ms())
+    if !observer.active { return FolderChanges {} }
+    let now = observer_ms()
+    let ready = observer.pending.due is .Some(at) && now >= at
+    let checkout = observer.checkout.due is .Some(at) && now >= at
+    if scan || ready || checkout {
+        update_observed(mut observer, false, scan) catch {
+            Error { .. } => {
+                stop_observing(mut observer)
+                return FolderChanges { failed: true }
+            }
+        }
+    }
+    let delivered = observer_ms()
+    let dirs = flush_folders(mut observer.pending, delivered)
+    if !dirs.is_empty() { schedule_checkout(mut observer.checkout, delivered) }
+    let changed = flush_checkout(mut observer.checkout, delivered, observer.adaptive)
+    FolderChanges { dirs, checkout: changed }
+}

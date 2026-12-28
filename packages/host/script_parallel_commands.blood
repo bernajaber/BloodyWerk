@@ -1,0 +1,97 @@
+namespace host
+
+priv fn parallel_preflight(home: Home, mut r: Run, outer: core.Call, batch: scriptkit.CatalogCall,
+    access: ScriptAccess) -> bool needs { Runtime } fails { Problem } {
+    if batch.batch.is_empty() || batch.batch.len() > 8 || !batch.command { fail problem("Invalid command group.") }
+    let pending = !access.pending.is_empty()
+    if pending && (batch.wrote_files || batch.ordinal + batch.batch.len() > bw.num(access.pending,"ordinal")) {
+        fail problem("The command group changed before approval.")
+    }
+    let reads = true
+    for request in batch.batch {
+        let call = core.Call { id:outer.id.clone(),name:"run_command",input:request.input.clone() }
+        let item = scriptkit.CatalogCall {
+            server:"",tool:"run_command",arguments:request.input.clone(),command:true,argv:request.argv.clone(),
+            ordinal:batch.ordinal,wrote_files:batch.wrote_files,deadline_ns:batch.deadline_ns
+        }
+        let (card,read,_) = script_command_review(home,mut r,call,item)?
+        if !read { reads = false }
+        if card != "null" || (pending && !read) { fail problem("Use a separate reviewed command for this action.") }
+    }
+    reads
+}
+
+priv fn parallel_start(home: Home, mut r: Run, scripts: scriptkit.SessionState, outer: core.Call,
+    batch: scriptkit.CatalogCall, mut ids: Vec<str>) needs { Runtime } fails { Problem } {
+    for request in batch.batch {
+        if check_cancel(home,mut r) { fail problem("Cancelled.") }
+        // The earlier preflight can be separated from this spawn by other
+        // calls. A freshly saved refusal always wins.
+        let call = core.Call { id:outer.id.clone(),name:"run_command",input:request.input.clone() }
+        if saved_tool_rule(home,r,call)? == "deny" { fail problem("The saved permissions refuse this operation.") }
+        let now = std.sys.Clock.now()
+        if now >= batch.deadline_ns { fail problem("Not enough time left before run_script timeout_ms.") }
+        let item = scriptkit.CatalogCall {
+            server:"",tool:"run_command",arguments:request.input.clone(),command:true,argv:request.argv.clone(),
+            ordinal:batch.ordinal+ids.len(),wrote_files:batch.wrote_files,deadline_ns:batch.deadline_ns
+        }
+        let ctx = sandbox.FileContext { cwd:home.cwd.clone(),policy:r.turn.policy.clone(),review:bw.flag(r.options,"reviewProfile") }
+        let timeout = bw.num(request.input,"timeout_ms") * 1_000_000
+        let end = std.num.min(batch.deadline_ns,now.saturating_add(timeout))
+        let id = unwrap(scriptkit.start_command(scripts,item,ctx,outer.id,end))?
+        ids.push(bw.unquote(id))
+    }
+}
+
+priv fn parallel_results(home: Home, mut r: Run, scripts: scriptkit.SessionState, ids: Vec<str>) -> Vec<str>
+    needs { Runtime } fails { Problem } {
+    let out: Vec<str> = []
+    for _ in ids { out.push("") }
+    let remaining = ids.len()
+    let next_signal: u64 = 0
+    while remaining != 0 {
+        let now = std.sys.Clock.now()
+        if now >= next_signal {
+            if check_cancel(home,mut r) { fail problem("Cancelled.") }
+            script_user_stops(home,r,scripts)
+            advance_job_scripts(home,mut r,scripts)
+            if !flush_script_jobs(home,mut r,scripts) { fail problem("Failed to publish command progress.") }
+            next_signal = now.saturating_add(50_000_000)
+        }
+        for i in 0..ids.len() {
+            if !out[i].is_empty() { continue }
+            let result = scriptkit.poll_command(scripts,ids[i])
+            if result.is_empty() { continue }
+            out[i] = unwrap(result)?
+            remaining -= 1
+        }
+        if remaining != 0 { std.sys.Clock.sleep(std.time.millis(8)) }
+    }
+    out
+}
+
+priv fn parallel_request(home: Home, mut r: Run, scripts: scriptkit.SessionState, outer: core.Call,
+    batch: scriptkit.CatalogCall, mut access: ScriptAccess) -> scriptkit.CatalogReply needs { Runtime } {
+    let reads = parallel_preflight(home,mut r,outer,batch,access) catch {
+        Problem { message } => return scriptkit.CatalogReply { error:message,denied:true,stop:!access.pending.is_empty() }
+    }
+    defer script_job_events(home,mut r,scripts)
+    let ids: Vec<str> = []
+    let replies = try {
+        parallel_start(home,mut r,scripts,outer,batch,mut ids)?
+        parallel_results(home,mut r,scripts,ids)?
+    } catch {
+        Problem { message } => {
+            for id in ids { scriptkit.release_commands(scripts,id) }
+            return scriptkit.CatalogReply { error:message,stop:r.turn.status!="running" || !access.pending.is_empty() }
+        }
+    }
+    for i in 0..replies.len() {
+        let request = batch.batch[i]
+        if bw.flag(replies[i],"running") { reads = false }
+        access.previous = script_hash([request.input.clone(),std.json.encode(request.argv),access.previous.clone(),
+            "${batch.ordinal+i}",replies[i].clone()])
+    }
+    if !reads { access.changed = true }
+    scriptkit.CatalogReply { value:core.array(replies),read_only:reads }
+}

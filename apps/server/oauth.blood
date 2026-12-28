@@ -12,10 +12,11 @@ priv fn token_endpoint(provider: str) -> str {
     }
 }
 
-priv fn validate_clients(raw: str) fails { Problem } {
+priv fn parse_clients(raw: str) -> str fails { Problem } {
     if raw.len() > 32768 || !raw.trim().starts_with("{") || !bw.unique_json(raw) {
         fail problem(500, "MCP_OAUTH_CLIENTS must be a JSON object.")
     }
+    let clients = "{}"
     for provider in bw.keys(raw) {
         if token_endpoint(provider) == "" { continue }
         let credentials = bw.raw(raw, provider)
@@ -27,7 +28,9 @@ priv fn validate_clients(raw: str) fails { Problem } {
         if provider == "github" && !url_token(id) {
             fail problem(500, "Invalid GitHub client ID.")
         }
+        clients = bw.put(clients, provider, "{\"client_id\":${bw.q(id)},\"client_secret\":${bw.q(secret)}}")
     }
+    clients
 }
 
 priv const DESKTOP_CALLBACK: str = "http://127.0.0.1:33418/oauth/callback"
@@ -61,6 +64,7 @@ priv fn curl_request(request: Exchange) -> (std.sys.Command, str) fails { Proble
     let url = token_endpoint(request.provider)
     if url == "" { fail upstream_error() }
     let input = "data-raw = ${bw.q(request.body)}\n"
+    let accept = "application/json"
     let method = "POST"
     let mime = "application/x-www-form-urlencoded"
     if request.delete_grant {
@@ -68,6 +72,7 @@ priv fn curl_request(request: Exchange) -> (std.sys.Command, str) fails { Proble
         url = "https://api.github.com/applications/${request.client_id}/grant"
         input.push("header = ${bw.q("Authorization: Basic ${request.basic}")}\n")
         method = "DELETE"
+        accept = "application/vnd.github+json"
         mime = "application/json"
     }
     let cmd = std.sys.command("/usr/bin/curl")
@@ -77,7 +82,7 @@ priv fn curl_request(request: Exchange) -> (std.sys.Command, str) fails { Proble
     cmd.args = [
         "--disable", "--silent", "--proto", "=https", "--tlsv1.2", "--noproxy", "*",
         "--max-time", "15", "--connect-timeout", "5", "--max-filesize", "1048576",
-        "--request", method, "--header", "Content-Type: $mime", "--header", "Accept: application/json",
+        "--request", method, "--header", "Content-Type: $mime", "--header", "Accept: $accept",
         "--user-agent", "Bloodywerk", "--write-out", "\n%{http_code}", "--config", "-", "--url", url
     ]
     (cmd, input)
@@ -90,7 +95,7 @@ priv fn parse_upstream(raw: str) -> Upstream fails { Problem } {
     let status = std.num.parse_u64(raw[n + 1..]) ?? 0
     let body = raw[0..n].clone()
     if status < 200 || status > 599 || (status >= 300 && status < 400) { fail upstream_error() }
-    if status != 204 && (!body.trim().starts_with("{") || !bw.valid(body)) { fail upstream_error() }
+    if status != 204 && (!body.trim().starts_with("{") || !bw.unique_json(body)) { fail upstream_error() }
     Upstream { status, body }
 }
 
@@ -176,11 +181,29 @@ priv fn github_revoke(config: Config, form: str) -> bool needs { OAuthTransport 
     let body = outgoing_form(config, "github", "grant_type=refresh_token&refresh_token=${encode_param(refresh)}")?
     let response = OAuthTransport.exchange(Exchange { provider: "github", body })?
     let token = bw.text(response.body, "access_token")
-    if token != "" { return delete_grant(creds, token)? == 204 }
-    bw.text(response.body, "error") == "bad_refresh_token"
+    if response.status == 200 && token != "" { return delete_grant(creds, token)? == 204 }
+    (response.status == 200 || response.status == 400) && bw.text(response.body, "error") == "bad_refresh_token"
 }
 
-priv fn oauth_route(config: Config, mut hits: Vec<u64>, req: Request, body: [u8], now: u64) -> Response needs { OAuthTransport } fails { Problem }
+/// Keep the token contract narrow. A provider's extra diagnostics, including
+/// a nested copy of the submitted form, do not belong in a client session.
+priv fn public_grant(body: str, secret: str) -> str {
+    if secret.is_empty() || !bw.unique_json(body) || bw.text(body, "access_token").is_empty() { return "" }
+    let out = "{}"
+    for key in ["access_token", "token_type", "refresh_token", "scope", "id_token"] {
+        let value = bw.text(body, key)
+        if value.is_empty() { continue }
+        if !safe_text(value) || value == secret || (secret.len() >= 8 && value.contains(secret)) { return "" }
+        out = bw.put(out, key, bw.q(value))
+    }
+    for key in ["expires_in", "refresh_token_expires_in"] {
+        let raw = bw.raw(body, key)
+        if digits(raw) && raw.len() <= 16 { out = bw.put(out, key, raw) }
+    }
+    out
+}
+
+priv fn oauth_route(config: Config, mut hits: OAuthLimits, req: Request, body: [u8], now: u64) -> Response needs { OAuthTransport } fails { Problem }
 {
     if req.path == "/oauth/mcp/client-metadata.json" {
         if req.method != "GET" && req.method != "HEAD" { fail problem(405, "Method not allowed.") }
@@ -198,13 +221,13 @@ priv fn oauth_route(config: Config, mut hits: Vec<u64>, req: Request, body: [u8]
         answer.headers.push("Allow: POST\r\n")
         return answer
     }
-    hits.retain { stamp => stamp > now || now - stamp < 60000 }
-    if hits.len() >= 30 {
+    let key = if config.trust_proxy_client_ip { req.proxy_ip_hash.clone() } else { "" }
+    let delay = admit_exchange(mut hits, key, now)
+    if delay > 0 {
         let answer = oauth_error(429, "temporarily_unavailable", "Rate limited.")
-        answer.headers.push("Retry-After: 60\r\n")
+        answer.headers.push("Retry-After: $delay\r\n")
         return answer
     }
-    hits.push(now)
     let provider = parts[3]
     if token_endpoint(provider) == "" { return oauth_error(404, "invalid_request", "Unknown OAuth provider.") }
     if bw.raw(config.mcp_clients, provider) == "null" {
@@ -232,7 +255,20 @@ priv fn oauth_route(config: Config, mut hits: Vec<u64>, req: Request, body: [u8]
     let response = OAuthTransport.exchange(Exchange { provider: provider.clone(), body: outgoing }) catch {
         Problem { .. } => return oauth_error(502, "temporarily_unavailable", "OAuth exchange failed.")
     }
-    let reply = json(response.status, response.body)
+    // Provider diagnostics may echo the submitted form or credentials. Keep
+    // only recognized error codes and never relay upstream error descriptions.
+    let code = bw.text(response.body, "error")
+    if response.status >= 400 || !code.is_empty() {
+        let known = match code {
+            "invalid_grant" | "invalid_request" | "invalid_client" | "invalid_scope" | "unauthorized_client"
+            | "unsupported_grant_type" | "access_denied" | "bad_refresh_token" | "bad_verification_code" => code
+            _ => "temporarily_unavailable"
+        }
+        return oauth_error(response.status, known, "The provider declined the token request.")
+    }
+    let result = public_grant(response.body, bw.text(bw.raw(config.mcp_clients, provider), "client_secret"))
+    if result == "" { return oauth_error(502, "temporarily_unavailable", "Invalid provider response.") }
+    let reply = json(response.status, result)
     reply.headers = "Pragma: no-cache\r\n"
     reply
 }

@@ -5,6 +5,9 @@ The host supplies the workspace, policy, review mode and approval decision.
 Desktop file RPC, connector permissions, history, background jobs and the script
 interpreter belong to their respective host packages.
 
+See [sandbox providers](PROVIDERS.md) for host-selected mount aliases,
+retargeting and private OS profile planning.
+
 ## Calling the package
 
 The package depends on `bw` and `winfiles`. Blood 0.0.25 needs `ffi: Ffi {}`
