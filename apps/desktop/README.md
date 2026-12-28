@@ -75,6 +75,8 @@ While enabled, sync runs across page changes and resumes after reopening the app
 
 ## Chat and workspace panes
 
+In an open local conversation, type `/btw` followed by a question to ask for a read-only answer alongside the main turn. The command accepts mixed case and multiline text. A bare `/btw` stays in the composer until you add a question. Side questions accept text only.
+
 Choose **Split view with chat** to keep a conversation beside Files, Search, Changes, Terminal or Browser where available. Use **+** in a strip to add a view to that group or choose an edge to split it. You can also drag a tab to the center or edge of another pane. Drag the divider to resize, use the arrow keys when it has focus, or double-click to balance the two sides.
 
 In a narrow window, Files, Search or Changes can move from the right of Chat to the bottom. Hide the sidebar with **Command+B** on macOS or **Control+B** elsewhere to make room on the right. Dragging the horizontal divider while the panel is below Chat saves that height separately from the wide split. Explicit bottom, top and left docks keep their positions. Terminal, Browser, artifact and nested groups keep the layout you chose.
