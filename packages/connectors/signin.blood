@@ -13,6 +13,7 @@ priv struct SignInTarget {
     launch: Launch,
     key: str,
     index: str,
+    binding: str,
     fingerprint: str
 }
 
@@ -99,14 +100,15 @@ priv fn sign_in_target(root: str, dirs: Vec<str>, name: str, starting: bool) -> 
             if key.is_empty() { fail invalid() }
             let provider = preset_for(launch.url)
             let relevant: Vec<str> = [file.path.clone(),file.hash.clone(),key.clone(),launch.url.clone(),
-                std.json.encode(launch.headers),bw.raw(index,key),bw.raw(index,"client:$provider")]
+                std.json.encode(launch.headers),bw.raw(index,"client:$provider")]
             for name in variable_refs(entry.config)? { relevant.push(bw.raw(index,name)) }
             if !provider.is_empty() && !has(index,"client:$provider") {
                 relevant.push(oauth_broker())
                 relevant.push(public_client(provider))
             }
-            let fingerprint = digest(std.json.encode(relevant))
-            return SignInTarget { launch, key, index, fingerprint }
+            let binding = digest(std.json.encode(relevant))
+            let fingerprint = digest("$binding:${bw.raw(index,key)}")
+            return SignInTarget { launch, key, index, binding, fingerprint }
         }
     }
     fail Problem { message: "MCP server not found." }
@@ -120,12 +122,17 @@ priv fn check_target(target: SignInTarget, root: str, dirs: Vec<str>)
 
 priv fn commit_grant(target: SignInTarget, attempt: Attempt, dirs: Vec<str>, data: str)
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, Keyring } fails { Problem } {
+    commit_version(target,attempt,dirs,data,bw.id())?
+}
+
+priv fn commit_version(target: SignInTarget, attempt: Attempt, dirs: Vec<str>, data: str, id: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Keyring } fails { Problem } {
     let lock = std.path.join(attempt.root, "mcp.lock")
     std.sys.Fs.with_lock(lock, .Exclusive, || -> () {
         verify_attempt(attempt)?
         check_target(target, attempt.root, dirs)?
         let grant = if has(data, "grantId") { data.clone() } else { bw.put(data, "grantId", bw.q(attempt.id)) }
-        update_secrets(attempt.root, bw.put("{}", target.key, bw.q(grant)))?
+        stage_secrets(attempt.root,bw.put("{}",target.key,bw.q(grant)),[id.clone()])?
     }) catch {
         std.sys.IoError { .. } => fail settings_error(),
         e => fail e
@@ -141,6 +148,21 @@ priv fn account_grant(data: str, index: str, key: str) -> str {
 
 priv fn rotated_grant(target: SignInTarget, previous: str, next: str) -> str {
     bw.put(next, "grantId", bw.q(account_grant(previous, target.index, target.key)))
+}
+
+/// Legacy access-only records may lack the issuer. Preserve the existing
+/// slot as the grant identity until a new authorization code succeeds.
+priv fn enrich_issuer(target: SignInTarget, previous: str, authority: Authority, attempt: Attempt, dirs: Vec<str>) -> SignInTarget
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, Keyring } fails { Problem } {
+    if previous == "{}" || !bw.text(previous,"issuer").is_empty() || !bw.text(previous,"refresh").is_empty() ||
+        bw.text(previous,"endpoint") != authority.token { return target.clone() }
+    let enriched = rotated_grant(target,previous,bw.put(previous,"issuer",bw.q(authority.issuer)))
+    commit_grant(target,attempt,dirs,enriched)?
+    let current = sign_in_target(attempt.root,dirs,target.launch.server.name,true)?
+    if current.binding != target.binding || saved_grant(attempt.root,current.index,current.key)? != enriched {
+        fail changed_account()
+    }
+    current
 }
 
 priv fn remove_access(root: str, target: SignInTarget, remove: bool) -> str
@@ -172,13 +194,27 @@ priv fn expired(data: str) -> bool needs { std.sys.Clock } {
     expires != 0 && expires <= bw.now() + 5000
 }
 
-priv fn attach_grant(mut launch: Launch, root: str, index: str) -> bool
+priv fn attach_grant(mut launch: Launch, root: str, index: str, allow_expired: bool = false) -> bool
     needs { std.sys.Clock, Keyring } fails { Problem } {
     if launch.url.is_empty() || !launch.missing.is_empty() || has_auth(launch.server) { return false }
     let key = oauth_key(launch.url)
     if !has(index, key) { return false }
     let grant = saved_grant(root, index, key)?
-    if expired(grant) { fail auth_needed() }
+    let id = account_grant(grant,index,key)
+    if id.len() == 36 && !bw.text(grant,"refresh").is_empty() {
+        let context: Vec<str> = [root.clone(),key.clone(),id,digest(stable(without(index,key))),launch.url.clone(),
+            launch.cwd.clone(),std.json.encode(launch.headers),bw.text(grant,"issuer"),bw.text(grant,"endpoint"),
+            bw.text(grant,"client_id"),bw.text(grant,"brokerBinding")]
+        launch.renewal = digest(std.json.encode(context))
+        launch.grant_slot = digest(bw.raw(index,key))
+    }
+    if expired(grant) {
+        if !allow_expired || launch.renewal.is_empty() { fail auth_needed() }
+        // This launch is usable only to select a previously verified read.
+        // Never put an expired bearer on a wire request.
+        launch.renew_first = true
+        return true
+    }
     let token = bw.text(grant, "access")
     launch.headers.push("Authorization: Bearer $token")
     remember(mut launch.secrets, token)
@@ -221,22 +257,9 @@ priv fn renew_expired(root: str, dirs: Vec<str>, name: str, writes: bool)
     if !usable && !has_content(target.launch.server.access) { return }
     let previous = saved_grant(root, target.index, target.key)?
     if !expired(previous) || bw.text(previous, "refresh").is_empty() { return }
-    let attempt = new_attempt(root, target.key)?
-    let success = false
-    defer finish_attempt(attempt, success)
-    check_target(target, root, dirs)?
-    let provider = preset_for(target.launch.url)
-    let client = preset_registration(root,target.index,provider)?
-    let grant = provide { Uninterrupted, CaptureCaller } {
-        provide { ActiveSignIn(attempt) } {
-            let authority = discover_authority(target.launch, deadline(target.launch.server.timeout_ms))?
-            verify_attempt(attempt)?
-            check_target(target, root, dirs)?
-            renewed(authority, client, previous)?
-        }
+    provide { Uninterrupted } {
+        refresh_once(root,dirs,name,digest(bw.raw(target.index,target.key)),deadline(target.launch.server.timeout_ms),false)?
     }
-    commit_grant(target, attempt, dirs, rotated_grant(target, previous, grant))?
-    success = true
 }
 
 priv fn renew_for_start(root: str, cwd: str, writes: bool, assigned: Option<Vec<str>> = .None)
@@ -257,8 +280,8 @@ priv fn renew_for_start(root: str, cwd: str, writes: bool, assigned: Option<Vec<
                 has_auth(entry.server) || (entry.server.grants.is_empty() && !has_content(entry.server.access)) { continue }
             let server = parse_server(name, entry.config, false, writes, true)?
             if server.grants.is_empty() && !has_content(server.access) { continue }
-            // A failed refresh leaves an expired slot. The subsequent normal
-            // checks refuse it according to the server's required flag.
+            // Temporary failures keep the expired slot. An explicit
+            // invalid_grant retires it, leaving a needs-auth marker.
             renew_expired(root, dirs, name, writes) catch { Problem { .. } => continue }
         }
     }
@@ -292,6 +315,7 @@ priv fn authorize_target(root: str, dirs: Vec<str>, target: SignInTarget, attemp
         }
     }
     verify_attempt(attempt)?
+    let pending = enrich_issuer(target,previous,authority,attempt,dirs)?
     let preferred: u16 = if provider.is_empty() { 0 } else { 33418 }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(preferred), std.sys.ListenOptions { backlog: 8 }) catch {
         std.sys.IoError { .. } => fail Problem { message: "Could not bind the MCP OAuth loopback address." }
@@ -305,5 +329,5 @@ priv fn authorize_target(root: str, dirs: Vec<str>, target: SignInTarget, attemp
     set_attempt(attempt, port)?
     verify_attempt(attempt)?
     if !Browser.open(port) { fail Problem { message: "Could not open the MCP sign-in page." } }
-    wait_for_login(listener,port,login,attempt,deadline(180_000),target,dirs)?
+    wait_for_login(listener,port,login,attempt,deadline(180_000),pending,dirs)?
 }
