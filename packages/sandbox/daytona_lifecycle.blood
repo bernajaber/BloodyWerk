@@ -1,0 +1,129 @@
+/// A reported "started" state is insufficient. The guest toolbox may
+/// still be waiting for its address, or the reported state can be stale.
+namespace sandbox
+
+priv fn daytona_state(options: DaytonaOptions, id: str) -> str needs { DaytonaTransport } fails { BoxError } {
+    let url = "${options.control}/sandbox/${daytona_id(id)?}"
+    let reply = daytona_send(DaytonaRequest { url })?
+    if reply.status == 404 { fail BoxError { status: 404, kind: .Gone, message: "Daytona box not found" } }
+    let raw = daytona_object(reply)?
+    if bw.text(raw, "id") != id { fail daytona_invalid() }
+    raw
+}
+
+priv fn daytona_proxy(options: DaytonaOptions, id: str, raw: str) -> str needs { DaytonaTransport } fails { BoxError } {
+    let key = daytona_id(id)?
+    let proxy = bw.text(raw, "toolboxProxyUrl")
+    if proxy.is_empty() {
+        let url = "${options.control}/sandbox/$key/toolbox-proxy-url"
+        let reply = daytona_send(DaytonaRequest { url })?
+        // A missing endpoint does not prove the box was deleted.
+        if reply.status == 404 { fail daytona_invalid() }
+        proxy = bw.text(daytona_object(reply)?, "url")
+    }
+    if daytona_base(proxy)? != options.proxy { fail invalid_box("Unexpected Daytona proxy") }
+    "${options.proxy}/$key"
+}
+
+priv fn daytona_toolbox(options: DaytonaOptions, id: str) -> str needs { DaytonaTransport } fails { BoxError } {
+    daytona_proxy(options, id, daytona_state(options, id)?)?
+}
+
+priv fn daytona_delay(options: DaytonaOptions, remaining: u64) -> u64 needs { CloudHost } fails { BoxError } {
+    let duration = std.num.min(remaining, options.poll_ms)
+    CloudHost.retry_delay(duration)?
+    remaining - duration
+}
+
+priv fn daytona_wait(options: DaytonaOptions, id: str, stage: CloudStage) -> str
+    needs { DaytonaTransport, CloudHost } fails { BoxError } {
+    let remaining: u64 = 180000
+    for _ in 0..4096 {
+        let raw = daytona_state(options, id)?
+        let state = bw.text(raw, "state")
+        if state == "started" { return daytona_proxy(options, id, raw)? }
+        if state == "error" || state == "build_failed" {
+            fail BoxError { message: "Cloud sandbox failed to start: $state" }
+        }
+        if remaining == 0 { break }
+        let message = if stage is .Creating { "Starting cloud sandbox…" } else { "Waking cloud sandbox…" }
+        CloudHost.progress(.Some(CloudProgress { stage, message }))
+        remaining = daytona_delay(options, remaining)?
+    }
+    fail BoxError { message: "Cloud sandbox didn't reach \"started\" in time." }
+}
+
+priv fn daytona_probe(options: DaytonaOptions, base: str) needs { DaytonaTransport, CloudHost } fails { BoxError } {
+    let remaining = options.ready_ms
+    for attempt in 1..=4096 {
+        let req = DaytonaRequest { url: "$base/files/info?path=%2F", timeout_ms: 10000 }
+        // A missing root (404) is still a response from a reachable daemon.
+        let .Err(error) = try daytona_send(req) else { return }
+        if !stopped_box(error) || remaining == 0 || attempt == 4096 { fail error }
+        let detail = if attempt == 1 { "Waiting for sandbox network" }
+            else { "Waiting for sandbox network (attempt $attempt)" }
+        CloudHost.progress(.Some(CloudProgress { stage: .Connecting, message: "Connecting to cloud sandbox…", detail }))
+        remaining = daytona_delay(options, remaining)?
+    }
+}
+
+priv fn daytona_connect(options: DaytonaOptions, id: str, stage: CloudStage) -> str
+    needs { DaytonaTransport, CloudHost } fails { BoxError } {
+    let base = daytona_wait(options, id, stage)?
+    CloudHost.progress(.Some(CloudProgress { stage: .Connecting, message: "Connecting to cloud sandbox…" }))
+    daytona_probe(options, base)?
+    base
+}
+
+priv fn daytona_start(options: DaytonaOptions, id: str) needs { DaytonaTransport, CloudHost } fails { BoxError } {
+    let raw = daytona_state(options, id)?
+    if bw.text(raw, "state") == "started" {
+        let base = daytona_proxy(options, id, raw)?
+        let .Err(error) = try daytona_probe(options, base) else { return }
+        if !stopped_box(error) { fail error }
+    }
+    CloudHost.progress(.Some(CloudProgress { stage: .Waking, message: "Waking cloud sandbox…" }))
+    let url = "${options.control}/sandbox/${daytona_id(id)?}/start"
+    let reply = daytona_send(DaytonaRequest { url, method: .Post })?
+    if reply.status == 404 { fail BoxError { status: 404, kind: .Gone, message: "Daytona box not found" } }
+    let _ = daytona_connect(options, id, .Waking)?
+}
+
+priv fn daytona_shell(base: str, known: Mutex<Map<str, str>>) -> Option<str> needs { DaytonaTransport } {
+    let cached = known.with { paths => paths.lookup(base) }
+    if cached.is_some() { return cached }
+    let raw = daytona_post("$base/process/execute", .LoginShell(.Zsh)) ?? return .None
+    if daytona_result(raw) != 0 { return .None }
+    let lines = bw.text(raw, "result").trim().split("\n")
+    let last = if lines.len() > 0 { lines[lines.len() - 1].trim() } else { "" }
+    let shell = if last == "/usr/bin/zsh" { last } else { "/bin/zsh" }
+    known.with { paths =>
+        if paths.len() >= 128 { paths.clear() }
+        paths.insert(base.clone(), shell.clone())
+    }
+    .Some(shell)
+}
+
+priv fn daytona_create(options: DaytonaOptions, create: BoxCreate, known: Mutex<Map<str, str>>) -> str
+    needs { DaytonaTransport, CloudHost } fails { BoxError } {
+    let labels = create.labels.clone()
+    labels.insert("app", "rokura")
+    let _ = check_box_env(labels)?
+    let snapshot = match create.size {
+        .Small => "daytona-small", .Medium => "daytona-medium", .Large => "daytona-large",
+    }
+    CloudHost.progress(.Some(CloudProgress { stage: .Creating, message: "Creating cloud sandbox…" }))
+    let template = DaytonaTemplate { snapshot, labels }
+    let raw = daytona_post("${options.control}/sandbox", .Create(template))?
+    let id = bw.text(raw, "id")
+    let base = daytona_connect(options, id, .Creating)?
+    CloudHost.progress(.Some(CloudProgress { stage: .Configuring, message: "Preparing sandbox environment…" }))
+    let caches = Map.new<str, str>()
+    caches.insert("PNPM_STORE_DIR", ".cache/pnpm-store")
+    caches.insert("npm_config_cache", ".cache/npm")
+    caches.insert("UV_CACHE_DIR", ".cache/uv")
+    let response = daytona_post("$base/process/execute", .Caches(caches))?
+    if daytona_result(response) != 0 { fail BoxError { message: "Cloud sandbox cache setup failed" } }
+    let _ = daytona_shell(base, known)
+    id
+}
