@@ -104,6 +104,10 @@ The host owns live execution, cancellation, steering and the drain loop. Read th
 
 A queue attachment accepts `{"path":"/absolute/project/file"}` or `{"name":"notes.txt","mediaType":"text/plain","data":{"$bytes":"YWJj"}}`. A byte array also works. The limit is ten files of at most 20 MiB each. Paths must resolve into a bound folder or the chosen worktree. Files are copied without transcoding. Event metadata may instead contain a path string, a path object, or an existing attachment reference. Appending metadata never opens that path.
 
+The live host uses `queue_for_host` to submit messages and `delivery` to recheck the next eligible ID, pending steer or bot wake deadline. An explicit idle `mode: "queue"` stages a desktop draft. A plain idle send that starts immediately returns `null`. A message still waiting returns its saved entry. A raw workspace queue write never schedules a turn. Automatic delivery uses a saved model on the target thread and does not carry a temporary endpoint across turns.
+
+The host can use `change_bot_queue` to edit or withdraw a sender's own task, collect feedback from selected bots, hold bot delivery during a stage, or record activity. The transaction checks ownership and in-flight flags before changing the queue. A bot hold leaves regular user messages eligible.
+
 ## Host-only helpers
 
 These functions return the same JSON envelopes and require `std.sys.Fs`, `std.sys.Clock` and `std.sys.Random`. They are separate from RPC discovery. The host should also keep `newThreadWithId`, `appendEvents`, `resolveCwd`, `nextQueuedMessage` and `getThreadLayout` internal.
