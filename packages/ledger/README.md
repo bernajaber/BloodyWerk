@@ -59,9 +59,11 @@ Both reports separate thread, project, bot, feature, model, subscription and app
 
 Usage accounting is local and independent of analytics consent. Ledger rows and caches contain operational identifiers, rates and token counts, so keep the app state directory private. The package never sends them anywhere.
 
-Local telemetry starts **off**. `set_telemetry(root, true)` opts one root in. Alternatively `WERK_LOCAL_TELEMETRY=1` enables counting for the process when no stored preference exists. `set_telemetry(root, false)` clears counters and opts out. `DO_NOT_TRACK`, `TELEMETRY_DISABLED`, CI/test flags and explicit legacy Werk or Loop opt-outs override consent. No upstream ingestion key, URL or remote telemetry setting can activate delivery.
+Local telemetry starts **off**. The host applies an explicit `updateSettings` change to `telemetryEnabled` through `set_telemetry(root, enabled)`. Disabling it clears the counters. The saved choice returned by `telemetry_preference(root)` is separate from the effective state. `WERK_LOCAL_TELEMETRY=1` opts in for the process when no local preference exists. The `telemetry-disabled` marker, `DO_NOT_TRACK`, `TELEMETRY_DISABLED`, CI/test flags and legacy Werk or Loop opt-outs suppress counting. An inherited preference or unrelated settings update cannot opt in. Nothing is delivered to a service.
 
 `telemetry_enabled(root)` and `telemetry_counts(root)` inspect this state. `track(root, event, properties)` accepts the upstream event catalogue. `capture_error(root, error, context)` and `observe_model(root, observation)` count unexpected errors by source, filtering expected provider, network, authentication, cancellation and quota failures. Only recognized counter names and integer totals are retained in `telemetry/local.json`, with an optional consent flag. No free text, event times, IDs, paths, prompts, arguments, replies or stack traces are stored. Disabled or rejected events return false.
+
+After a saved turn appends its events, the host counts new tool completions and consumed approval responses. A denial before execution has no execution time. A remembered permission counts only after the host saves the reviewed rule. Wrapped app tools and granted MCP calls retain their original provider arguments in conversation history. The local counters accept canonical built-in names and fixed categories, outcomes and invocation types. Custom servers, model routes and individual MCP or mod tool names never become counter keys. `track_batch` validates a whole batch before replacing the totals once under the profile lock.
 
 `scrub_string`, `scrub_properties`, `scrub_error` and `unlink_properties` are pure inspection helpers. They redact recognizable secrets and addresses, filter sensitive keys recursively, and restrict anonymous interview properties. String matching is best effort. The counter store and feedback preview independently restrict what can be retained. `linux_release` and `os_info` derive coarse OS and distribution hints from supplied data without reading system configuration.
 
@@ -77,7 +79,7 @@ The local review window keeps up to five random IDs and one-hour expiry times in
 | `packages/host/src/{usage,usage-ledger,composition/usage}.ts` | `legacy.blood`, `import.blood`, `store.blood`, `report.blood`, `observer.blood` |
 | `apps/cli/src/commands/print.ts` and `docs/cli-ci-contract.md` | `summary.blood` |
 | Host usage and feedback handlers and `protocol/src/host-api/feedback.ts` | `rpc.blood`, `feedback.blood` |
-| `packages/telemetry/src/{config,client,events,scrub,os-info}.ts` and host `pii-scan.ts` | `telemetry.blood`, `scrub.blood`, `properties.blood`, `os_info.blood` |
+| `packages/telemetry/src/{config,client,events,scrub,os-info}.ts` and host `pii-scan.ts` | `telemetry.blood`, `tools.blood`, `scrub.blood`, `properties.blood`, `os_info.blood` |
 
 Run the following from the port workspace root when the isolated verification helper is present.
 

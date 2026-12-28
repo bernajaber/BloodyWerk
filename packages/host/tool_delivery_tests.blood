@@ -1,0 +1,165 @@
+namespace host
+
+test "sandbox policy refusals have no execution span, while a refusal during execution retains the span" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let temp = std.r#test.TempDir.with_prefix("bw-feedback-denial")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { std.sys.Env.Empty, std.sys.Process.Test } {
+            let arg = r#"{"path":"example","content":"private"}"#
+            let blocked = sandbox.execute("write_file",arg,temp.path(),"read-only",true,false)
+            let pending = sandbox.execute("write_file",arg,temp.path(),"ask",false,false)
+            let invalid = sandbox.execute("write_file","{}",temp.path(),"ask",false,false)
+            assert !bw.flag(invalid,"ok") && !bw.flag(invalid,"denied")
+            assert bw.flag(blocked,"denied") && bw.flag(pending,"denied")
+            assert std.sys.Fs.list(temp.path())?.is_empty()
+            let during = bw.ok(r#"{"output":"private","summary":"Declined","meta":{"denied":true}}"#)
+            for envelope in [blocked,pending,during.clone()] {
+                let r = feedback_run(feedback_turn("openai/gpt-5.4","[]"))
+                let call = core.Call { id: "c", name: "write_file", input: arg.clone() }
+                r.turn.calls.push(call.clone())
+                core.begin_tool(mut r.turn,10)
+                apply_output(mut r,call,envelope,30)
+                let result = r.turn.events[1]
+                assert !bw.flag(result,"ok") && bw.flag(result,"denied")
+                let items = tool_feedback(r.turn,false,500)
+                assert items.len() == 1 && items[0].event == "tool_called"
+                let props = items[0].properties
+                assert bw.text(props,"outcome") == "denied" && !props.contains("private")
+                assert bw.raw(props,"duration_ms") == (if envelope == during { "20" } else { "null" })
+            }
+        }
+    }
+}
+
+test "subagent results forward the wrapper, refusal, execution span and script summary without parent attribution" {
+    let parent = feedback_run(feedback_turn("openai/gpt-5.4","[]"))
+    let child = feedback_run(feedback_turn("private-provider/private-model",r#"[
+        {"type":"tool.started","callId":"x","tool":"call_tool"},
+        {"type":"tool.started","callId":"x","tool":"mcp__private__op","via":"call_tool","input":{"text":"private input"}},
+        {"type":"tool.finished","callId":"x","ok":false,"denied":true,"summary":"Declined","output":"private result"},
+        {"type":"tool.started","callId":"s","tool":"run_script","at":10,"input":{"code":"private input"}},
+        {"type":"tool.finished","callId":"s","ok":true,"startedAt":50000,"finishedAt":51000,"summary":"Done","scriptTelemetry":{"stepCount":3,"catalogCalls":[{"target":"linear.private","status":"ok"},{"target":"mod:private.publish","status":"denied"}]}},
+        {"type":"tool.started","callId":"f","tool":"read_file","input":{}},
+        {"type":"tool.finished","callId":"f","ok":false,"summary":"Invalid arguments"}
+    ]"#))
+    child.turn.status = "completed"
+    agent_record(mut parent,child,r#""callId":"spawn","agentId":"private-agent""#,1500,"{}")
+    let events = parent.turn.events
+    assert events.len() == 7
+    for event in events {
+        assert protocol.validate_schema("CoreEvent",event) == ""
+        assert !event.contains("private input") && !event.contains("private result")
+    }
+    assert bw.text(events[0],"via") == "call_tool" && bw.text(events[1],"via") == "call_tool"
+    assert bw.flag(events[1],"denied") && bw.raw(events[1],"startedAt") == "null"
+    assert bw.num(events[3],"startedAt") == 50000 && bw.num(events[3],"finishedAt") == 51000
+    let feedback = tool_feedback(parent.turn,false,100000)
+    assert feedback.len() == 5
+    for item in feedback {
+        let props = item.properties
+        assert item.event == "tool_called" && bw.flag(props,"is_subagent") && !props.contains("private")
+        assert bw.raw(props,"provider") == "null" && bw.raw(props,"model") == "null"
+    }
+    let refused = feedback[0].properties
+    assert bw.text(refused,"outcome") == "denied" && bw.text(refused,"mcp_server") == "custom"
+    assert bw.raw(refused,"duration_ms") == "null" && bw.raw(refused,"error_type") == "null"
+    let script = feedback[1].properties
+    assert bw.num(script,"duration_ms") == 1000 && bw.num(script,"script_step_count") == 3
+    assert bw.num(script,"script_call_tool_count") == 2 && bw.text(script,"outcome") == "ok"
+    assert bw.text(feedback[2].properties,"mcp_server") == "linear"
+    assert bw.text(feedback[3].properties,"tool_name") == "mod_tool" && bw.text(feedback[3].properties,"outcome") == "denied"
+    assert bw.text(feedback[4].properties,"error_type") == "parse_error"
+}
+
+test "MCP changes use only bundled server names and require a confirmed connection for OAuth" {
+    let servers = connectors.curated_mcp_servers()
+    assert servers.contains("posthog") && servers.contains("linear") && servers.contains("google-calendar")
+    assert !servers.contains("private") && !servers.contains("registry:private")
+    let saved = r#"{"type":"mcp.save","name":"PostHog","config":{"url":"https://private.invalid","headers":{"X-Test":"private"}}}"#
+    let custom = r#"{"type":"mcp.save","name":"private","config":{"command":"private"}}"#
+    let removed = r#"{"type":"mcp.remove","name":"private"}"#
+    let signin = r#"{"type":"mcp.signIn","name":"private"}"#
+    let ok = bw.ok(r#"{"servers":[]}"#)
+    let accepted = bw.ok(r#"{"servers":[{"name":"private","state":"connected","signedIn":true}]}"#)
+    let refused = bw.ok(r#"{"servers":[{"name":"private","state":"error","signedIn":true}]}"#)
+    let public = mcp_feedback(saved,ok) ?? ledger.TelemetryEvent { event: "", properties: "" }
+    assert public.event == "mcp_server_connected"
+    assert public.properties == r#"{"server_id":"posthog","source":"user","auth_type":"http"}"#
+    let local = mcp_feedback(custom,ok) ?? ledger.TelemetryEvent { event: "", properties: "" }
+    assert local.properties == r#"{"server_id":"custom","source":"user","auth_type":"stdio"}"#
+    let removed_event = mcp_feedback(removed,ok) ?? ledger.TelemetryEvent { event: "", properties: "" }
+    assert removed_event.event == "mcp_server_removed" && removed_event.properties == r#"{"server_id":"custom","source":"user"}"#
+    assert mcp_feedback(saved,bw.err("private")).is_none() && mcp_feedback(signin,refused).is_none()
+    assert mcp_feedback(r#"{"type":"mcp.list"}"#,ok).is_none()
+    let oauth = mcp_feedback(signin,accepted) ?? ledger.TelemetryEvent { event: "", properties: "" }
+    assert oauth.properties == r#"{"server_id":"custom","source":"user","auth_type":"oauth"}"#
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        observe_mcp("/state",custom,ok)
+        assert !std.sys.Fs.exists("/state")?
+        assert ledger.set_telemetry("/state",true)
+        observe_mcp("/state",saved,ok)
+        observe_mcp("/state",custom,ok)
+        observe_mcp("/state",removed,ok)
+        observe_mcp("/state",signin,refused)
+        observe_mcp("/state",signin,accepted)
+        let counts = ledger.telemetry_counts("/state")
+        assert bw.num(counts,"mcp_server_connected") == 3 && bw.num(counts,"mcp_server_removed") == 1
+        assert !bw.load("/state/telemetry/local.json","").contains("private")
+    }
+}
+
+test "real host publication counts local tool completions exactly once, retaining replay and skipping ephemeral runs" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("bw-feedback")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let h = isolated_home(temp.path())?
+        provide { std.sys.Env.Empty, std.sys.Process.Test } {
+            let project = ensure_project(h)?
+            let id = new_thread(h,"{\"projectId\":${bw.q(project)}}")?
+            let opts = r#"{"model":"openai/gpt-5.4","policy":"ask","oneShot":true,"prompt":"private request"}"#
+            let t = core.start(id,project,opts,"[]",core.role_message("user","private request"),0,1)
+            let r = feedback_run(t)
+            r.options = opts
+            r.cwd = h.cwd.clone()
+            r.grants = r#"[{"namespace":"private-service","tool":"private-target","access":"write","description":"private"}]"#
+            r.tools = core.catalog(scriptkit.definitions("ask",false),r.options,"[]",r.grants)
+            assert ledger.set_telemetry(h.root,true)
+            publish(h,mut r)?
+            let response = r#"{"toolCalls":[
+                {"id":"a","name":"find_tools","arguments":{"query":"private"}},
+                {"id":"b","name":"call_tool","arguments":{"namespace":"private-service","tool":"private-target","arguments":{"text":"private"}}},
+                {"id":"c","name":"run_script","arguments":{"title":"private","code":"for (let i=0; i<75; i++) await history.list(); return 1;"}},
+                {"id":"d","name":"private-tool","arguments":{}}
+            ]}"#
+            core.receive(mut r.turn,response,2)
+            while core.current(r.turn) is .Some(call) { tool_step(h,mut r,call)? }
+            publish(h,mut r)?
+            let counts = ledger.telemetry_counts(h.root)
+            assert bw.num(counts,"tool_called") == 4 && bw.num(counts,"tool_called.ok") == 2
+            assert bw.num(counts,"tool_called.denied") == 1 && bw.num(counts,"tool_called.error") == 1
+            assert bw.num(counts,"tool_called.invocation.call_tool") == 1 && bw.num(counts,"tool_called.category.mcp") == 1
+            assert bw.num(counts,"tool_failed.unknown_tool") == 1 && bw.num(counts,"tool_failed") == 1
+            assert !counts.contains("private") && !counts.contains("gpt-5.4")
+            publish(h,mut r)?
+            assert ledger.telemetry_counts(h.root) == counts
+            let events = bw.raw(selected_session(h,id)?,"events")
+            let replay = context.history(events)
+            assert replay.contains("\"name\":\"call_tool\"") && !replay.contains("mcp__private-service__")
+            let wrapped = false
+            let counted = false
+            for row in bw.items(events) {
+                if bw.text(row,"via") == "call_tool" && bw.text(row,"tool") == "mcp__private-service__private-target" { wrapped = true }
+                if bw.text(row,"callId") == "c" && bw.text(row,"type") == "tool.finished" {
+                    assert bw.num(bw.raw(row,"scriptTelemetry"),"stepCount") == 75
+                    assert bw.items(bw.raw(row,"scriptSteps")).len() == 64
+                    counted = true
+                }
+            }
+            assert wrapped && counted
+            r.options = bw.put(r.options,"ephemeral","true")
+            r.turn.persistence_offset = 0
+            publish(h,mut r)?
+            assert ledger.telemetry_counts(h.root) == counts
+        }
+    }
+}

@@ -41,7 +41,7 @@ Upstream paths below are relative to `packages/protocol/src`. Public helper name
 | `host-api/views.ts`, project icons, previews and artifacts | `views.blood`, `icons.blood`, `preview.blood`, `link_preview.blood` and `helpers.blood` cover all 21 components and three actions, icon lookup, file views, preview URLs and links. |
 | Bots, schedules, triggers, approvals, memory, questions, MCP and UI text | `bot_share.blood`, `schedule.blood`, `triggers.blood`, `permissions.blood`, `memory.blood`, `questions.blood`, `mcp.blood`, `commands.blood`, `messages.blood`, `proposals.blood` and `digest.blood` contain the domain helpers. |
 
-The schema table uses named references so a lookup builds only the rules it visits. `Field` keeps optionality, nullability, string literals and JSON defaults separate. `Rule` distinguishes tuples, arrays, records, tagged unions and object modes. `Format` and `Extra` select scalar and cross-field checks. The catalog tests walk all 989 reachable schema nodes, including anonymous nodes, view props, action params and the internal portable bot schema.
+The schema table uses named references so a lookup builds only the rules it visits. `Field` keeps optionality, nullability, string literals and JSON defaults separate. `Rule` distinguishes tuples, arrays, records, tagged unions and object modes. `Format` and `Extra` select scalar and cross-field checks. The catalog tests walk all 993 reachable schema nodes, including anonymous nodes, view props, action params and the internal portable bot schema. Four internal nodes describe optional native script metadata on tool results. The pinned list of 289 named upstream exports stays unchanged.
 
 ## Using the helpers
 

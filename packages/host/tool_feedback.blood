@@ -1,0 +1,162 @@
+/// Project only the metadata defined by Werk's tool event catalogue. Raw
+/// arguments, text, identifiers and results never enter the ledger adapter.
+namespace host
+
+/// The model chooses a target, but only an actual host grant can resolve the
+/// wrapper. Unknown or malformed requests still appear as call_tool.
+priv fn granted_tool_name(call: core.Call, grants: str) -> str {
+    if call.name != "call_tool" || !bw.unique_json(call.input) || !core.mcp_arguments(call.input).starts_with("{") { return "" }
+    if app_call(call) { return app_name(call) }
+    if mcp_app_call(call).is_some() { return "werk_mcp" }
+    let server = bw.text(call.input,"namespace")
+    let tool = bw.text(call.input,"tool")
+    for grant in bw.items(grants) {
+        if bw.text(grant,"namespace") == server && bw.text(grant,"tool") == tool {
+            return "mcp__${server}__$tool"
+        }
+    }
+    ""
+}
+
+priv struct ToolOrigin {
+    name: str = "",
+    via: str = "",
+    at: Option<u64> = .None,
+}
+
+priv struct ToolContext {
+    servers: Set<str>,
+    provider: str,
+    model: str,
+    bot: bool,
+    now: u64,
+}
+
+priv fn tool_dimensions(tool: ledger.ClassifiedTool, ctx: ToolContext, agent: bool) -> str {
+    let props = std.json.encode(tool)
+    if !agent {
+        props = bw.put(props,"provider",bw.q(ctx.provider))
+        props = bw.put(props,"model",bw.q(ctx.model))
+    }
+    props
+}
+
+priv fn called_properties(dimensions: str, outcome: str, bot: bool, agent: bool) -> str {
+    let props = bw.put(dimensions,"outcome",bw.q(outcome))
+    props = bw.put(props,"is_bot",std.json.encode(bot))
+    bw.put(props,"is_subagent",std.json.encode(agent))
+}
+
+priv fn tool_duration(event: str, start: ToolOrigin, now: u64, agent: bool) -> Option<u64> {
+    let began = std.json.decode<Option<u64>>(bw.raw(event,"startedAt")) ?? .None
+    let ended = std.json.decode<Option<u64>>(bw.raw(event,"finishedAt")) ?? .None
+    if began is .Some(a) && ended is .Some(b) { return .Some(std.u64.saturating_sub(b,a)) }
+    if !agent && !bw.flag(event,"denied") && start.at is .Some(at) { return .Some(std.u64.saturating_sub(now,at)) }
+    .None
+}
+
+priv fn script_calls(event: str) -> (u64, Vec<str>) {
+    let trace = bw.raw(event,"scriptTelemetry")
+    if trace != "null" {
+        return (bw.num(trace,"stepCount"),bw.items(bw.raw(trace,"catalogCalls")))
+    }
+    // Legacy events have only the (possibly truncated) UI transcript.
+    let steps = bw.items(bw.raw(event,"scriptSteps"))
+    let calls: Vec<str> = []
+    for step in steps {
+        if bw.text(step,"tool") == "call_tool" {
+            calls.push("{\"target\":${bw.raw(step,"subject")},\"status\":${bw.raw(step,"status")}}")
+        }
+    }
+    (steps.len(), calls)
+}
+
+priv fn finished_tool(mut out: Vec<ledger.TelemetryEvent>, ctx: ToolContext, event: str, origin: ToolOrigin, agent: bool) {
+    let name = if agent { first(bw.text(event,"tool"),origin.name) } else { origin.name.clone() }
+    let via = if agent { first(bw.text(event,"via"),origin.via) } else { origin.via.clone() }
+    let tool = ledger.classify_telemetry_tool(name,via,ctx.servers)
+    let ok = if agent { bw.text(event,"status") == "ok" } else { bw.flag(event,"ok") }
+    let outcome = if bw.flag(event,"denied") { "denied" } else if ok { "ok" } else { "error" }
+    let dimensions = tool_dimensions(tool,ctx,agent)
+    let props = called_properties(dimensions,outcome,ctx.bot,agent)
+    let error = if outcome == "error" { ledger.classify_tool_error(bw.text(event,"summary")) } else { "" }
+    if error != "" { props = bw.put(props,"error_type",bw.q(error)) }
+    if tool_duration(event,origin,ctx.now,agent) is .Some(ms) { props = bw.put(props,"duration_ms","$ms") }
+    let script: (u64, Vec<str>) = if tool.tool_name == "run_script" { script_calls(event) } else { (0, []) }
+    let (count,calls) = script
+    if count > 0 { props = bw.put(props,"script_step_count","$count") }
+    if !calls.is_empty() { props = bw.put(props,"script_call_tool_count","${calls.len()}") }
+    out.push(ledger.TelemetryEvent { event: "tool_called", properties: props })
+    for call in calls {
+        let inner = ledger.classify_script_catalog_call(bw.text(call,"target"),ctx.servers)
+        let status = match bw.text(call,"status") { "ok" => "ok", "denied" => "denied", _ => "error" }
+        let nested = called_properties(tool_dimensions(inner,ctx,agent),status,ctx.bot,agent)
+        out.push(ledger.TelemetryEvent { event: "tool_called", properties: nested })
+    }
+    if !agent && error != "" {
+        out.push(ledger.TelemetryEvent { event: "tool_failed", properties: bw.put(dimensions,"error_type",bw.q(error)) })
+    }
+}
+
+priv fn tool_key(event: str, agent: bool) -> str {
+    if !agent { return "call:${bw.text(event,"callId")}" }
+    let id = bw.text(event,"agentId")
+    "agent:${id.len()}:$id:${bw.text(event,"toolCallId")}"
+}
+
+/// Rebuild the current step's pending calls from the resumable turn itself.
+/// A resumed approval may reference a start in an earlier saved batch. Only
+/// finishes at or after persistence_offset can contribute new counters.
+priv fn tool_feedback(turn: core.Turn, bot: bool, now: u64) -> Vec<ledger.TelemetryEvent> {
+    let (provider,model) = settings.telemetry_model(turn.model)
+    let ctx = ToolContext { servers: connectors.curated_mcp_servers(), provider, model, bot, now }
+    let active = Map.new<str,ToolOrigin>()
+    let approvals = Map.new<str,str>()
+    let out: Vec<ledger.TelemetryEvent> = []
+    let from = turn.persistence_offset
+    while from > 0 {
+        from -= 1
+        let kind = bw.text(turn.events[from],"type")
+        if kind == "context.updated" || kind == "turn.started" { break }
+    }
+    for i in from..turn.events.len() {
+        let event = turn.events[i]
+        let kind = bw.text(event,"type")
+        let agent = kind == "agent.tool"
+        if kind == "tool.started" || (agent && bw.text(event,"status") == "running") {
+            let key = tool_key(event,agent)
+            let old = active.lookup(key) ?? ToolOrigin {}
+            let name = bw.text(event,"tool")
+            let via = first(bw.text(event,"via"),old.via)
+            if via == "" && old.name == "call_tool" && name != old.name { via = "call_tool" }
+            let at = std.json.decode<Option<u64>>(bw.raw(event,"at")) ?? .None
+            if at.is_none() { at = old.at }
+            active.insert(key,ToolOrigin { name, via, at })
+        } else if kind == "tool.finished" || agent {
+            let origin = active.remove(tool_key(event,agent)) ?? ToolOrigin {}
+            if i >= turn.persistence_offset { finished_tool(mut out,ctx,event,origin,agent) }
+        } else if kind == "approval.request" {
+            let origin = active.lookup(tool_key(event,false)) ?? ToolOrigin {}
+            let name = first(origin.name,bw.text(bw.raw(event,"action"),"kind"))
+            approvals.insert(bw.text(event,"requestId"),ledger.classify_approval_target(name))
+        } else if kind == "approval.resolved" {
+            let .Some(name) = approvals.remove(bw.text(event,"requestId")) else { continue }
+            if i < turn.persistence_offset || bw.flag(event,"expired") { continue }
+            let decision = if !bw.flag(event,"approved") { "deny" }
+                else if bw.flag(event,"remembered") { "always" } else { "approve" }
+            let props = "{\"tool_name\":${bw.q(name)},\"decision\":\"$decision\"}"
+            out.push(ledger.TelemetryEvent { event: "approval_responded", properties: props })
+        }
+    }
+    out
+}
+
+priv fn observe_tool_events(home: Home, r: Run, delta: Vec<str>) needs { Services } {
+    let relevant = for event in delta {
+        let kind = bw.text(event,"type")
+        if kind == "tool.finished" || kind == "approval.resolved" ||
+            (kind == "agent.tool" && bw.text(event,"status") != "running") { break true }
+    } else { false }
+    if !relevant || !ledger.telemetry_enabled(home.root) { return }
+    let _ = ledger.track_batch(home.root,tool_feedback(r.turn,app_bot_turn(r.options),bw.now()))
+}
