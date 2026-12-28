@@ -1,6 +1,6 @@
 #!/bin/bash
 # Cooperative launcher for concurrent local Blood builds across checkouts.
-# Use command [args ...], --slots N, --workers N, --check-slot on|off or --directory.
+# Use command [args ...], --slots N, --workers N, --check-slot on|off --directory or --status.
 set -euo pipefail
 case "$(uname -s)" in
     Darwin) base=$(getconf DARWIN_USER_TEMP_DIR); type=macos ;;
@@ -40,6 +40,28 @@ build_pressure() {
     fi
 }
 case "${1:-}" in
+    --status)
+        slots=2
+        workers=auto
+        extra=off
+        if [ -f "$q/slots" ]; then read -r slots < "$q/slots"; fi
+        if [ -f "$q/workers" ]; then read -r workers < "$q/workers"; fi
+        if [ -f "$q/check-slot" ]; then read -r extra < "$q/check-slot"; fi
+        waiting=0
+        checks=0
+        for ticket in "$q"/wait-*-*; do
+            pid=${ticket##*-}
+            case "$pid" in ''|*[!0-9]*) continue ;; esac
+            if kill -0 "$pid" 2>/dev/null; then
+                waiting=$((waiting+1))
+                if { read -r light < "$ticket"; } 2>/dev/null && [ "$light" = yes ]; then
+                    checks=$((checks+1))
+                fi
+            fi
+        done
+        printf 'slots=%s workers=%s check-slot=%s waiting=%s light=%s pressure=%s\n' \
+            "$slots" "$workers" "$extra" "$waiting" "$checks" "$(build_pressure)"
+        exit 0 ;;
     --directory) echo "$q"; exit 0 ;;
     --check-slot)
         case "${2:-}" in on|off) ;; *) echo 'Choose on or off for the extra check slot.' >&2; exit 2 ;; esac
@@ -56,6 +78,7 @@ case "${1:-}" in
         printf '%s\n' "$2" > "$q/slots.$$"
         mv -f "$q/slots.$$" "$q/slots"
         exit 0 ;;
+    -*) echo 'Unrecognized build queue option.' >&2; exit 2 ;;
     '') echo 'Supply the compiler or test command and its arguments.' >&2; exit 2 ;;
 esac
 # Wrapping a whole build and its individual phases must not deadlock.
@@ -93,7 +116,7 @@ done
 # never preempted and the slot cap still applies to all commands.
 order=$start
 case "$kind" in check|lint) order=$((start-120000)) ;; esac
-# Only admit direct compiler checks to the extra slot. In particular a shell
+# Only admit direct compiler checks and lints to the extra slot. In particular a shell
 # command or test containing the word "check" must use a normal build slot.
 direct_check() {
     if [ "${1##*/}" = nice ]; then
@@ -105,7 +128,7 @@ direct_check() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --frozen|--all-errors|--offline) shift ;;
-            check) return 0 ;;
+            check|lint) return 0 ;;
             *) return 1 ;;
         esac
     done
