@@ -1,0 +1,189 @@
+/// Integration runs only against the project's checked provider repositories.
+/// A dirty checkout is preserved. Never stash or commit somebody's edits as
+/// an implicit side effect of pulling, synchronizing or switching a branch.
+namespace cloudproject
+
+priv fn blocked(commit: bool, switch_to: str) -> str {
+    let note = "Commit pending changes or confirm the required branch switch before integrating."
+    let consent = "{\"commit\":$commit,\"switchTo\":${nullable(switch_to)}}"
+    bw.put(result(note, "", []), "blocked", consent)
+}
+
+priv fn ensure_clean(guest: Guest, path: str) needs { GuestOps, Progress } fails { Error } {
+    let (changes, conflicts) = dirty(guest, path)?
+    if changes > 0 || conflicts > 0 || resolve(guest, path, "MERGE_HEAD")? != "" ||
+        resolve(guest, path, "REBASE_HEAD")? != "" || resolve(guest, path, "CHERRY_PICK_HEAD")? != "" {
+        fail problem(409, "CLOUD_DIRTY", "Finish the Git operation or commit pending changes on this checkout first.")
+    }
+}
+
+priv fn fetch_origin(guest: Guest, path: str) needs { GuestOps, Progress } fails { Error } {
+    let _ = git(guest, path, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin"])?
+}
+
+priv fn refresh_branches(mut machine: Machine, force: bool, check: bool) -> str needs { Access } fails { Error } {
+    let now = bw.now()
+    if check && !force && machine.fetched > 0 && now >= machine.fetched && now - machine.fetched < 300000 {
+        return "{\"fetched\":false,\"pulled\":false}"
+    }
+    let guest = start(machine.lease)?
+    for source in machine.sources {
+        if source.url == "" { continue }
+        let path = root(source.name)
+        verify_origin(guest, path, source.url)?
+        fetch_origin(guest, path)?
+    }
+    machine.fetched = now
+    // Account servers have no desktop auto-pull preference. Only pullCurrent
+    // can change HEAD in response to a default branch refresh.
+    if check { "{\"fetched\":true,\"pulled\":false}" } else { "true" }
+}
+
+priv fn branch_tip(guest: Guest, path: str, branch: str) -> str needs { Progress, GuestOps } fails { Error } {
+    let id = resolve(guest, path, ref_name(branch)?)?
+    if id == "" { fail problem(409, "CLOUD_BRANCH", "The requested base branch is no longer available.") }
+    id
+}
+
+priv fn integrate_tip(guest: Guest, path: str, tip: str, strategy: str) -> bool needs { GuestOps, Progress } fails { Error } {
+    if !commit_id(tip) { fail invalid() }
+    let old = head(guest, path)?
+    if old == tip { return false }
+    let args: Vec<str> = match strategy {
+        "merge" => ["merge", "--no-autostash", "--no-edit", "--no-overwrite-ignore", tip.clone()]
+        "rebase" => ["rebase", "--no-autostash", tip.clone()]
+        "pull" => ["merge", "--ff-only", "--no-autostash", "--no-edit", "--no-overwrite-ignore", tip.clone()]
+        _ => fail invalid()
+    }
+    ensure_clean(guest, path)?
+    checkpoint()?
+    // An integration failure may leave a merge/rebase in progress. Abort
+    // on the same verified checkout. Do not reset or discard files.
+    let outcome = GuestOps.run(guest, .Git, path, args)?
+    if outcome.code != 0 {
+        if strategy == "merge" || strategy == "rebase" {
+            let stopped = GuestOps.run(guest, .Git, path, [strategy.clone(), "--abort"])?
+            if stopped.code != 0 {
+                fail problem(409, "CLOUD_ROLLBACK", "Git could not confirm the integration was aborted. Inspect the checkout before retrying.")
+            }
+        }
+        fail problem(409, "CLOUD_INTEGRATE", "Could not integrate the branches. Check for conflicts or diverging commits.")
+    }
+    old != head(guest, path)?
+}
+
+priv fn pull_current(machine: Machine) -> str needs { Access } fails { Error } {
+    let guest = start(machine.lease)?
+    let plan: Vec<(str, str)> = []
+    for source in machine.sources {
+        if source.url == "" { continue }
+        let path = root(source.name)
+        verify_origin(guest, path, source.url)?
+        ensure_clean(guest, path)?
+        let name = current_branch(guest, path)?
+        let ref = git(guest, path, ["for-each-ref", "--format=%(upstream)", "refs/heads/$name"])?
+        let branch = std.text.strip_prefix(ref, "refs/remotes/origin/") ?? ""
+        if !branch_name(branch) { fail problem(409, "CLOUD_BRANCH", "This cloud branch does not track origin.") }
+        fetch_origin(guest, path)?
+        let tip = branch_tip(guest, path, "origin/$branch")?
+        let old = head(guest, path)?
+        if old == tip { continue }
+        let common = git(guest, path, ["merge-base", old.clone(), tip.clone()])?
+        if common == tip { continue }
+        if common != old { fail problem(409, "CLOUD_INTEGRATE", "Pull requires a fast-forward. Sync this branch first.") }
+        plan.push((path, tip))
+    }
+    for (path, tip) in plan { let _ = integrate_tip(guest, path, tip, "pull")? }
+    let message = if plan.is_empty() { "Already up to date." } else { "Pulled the latest changes." }
+    result(message, "", [])
+}
+
+priv struct Destination {
+    main: str
+    source: str
+    path: str
+    base: str
+    branch: str
+}
+
+/// Restrict merge and rebase to one repository. Abortable operations in one
+/// checkout cannot provide an atomic outcome across multiple repositories.
+priv fn destination(guest: Guest, machine: Machine, id: str) -> Destination needs { GuestOps, Progress } fails { Error } {
+    let one = problem(409, "CLOUD_REPOSITORY", "Integrate one repository at a time.")
+    if id != "" {
+        let tree = machine.trees[tree_index(machine, id)?]
+        if tree.repos.len() != 1 { fail one }
+        let item = tree.repos[0]
+        let main = root(item.source)
+        verify_origin(guest, main, source_url(machine, item.source))?
+        let path = verify_checkout(guest, machine, tree, item)?
+        let base = if item.base == "" { default_branch(guest, main)? } else { item.base.clone() }
+        return Destination { main, source: item.source.clone(), path, base, branch: item.branch.clone() }
+    }
+    let active: Vec<str> = []
+    for item in machine.sources { if item.url != "" { active.push(item.name.clone()) } }
+    if active.len() != 1 { fail one }
+    let source = active[0].clone()
+    let main = root(source)
+    verify_origin(guest, main, source_url(machine, source))?
+    Destination { main: main.clone(), source, path: main.clone(), base: default_branch(guest, main)?, branch: current_branch(guest, main)? }
+}
+
+priv fn sync_branch(machine: Machine, id: str, options: str) -> str needs { Access } fails { Error } {
+    if !fields(options, ["strategy", "commit"]) { fail invalid() }
+    let strategy = bw.text(options, "strategy")
+    if strategy != "merge" && strategy != "rebase" { fail invalid() }
+    let guest = start(machine.lease)?
+    let target = destination(guest, machine, id)?
+    let (changes, _) = dirty(guest, target.path)?
+    if !bw.flag(options, "commit") && changes != 0 { return blocked(true, "") }
+    ensure_clean(guest, target.path)?
+    let base = target.base.clone()
+    if !base.starts_with("origin/") && resolve(guest, target.path, "refs/heads/$base")? == "" {
+        base = "origin/$base"
+    }
+    if base.starts_with("origin/") { fetch_origin(guest, target.main)? }
+    let tip = branch_tip(guest, target.path, base)?
+    let changed = integrate_tip(guest, target.path, tip, strategy)?
+    let note = if changed { "Brought the base branch into the cloud checkout." } else { "Already up to date." }
+    result(note, "", [])
+}
+
+priv fn merge_branch(mut machine: Machine, id: str, options: str) -> str needs { Access } fails { Error } {
+    if !fields(options, ["commit", "switchMain"]) { fail invalid() }
+    let guest = start(machine.lease)?
+    let selected = destination(guest, machine, id)?
+    let base = std.text.strip_prefix(selected.base, "origin/") ?? selected.base.clone()
+    if !branch_name(base) || base == selected.branch || held_by(machine, selected.source, base) != "" { fail guest_error() }
+    let current = current_branch(guest, selected.main)?
+    let switch = current != base
+    let need = switch && id != "" && !bw.flag(options, "switchMain")
+    let (changed, _) = dirty(guest, selected.path)?
+    let commit = changed > 0 && !bw.flag(options, "commit")
+    if commit || need { return blocked(commit, if need { base.clone() } else { "" }) }
+    ensure_clean(guest, selected.path)?
+    ensure_clean(guest, selected.main)?
+    let tip = head(guest, selected.path)?
+    let _ = branch_tip(guest, selected.main, base)?
+    if switch { let _ = git(guest, selected.main, ["switch", "-q", "--no-overwrite-ignore", "--no-guess", base.clone()])? }
+    let moved = integrate_tip(guest, selected.main, tip, "merge") catch {
+        e => {
+            if switch {
+                let restored = GuestOps.run(guest, .Git, selected.main, ["switch", "-q", "--no-overwrite-ignore", "--no-guess", current.clone()])?
+                if restored.code != 0 {
+                    fail problem(409, "CLOUD_ROLLBACK", "The original cloud branch could not be restored. Check the active checkout.")
+                }
+            }
+            fail e
+        }
+    }
+    let note = if moved { "Merged into $base." } else { "$base already has everything." }
+    let warnings: Vec<str> = []
+    if id != "" {
+        match try remove_tree(mut machine, id, "{}") {
+            .Ok(_) => note.push(" Removed the worktree from the project.")
+            .Err(_) => warnings.push("The merge completed. The worktree was left open.")
+        }
+    }
+    result(note, "", warnings)
+}

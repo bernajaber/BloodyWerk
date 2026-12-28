@@ -1,0 +1,184 @@
+/// Only this layer can read a provider key or launch a local process. The
+/// selected wire URL is checked against operator-pinned HTTPS prefixes again
+/// here. Bearer, URL and body all travel on stdin. No shell or proxy is used.
+namespace cloudproject
+
+pub struct Config {
+    pub key_file: str
+    pub toolboxes: Vec<str>
+    pub forbidden_hashes: Vec<str> = []
+}
+
+pub struct Request {
+    pub base: str
+    pub path: str
+    pub method: str = "GET"
+    pub mime: str = "application/json"
+    pub body: str = ""
+    pub limit: u64 = 1_048_576
+}
+
+pub struct Reply {
+    pub status: u64
+    pub body: Vec<u8> = []
+}
+
+pub service Wire {
+    fn send(request: Request) -> Reply from {} fails { Error }
+}
+
+pub service Progress {
+    fn stage(stage: str, message: str)
+    fn cancelled() -> bool
+}
+
+pub layer Quiet: Progress {
+    fn stage(_stage: str, _message: str) {}
+    fn cancelled() -> bool { false }
+}
+
+priv fn checkpoint() needs { Progress } fails { Error } {
+    if Progress.cancelled() { fail problem(409, "CLOUD_CANCELLED", "The cloud operation was cancelled.") }
+}
+
+priv fn valid_host(host: str) -> bool {
+    if host.len() > 253 || !host.contains(".") || host.ends_with(".local") || host.ends_with(".localhost") ||
+        host.ends_with(".internal") || !std.text.is_ascii_alpha(host.byte(host.len() - 1)) { return false }
+    for part in host.split(".") {
+        if part.is_empty() || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return false }
+        for i in 0..part.len() {
+            if !std.text.is_ascii_alnum(part.byte(i)) && part.byte(i) != '-' { return false }
+        }
+    }
+    true
+}
+
+/// Only a fixed HTTPS hostname and, optionally, a literal service prefix.
+/// Never trust a toolbox origin simply because it appeared in a provider DTO.
+pub fn valid_base(base: str) -> bool {
+    if !clean(base, 512) || !base.starts_with("https://") || base.ends_with("/") { return false }
+    let parts = base[8..].clone().split("/")
+    if parts.is_empty() || !valid_host(parts[0]) { return false }
+    for i in 1..parts.len() { if !segment(parts[i]) { return false } }
+    true
+}
+
+priv fn credential_error() -> Error {
+    problem(503, "CLOUD_CREDENTIAL", "The server's cloud provider credential is unavailable.")
+}
+
+priv fn read_key(config: Config) -> str needs { std.sys.Fs } fails { Error } {
+    let file = config.key_file
+    let bad = credential_error()
+    if !clean(file, 4096) || !file.starts_with("/") || (std.sys.Fs.resolve(file) ?? "") != file { fail bad }
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) catch { _ => fail bad }
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd) catch { _ => fail bad }
+    let mode = meta.mode & 0o7777
+    if !(meta.kind is .File) || meta.nlink != 1 || (mode != 0o400 && mode != 0o600) { fail bad }
+    let raw = std.sys.Fs.read_regular_bounded_fd(fd, 4096) catch { _ => fail bad }
+    let key = (raw.to_str() ?? "").trim()
+    if key.len() < 24 { fail bad }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { fail bad }
+    }
+    if config.forbidden_hashes.contains(std.enc.hex_32(std.crypto.sha256(key))) { fail bad }
+    key
+}
+
+pub fn check_config(config: Config) needs { std.sys.Fs } fails { Error } {
+    if config.toolboxes.is_empty() || config.toolboxes.len() > 16 { fail invalid() }
+    for base in config.toolboxes { if !valid_base(base) { fail invalid() } }
+    let _ = read_key(config)?
+}
+
+priv fn trusted(request: Request, config: Config) -> bool {
+    if request.base != API && (!valid_base(request.base) || !config.toolboxes.contains(request.base)) { return false }
+    if request.method != "GET" && request.method != "POST" && request.method != "DELETE" { return false }
+    if request.limit < 1 || request.limit > 8 * 1024 * 1024 || !clean(request.mime, 160) ||
+        request.body.len() > 7 * 1024 * 1024 || request.body.contains("\0") { return false }
+    let path = request.path
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("..") || !clean(path, 12288) { return false }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '/' && c != '-' && c != '_' && c != '.' &&
+            c != '?' && c != '=' && c != '%' && c != '~' { return false }
+    }
+    true
+}
+
+priv fn curl_request(request: Request, key: str) -> (std.sys.Command, str) fails { Error } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.stderr = .Null
+    cmd.timeout_ns = 65_000_000_000
+    cmd.args = [
+        "--disable", "--globoff", "--silent", "--noproxy", "*", "--proto", "=https",
+        "--tlsv1.2", "--connect-timeout", "5", "--max-time", "60", "--max-filesize", "${request.limit}",
+        "--write-out", "\n%{http_code}", "--config", "-"
+    ]
+    let input = "url = ${bw.q("${request.base}${request.path}")}\nrequest = ${request.method}\n"
+    input.push("header = ${bw.q("Authorization: Bearer $key")}\nheader = \"X-Daytona-Source: rokura\"\n")
+    if request.body != "" {
+        let quoted = bw.q(request.body)
+        if quoted.len() > 9 * 1024 * 1024 { fail too_big() }
+        input.push("header = ${bw.q("Content-Type: ${request.mime}")}\ndata-raw = $quoted\n")
+    } else if request.method == "POST" {
+        input.push("header = \"Content-Length: 0\"\n")
+    }
+    (cmd, input)
+}
+
+priv fn execute_curl(cmd: std.sys.Command, input: str, limit: u64) -> Reply
+    needs { std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let deadline = std.sys.Clock.now().saturating_add(cmd.timeout_ns)
+    let child = std.sys.spawn_stdin(cmd) catch { _ => fail failed() }
+    child.write_all(input) catch {
+        _ => { std.sys.PipeChild.abort(move child); fail failed() }
+    }
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    loop {
+        if out.len() > limit + 4 || std.sys.Clock.now() >= deadline {
+            std.sys.PipeChild.abort(move child)
+            fail failed()
+        }
+        let n = child.read_within(mut out, 100_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            _ => { std.sys.PipeChild.abort(move child); fail failed() }
+        }
+        if n == 0 { break }
+    }
+    let status = std.sys.PipeChild.close_exit(move child) catch { _ => fail failed() }
+    let len = out.len()
+    if status != .Code(0) || len < 4 || len > limit + 4 || out.view_of()[len - 4] != '\n' { fail failed() }
+    let code = std.num.parse_u64(std.bytes.to_str(out.view_of()[len - 3..]) ?? "") ?? 0
+    if code < 200 || code > 599 || (code >= 300 && code < 400) { fail failed() }
+    out.truncate(len - 4)
+    Reply { status: code, body: std.bytes.Bytes.into_vec(move out) }
+}
+
+priv fn echoed(body: [u8], key: str) -> bool {
+    if std.bytes.find(body, 0, body.len(), key) < body.len() { return true }
+    // JSON escape sequences can hide a credential in a toolbox result.
+    if std.bytes.find(body, 0, body.len(), b"\\u") >= body.len() { return false }
+    let raw = std.bytes.to_str(body) catch { std.Malformed { .. } => return false }
+    let parsed = std.json.decode<std.json.Value>(raw) catch { std.json.Bad { .. } => return false }
+    parsed.encode().contains(key)
+}
+
+pub layer Live(config: Config): Wire needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn send(request: Request) -> Reply fails { Error } {
+        if !trusted(request, config) { fail denied() }
+        let key = read_key(config)?
+        let (cmd, input) = curl_request(request, key)?
+        let result = execute_curl(cmd, input, request.limit)?
+        // Refuse echoed credentials even when a toolbox incorrectly includes
+        // request headers in a successful response.
+        if echoed(result.body, key) { fail failed() }
+        result
+    }
+}

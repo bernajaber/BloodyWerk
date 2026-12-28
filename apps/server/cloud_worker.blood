@@ -1,0 +1,116 @@
+/// Provider calls can take longer than a heartbeat. Reuse the server's one
+/// active operation slot and its cancellation buffer so the poll loop can
+/// continue checking credentials, serving health and delivering notices.
+namespace server
+
+priv layer ProjectProgress(buffer: std.sync.Mutex<TurnBuffer>): cloudproject.Progress {
+    fn stage(stage: str, message: str) {
+        buffer.with { feed =>
+            if !feed.cancelled && feed.events.len() < 64 {
+                feed.events.push("{\"stage\":${bw.q(stage)},\"message\":${bw.q(message)}}")
+            }
+        }
+    }
+    fn cancelled() -> bool { buffer.with { feed => feed.cancelled } }
+}
+
+priv fn project_progress(mut state: State, job: CloudJob, buffer: std.sync.Mutex<TurnBuffer>) {
+    let events = buffer.with { feed => std.mem.replace<Vec<str>>(mut feed.events, []) }
+    if job.direct { return }
+    let id = bw.at(job.args, 0)
+    for row in events {
+        let event = bw.put(row, "projectId", id)
+        state.notices.push(Push { account: job.account.clone(), payload: "{\"name\":\"cloudProjectProgress\",\"payload\":$event}" })
+    }
+}
+
+priv fn cloud_refresh(config: Config, job: CloudJob, mut reply: Response)
+    needs { DataIO, std.sys.Clock, std.sys.Random, Dispatch } fails { Problem }
+{
+    let (root, cwd) = host_paths(config, job.account)?
+    let store = open_store(config, job.account, bw.now())?
+    if !restore_workspace(mut store, root)? { return }
+    commit_store(store)?
+    workspace_push(mut reply, job.account, root, cwd)
+    overlay_response(mut reply, store, "", "[]")
+}
+
+priv fn finish_cloud(config: Config, mut state: State, mut peers: Vec<Peer>, job: CloudJob, move reply: Response)
+    needs { DataIO, std.sys.Clock, std.sys.Random, Dispatch }
+{
+    if !job.direct {
+        let clear = "{\"projectId\":${bw.at(job.args, 0)},\"message\":\"\"}"
+        add_push(mut reply, job.account, "cloudProjectProgress", clear)
+        if job.method == "setupCloud" || job.method == "resetCloud" || job.method == "sendWorktreeToCloud" ||
+            job.method == "createWorktree" || job.method == "removeWorktree" || job.method == "renameWorktree" ||
+            job.method == "reorderWorktrees" || job.method == "checkoutLocal" || job.method == "mergeWorktree" ||
+            job.method == "mergeCurrent" || job.method == "syncWorktree" || job.method == "syncCurrent" || job.method == "pullCurrent" {
+            // A failed refresh must never replay a committed provider mutation.
+            cloud_refresh(config, job, mut reply) ?? ()
+        }
+    }
+    if turn_requester(state.active, peers) is .Some(index) {
+        if usable(config, state.registry, state.active.bearer_hash).is_none() { peers[index].closing = true }
+        else {
+            response_ready(mut peers[index], move reply, bw.now(), mut state.notices)
+            state.active = ActiveTurn {}
+            return
+        }
+    }
+    for notice in move reply.pushes { state.notices.push(move notice) }
+    state.active = ActiveTurn {}
+}
+
+priv fn run_cloud(config: Config, job: CloudJob, buffer: std.sync.Mutex<TurnBuffer>) -> Response
+    needs { DataIO, std.sys.Clock, std.sys.Random, cloudproject.Wire }
+{
+    provide { ProjectProgress(buffer), cloudproject.RemoteTools } { project_reply(config, job) }
+}
+
+priv fn run_queued_cloud(
+    config: Config, mut state: State, listener: std.os.Fd, mut poller: std.sys.Poller,
+    mut sockets: Vec<Option<std.os.Fd>>, mut peers: Vec<Peer>, signals: std.sys.SignalWatcher
+) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, DataIO, std.sys.Random, std.os.Libc,
+    std.sys.Signals, std.tasks.Tasks, Dispatch, OAuthTransport, cloudproject.Wire
+} fails { std.sys.IoError }
+{
+    let queued = std.mem.replace<Option<CloudJob>>(mut state.active.cloud, .None)
+    let .Some(job) = move queued else { return false }
+    state.active.project_busy = true
+    if cancelled_request(config, state, peers) {
+        finish_cloud(config, mut state, mut peers, job, cloud_disabled())
+        return false
+    }
+    let buffer = std.sync.Mutex.new<TurnBuffer>(TurnBuffer {})
+    let deadline = std.sys.Clock.now().saturating_add(CLOUD_TIMEOUT_MS * 1000000)
+    let stopped = false
+    let failure: Option<std.sys.IoError> = .None
+    let reply = scope {
+        let worker = fork {
+            let result = run_cloud(config, job, buffer)
+            buffer.with { feed => feed.done = true }
+            result
+        }
+        while !(buffer.with { feed => feed.done }) {
+            project_progress(mut state, job, buffer)
+            let signal = std.sys.Signals.try_recv(signals) catch { e => { failure = .Some(e); .None } }
+            if signal.is_some() { stopped = true }
+            if stopped || failure.is_some() || std.sys.Clock.now() >= deadline || cancelled_request(config, state, peers) {
+                buffer.with { feed => feed.cancelled = true }
+                // An in-flight provider call is bounded independently. Keep
+                // serving other accounts and health until the worker unwinds.
+                if stopped || failure.is_some() { break }
+            }
+            poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 15000000) catch {
+                e => { failure = .Some(e); buffer.with { feed => feed.cancelled = true }; break }
+            }
+        }
+        worker.join_ok()
+    }
+    project_progress(mut state, job, buffer)
+    let _ = buffer.into_inner()
+    finish_cloud(config, mut state, mut peers, job, move reply)
+    if failure is .Some(e) { fail e }
+    stopped
+}

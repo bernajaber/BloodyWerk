@@ -1,0 +1,167 @@
+namespace server
+
+priv bundle Projects = { cloudproject.Access, DataIO }
+
+priv fn project_failure(status: u64, code: str, message: str) -> cloudproject.Error {
+    cloudproject.Error { status, code: code.clone(), message: message.clone() }
+}
+
+priv fn no_machine() -> cloudproject.Error {
+    project_failure(404, "CLOUD_NOT_READY", "Set up this project's cloud machine first.")
+}
+
+priv fn unknown_machine() -> cloudproject.Error {
+    project_failure(403, "CLOUD_DENIED", "Cloud access denied.")
+}
+
+/// Save the allocation before starting or cloning. An interruption leaves a
+/// recoverable owned machine. Never replace a stopped or unreachable box just
+/// because a provider call failed. Backing storage uses its normal CAS check.
+priv fn reserve(mut store: Store, project: str, size: str, sources: Vec<cloudproject.Source>) -> cloudproject.Machine
+    needs { Projects } fails { Problem, cloudproject.Error }
+{
+    if store.db.machines.len() >= cloudproject.MAX_MACHINES {
+        fail project_failure(429, "CLOUD_LIMIT", "Reset or delete an unused cloud machine before creating another.")
+    }
+    let lease = cloudproject.allocate(store.owner, project, size)?
+    if store.db.machines.contains(lease.handle) { fail server_error() }
+    let machine = cloudproject.Machine { lease, sources: sources.clone() }
+    store.db.machines.insert(machine.lease.handle.clone(), machine.clone())
+    machine_changed(mut store, project)?
+    let revision = publish_store(store) catch {
+        err => {
+            // This operation alone created the machine. Recheck its private
+            // label before best-effort cleanup on a failed initial publication.
+            cloudproject.destroy(machine.lease) catch {
+                cloudproject.Error { .. } => fail problem(503, "Could not record or remove a new machine. Ask the operator to check the provider before retrying.")
+            }
+            fail err
+        }
+    }
+    store.revision = revision
+    store.dirty = false
+    machine
+}
+
+priv fn mark_ready(mut store: Store, mut machine: cloudproject.Machine) fails { Problem } {
+    if !machine.ready {
+        machine.ready = true
+        store.db.machines.insert(machine.lease.handle.clone(), machine.clone())
+        machine_changed(mut store, machine.lease.project)?
+    }
+}
+
+priv fn direct_call(mut store: Store, job: CloudJob, allow_exec: bool) -> str
+    needs { Projects } fails { Problem, cloudproject.Error }
+{
+    if job.method == "create" {
+        let size = cloudproject.create_size(job.args)?
+        let machine = reserve(mut store, "", size, [])?
+        cloudproject.prepare(machine)?
+        mark_ready(mut store, mut machine)?
+        return bw.q(machine.lease.handle)
+    }
+    if job.method == "listMachines" {
+        if !bw.items(job.args).is_empty() { fail bad_request() }
+        let items: Vec<str> = []
+        for key in store.db.machines.keys_view() {
+            let .Some(machine) = store.db.machines.get_view(key) else { fail corrupt_store() }
+            if machine.lease.project == "" { items.push(key.clone()) }
+        }
+        return std.json.encode(items)
+    }
+    let handle = bw.unquote(bw.at(job.args, 0))
+    if !cloudproject.valid_handle(handle) { fail unknown_machine() }
+    let .Some(machine) = store.db.machines.lookup(handle) else { fail unknown_machine() }
+    if !cloudproject.valid_machine(machine, job.account, handle) || machine.lease.project != "" { fail unknown_machine() }
+    let value = cloudproject.provider_call(machine.lease, job.method, job.args, allow_exec)?
+    if job.method == "delete" {
+        let _ = store.db.machines.remove(handle)
+        machine_changed(mut store, "")?
+    } else if job.method == "start" {
+        mark_ready(mut store, mut machine)?
+    }
+    value
+}
+
+priv fn setup_project(mut store: Store, job: CloudJob, project: str, handle: str)
+    needs { Projects } fails { Problem, cloudproject.Error }
+{
+    let id = bw.unquote(bw.at(job.args, 0))
+    let binding = job.extra
+    let machine = if handle != "" {
+        let .Some(known) = store.db.machines.lookup(handle) else { fail corrupt_store() }
+        if binding != "null" {
+            let desired = cloudproject.sources(project, binding)?
+            if std.json.encode(desired) != std.json.encode(known.sources) { fail reset_first() }
+        }
+        known
+    } else {
+        let source = cloudproject.sources(project, binding)?
+        let size = if bw.raw(project, "machineSize") == "null" { "medium" } else { bw.text(project, "machineSize") }
+        reserve(mut store, id, size, source)?
+    }
+    cloudproject.prepare(machine)?
+    mark_ready(mut store, mut machine)?
+}
+
+priv fn managed_call(mut store: Store, job: CloudJob) -> str needs { Projects } fails { Problem, cloudproject.Error } {
+    let id = bw.unquote(bw.at(job.args, 0))
+    if !cloudproject.identifier(id) { fail bad_request() }
+    let .Some(project) = cloud_project(store.db, id) else {
+        fail project_failure(404, "CLOUD_PROJECT", "Project not found. Upload the workspace before setting up cloud.")
+    }
+    let handle = project_handle(store.db, id)
+    if job.method == "setupCloud" {
+        setup_project(mut store, job, project, handle)?
+        return "null"
+    }
+    if job.method == "resetCloud" {
+        if handle == "" { return "null" }
+        let .Some(machine) = store.db.machines.lookup(handle) else { fail corrupt_store() }
+        cloudproject.destroy(machine.lease)?
+        let _ = store.db.machines.remove(handle)
+        machine_changed(mut store, id)?
+        return "null"
+    }
+    let .Some(machine) = store.db.machines.lookup(handle) else { fail no_machine() }
+    if !machine.ready { fail no_machine() }
+    match job.method {
+        // Nonempty lists are rejected before queuing. Server hosts exclusively
+        // support clearing the selection and never open a client's file path.
+        "setCloudSecretFiles" => return "null"
+        "cloudPreviewUrl" => return cloudproject.preview(machine.lease, bw.at(job.args, 1))?
+        "openCloudWorktreeLocally" => return cloudproject.open_worktree(machine, bw.unquote(bw.at(job.args, 1)), job.extra)?
+        _ => ()
+    }
+    let before = std.json.encode(machine.trees)
+    let fetched = machine.fetched
+    let value = if job.method == "sendWorktreeToCloud" {
+        cloudproject.send_worktree(mut machine, job.extra)?
+    } else { cloudproject.worktree_call(mut machine, job.method, job.args)? }
+    if before != std.json.encode(machine.trees) {
+        store.db.machines.insert(handle, machine)
+        machine_changed(mut store, id)?
+    } else if fetched != machine.fetched {
+        store.db.machines.insert(handle, machine)
+        store.dirty = true
+    }
+    value
+}
+
+priv fn project_request(config: Config, job: CloudJob) -> Response needs { Projects } fails { Problem, cloudproject.Error } {
+    if !cloud_allowed(config, job.account) { fail unknown_machine() }
+    let store = open_store(config, job.account, bw.now())?
+    let value = if job.direct { direct_call(mut store, job, config.cloud_exec)? } else { managed_call(mut store, job)? }
+    commit_store(store)?
+    let response = json(200, bw.ok(value))
+    sync_push(mut response, job.account, job.origin, store)
+    response
+}
+
+priv fn project_reply(config: Config, job: CloudJob) -> Response needs { Projects } {
+    project_request(config, job) catch {
+        cloudproject.Error { status, code, message } => cloud_error(code, message, status)
+        Problem { status, message, .. } => answer_error(problem(status, message))
+    }
+}

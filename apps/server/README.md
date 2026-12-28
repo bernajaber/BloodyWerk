@@ -8,7 +8,7 @@ See [API.md](API.md) for HTTP examples, sync formats, storage operations and com
 
 ## Build and verify
 
-Use Blood 0.0.25 from the workspace root. The build uses the workspace members `apps/server`, `packages/bw`, `packages/cloudstore`, `packages/protocol`, `packages/tasks`, `packages/workspace`, `packages/host` and the host’s transitive workspace dependencies.
+Use Blood 0.0.25 from the workspace root. The build uses the workspace members `apps/server`, `packages/bw`, `packages/cloudproject`, `packages/cloudstore`, `packages/protocol`, `packages/tasks`, `packages/workspace`, `packages/host` and the host’s transitive workspace dependencies.
 
 ```sh
 blood check apps/server
@@ -97,6 +97,26 @@ Set `BLOODYWERK_ENABLE_TURNS=1` and `BLOODYWERK_TURN_MODEL=provider/model` toget
 
 The server accepts a text prompt and optional project or thread IDs. It uses a per-profile working directory under `DATA_DIR/server/turn-work/`, even with `FOLDERS` configured. The host makes a single read-only model step without tools. The browser cannot supply model settings, secrets, endpoints, filesystem paths or tool grants through this endpoint. A scoped worker handles the provider while the server continues polling sockets. Only one turn can run at a time. See [API.md](API.md) for cancellation, limits and progress events.
 
+## Optional managed cloud projects
+
+Managed projects are disabled by default. Enabling account persistence or server turns does not grant machine access. A configured service can create billable Daytona resources. Use one active server for each backend and review the provider's quotas, retention policy and authorized accounts first.
+
+This feature requires Google sign-in, an HTTPS public origin and no shared folder. Use the exact environment names below. Aliases and desktop settings cannot enable the provider.
+
+| Variable | Required value |
+| --- | --- |
+| `BLOODYWERK_ENABLE_CLOUD_PROJECTS` | `1` to enable managed projects |
+| `BLOODYWERK_CLOUD_ACCOUNTS` | Comma-separated 16-character lowercase hex account IDs from authenticated `GET /api/me` replies. Wildcards are rejected. |
+| `BLOODYWERK_DAYTONA_API_KEY_FILE` | Absolute canonical path to a single-link regular file with mode 0400 or 0600, outside the state and web directories. Use a dedicated credential, distinct from operator, login and Google credentials. |
+| `BLOODYWERK_DAYTONA_TOOLBOX_URLS` | Comma-separated exact HTTPS toolbox base URLs approved by the operator, including any service prefix and excluding a trailing slash. No arbitrary ports, userinfo, query parameters or wildcards. |
+| `BLOODYWERK_ENABLE_CLOUD_EXEC` | Optional `1` for buffered commands on directly created guest machines. Defaults to `0`. The project workflow works with this disabled. |
+
+Access is account-specific. Check `GET /api/capabilities` with an account session. Upload or create a project with a public GitHub URL and invoke `setupCloud` with an empty file list. Desktop folder bindings and Git transfers require a separate opt-in on the [desktop](../../packages/remote/README.md#cloud-host-requirements). The service never reads a desktop file or invokes a project command on the server host.
+
+Setup reserves and records a private machine before preparing repositories. Retry an interrupted setup to reuse that machine. `ready` describes the prepared Git checkouts. There is no automated dependency installer or model setup thread. Use `resetCloud` before replacing a project's repositories or deleting the project. It destroys the machine and its linked checkouts, including changes that stayed in the cloud. Remove unused direct machines with the provider's `delete` operation. Disabling the feature alone does not delete provider resources.
+
+Only ownership and checkout metadata live in the account's private storage index. Client sync records cannot assign machines, set ownership labels or replace an active project's repository identities. Provider keys stay in the configured file. Keep private storage backups protected. A failed provider or storage call can require inspection before retrying an operation. See [API limits](API.md#managed-cloud-projects) and the [provider implementation](../../packages/cloudproject/README.md).
+
 ## Data and deployment
 
 The service creates `DATA_DIR/server` with mode 0700. In local mode it stores a versioned `registry.json` with account metadata and SHA-256 bearer digests, the owner profile in `owner/` (or `owner-<folder-digest>/` when a shared folder is configured), signed-in profiles in `accounts/<id>/`, isolated working directories in `working/`, and portable data in `sync/<id>/`. The registry allows 4,096 accounts and 4,096 device/session credentials with an 8 MiB limit. Tokens persist until revoked. Pending pairing codes and login attempts live only in memory. The process rejects malformed registries and insecure state directory modes. Once a directory has been initialized, local markers guard against silently recreating a missing registry or account index. Local data, including conversations, is sensitive and is stored in plaintext. Secret-bearing settings require the host’s OS credential vault. The supplied container has no unlocked vault, so settings that require a Keychain or Secret Service entry can fail there. Use OS access controls and encrypted storage.
@@ -149,8 +169,9 @@ BLOODYWERK_OPERATOR_FILE="$BLOODYWERK_TOKEN_FILE" docker compose -f apps/server/
 | `accounts.ts`, `account-gate.ts`, `account-hosts.ts`, `devices.ts`, `device-gate.ts` | `registry.blood` and `routes.blood` select identities, credentials and host roots |
 | `sign-in.ts`, `mcp-oauth-proxy.ts` | `sign_in.blood` and `oauth.blood` implement login and provider exchanges |
 | Authenticated turn extension | `turns.blood` and `turn_worker.blood` call `host.stream_server_turn` and publish progress through SSE |
+| Managed projects and Daytona | `cloud_policy.blood`, `cloud_projects.blood`, `cloud_registry.blood` and `cloud_worker.blood` use the `cloudproject` package |
 | PostgreSQL and GCS account storage | `backend.blood` delegates to the workspace’s `cloudstore` package |
 | Storage and sync adapters used by `server.ts` | `store.blood`, `sync.blood`, `meta.blood`, `blobs.blood`, `workspace.blood`, `storage.blood`, `scratchpad.blood`, `records.blood`, `thread_log.blood`, `patch.blood`, `search.blood` and `recovery.blood` |
 | `no-app.ts` and deployment files | Headless operation with optional trusted static files, local runtime images and native smoke checks |
 
-This port uses its own file, database and object formats. It does not automatically import legacy data. Managed cloud sandboxes, distributed event delivery, automatic job dispatch, hosted telemetry and a bundled browser app are outside this package. Socket I/O is nonblocking. Host RPC, storage and OAuth exchanges run synchronously on the poll loop and can delay other clients. The HTTP interface exposes a reviewed subset of host methods. See [API.md](API.md) for workspace conflict behavior and protocol differences.
+This port uses its own file, database and object formats. It does not automatically import legacy data. Interactive cloud terminals, distributed event delivery, automatic job dispatch, hosted telemetry and a bundled browser app are outside this package. Socket I/O is nonblocking. Host RPC, storage and OAuth exchanges run synchronously on the poll loop and can delay other clients. The HTTP interface exposes a reviewed subset of host methods. See [API.md](API.md) for workspace conflict behavior and protocol differences.

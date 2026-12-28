@@ -1,0 +1,170 @@
+/// Worktree uploads carry the incremental commit history plus a patch of the
+/// working tree. No branch push, temporary index, user Git config or shell.
+namespace remote
+
+priv fn safe_content(value: str, token: str) -> bool {
+    !value.contains("\0") && !value.contains(token) && knowledge.clean_text(value) == value && !looks_live(value)
+}
+
+priv fn check_changes(raw: str, token: str) -> Vec<str> fails { Error } {
+    let fields = raw.split("\0")
+    if fields.len() > 4097 || fields.len() % 2 == 0 || fields[fields.len() - 1] != "" { fail problem(LARGE_EDIT) }
+    let paths: Vec<str> = []
+    for i in 0..fields.len() / 2 {
+        let record = fields[i * 2]
+        let name = fields[i * 2 + 1]
+        let parts = record.split(" ")
+        if parts.len() != 5 || !record.starts_with(":") ||
+            !(parts[0] == ":100644" || parts[0] == ":100755" || parts[0] == ":000000") ||
+            !(parts[1] == "100644" || parts[1] == "100755" || parts[1] == "000000") ||
+            !(parts[4] == "M" || parts[4] == "A" || parts[4] == "D") || !cloudproject.transfer_path(name) ||
+            !safe_content(name, token) { fail problem(PRIVATE_EDIT) }
+        paths.push(name.clone())
+    }
+    paths
+}
+
+/// Inspect the objects Git will send, including intermediate commits. Looking
+/// only at the final diff would miss a secret added and then deleted.
+priv fn inspect_batch(folder: str, batch: Vec<str>, token: str, mut remaining: u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    if batch.is_empty() { return }
+    let input = "${std.text.join(batch, "\n")}\n"
+    let cmd = local_command(folder, ["cat-file", "--batch"])
+    let bytes = filter_bytes(cmd, input, remaining, "", LARGE_EDIT)?
+    let data = bytes.view_of()
+    remaining -= data.len()
+    let pos: u64 = 0
+    for hash in batch {
+        let end = std.bytes.find(data, pos, data.len(), b"\n")
+        if end < pos || end >= data.len() { fail problem(LOCAL_GIT) }
+        let header = std.bytes.to_str(data[pos..end]) catch { _ => fail problem(LOCAL_GIT) }
+        let parts = header.split(" ")
+        if parts.len() != 3 || parts[0] != hash { fail problem(LOCAL_GIT) }
+        let size = std.num.parse_u64(parts[2]) catch { _ => fail problem(LOCAL_GIT) }
+        pos = end + 1
+        if size >= data.len() - pos || data[pos + size] != '\n' { fail problem(LOCAL_GIT) }
+        if parts[1] == "commit" || parts[1] == "blob" {
+            let text = std.bytes.to_str(data[pos..pos + size]) catch { _ => fail problem(PRIVATE_EDIT) }
+            if !safe_content(text, token) { fail problem(PRIVATE_EDIT) }
+        } else if parts[1] != "tree" { fail problem(LOCAL_GIT) }
+        pos += size + 1
+    }
+    if pos != data.len() { fail problem(LOCAL_GIT) }
+}
+
+priv struct CommitRange {
+    base: str
+    tip: str
+}
+
+priv fn inspect_history(folder: str, commits: CommitRange, token: str) -> u64
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    let base = commits.base
+    let tip = commits.tip
+    if !cloudproject.commit_id(base) || !cloudproject.commit_id(tip) || local_tip(folder, base)? != base ||
+        local_tip(folder, tip)? != tip { fail problem(LOCAL_GIT) }
+    if base == tip { return 0 }
+    let _ = git_bytes(folder, ["merge-base", "--is-ancestor", base.clone(), tip.clone()])?
+    let range = "$base..$tip"
+    let count = std.num.parse_u64(git_line(folder, ["rev-list", "--count", range.clone(), "--"])?) ?? 0
+    if count == 0 || count > 256 { fail problem(LARGE_EDIT) }
+    let log = git_text(folder, ["log", "--format=", "--raw", "-z", "--no-renames", "--no-abbrev", "-m",
+        "--no-ext-diff", "--no-textconv", range.clone(), "--"])?
+    let _ = check_changes(log, token)?
+    let objects = git_text(folder, ["rev-list", "--objects", "--no-object-names", range, "--"])?.lines()
+    if objects.len() > 2048 { fail problem(LARGE_EDIT) }
+    // Bound the input pipe even if Git starts writing before reading every ID.
+    let remaining = 2 * cloudproject.MAX_TRANSFER
+    let batch: Vec<str> = []
+    for hash in objects {
+        if !cloudproject.commit_id(hash) { fail problem(LOCAL_GIT) }
+        batch.push(hash.clone())
+        if batch.len() == 64 {
+            inspect_batch(folder, batch, token, mut remaining)?
+            batch.clear()
+        }
+    }
+    inspect_batch(folder, batch, token, mut remaining)?
+    count
+}
+
+priv fn shared_base(tree: LocalTree) -> (str, str) needs { std.sys.Process } fails { Error } {
+    let def = local_default(tree.path)?
+    let name = std.text.strip_prefix(tree.base, "origin/") ?? tree.base.clone()
+    for branch in [tree.branch.clone(), name, def] {
+        if !cloudproject.branch_name(branch) { continue }
+        let remote = "refs/remotes/origin/$branch"
+        if local_tip(tree.path, remote)? == "" { continue }
+        let base = git_line(tree.path, ["merge-base", tree.head.clone(), remote]) ?? ""
+        if cloudproject.commit_id(base) { return (base, "origin/$branch") }
+    }
+    fail problem("Fetch the origin branches and choose a worktree with shared history.")
+}
+
+priv fn tracked_patch(tree: LocalTree, token: str) -> str needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { Error } {
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none"]
+    let check = args.clone()
+    for arg in ["--raw", "--no-abbrev", "-z", tree.head.clone(), "--"] { check.push(arg.clone()) }
+    let changes = git_text(tree.path, check)?
+    let files = check_changes(changes, token)?
+    if files.is_empty() { return "" }
+    for name in files {
+        let path = "${tree.path}/$name"
+        if maybe_stat(path)?.is_none() { continue }
+        let bytes = read_beneath(tree.path, name, cloudproject.MAX_TRANSFER) catch { _ => fail problem(PRIVATE_EDIT) }
+        let text = std.bytes.to_str(bytes) catch { _ => fail problem(PRIVATE_EDIT) }
+        if !safe_content(text, token) { fail problem(PRIVATE_EDIT) }
+    }
+    for arg in ["--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", tree.head.clone(), "--"] { args.push(arg.clone()) }
+    let patch = git_text(tree.path, args)?
+    if patch.contains("GIT binary patch") || !safe_content(patch, token) || git_text(tree.path, check)? != changes {
+        fail problem(PRIVATE_EDIT)
+    }
+    patch
+}
+
+/// Render a single new-file diff from a bounded, descriptor-pinned read.
+/// The pathname never becomes an argument to a local command.
+priv fn untracked_patch(folder: str, name: str, token: str) -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if !cloudproject.transfer_path(name) || !safe_content(name, token) || name.contains("\"") { fail problem(PRIVATE_EDIT) }
+    let bytes = read_beneath(folder, name, 1_000_000)?
+    let text = std.bytes.to_str(bytes) catch { _ => fail problem(PRIVATE_EDIT) }
+    if !safe_content(text, token) { fail problem(PRIVATE_EDIT) }
+    let out = "diff --git \"a/$name\" \"b/$name\"\nnew file mode 100644\n"
+    if text.is_empty() { return out }
+    let lines = text.split("\n")
+    let n = lines.len() - (if text.ends_with("\n") { 1 } else { 0 })
+    if n > 100000 { fail problem(LARGE_EDIT) }
+    out.push("--- /dev/null\n+++ \"b/$name\"\n@@ -0,0 +1,$n @@\n")
+    for i in 0..n { out.push("+${lines[i]}\n") }
+    if !text.ends_with("\n") { out.push("\\ No newline at end of file\n") }
+    out
+}
+
+priv fn upload_tree(repo: LocalRepo, tree: LocalTree, token: str) -> cloudproject.Upload needs { System } fails { Error } {
+    if !safe_content(repo.origin, token) || !safe_content(tree.branch, token) { fail problem(PRIVATE_EDIT) }
+    let (base, branch) = shared_base(tree)?
+    if !safe_content(branch, token) { fail problem(PRIVATE_EDIT) }
+    let _ = inspect_history(tree.path, CommitRange { base: base.clone(), tip: tree.head.clone() }, token)?
+    let bundle: Vec<u8> = if base == tree.head { [] } else {
+        git_bytes(tree.path, ["bundle", "create", "--version=2", "-q", "-", "$base..HEAD"])?
+    }
+    if !cloudproject.valid_bundle(bundle, base, tree.head) { fail problem(LOCAL_GIT) }
+    let patch = tracked_patch(tree, token)?
+    if patch.len() + bundle.len() > cloudproject.MAX_TRANSFER { fail problem(LARGE_EDIT) }
+    let names = git_text(tree.path, ["ls-files", "--others", "--exclude-standard", "-z", "--"])?.split("\0")
+    if names.len() > 2049 { fail problem(LARGE_EDIT) }
+    let skipped: u64 = 0
+    for name in names {
+        if name.is_empty() { continue }
+        let add = untracked_patch(tree.path, name, token) catch { Error { .. } => { skipped += 1; continue } }
+        if patch.len() + add.len() + bundle.len() > cloudproject.MAX_TRANSFER { skipped += 1; continue }
+        patch.push(add)
+    }
+    unchanged(repo, tree)?
+    cloudproject.Upload { version: 1, repository: repo.origin.clone(), branch: tree.branch.clone(), base_branch: branch,
+        base, head: tree.head.clone(), bundle: std.enc.base64_str(bundle, .Standard), patch: std.enc.base64_str(patch, .Standard), skipped }
+}

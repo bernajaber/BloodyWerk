@@ -1,0 +1,26 @@
+# Managed cloud projects
+
+This Blood library supplies the [account server](../../apps/server/README.md) and the [desktop account client](../remote/README.md). It has no independent host RPC surface. The desktop never receives a provider key. The account server binds every operation to an authenticated, explicitly allowed account.
+
+## Operations
+
+- `allocate(owner, project, size)` requests a private Daytona sandbox. The server saves the returned `Lease` in the owner's private index before calling `prepare(machine)`. Repeating setup reuses the same lease. The provider receives the standard `daytona-small`, `daytona-medium` or `daytona-large` snapshot, a 15-minute idle stop, one-day archive and five-day deletion intervals.
+- `start`, `stop`, `destroy` and `preview` check the provider ID and server-created ownership labels. Managed previews require an HTTPS Daytona origin without an embedded bearer or query string. The raw provider interface uses opaque handles and only accepts machines created outside a project. Its optional buffered exec runs in the selected sandbox.
+- `sources(project, binding)` validates supported GitHub forms and produces normalized repository identities. File-system roots use validated source names under `/home/daytona/workspace`. A registered desktop folder can supply a source ID, remote URL and branch. No local path is accepted as its repository identity.
+- `prepare` clones public repositories, validates existing checkouts and assigns a sandbox-local Git identity. Setup never runs a repository script, copies secrets, forwards GitHub credentials or starts a model. The service's `ready` state means that the checkouts were prepared.
+- `worktree_call` implements linked checkouts, labels, order, status, branch listing and switching, fetch, default-branch refresh, fast-forward pulls and branch integration. Worktree IDs select machine-private records. A freshly verified Git top level, shared Git directory, origin and branch must agree with those records. Merge and rebase require a clean single-repository target. Multi-repository operations can stop after a partial provider failure. Inspect status before retrying.
+- `send_worktree` and `open_worktree` exchange a v2 incremental Git bundle and, on upload, a patch. IDs are preserved by Git. A download contains commits and a count of pending cloud files. It never contains the uncommitted cloud files. See [desktop transfer policy](../remote/README.md#cloud-host-requirements).
+
+## Trust boundaries
+
+The `Wire` service carries typed control-plane and toolbox requests. Only `Live` knows the operator's private file. It invokes `/usr/bin/curl` over verified HTTPS with an empty environment and disabled default config, proxy and redirects. The fixed control URL is `https://app.daytona.io/api`. Every toolbox base must match a complete operator-approved HTTPS prefix. Headers and bodies travel through stdin. The service checks for echoed keys and returns fixed local diagnostics on errors.
+
+`RemoteTools` translates a closed set of Git, directory and transfer operations to the guest API. Input to the sandbox shell is quoted argument by argument. The server never executes the shell or opens a path taken from a provider request. `Progress` supplies cancellation checks and bounded startup messages. The server serializes provider mutations with its turn worker. A connection failure may leave an upstream operation already applied.
+
+The private index permits eight machines per account, eight sources per project and 32 linked worktrees per machine. This package currently supports public GitHub SHA-1 repositories, literal branch names and one repository per desktop transfer. It has no live agent setup thread, automatic dependency installation, Git push, interactive PTY, streaming exec, browser automation or automatic secret deployment.
+
+## Source mapping and verification
+
+The lifecycle and toolbox transport follow Werk's `packages/sandbox/src/cloud/daytona.ts` and `remote-provider.ts`. Project, worktree and transfer behavior follows `packages/host/src/cloud/cloud.ts`, `cloud-move.ts` and `handlers/cloud-handlers.ts`. The account worker owns configuration, admission control, storage and event delivery.
+
+Run `blood test packages/cloudproject --engine native --release` from the workspace root. Fixtures exercise the wire protocol over ephemeral loopback, disposable Git checkouts with synthetic bundles, linked worktrees, branch updates, ownership changes, cancellation and error handling. No live cloud service, deployment or account is used.

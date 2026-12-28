@@ -1,0 +1,224 @@
+namespace remote
+
+priv const FIXTURE_ORIGIN: str = "https://github.com/example-fixture/demo.git"
+priv const CLOUD_ID: str = "0123456789abcdef0123456789abcdef"
+priv const CAPS: str = r#"{"cloudProjects":true,"cloudWorktreeTransfer":1}"#
+
+priv fn fixture_checkout(home: str) -> (LocalRepo, LocalTree) needs { TestClient } fails { Error } {
+    let root = "$home/state"
+    let folder = "$home/demo"
+    let bundle = "$home/seed.bundle"
+    std.sys.Fs.write(bundle, std.enc.base64_decode_vec(SEED_DATA, .Standard) catch { _ => fail problem(LOCAL_GIT) }) catch {
+        _ => fail problem(STORAGE_ERROR)
+    }
+    let cmd = local_command(home, ["clone", "-q", "-b", "main", "--", bundle.clone(), folder.clone()])
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "GIT_ALLOW_PROTOCOL=file", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"])
+    let out = std.sys.run_bytes(cmd, 65536) catch { _ => fail problem(LOCAL_GIT) }
+    assert out.status == .Code(0)
+    let _ = git_bytes(folder, ["remote", "set-url", "origin", FIXTURE_ORIGIN.clone()])?
+    let _ = git_bytes(folder, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"])?
+    let prepared = "$home/local.bundle"
+    std.sys.Fs.write(prepared, std.enc.base64_decode_vec(LOCAL_DATA, .Standard) catch { _ => fail problem(LOCAL_GIT) }) catch {
+        _ => fail problem(STORAGE_ERROR)
+    }
+    let _ = git_bytes(folder, ["bundle", "unbundle", prepared])?
+    let _ = git_bytes(folder, ["update-ref", "refs/heads/fix", LOCAL_SHA.clone()])?
+    let input = "[{\"name\":\"Fixture App\",\"folders\":[${bw.q(folder)}]}]"
+    let id = bw.text(local_value(root, "createProject", input), "id")
+    let create = "[${bw.q(id)},{\"existing\":\"fix\"}]"
+    let opened = provide { std.sys.Env.Empty } { gitops.call("createWorktree", create, root, folder) }
+    assert bw.flag(opened, "ok")
+    let repo = local_repo(root, id)?
+    let tree = local_tree(repo, bw.text(bw.raw(opened, "value"), "worktreeId"))?
+    (repo, tree)
+}
+
+priv fn on_account(root: str) -> Client needs { TestClient } fails { Error } {
+    let dir = directory(root, true)?
+    client(dir, fixture_login(dir, true)?, "")?
+}
+
+priv fn transfer_reply(branch: str, base: str, tip: str, data: str) -> str {
+    std.json.encode(cloudproject.Arrival { version: 1, repository: FIXTURE_ORIGIN.clone(), branch: branch.clone(),
+        base: base.clone(), head: tip.clone(), bundle: data.clone(), dirty: 1 })
+}
+
+priv fn incoming(raw: str) needs { Fixture } {
+    Fixture.enqueue(200, CAPS)
+    Fixture.enqueue(200, bw.ok(raw))
+}
+
+priv fn outgoing_result(id: str) -> str {
+    "{\"message\":\"Sent work\",\"warnings\":[],\"conflicts\":[],\"worktreeId\":${bw.q(id)},\"blocked\":null}"
+}
+
+test "Managed worktree round trip resolves only the project registry and preserves local edits and commit hashes" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("remote-cloud-transfer")?
+        defer temp.close_quiet()
+        let home = temp.path()
+        let env = std.sys.EnvMap.from([("BLOODYWERK_CLOUD_TRANSFER_URL", FIXTURE_BASE)])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let (repo, tree) = fixture_checkout(home)?
+            let c = on_account(repo.root)?
+            let project = bw.q(repo.project)
+            let unrelated = "$home/unrelated"
+            assert bw.save("$unrelated/local.txt", "UNRELATED_CONTROLS")
+            let _ = git_bytes(unrelated, ["init", "--quiet", "--template=", "--initial-branch=other", "."])?
+            let send = "[$project,${bw.q(tree.id)}]"
+            let open = "[$project,\"$CLOUD_ID\"]"
+            incoming("null")
+            let setup = dispatch("setupCloud", "[$project,[]]", repo.root, unrelated)
+            assert bw.flag(setup, "ok")
+            let binding = bw.raw(Fixture.requests()[2].json, "cloudTransfer")
+            assert bw.text(binding, "url") == FIXTURE_ORIGIN && bw.text(binding, "branch") == "main"
+            assert bw.text(binding, "sourceId") == bw.text(selected_folder(repo.root, repo.project)?, "id")
+            assert !binding.contains(home)
+            assert bw.save("${tree.path}/draft.txt", "draft with no trailing newline")
+            assert bw.save("${tree.path}/a.txt", "working copy\n")
+            assert bw.save("${tree.path}/.env.local", "DEMO=private-fixture")
+            assert bw.save("${tree.path}/large.bin", "binary\0fixture")
+            assert bw.save("${tree.path}/unsafe.txt", "password = fake-long-fixture-value")
+            std.sys.Fs.symlink("$unrelated/local.txt", "${tree.path}/link")?
+            for name in [".env.local", "large.bin", "unsafe.txt", "link"] {
+                std.r#test.assert_msg((try untracked_patch(tree.path, name, c.session.token)).is_err(), "accepted $name")
+            }
+            incoming(outgoing_result(CLOUD_ID))
+            let sent = dispatch("sendWorktreeToCloud", send, repo.root, unrelated)
+            std.r#test.assert_msg(bw.flag(sent, "ok"), bw.text(sent, "error"))
+            assert bw.text(bw.raw(sent, "value"), "worktreeId") == CLOUD_ID
+            let req = Fixture.requests()[4]
+            assert req.cloud && req.path == "/api/call" && req.token == "fixture.bearer"
+            assert bw.raw(req.json, "args") == send && !req.json.contains(home) && !req.json.contains("fixture.bearer")
+            let upload = std.json.decode<cloudproject.Upload>(bw.raw(req.json, "cloudTransfer"))?
+            let seen = git_text(tree.path, ["ls-files", "--others", "--exclude-standard", "-z", "--"])?.split("\0")
+            assert upload.head == LOCAL_SHA && upload.base == BASE_SHA
+            // Count skipped files Git actually reported, excluding the draft
+            // and trailing NUL. The seed ignores .env.local.
+            assert upload.skipped >= 3 && upload.skipped + 2 == seen.len()
+            assert cloudproject.valid_bundle(std.enc.base64_decode_vec(upload.bundle, .Standard)?, BASE_SHA, LOCAL_SHA)
+            let patch = std.text.from_utf8(std.enc.base64_decode_vec(upload.patch, .Standard)?)?
+            assert patch.contains("working copy") && patch.contains("draft with no trailing newline")
+            assert !patch.contains("UNRELATED") && !patch.contains("private-fixture") && !patch.contains("fake-long")
+            // Real Git must accept the combined tracked and untracked patch.
+            let check = "$home/check"
+            let _ = git_bytes(repo.folder, ["worktree", "add", "-q", "--detach", check.clone(), LOCAL_SHA.clone()])?
+            assert bw.save("$home/check.patch", patch)
+            let _ = git_bytes(check, ["apply", "--binary", "--", "$home/check.patch"])?
+            assert bw.load("$check/draft.txt", "") == "draft with no trailing newline"
+            assert bw.load("$check/a.txt", "") == "working copy\n"
+            let arrival = transfer_reply("fix", LOCAL_SHA, CLOUD_SHA, CLOUD_DATA)
+            incoming(arrival)
+            let refused = dispatch("openCloudWorktreeLocally", open, repo.root, unrelated)
+            assert !bw.flag(refused, "ok") && bw.text(refused, "error").contains("local edits")
+            assert local_tip(tree.path, "HEAD")? == LOCAL_SHA && bw.load("${tree.path}/a.txt", "") == "working copy\n"
+            for name in ["draft.txt", ".env.local", "large.bin", "unsafe.txt", "link"] { std.sys.Fs.remove("${tree.path}/$name")? }
+            let _ = git_bytes(tree.path, ["restore", "--", "a.txt"])?
+            incoming(arrival)
+            let got = dispatch("openCloudWorktreeLocally", open, repo.root, unrelated)
+            std.r#test.assert_msg(bw.flag(got, "ok"), bw.text(got, "error"))
+            assert bw.text(bw.raw(got, "value"), "worktreeId") == tree.id
+            assert got.contains("Brought 1 commit") && got.contains("stayed in the cloud")
+            assert local_tip(tree.path, "HEAD")? == CLOUD_SHA && local_tip(repo.folder, "HEAD")? == BASE_SHA
+            assert bw.load("$unrelated/local.txt", "") == "UNRELATED_CONTROLS"
+            assert bw.text(bw.raw(Fixture.requests()[8].json, "cloudTransfer"), "head") == LOCAL_SHA
+            assert Fixture.gh_reads() == 0
+            for entry in std.sys.Fs.list(c.dir)? { assert !entry.name.starts_with("incoming-") }
+        }
+    }
+}
+
+test "Cloud import creates a new local tree and never picks a colliding branch or a remote path" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("remote-cloud-new")?
+        defer temp.close_quiet()
+        let env = std.sys.EnvMap.from([("BLOODYWERK_CLOUD_TRANSFER_URL", FIXTURE_BASE)])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let (repo, tree) = fixture_checkout(temp.path())?
+            let c = on_account(repo.root)?
+            let args = "[${bw.q(repo.project)},\"$CLOUD_ID\"]"
+            let value = transfer_reply("main", BASE_SHA, LOCAL_SHA, LOCAL_DATA)
+            for bad in [bw.put(value, "path", bw.q(tree.path)), bw.put(value, "branch", bw.q("../outside")),
+                bw.put(value, "repository", bw.q("https://github.com/example-fixture/other.git")),
+                bw.put(value, "bundle", bw.q(CLOUD_DATA)), bw.put(value, "version", "2")] {
+                incoming(bad)
+                assert !bw.flag(dispatch("openCloudWorktreeLocally", args, repo.root, tree.path), "ok")
+                assert local_trees(repo)?.len() == 1 && local_tip(repo.folder, "HEAD")? == BASE_SHA
+            }
+            incoming(value)
+            let result = dispatch("openCloudWorktreeLocally", args, repo.root, tree.path)
+            std.r#test.assert_msg(bw.flag(result, "ok"), bw.text(result, "error"))
+            let local = local_tree(repo, bw.text(bw.raw(result, "value"), "worktreeId"))?
+            assert local.id != tree.id && local.branch.starts_with("main-cloud-") && local.head == LOCAL_SHA
+            assert local_tip(repo.folder, "HEAD")? == BASE_SHA && local_tip(tree.path, "HEAD")? == LOCAL_SHA
+            incoming(transfer_reply("main", BASE_SHA, LOCAL_SHA, LOCAL_DATA))
+            assert !bw.flag(dispatch("openCloudWorktreeLocally", args, repo.root, tree.path), "ok")
+            assert local_trees(repo)?.len() == 2
+            assert linked_tree(c, repo, CLOUD_ID)?.is_some()
+        }
+    }
+}
+
+test "Transfer authority rejects the wrong account, unregistered paths and source changes before uploading" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("remote-cloud-boundary")?
+        defer temp.close_quiet()
+        let home = temp.path()
+        let (repo, tree) = fixture_checkout(home)?
+        let _ = on_account(repo.root)?
+        let send = "[${bw.q(repo.project)},${bw.q(tree.id)}]"
+        let open = "[${bw.q(repo.project)},\"$CLOUD_ID\"]"
+        let other = std.sys.EnvMap.from([("BLOODYWERK_CLOUD_TRANSFER_URL", "https://other.invalid")])?
+        provide { std.sys.Env.Fixed(move other) } {
+            assert !bw.flag(dispatch("sendWorktreeToCloud", send, repo.root, tree.path), "ok")
+            assert !bw.flag(dispatch("openCloudWorktreeLocally", open, repo.root, tree.path), "ok")
+        }
+        let env = std.sys.EnvMap.from([("BLOODYWERK_CLOUD_TRANSFER_URL", FIXTURE_BASE)])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert !bw.flag(dispatch("sendWorktreeToCloud", send.replace(tree.id, "unknown"), repo.root, tree.path), "ok")
+            assert !bw.flag(dispatch("openCloudWorktreeLocally", open.replace(repo.project, "unregistered"), repo.root, tree.path), "ok")
+            let fake = "$home/link"
+            std.sys.Fs.symlink(repo.folder, fake)?
+            let input = "[{\"name\":\"Link\",\"folders\":[${bw.q(fake)}]}]"
+            let linked = bw.text(local_value(repo.root, "createProject", input), "id")
+            assert !bw.flag(dispatch("openCloudWorktreeLocally", open.replace(repo.project, linked), repo.root, repo.folder), "ok")
+            let _ = git_bytes(repo.folder, ["remote", "set-url", "origin", "https://fake-user@github.com/example-fixture/demo.git"])?
+            for (method, tuple) in [("sendWorktreeToCloud", send.clone()), ("openCloudWorktreeLocally", open.clone())] {
+                let denied = dispatch(method, tuple, repo.root, tree.path)
+                assert !bw.flag(denied, "ok") && !denied.contains("fake-user")
+            }
+            assert Fixture.requests().len() == 1
+            let _ = git_bytes(repo.folder, ["remote", "set-url", "origin", FIXTURE_ORIGIN.clone()])?
+            assert bw.save("${tree.path}/a.txt", "Authorization: Bearer fixture.bearer\n")
+            Fixture.enqueue(200, CAPS)
+            let rejected = dispatch("sendWorktreeToCloud", send, repo.root, repo.folder)
+            assert !bw.flag(rejected, "ok") && !rejected.contains("fixture.bearer")
+            assert Fixture.requests().len() == 2 && Fixture.requests()[1].path == "/api/capabilities"
+            Fixture.enqueue(200, r#"{"cloudWorktreeTransfer":1,"cloudProjects":false}"#)
+            assert !bw.flag(dispatch("sendWorktreeToCloud", send, repo.root, tree.path), "ok")
+            assert Fixture.requests().len() == 3 && Fixture.requests()[2].path == "/api/capabilities"
+            let _ = git_bytes(repo.folder, ["config", "filter.example.required", "true"])?
+            assert (try local_repo(repo.root, repo.project)).is_err()
+        }
+    }
+}
+
+test "Registered repository URL projects have no local candidates and need no local checkout for setup" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("remote-cloud-url")?
+        defer temp.close_quiet()
+        let env = std.sys.EnvMap.from([("BLOODYWERK_CLOUD_TRANSFER_URL", FIXTURE_BASE)])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let root = temp.path()
+            let _ = on_account(root)?
+            let input = "[{\"name\":\"Repo\",\"sources\":[{\"kind\":\"repo\",\"url\":\"$FIXTURE_ORIGIN\"}]}]"
+            let id = bw.raw(local_value(root, "createProject", input), "id")
+            assert bw.save("$root/.env", "TEST=synthetic")
+            assert dispatch("cloudSecretCandidates", "[$id]", root, root) == bw.ok("[]")
+            Fixture.enqueue(200, bw.ok("null"))
+            assert dispatch("setupCloud", "[$id,[]]", root, root) == bw.ok("null")
+            assert Fixture.requests().len() == 2 && bw.raw(Fixture.requests()[1].json, "cloudTransfer") == "null"
+        }
+    }
+}

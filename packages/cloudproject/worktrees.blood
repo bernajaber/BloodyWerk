@@ -1,0 +1,197 @@
+namespace cloudproject
+
+priv fn select_source(machine: Machine, requested: str) -> Source fails { Error } {
+    for source in machine.sources {
+        if source.url != "" && (requested == "" || source.name == requested) { return source.clone() }
+    }
+    fail repository_error()
+}
+
+priv fn resolve(guest: Guest, path: str, ref: str) -> str needs { Progress, GuestOps } fails { Error } {
+    checkpoint()?
+    let res = GuestOps.run(guest, .Git, path, ["rev-parse", "--verify", "-q", "--end-of-options", "$ref^{commit}"])?
+    if res.code == 1 { return "" }
+    let value = res.text.trim()
+    if res.code != 0 || !commit_id(value) { fail guest_error() }
+    value
+}
+
+priv fn ref_name(branch: str) -> str fails { Error } {
+    if !branch_name(branch) { fail invalid() }
+    if branch.starts_with("origin/") { "refs/remotes/$branch" } else { "refs/heads/$branch" }
+}
+
+priv fn current_branch(guest: Guest, path: str) -> str needs { GuestOps, Progress } fails { Error } {
+    let value = git(guest, path, ["symbolic-ref", "--short", "HEAD"])?
+    if !branch_name(value) { fail guest_error() }
+    value
+}
+
+priv fn default_branch(guest: Guest, path: str) -> str needs { GuestOps, Progress } fails { Error } {
+    let full = git(guest, path, ["symbolic-ref", "refs/remotes/origin/HEAD"])?
+    let branch = std.text.strip_prefix(full, "refs/remotes/origin/") ?? ""
+    if !branch_name(branch) { fail guest_error() }
+    branch
+}
+
+priv fn verify_checkout(guest: Guest, machine: Machine, tree: Tree, repo: Checkout) -> str needs { Progress, GuestOps } fails { Error } {
+    let path = tree_path(tree.id, repo.source)
+    verify_origin(guest, path, source_url(machine, repo.source))?
+    let common = git(guest, path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    if common != "${root(repo.source)}/.git" || current_branch(guest, path)? != repo.branch { fail stale() }
+    path
+}
+
+priv fn add_repo(guest: Guest, id: str, item: Checkout, existing: bool) needs { GuestOps, Progress } fails { Error } {
+    let path = tree_path(id, item.source)
+    let args: Vec<str> = ["worktree", "add", "-q"]
+    if !existing {
+        args.push("--no-track")
+        args.push("-b")
+        args.push(item.branch.clone())
+    }
+    args.push(path.clone())
+    args.push(if existing { item.branch.clone() } else { item.commit.clone() })
+    let _ = git(guest, root(item.source), args)?
+}
+
+/// Roll back only linked checkouts created by this operation. Do not remove
+/// pre-existing branches or overwrite an existing checkout.
+priv fn rollback(guest: Guest, tree: Tree) needs { GuestOps } fails { Error } {
+    let incomplete = false
+    for repo in tree.repos {
+        let path = tree_path(tree.id, repo.source)
+        let removed = GuestOps.run(guest, .Git, root(repo.source), ["worktree", "remove", "--force", path]) catch {
+            Error { .. } => { incomplete = true; continue }
+        }
+        if removed.code != 0 { incomplete = true }
+    }
+    if incomplete {
+        fail problem(409, "CLOUD_ROLLBACK", "A newly created checkout could not be removed. Inspect the machine before retrying.")
+    }
+}
+
+priv fn create_tree(mut machine: Machine, input: str) -> str needs { Access } fails { Error } {
+    if machine.trees.len() >= MAX_TREES { fail too_big() }
+    if !fields(input, ["branch", "existing", "from", "placement", "name"]) { fail invalid() }
+    let branch = bw.text(input, "branch")
+    let existing = bw.text(input, "existing")
+    let from = bw.text(input, "from")
+    let title = bw.text(input, "name")
+    if (branch != "" && !branch_name(branch)) || (from != "" && !branch_name(from)) ||
+        (existing != "" && (!branch_name(existing) || branch != "" || from != "")) ||
+        (title != "" && !clean(title, 400)) { fail invalid() }
+    let id = opaque()?
+    let name = if existing != "" { std.text.strip_prefix(existing, "origin/") ?? existing.clone() }
+        else if branch != "" { branch.clone() } else { "werk/${id[..8]}" }
+    if !branch_name(name) || name.starts_with("origin/") { fail invalid() }
+    let guest = start(machine.lease)?
+    let tree = Tree { id: id.clone(), name: if title == "" { name.clone() } else { title }, created: bw.now(), repos: [] }
+    let planned: Vec<Checkout> = []
+    let use_existing = existing != "" && !existing.starts_with("origin/")
+    for source in machine.sources {
+        if source.url == "" { continue }
+        let path = root(source.name)
+        verify_origin(guest, path, source.url)?
+        let def = default_branch(guest, path)?
+        let base = if from != "" { from.clone() } else { "origin/$def" }
+        let start_ref = if existing != "" { ref_name(existing)? } else { ref_name(base)? }
+        let sha = resolve(guest, path, start_ref)?
+        if sha == "" || (!use_existing && resolve(guest, path, "refs/heads/$name")? != "") { fail guest_error() }
+        planned.push(Checkout { source: source.name.clone(), branch: name.clone(), base, commit: sha })
+    }
+    if planned.is_empty() { fail repository_error() }
+    Progress.stage("worktrees", "Creating the cloud worktree.")
+    mkdir(guest, tree_dir(id))?
+    for item in planned {
+        add_repo(guest, id, item, use_existing) catch { e => { rollback(guest, tree)?; fail e } }
+        tree.repos.push(item.clone())
+    }
+    machine.trees.push(tree)
+    result("Opened a cloud worktree on $name.", id, [])
+}
+
+priv fn remove_tree(mut machine: Machine, id: str, input: str) -> str needs { Access } fails { Error } {
+    let at = tree_index(machine, id)?
+    let tree = machine.trees[at].clone()
+    let force = bw.flag(input, "force")
+    let guest = start(machine.lease)?
+    // Preflight all repositories before removing any. A missing path from an
+    // interrupted removal is harmless. A different branch or origin is not.
+    let remove: Vec<Checkout> = []
+    for item in tree.repos {
+        let path = tree_path(id, item.source)
+        if !exists(guest, path)? { continue }
+        let _ = verify_checkout(guest, machine, tree, item)?
+        if !force && git(guest, path, ["status", "--porcelain", "--untracked-files=all"])?.len() > 0 {
+            fail problem(409, "CLOUD_DIRTY", "The worktree has changes. Commit or discard them first.")
+        }
+        remove.push(item.clone())
+    }
+    for item in remove {
+        let args: Vec<str> = ["worktree", "remove"]
+        if force { args.push("--force") }
+        args.push(tree_path(id, item.source))
+        let _ = git(guest, root(item.source), args)?
+    }
+    machine.trees.retain { row => row.id != id }
+    result("Removed the cloud worktree. Its branches are still on the machine.", "", [])
+}
+
+priv fn reorder(mut machine: Machine, raw: str) fails { Error } {
+    let ids = std.json.decode<Vec<str>>(raw) catch { _ => fail invalid() }
+    let seen: Vec<str> = []
+    let sorted: Vec<Tree> = []
+    for id in ids {
+        if seen.contains(id) { fail invalid() }
+        seen.push(id.clone())
+        sorted.push(machine.trees[tree_index(machine, id)?].clone())
+    }
+    let at: u64 = 0
+    for item in mut machine.trees {
+        if ids.contains(item.id) {
+            item = sorted[at].clone()
+            at += 1
+        }
+    }
+}
+
+pub fn worktree_call(mut machine: Machine, name: str, args: str) -> str needs { Access } fails { Error } {
+    if !machine.ready || machine.lease.project.is_empty() || machine.lease.project != bw.unquote(bw.at(args, 0)) ||
+        !valid_machine(machine, machine.lease.owner, machine.lease.handle) { fail stale() }
+    let second = bw.at(args, 1)
+    let third = bw.at(args, 2)
+    let id = bw.unquote(second)
+    match name {
+        "createWorktree" => {
+            if bw.raw(second, "placement") != "null" && bw.text(second, "placement") != "cloud" { fail invalid() }
+            create_tree(mut machine, second)?
+        }
+        "removeWorktree" => remove_tree(mut machine, id, third)?
+        "renameWorktree" => {
+            let label = bw.unquote(third).trim()
+            if !clean(label, 400) { fail invalid() }
+            let index = tree_index(machine, id)?
+            machine.trees[index].name = label
+            "null"
+        }
+        "reorderWorktrees" => { reorder(mut machine, second)?; "null" }
+        "fetchBranches" | "checkDefaultBranch" | "pullCurrent" => {
+            if second != "null" && second != "\"cloud\"" { fail invalid() }
+            if name == "pullCurrent" { pull_current(machine)? }
+            else { refresh_branches(mut machine, third == "true", name == "checkDefaultBranch")? }
+        }
+        "syncCurrent" | "mergeCurrent" => {
+            if third != "null" && third != "\"cloud\"" { fail invalid() }
+            if name == "syncCurrent" { sync_branch(machine, "", second)? }
+            else { merge_branch(mut machine, "", second)? }
+        }
+        "syncWorktree" | "mergeWorktree" => {
+            if !valid_handle(id) { fail invalid() }
+            if name == "syncWorktree" { sync_branch(machine, id, third)? }
+            else { merge_branch(mut machine, id, third)? }
+        }
+        "getWorktreeStatus" | "listBranches" | "listLocalBranches" | "checkoutLocal" => branch_call(machine, name, args)?
+        _ => fail invalid()
+    }
+}

@@ -1,0 +1,190 @@
+/// A lease is issued by the server. Its provider ID and ownership proof never
+/// enter a sync record or public DTO. Revalidate both identity and labels on
+/// cold starts and before every stop, destroy or connection to a toolbox.
+namespace cloudproject
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Lease {
+    pub owner: str
+    pub handle: str
+    pub project: str
+    priv provider_id: str
+    priv proof: str
+}
+
+pub struct Guest {
+    priv base: str
+    priv id: str
+}
+
+pub bundle Lifecycle = { Wire, Progress, std.sys.Clock }
+
+pub fn valid_lease(lease: Lease, owner: str, handle: str) -> bool {
+    identifier(owner) && lease.owner == owner && lease.handle == handle && valid_handle(handle) &&
+        (lease.project.is_empty() || identifier(lease.project)) && valid_handle(lease.proof) && identifier(lease.provider_id)
+}
+
+priv fn checked(reply: Reply) fails { Error } {
+    match reply.status {
+        401 | 403 => fail credential_error()
+        404 => fail missing()
+        429 => fail problem(429, "CLOUD_BUSY", "The cloud provider is busy. Try again later.")
+        s if s < 200 || s >= 300 => fail failed()
+        _ => ()
+    }
+}
+
+priv fn json_body(reply: Reply) -> str fails { Error } {
+    checked(reply)?
+    let raw = std.bytes.to_str(reply.body) catch { _ => fail failed() }
+    if !bw.unique_json(raw) { fail failed() }
+    raw
+}
+
+priv fn control(suffix: str, method: str, body: str) -> Reply needs { Wire, Progress } fails { Error } {
+    checkpoint()?
+    Wire.send(Request { base: API, path: "/sandbox$suffix", method: method.clone(), body: body.clone() })?
+}
+
+priv fn toolbox(guest: Guest, suffix: str) -> Request {
+    Request { base: guest.base.clone(), path: "/${guest.id}$suffix" }
+}
+
+priv fn labels(owner: str, project: str, proof: str) -> str {
+    let tag = if project.is_empty() { "desktop" } else { std.enc.hex_32(std.crypto.sha256(project)) }
+    "{\"app\":\"rokura\",\"account\":${bw.q(owner)},\"project\":${bw.q(tag)},\"instance\":${bw.q(proof)}}"
+}
+
+pub fn size_name(name: str) -> bool { name == "small" || name == "medium" || name == "large" }
+
+/// Split allocation and startup so the account store can publish ownership
+/// before a lengthy start or clone. Never replay a failed POST automatically.
+pub fn allocate(owner: str, project: str, size: str) -> Lease
+    needs { Wire, Progress, std.sys.Random } fails { Error }
+{
+    if !identifier(owner) || (!project.is_empty() && !identifier(project)) || !size_name(size) { fail invalid() }
+    let proof = opaque()?
+    let handle = opaque()?
+    let tags = labels(owner, project, proof)
+    let body = "{\"snapshot\":\"daytona-$size\",\"labels\":$tags,\"public\":false,\"autoStopInterval\":15,\"autoArchiveInterval\":1440,\"autoDeleteInterval\":7200}"
+    Progress.stage("creating", "Creating the cloud machine.")
+    let dto = json_body(control("", "POST", body)?)?
+    let id = bw.text(dto, "id")
+    if !identifier(id) { fail failed() }
+    Lease { owner: owner.clone(), handle, project: project.clone(), proof, provider_id: id }
+}
+
+priv fn verify(lease: Lease, dto: str) fails { Error } {
+    if bw.text(dto, "id") != lease.provider_id { fail denied() }
+    let tags = bw.raw(dto, "labels")
+    let wanted = labels(lease.owner, lease.project, lease.proof)
+    for key in bw.keys(wanted) {
+        if bw.text(tags, key) != bw.text(wanted, key) { fail denied() }
+    }
+}
+
+priv fn inspect(lease: Lease) -> str needs { Lifecycle } fails { Error } {
+    if !valid_lease(lease, lease.owner, lease.handle) { fail denied() }
+    for attempt in 0..3 {
+        let raw = control("/${lease.provider_id}", "GET", "") catch {
+            err => {
+                if err.status != 502 || attempt == 2 { fail err }
+                std.sys.Clock.sleep(std.time.millis(300 * (attempt + 1).to_i64()))
+                continue
+            }
+        }
+        if raw.status >= 500 && attempt < 2 {
+            std.sys.Clock.sleep(std.time.millis(300 * (attempt + 1).to_i64()))
+            continue
+        }
+        let dto = json_body(raw)?
+        verify(lease, dto)?
+        return dto
+    }
+    fail failed()
+}
+
+priv fn connecting(lease: Lease, dto: str) -> Guest needs { Lifecycle } fails { Error } {
+    let id = lease.provider_id
+    let base = bw.text(dto, "toolboxProxyUrl")
+    if base == "" {
+        let data = json_body(control("/$id/toolbox-proxy-url", "GET", "")?)?
+        base = bw.text(data, "url")
+    }
+    if base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    if !valid_base(base) { fail denied() }
+    let guest = Guest { id: id.clone(), base }
+    Progress.stage("connecting", "Connecting to the cloud machine.")
+    let deadline = std.sys.Clock.now().saturating_add(30_000_000_000)
+    for _ in 0..30 {
+        checkpoint()?
+        let probe = Wire.send(toolbox(guest, "/files/info?path=%2F"))?
+        if probe.status == 200 || probe.status == 404 { return guest }
+        // A 400 can mean the control plane is ahead of container networking.
+        if probe.status != 400 && probe.status < 500 { checked(probe)?; fail failed() }
+        if std.sys.Clock.now() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    fail failed()
+}
+
+pub fn start(lease: Lease) -> Guest needs { Lifecycle } fails { Error } {
+    Progress.stage("waking", "Waking the cloud machine.")
+    let deadline = std.sys.Clock.now().saturating_add(120_000_000_000)
+    let requested = false
+    for _ in 0..120 {
+        let dto = inspect(lease)?
+        match bw.text(dto, "state") {
+            "started" => return connecting(lease, dto)?
+            "stopped" | "archived" => {
+                if !requested {
+                    checked(control("/${lease.provider_id}/start", "POST", "")?)?
+                    requested = true
+                    continue
+                }
+            }
+            "starting" | "creating" | "pending" | "restoring" | "stopping" | "archiving" | "pulling_snapshot" | "building_snapshot" => ()
+            _ => fail failed()
+        }
+        if std.sys.Clock.now() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    fail failed()
+}
+
+pub fn stop(lease: Lease) needs { Lifecycle } fails { Error } {
+    let dto = inspect(lease)?
+    let state = bw.text(dto, "state")
+    if state == "stopped" || state == "archived" || state == "stopping" { return }
+    checked(control("/${lease.provider_id}/stop", "POST", "")?)?
+}
+
+pub fn destroy(lease: Lease) needs { Lifecycle } fails { Error } {
+    let _ = inspect(lease) catch { err => { if err.code == "CLOUD_MISSING" { return }; fail err } }
+    let res = control("/${lease.provider_id}", "DELETE", "")?
+    if res.status != 404 { checked(res)? }
+}
+
+/// Private preview bearer tokens must never be sent to an RPC client in a URL.
+/// A provider may instead authorize the browser using its own sign-in page.
+pub fn preview_url(url: str) -> bool {
+    if !clean(url, 2048) || !url.starts_with("https://") { return false }
+    let origin = std.text.strip_suffix(url, "/") ?? url.clone()
+    if !valid_base(origin) { return false }
+    let host = origin[8..].clone()
+    !host.contains("/") && (host.ends_with(".daytona.works") || host.ends_with(".daytona.work") ||
+        host.ends_with(".daytona.io") || host.ends_with(".daytona.app"))
+}
+
+pub fn preview(lease: Lease, port_raw: str) -> str needs { Lifecycle } fails { Error } {
+    let port = checked_port(port_raw)?
+    let _ = start(lease)?
+    let link = json_body(control("/${lease.provider_id}/ports/$port/preview-url", "GET", "")?)?
+    let url = bw.text(link, "url")
+    if !preview_url(url) || (bw.raw(link, "token") != "null" && bw.raw(link, "token") != "\"\"") ||
+        url.contains(lease.proof) {
+        fail problem(403, "CLOUD_PREVIEW", "The provider did not supply a credential-free HTTPS preview.")
+    }
+    bw.q(url)
+}

@@ -1,0 +1,135 @@
+/// Managed projects are a distinct capability. Cloud storage, legacy provider
+/// environment variables, account settings and EXTRA_METHODS cannot enable it.
+namespace server
+
+priv const CLOUD_TIMEOUT_MS: u64 = 210000
+priv const CLOUD_RATE: u64 = 60
+
+priv struct CloudHit {
+    account: str
+    at: u64
+}
+
+priv struct CloudJob {
+    account: str
+    method: str
+    args: str
+    extra: str = "null"
+    direct: bool = false
+    origin: str = ""
+}
+
+priv fn configured_projects(mut config: Config) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let enabled = std.sys.Env.var_non_empty("BLOODYWERK_ENABLE_CLOUD_PROJECTS") ?? "0"
+    let exec = std.sys.Env.var_non_empty("BLOODYWERK_ENABLE_CLOUD_EXEC") ?? "0"
+    if enabled == "0" && exec == "0" { return }
+    if enabled != "1" || (exec != "0" && exec != "1") {
+        fail problem(500, "Use 0 or 1 for cloud flags. Cloud exec also requires cloud projects.")
+    }
+    if config.sign_in != "google" || !config.public_url.starts_with("https://") || config.folders != "" {
+        fail problem(500, "Managed cloud projects require Google sign-in over HTTPS with no shared folder.")
+    }
+    let accounts = entries(std.sys.Env.var_non_empty("BLOODYWERK_CLOUD_ACCOUNTS") ?? "")
+    let deny = problem(500, "Set BLOODYWERK_CLOUD_ACCOUNTS to a list of permitted account IDs.")
+    if accounts.is_empty() || accounts.len() > MAX_IDENTITIES { fail deny }
+    for id in accounts { if !valid_id(id) { fail deny } }
+    let key_file = std.sys.Env.var_non_empty("BLOODYWERK_DAYTONA_API_KEY_FILE") ?? ""
+    if key_file.is_empty() || in_dir(config.data, key_file) { fail problem(500, "Use a separate private Daytona key file.") }
+    check_bearer_path(key_file, config)?
+    let bases = (std.sys.Env.var_non_empty("BLOODYWERK_DAYTONA_TOOLBOX_URLS") ?? "").split(",")
+    for item in mut bases { item = item.trim() }
+    let forbidden: Vec<str> = [config.operator_hash.clone(), config.login_hash.clone(), digest(config.google_secret)]
+    let provider = cloudproject.Config { key_file, toolboxes: bases, forbidden_hashes: forbidden }
+    cloudproject.check_config(provider) catch {
+        _ => fail problem(500, "Check BLOODYWERK_DAYTONA_API_KEY_FILE and BLOODYWERK_DAYTONA_TOOLBOX_URLS.")
+    }
+    config.cloud_accounts = accounts
+    config.cloud_provider = provider
+    config.cloud_exec = exec == "1"
+}
+
+priv fn cloud_allowed(config: Config, account: str) -> bool {
+    config.sign_in == "google" && config.folders == "" && config.public_url.starts_with("https://") &&
+        valid_id(account) && config.cloud_accounts.contains(account)
+}
+
+priv fn project_method(name: str) -> bool {
+    match name {
+        "setupCloud" | "setCloudSecretFiles" | "cloudSecretCandidates" | "resetCloud" |
+        "cloudPreviewUrl" | "sendWorktreeToCloud" | "openCloudWorktreeLocally" => true
+        _ => false
+    }
+}
+
+priv fn remote_tree_method(name: str) -> bool {
+    match name {
+        "getWorktreeStatus" | "createWorktree" | "renameWorktree" | "removeWorktree" | "reorderWorktrees" |
+        "listLocalBranches" | "listBranches" | "fetchBranches" | "checkoutLocal" | "checkDefaultBranch" |
+        "pullCurrent" | "syncCurrent" | "mergeCurrent" | "syncWorktree" | "mergeWorktree" => true
+        _ => false
+    }
+}
+
+priv fn cloud_error(code: str, message: str, status: u64) -> Response {
+    let error = bw.put(bw.err(message), "code", bw.q(code))
+    json(200, bw.put(bw.put(error, "status", "$status"), "sandboxError", "true"))
+}
+
+priv fn cloud_disabled() -> Response {
+    cloud_error("CLOUD_DISABLED", "Managed cloud projects are disabled for this account.", 403)
+}
+
+priv fn queue_cloud(config: Config, mut state: State, req: Request, who: Principal, raw: str, now: u64) -> Response
+    needs { std.sys.Random } fails { Problem }
+{
+    if who.operator || !cloud_allowed(config, who.account) { return cloud_disabled() }
+    let direct = req.path == "/api/cloud-provider"
+    let method = bw.text(raw, if direct { "op" } else { "name" })
+    let args = bw.raw(raw, "args")
+    if !args.starts_with("[") || !safe_field(method) || method.len() > 80 { fail bad_request() }
+    let extra = "null"
+    if direct {
+        if bw.keys(raw).len() != 2 { fail bad_request() }
+        match method {
+            "create" | "start" | "stop" | "delete" | "listMachines" | "previewUrl" | "readFile" |
+            "readBytes" | "writeFile" | "list" | "stat" => ()
+            "exec" => if !config.cloud_exec { return cloud_error("CLOUD_DENIED", "Cloud exec is disabled.", 403) }
+            _ => return cloud_error("CLOUD_ARGUMENT", "Unsupported managed provider operation.", 400)
+        }
+    } else {
+        if !project_method(method) && !remote_tree_method(method) { fail bad_request() }
+        for key in bw.keys(raw) {
+            if key != "name" && key != "args" && key != "cloudTransfer" { fail bad_request() }
+        }
+        args = match protocol.parse_args(method, args) {
+            .Ok(parsed) => parsed
+            .Err(_) => return cloud_error("CLOUD_ARGUMENT", "Invalid cloud method arguments.", 400)
+        }
+        if !cloudproject.identifier(bw.unquote(bw.at(args, 0))) { fail bad_request() }
+        extra = bw.raw(raw, "cloudTransfer")
+        let moving = method == "sendWorktreeToCloud" || method == "openCloudWorktreeLocally"
+        if moving && (extra == "null" || !cloudproject.identifier(bw.unquote(bw.at(args, 1)))) {
+            return cloud_error("CLOUD_DESKTOP", "Use an opted-in desktop to transfer a worktree.", 400)
+        }
+        if extra != "null" && ((!moving && method != "setupCloud") || !extra.starts_with("{") || extra.len() > 6 * MIB) {
+            fail bad_request()
+        }
+        if method == "cloudSecretCandidates" { return json(200, bw.ok("[]")) }
+        if (method == "setupCloud" || method == "setCloudSecretFiles") && !bw.items(bw.at(args, 1)).is_empty() {
+            return cloud_error("CLOUD_SECRETS", "Managed projects cannot copy secret files.", 403)
+        }
+    }
+    if state.active.ticket != "" { fail problem(409, "Another cloud operation or turn is in progress.") }
+    state.cloud_hits.retain { hit => hit.at > now || now - hit.at < 60000 }
+    let calls: u64 = 0
+    for hit in state.cloud_hits { if hit.account == who.account { calls += 1 } }
+    if calls >= CLOUD_RATE { fail problem(429, "Too many cloud requests. Try again later.") }
+    let ticket = random_token(16)?
+    state.cloud_hits.push(CloudHit { account: who.account.clone(), at: now })
+    let job = CloudJob { account: who.account.clone(), method, args, extra, direct, origin: req.origin.clone() }
+    state.active = ActiveTurn {
+        ticket: ticket.clone(), account: who.account.clone(), bearer_hash: req.bearer_hash.clone(),
+        cloud: .Some(move job)
+    }
+    Response { status: 200, deferred: ticket, wait_ms: CLOUD_TIMEOUT_MS }
+}

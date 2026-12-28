@@ -1,0 +1,195 @@
+/// Cloud moves carry no local path and no command. Unpushed commits travel in
+/// Git bundles and pending edits in a binary patch. Only committed work returns.
+namespace cloudproject
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Upload {
+    pub version: u64
+    pub repository: str
+    pub branch: str
+    pub base_branch: str
+    pub base: str
+    pub head: str
+    pub bundle: str
+    pub patch: str
+    pub skipped: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Arrival {
+    pub version: u64
+    pub repository: str
+    pub branch: str
+    pub base: str
+    pub head: str
+    pub bundle: str
+    pub dirty: u64
+}
+
+/// Require a v2 incremental bundle advertising only the requested HEAD. Git
+/// still has to verify and import the pack and check ancestry at the destination.
+pub fn valid_bundle(bytes: [u8], base: str, head: str) -> bool {
+    if !commit_id(base) || !commit_id(head) { return false }
+    if base == head { return bytes.is_empty() }
+    if bytes.is_empty() || bytes.len() > MAX_TRANSFER { return false }
+    let end = std.bytes.find(bytes, 0, std.num.min(65536, bytes.len()), b"\n\n")
+    if end >= 65536 || end + 14 > bytes.len() || bytes[end + 2..end + 6] != b"PACK" { return false }
+    let header = std.bytes.to_str(bytes[..end]) catch { std.Malformed { .. } => return false }
+    let lines = header.split("\n")
+    if lines.len() < 3 || lines.len() > 66 || lines[0] != "# v2 git bundle" || lines[lines.len() - 1] != "$head HEAD" { return false }
+    let prerequisite = false
+    for i in 1..lines.len() - 1 {
+        let line = lines[i]
+        if !line.starts_with("-") || line.len() < 41 || !line.is_char_boundary(41) ||
+            !commit_id(line[1..41].clone()) || (line.len() > 41 && line.byte(41) != ' ') { return false }
+        if line[1..41] == base { prerequisite = true }
+    }
+    prerequisite
+}
+
+pub fn arrival(raw: str, origin: str) -> Arrival fails { Error } {
+    if !bw.unique_json(raw) || raw.len() > 6 * 1024 * 1024 { fail invalid() }
+    let item = std.json.decode<Arrival>(raw) catch { _ => fail invalid() }
+    if item.version != 1 || origin.is_empty() || github(origin) != origin || item.repository != origin ||
+        !branch_name(item.branch) || item.dirty > 1_000_000 || !valid_bundle(canonical_data(item.bundle)?, item.base, item.head) {
+        fail invalid()
+    }
+    item
+}
+
+priv fn transfer_source(machine: Machine, url: str) -> Source fails { Error } {
+    if !machine.ready || machine.lease.project == "" || url == "" || !valid_machine(machine, machine.lease.owner, machine.lease.handle) {
+        fail stale()
+    }
+    for item in machine.sources { if item.url == url { return item.clone() } }
+    fail repository_error()
+}
+
+priv fn incoming(raw: str) -> Upload fails { Error } {
+    if raw.len() > 6 * 1024 * 1024 || !bw.unique_json(raw) { fail invalid() }
+    let data = std.json.decode<Upload>(raw) catch { _ => fail invalid() }
+    if data.version != 1 || !branch_name(data.branch) || data.branch.starts_with("origin/") ||
+        !branch_name(data.base_branch) || data.skipped > 100000 ||
+        data.repository == "" || github(data.repository) != data.repository { fail invalid() }
+    let bundle = canonical_data(data.bundle)?
+    let patch = canonical_data(data.patch)?
+    if bundle.len() + patch.len() > MAX_TRANSFER { fail too_big() }
+    if !valid_bundle(bundle, data.base, data.head) { fail invalid() }
+    data
+}
+
+priv fn transfer_file(guest: Guest, encoded: str, path: str) needs { GuestOps, Progress } fails { Error } {
+    let staged = "$path.b64"
+    defer { let _ = try GuestOps.run(guest, .Unlink, "", [staged.clone()]) }
+    GuestOps.put(guest, staged, encoded)?
+    let _ = run(guest, .Decode, "", [staged.clone(), path.clone()])?
+}
+
+priv fn import_bundle(guest: Guest, path: str, transfer: Upload) -> u64 needs { Access } fails { Error } {
+    let known = resolve(guest, path, transfer.base)?
+    if known == "" {
+        let _ = git(guest, path, ["fetch", "--quiet", "--no-tags", "origin"])?
+        if resolve(guest, path, transfer.base)? != transfer.base { fail guest_error() }
+    }
+    if transfer.base == transfer.head { return 0 }
+    let bundle = "$WORKDIR/.incoming-${opaque()?}.bundle"
+    defer { let _ = try GuestOps.run(guest, .Unlink, "", [bundle.clone()]) }
+    transfer_file(guest, transfer.bundle, bundle)?
+    let _ = git(guest, path, ["bundle", "verify", "--quiet", bundle.clone()])?
+    let refs = git(guest, path, ["bundle", "unbundle", bundle.clone()])?
+    if refs != "${transfer.head} HEAD" { fail guest_error() }
+    let _ = git(guest, path, ["merge-base", "--is-ancestor", transfer.base.clone(), transfer.head.clone()])?
+    count(git(guest, path, ["rev-list", "--count", "${transfer.base}..${transfer.head}", "--"])?)?
+}
+
+priv fn apply_patch(guest: Guest, path: str, encoded: str) needs { Access } fails { Error } {
+    if encoded == "" { return }
+    let patch = "$WORKDIR/.incoming-${opaque()?}.patch"
+    defer { let _ = try GuestOps.run(guest, .Unlink, "", [patch.clone()]) }
+    transfer_file(guest, encoded, patch)?
+    let _ = git(guest, path, ["apply", "--binary", "--whitespace=nowarn", "--", patch.clone()])?
+}
+
+priv fn plural(n: u64, label: str) -> str { if n == 1 { "1 $label" } else { "$n ${label}s" } }
+
+pub fn send_worktree(mut machine: Machine, raw: str) -> str needs { Access } fails { Error } {
+    if machine.trees.len() >= MAX_TREES { fail too_big() }
+    let data = incoming(raw)?
+    let source = transfer_source(machine, data.repository)?
+    let id = opaque()?
+    let guest = start(machine.lease)?
+    let main = root(source.name)
+    verify_origin(guest, main, data.repository)?
+    let branch = data.branch.clone()
+    if resolve(guest, main, "refs/heads/$branch")? != "" { branch = "$branch-cloud-${id[..4]}" }
+    if !branch_name(branch) { fail invalid() }
+    Progress.stage("worktrees", "Transferring the worktree to the cloud.")
+    let commits = import_bundle(guest, main, data)?
+    let item = Checkout { source: source.name.clone(), branch, base: data.base_branch.clone(), commit: data.head.clone() }
+    mkdir(guest, tree_dir(id))?
+    add_repo(guest, id, item, false)?
+    item.commit = data.base.clone()
+    let tree = Tree { id: id.clone(), name: data.branch.clone(), created: bw.now(), repos: [item] }
+    let path = tree_path(id, source.name)
+    apply_patch(guest, path, data.patch) catch { e => { rollback(guest, tree)?; fail e } }
+    let (changed, _) = dirty(guest, path) catch { e => { rollback(guest, tree)?; fail e } }
+    machine.trees.push(tree)
+    let info: Vec<str> = []
+    if commits > 0 { info.push(plural(commits, "unpushed commit")) }
+    if changed > 0 { info.push(plural(changed, "changed file")) }
+    let suffix = if info.is_empty() { "" } else { " with ${std.text.join(info, " and ")}" }
+    let warnings: Vec<str> = []
+    if data.skipped > 0 { warnings.push("Skipped ${plural(data.skipped, "untracked file")} for safety or size.") }
+    result("Sent ${data.branch} to the cloud$suffix.", id, warnings)
+}
+
+priv fn export_bundle(guest: Guest, path: str, base: str, tip: str) -> str needs { Access } fails { Error } {
+    if base == tip { return "" }
+    let bundle = "$WORKDIR/.outgoing-${opaque()?}.bundle"
+    defer { let _ = try GuestOps.run(guest, .Unlink, "", [bundle.clone()]) }
+    let _ = git(guest, path, ["bundle", "create", "--version=2", "-q", bundle.clone(), "$base..HEAD"])?
+    let bytes = GuestOps.get(guest, bundle)?
+    if !valid_bundle(bytes, base, tip) { fail guest_error() }
+    std.enc.base64_str(bytes, .Standard)
+}
+
+pub fn open_worktree(machine: Machine, id: str, raw: str) -> str needs { Access } fails { Error } {
+    if !fields(raw, ["version", "repository", "head"]) || bw.raw(raw, "version") != "1" { fail invalid() }
+    let since = bw.text(raw, "head")
+    if since != "" && !commit_id(since) { fail invalid() }
+    let source = transfer_source(machine, bw.text(raw, "repository"))?
+    let tree = machine.trees[tree_index(machine, id)?]
+    if tree.repos.len() != 1 || tree.repos[0].source != source.name { fail repository_error() }
+    let repo = tree.repos[0]
+    let guest = start(machine.lease)?
+    let path = verify_checkout(guest, machine, tree, repo)?
+    let tip = head(guest, path)?
+    let base = repo.commit.clone()
+    if since != "" {
+        // An existing local worktree must fast-forward, never rewind.
+        if resolve(guest, path, since)? != since { fail stale() }
+        base = since
+    } else {
+        // A local-only branch on the provider may have started from another
+        // unpublished commit. Send all commits since a shared origin ref.
+        let def = default_branch(guest, path)?
+        let branch = std.text.strip_prefix(repo.base, "origin/") ?? repo.base.clone()
+        let shared = ""
+        for name in [branch, def] {
+            if !branch_name(name) { continue }
+            let ref = "refs/remotes/origin/$name"
+            if resolve(guest, path, ref)? == "" { continue }
+            shared = git(guest, path, ["merge-base", tip.clone(), ref])?
+            if commit_id(shared) { break }
+        }
+        if !commit_id(shared) { fail stale() }
+        base = shared
+    }
+    let _ = git(guest, path, ["merge-base", "--is-ancestor", base.clone(), tip.clone()])?
+    let bundle = export_bundle(guest, path, base, tip)?
+    let (pending, _) = dirty(guest, path)?
+    let value = Arrival { version: 1, repository: source.url.clone(), branch: repo.branch.clone(), base, head: tip, bundle, dirty: pending }
+    std.json.encode(value)
+}

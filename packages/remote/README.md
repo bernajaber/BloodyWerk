@@ -2,7 +2,7 @@
 
 This Blood package implements the 13 Werk account RPCs and 7 cloud RPCs. The only public functions are `remote.methods()` and `remote.call(name, args, root, cwd)`. The latter accepts a JSON array encoded as a string and returns a serialized `{"ok":true,"value":…}` or `{"ok":false,"error":"…"}`. Method names are case sensitive.
 
-Supply an absolute, trusted, user-specific application state directory as `root` and the active project directory as `cwd`. The caller supplies `std.sys.Fs`, `std.sys.Env`, `std.sys.Clock`, `std.sys.Process`, `std.sys.Random`, `std.sys.Net` and `std.os.Libc`. The package depends on `bw` and `workspace`. It uses Blood's directory descriptor APIs and declares no custom externs.
+Supply an absolute, trusted, user-specific application state directory as `root` and the active project directory as `cwd`. The caller supplies `std.sys.Fs`, `std.sys.Env`, `std.sys.Clock`, `std.sys.Process`, `std.sys.Random`, `std.sys.Net` and `std.os.Libc`. The package depends on `bw`, `workspace`, `gitops`, `knowledge` and `cloudproject`. It uses Blood's directory descriptor APIs and declares no custom externs.
 
 ## RPCs
 
@@ -22,12 +22,12 @@ Supply an absolute, trusted, user-specific application state directory as `root`
 | `accountOptimizeStorage` | `[]` | Return before, after and saved bytes, migration and compression counts, removed asset count and elapsed milliseconds. |
 | `syncGhToken` | `[]` | Explicitly read the local GitHub CLI token and send it to the connected host's `updateSettings` RPC. Returns `{"status":"synced"}` or `{"status":"missing"}`. |
 | `cloudSecretCandidates` | `["project-id"]` | Local candidate paths, assignment counts, live-key hints and ignore flags. File contents stay local. |
-| `setupCloud` | `["project-id",[".env.local"]]` | Ask the host to set up the project with these file names. Returns `null`. |
-| `setCloudSecretFiles` | `["project-id",[]]` | Replace the selected file names on the host. Returns `null`. |
+| `setupCloud` | `["project-id",[]]` | Ask the account server to prepare a cloud machine for the project. Returns `null`. |
+| `setCloudSecretFiles` | `["project-id",[]]` | Clear the selection. The managed provider rejects nonempty selections. Returns `null`. |
 | `resetCloud` | `["project-id"]` | Ask the host to remove the project's machine and associated cloud worktrees. Returns `null`. |
 | `cloudPreviewUrl` | `["project-id",8080]` | Request a validated HTTPS URL for port 1–65535. |
-| `sendWorktreeToCloud` | `["project-id","worktree-id"]` | Request a worktree transfer on the connected host and return its validated `WorktreeResult`. |
-| `openCloudWorktreeLocally` | `["project-id","worktree-id"]` | Request the reverse operation on that host and return its `WorktreeResult`. |
+| `sendWorktreeToCloud` | `["project-id","worktree-id"]` | Send a registered linked tree to a new cloud worktree and return its `WorktreeResult`. |
+| `openCloudWorktreeLocally` | `["project-id","worktree-id"]` | Bring cloud commits into the linked local tree or a new one and return its `WorktreeResult`. |
 
 A caller can poll `accountStatus` or request cancellation from a second execution context. Other mutations use a nonblocking exclusive lock. Transfers run synchronously. Cancellation stops future work and cannot undo requests the server already committed. Repeat an explicit sync to resume from the latest manifest. There is no background transfer, sign-in upload, sign-out download, implicit GitHub credential submission or automatic retry after restarting the app.
 
@@ -59,7 +59,20 @@ The client uses the version 1 sync endpoints under `/api/sync/` for `manifest`, 
 
 The local candidate scan uses the project's first registered folder, three levels of subdirectories and up to 50 candidate files. It skips links, build directories and templates. A local Git repository can use the system Git `check-ignore` query. No secret file contents are sent by setup.
 
-The other cloud methods call the selected host's version 2 `/api/call` endpoint with the account bearer. The host must implement the operations and have access to its own project checkouts and cloud provider. A cloud-only host can reject desktop worktree moves and file selection. The Blood account server alone does not provision Daytona machines. This client does not run provider setup scripts, launch a sandbox browser, make Git changes on the calling computer or switch the whole application to a remote execution host. `cloudActive` means that this account completed its initial upload and is eligible for authenticated remote operations. Remote failures are returned as errors.
+The remaining cloud methods require a signed-in session and an acknowledged initial upload. They call the selected host's version 2 `/api/call` endpoint. `cloudActive` means this account completed that upload. The [account server](../../apps/server/README.md#optional-managed-cloud-projects) separately controls provider eligibility. The managed provider currently supports public GitHub repositories. It does not use the GitHub CLI or an account's GitHub token.
+
+### Desktop Git transfers
+
+Transfers and local folder bindings are disabled by default. Set `BLOODYWERK_CLOUD_TRANSFER_URL` to the exact canonical HTTPS server URL, including any deployment path and no trailing slash. The client checks `/api/capabilities` for `cloudProjects: true` and `cloudWorktreeTransfer: 1` before sending Git data. Use only a service you trust to receive repository contents. Changing the signed-in server disables this permission until the URLs match again.
+
+1. Create a project with a public repository URL or bind its first local folder to the canonical root of a trusted Git checkout with a GitHub origin. For a folder, fetch the remote-tracking default branch beforehand. Keep application state outside the checkout.
+2. Complete `accountSyncUpload` and call `setupCloud` with an empty file list. When folder transfer is enabled, the desktop supplies a source ID, canonical repository URL and default branch. The server receives no local path or secret file contents. URL-only projects need no desktop folder. Candidate discovery returns an empty list for them.
+3. Call `sendWorktreeToCloud` with the ID of a linked worktree registered to that project. The client re-resolves project and worktree IDs, checks Git's top level, shared Git directory, origin and current branch, and repeats those checks before transfer. No Git operation uses the RPC's caller-provided `cwd`. A v2 incremental bundle preserves unpushed commits. The patch carries tracked text edits and eligible nonignored, untracked text files up to 1,000,000 bytes each. Git's staged/unstaged distinction is not preserved. The client never pushes to origin.
+4. Call `openCloudWorktreeLocally` with the cloud worktree ID. Incoming objects are checked in a temporary bare repository. Only the validated reachable range is repacked for import. A private link keyed by account, server, project and cloud worktree binds the result to a particular local worktree. A clean linked checkout can fast-forward. A new link creates and registers a local worktree, using a fresh branch name when necessary. The main checkout stays on its current branch. Uncommitted cloud changes remain on the machine.
+
+Transfers currently support a single SHA-1 repository with a shared origin commit. They reject custom Git filters, includes and repository extensions, unsupported paths, links and suspicious committed or tracked content. Verified text history is bounded to 256 commits, 2,048 objects and 8 MiB of inspected object data. Bundle plus patch must fit in 4 MiB. Ineligible untracked files are skipped with a warning. Filename and content checks cannot detect every embedded secret. Review commits and drafts before authorizing a transfer. The client rejects unsolicited download fields, foreign origins, divergent histories and unsafe preview links.
+
+The desktop does not install project dependencies, launch a sandbox browser, run a cloud agent or switch the entire application to a remote execution host. The [provider package](../cloudproject/README.md) and [server API](../../apps/server/API.md#managed-cloud-projects) document setup, limits and error handling.
 
 ## Source mapping and verification
 
@@ -68,9 +81,9 @@ The implementation follows Werk's desktop `account.ts`, `account/` and `ipc/acco
 From the repository root, use the isolated wrapper with Blood 0.0.25.
 
 ```sh
-EXTRA_PKGS="workspace gitops" .local/verify remote check remote
-EXTRA_PKGS="workspace gitops" .local/verify remote lint remote
-BLOOD_NO_VERDICT_CACHE=1 EXTRA_PKGS="workspace gitops" .local/verify remote test remote
+EXTRA_PKGS="workspace gitops knowledge cloudproject" .local/verify remote check remote
+EXTRA_PKGS="workspace gitops knowledge cloudproject" .local/verify remote lint remote
+BLOOD_NO_VERDICT_CACHE=1 EXTRA_PKGS="workspace gitops knowledge cloudproject" .local/verify remote test remote
 ```
 
-The tests use fresh workspace roots, synthetic accounts, a process-local vault and scripted responses. They exercise a real loopback PKCE callback, system digest subprocesses, gzip transfers, error handling and cross-root workspace merges. When OpenSSL 3 is installed in a supported system path, a disposable HTTPS listener verifies curl's local CA acceptance and default rejection. The tests never use a live account, browser, Keychain entry, GitHub credential, Git operation or cloud provider.
+The tests use fresh workspace roots, synthetic accounts, a process-local vault and scripted responses. They exercise a real loopback PKCE callback, system digest subprocesses, gzip transfers, error handling and cross-root workspace merges. When OpenSSL 3 is installed in a supported system path, a disposable HTTPS listener verifies curl's local CA acceptance and default rejection. Transfer tests use local Git and static synthetic bundles in disposable directories. They verify both transfer directions, refusal on unrelated or changed checkouts, safe fast-forwards, ignored and sensitive files, and a colliding main branch name. Tests never use a live account, browser, Keychain entry, GitHub credential or cloud provider.

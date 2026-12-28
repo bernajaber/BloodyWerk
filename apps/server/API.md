@@ -35,7 +35,7 @@ Use the operator bearer on the auth routes or the Google-only login bearer descr
 {"name":"getWorkspace","args":[]}
 ```
 
-The server checks `protocol.names()`, rejects `protocol.local_only(name)`, enforces the per-mode method policy, validates `protocol.parse_args` and passes the encoded argument array to `host.call(name,args,root,cwd)`. A successful call returns `{"ok":true,"value":…}`. A binary value uses `{"$bytes":"AQID"}` with standard base64. Clients cannot set `root` or `cwd`. The account or owner determines both paths. In cloud modes the same public scratchpad calls use the account storage adapter after the same method and argument checks.
+For ordinary host calls the server checks `protocol.names()`, rejects `protocol.local_only(name)`, enforces the per-mode method policy, validates `protocol.parse_args` and passes the encoded argument array to `host.call(name,args,root,cwd)`. A successful call returns `{"ok":true,"value":…}`. A binary value uses `{"$bytes":"AQID"}` with standard base64. Clients cannot set `root` or `cwd`. The account or owner determines both paths. In cloud modes the same public scratchpad calls use the account storage adapter after the same method and argument checks.
 
 See `portable` and `workspace_mutation` in [rpc.blood](rpc.blood) and `scratchpad_rpc` in [scratchpad.blood](scratchpad.blood) for the default method list. It covers workspace and thread management, settings and catalog reads, local file and preview operations, scratchpad, reviews and selected knowledge operations. Upstream desktop-only calls and private host operations such as `appendEvents`, `runTurn` and automatic dispatch are inaccessible even through `EXTRA_METHODS`. Desktop model entry points such as `send`, `sendMessage`, `sendToThread`, `messageThread`, `startThread` and `askBtw` are always blocked. Use the opt-in text-only turn route. Process launch is outside the default list. The operator can explicitly extend the list in pairing mode. An `mcp` grant allows global list, remove, disable and save operations only. A saved server must use a plain HTTPS URL without credentials, query, fragment, headers or templates. Local commands, project configuration and browser login are excluded. Folder sources and custom worktree locations must stay within `FOLDERS`. Repository sources must be HTTPS URLs without inline credentials.
 
@@ -57,7 +57,7 @@ The POST stays open while a worker runs the trusted operator-selected model for 
 
 Send `POST /api/turn/cancel` with `{}` using the exact bearer that started the turn. The reply is `{"ok":true,"value":true}` when a matching turn received the cancellation request. Otherwise `value` is false. A caller disconnect, session revocation, server shutdown or the 120-second deadline also requests cancellation. A provider may already have received the prompt.
 
-One turn can run at a time across the service. Overlapping turns and most writes to the active account return HTTP 409. Health checks and event subscriptions remain available. The service allows ten starts per rolling minute, then returns HTTP 429 with `Retry-After: 60`. In cloud mode a changed account revision during inference prevents publishing over the newer index and returns HTTP 409. Inspect the native conversation and sync manifest before retrying.
+One turn or managed cloud operation can run at a time across the service. Overlapping turns and most writes to the active account return HTTP 409. Health checks and event subscriptions remain available. The service allows ten starts per rolling minute, then returns HTTP 429 with `Retry-After: 60`. In cloud mode a changed account revision during inference prevents publishing over the newer index and returns HTTP 409. Inspect the native conversation and sync manifest before retrying.
 
 ## Portable account sync
 
@@ -129,13 +129,47 @@ A workspace write checks all `expectedRev` values before changing the index. A f
 {"op":"workspace.write","args":[{"projects":{"put":[{"id":"p1","name":"New title","rev":2}],"delete":[],"expectedRev":{"p1":1},"order":["p1"]}}]}
 ```
 
+## Managed cloud projects
+
+The [operator configuration](README.md#optional-managed-cloud-projects) controls access for individual Google accounts. An eligible account sees `cloudProjects: true`, `cloudWorktreeTransfer: 1` and a boolean `cloudExec` in `GET /api/capabilities`. Use the account session bearer. Login and operator bearers cannot run projects.
+
+### Project calls
+
+Use `POST /api/call` and the version 2 header. The account worker handles these methods separately from generic host dispatch. It validates the public argument tuples and rejects unknown top-level fields. The first argument is always a project ID. A repository-backed project can start with `{"name":"setupCloud","args":["project-id",[]]}` after sync. For a folder, the opted-in desktop supplies a verified binding.
+
+| Method | Remaining arguments and behavior |
+| --- | --- |
+| `setupCloud`, `setCloudSecretFiles` | One empty file list. Nonempty lists are denied. Setup prepares the project and an empty selection clears the selection. |
+| `cloudSecretCandidates` | None. The server returns `[]`. Only a desktop scans a registered folder. |
+| `resetCloud` | None. Destroys the project's sandbox, including its cloud worktrees. Repeated reset is safe. |
+| `cloudPreviewUrl` | A port from 1 through 65535. Only credential-free provider HTTPS links are returned. |
+| `getWorktreeStatus`, `fetchBranches`, `pullCurrent` | Optional `"cloud"` placement. Pulls are fast-forward only. |
+| `checkDefaultBranch` | Optional `"cloud"` placement and force flag. Fetches at most once every five minutes unless forced. Never pulls automatically. |
+| `listBranches`, `listLocalBranches`, `checkoutLocal` | Werk branch tuples with cloud placement. Optional repository selectors are source names. |
+| `createWorktree` | A worktree input with optional `branch`, `from`, `existing`, `name` and `placement`. No adoption of caller paths. |
+| `renameWorktree`, `reorderWorktrees`, `removeWorktree` | Respectively a cloud tree ID and title, an ordered subset of IDs, or an ID and removal options. Forced removal can discard edits. |
+| `syncCurrent`, `mergeCurrent`, `syncWorktree`, `mergeWorktree` | Standard sync or merge input, with a cloud tree ID for linked worktrees. Integration requires a clean checkout and a single repository. The server will not auto-commit changes. |
+| `sendWorktreeToCloud`, `openCloudWorktreeLocally` | A worktree ID plus the desktop's versioned transfer envelope described below. |
+
+A `cloudTransfer` object alongside `name` and `args` is allowed only for the three desktop-bound operations. Setup accepts `{sourceId,url,branch}` for an existing folder source. Uploads carry `{version:1,repository,branch,baseBranch,base,head,bundle,patch,skipped}`. Download requests carry `{version:1,repository,head}` with an empty head for a new link. The response is `{version:1,repository,branch,base,head,bundle,dirty}`. Bundle and patch are canonical standard base64, at most 4 MiB combined after decoding. The [desktop client](../../packages/remote/README.md#cloud-host-requirements) converts a download to a local `WorktreeResult`. No endpoint accepts a server folder for these operations.
+
+`getWorkspace` and `getWorkspaceChanges` include managed machine state and cloud worktrees. The server issues a new full workspace cursor when this view changes. Subscribe to `/api/events` for account-scoped `cloudProjectProgress` events with `projectId`, `stage` and `message`. A final empty message clears progress. A project checkout does not enable cloud model execution.
+
+### Provider API
+
+`POST /api/cloud-provider` takes `{"op":"create","args":[{"labels":{},"size":"medium"}]}` or the same envelope for another operation. Creation returns an opaque handle. Supplied labels do not confer ownership. Direct machines are independent of project machines.
+
+- `listMachines []` lists the caller's direct handles. `start`, `stop` and `delete` take one handle. `previewUrl` takes a handle and port.
+- `readFile`, `readBytes`, `list` and `stat` take a handle and absolute guest path beneath `/home/daytona/workspace`. `readBytes` returns standard base64. `writeFile` additionally requires text. Each file is limited to 4 MiB.
+- `exec` requires the separate operator flag. It takes a handle, guest command and optional `{cwd,timeoutMs,maxOutputBytes}`. The limits are 55 seconds and 1 MiB of combined output, returned as `stdout` with empty `stderr` and the guest `exitCode`. No caller-provided environment or alternate shell is accepted. `/exec-stream` returns 404 so compatible clients can use the buffered call. Interactive PTY routes return 501.
+
+The disabled provider route returns 503 in account mode. Cloud operation failures use `{ok:false,error,code,status,sandboxError:true}` with a fixed diagnostic. HTTP framing, authentication, busy and rate errors use standard HTTP statuses. The per-account rate is 60 admitted operations per minute. Up to eight machines per account, eight sources per project and 32 worktrees per machine are supported. The worker requests cancellation on disconnect, revocation, shutdown or a 210-second deadline. An in-flight provider request can finish after cancellation. Mutating calls are never automatically replayed.
+
 ## OAuth, files and HTTP limits
 
 The MCP routes require a pairing-mode operator or device, or an account session. `GET` and `HEAD /oauth/mcp/client-metadata.json` return OAuth client metadata. `POST /oauth/mcp/<provider>/token` accepts URL-encoded `authorization_code` grants with `code`, `code_verifier` and an allowed `redirect_uri`, or `refresh_token` grants with `refresh_token` and optional `scope`. An optional `resource` is forwarded. The server supplies the configured client ID and secret. It forwards only selected fields to a fixed endpoint. `POST /oauth/mcp/github/revoke` takes `access_token` and optionally `refresh_token` and returns 204 on confirmation. Provider routes have a shared 30-request-per-minute limit and a 4 KiB form limit. The desktop callback is `http://127.0.0.1:33418/oauth/callback`. The host has no pending interactive MCP sign-in handler in this build, so `/oauth/mcp/callback` returns 404. Providers that require anonymous client metadata discovery cannot fetch the protected document directly.
 
 `GET` and `HEAD` serve files when `WEB_DIR` is set. When an HTTPS `PUBLIC_URL` is configured, web routes requested on another host redirect to that origin. API, health, preview and `/assets/` paths keep their own routing. Missing app routes fall back to `index.html` or `web.html`. Missing assets return 404. `/_preview/pending.attachments/<uuid>`, `/_preview/<thread-uuid>.attachments/<filename>` and `/_preview/<thread-uuid>.<preview-id>/<path>` serve staged files, allowed attachments and saved pages, with account-scoped blob fallback for saved content. Preview HTML has a sandbox CSP. `/_preview/kit/` maps `mermaid.js`, `elk.js` and `inter.woff2` to locally supplied `WEB_DIR/kit/mermaid.min.js`, `elk.bundled.js` and `inter-latin-wght-normal.woff2`, with the short names as fallbacks. No kit library is downloaded at runtime. Static files are limited to 50 MiB and support single byte ranges.
-
-`/api/cloud-provider` and its subpaths return 503 in account modes because this build has no managed sandbox provider. These endpoints are independent of PostgreSQL and GCS account storage.
 
 The server accepts up to 64 concurrent sockets, a 16 KiB request head, a 128 MiB aggregate socket buffer budget and a 4 MiB pending queue per event stream. Ordinary requests and responses have a 30-second deadline. HTTP/1.1 requires `Host`. Repeated headers, ambiguous body lengths, chunk extensions and trailers are rejected. `Expect: 100-continue` is honored after header authorization. Request size limits also apply to chunked transfers.
 
@@ -143,6 +177,7 @@ The server accepts up to 64 concurrent sockets, a 16 KiB request head, a 128 MiB
 | --- | --- | --- |
 | `/api/call`, `/api/sync/blob` | 25 MiB | 25 MiB on calls. Raw blobs require identity encoding. |
 | `/api/storage`, `/api/sync/meta` | 25 MiB | 128 MiB |
+| `/api/cloud-provider` | 10 MiB | 32 MiB |
 | `/api/sync/threads` | 30 MiB | 256 MiB |
 | `/api/sync/threads/fetch` | 1 MiB | 1 MiB |
 | `/api/sync/blobs-batch` | 25 MiB | 64 MiB |

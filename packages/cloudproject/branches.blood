@@ -1,0 +1,191 @@
+namespace cloudproject
+
+priv fn nullable(value: str) -> str { if value == "" { "null" } else { bw.q(value) } }
+
+priv fn held_by(machine: Machine, source: str, branch: str) -> str {
+    for tree in machine.trees {
+        for repo in tree.repos {
+            if repo.source == source && branch == repo.branch { return tree.name.clone() }
+        }
+    }
+    ""
+}
+
+priv fn branch_list(guest: Guest, machine: Machine, source: Source, local: bool, query: str) -> str
+    needs { GuestOps, Progress } fails { Error }
+{
+    let path = root(source.name)
+    verify_origin(guest, path, source.url)?
+    let def = default_branch(guest, path)?
+    let current = current_branch(guest, path)?
+    let args: Vec<str> = ["for-each-ref", "--sort=-committerdate", "--count=2000",
+        "--format=%(refname)%09%(committerdate:unix)", "refs/heads"]
+    if !local { args.push("refs/remotes/origin") }
+    let raw = git(guest, path, args)?
+    let rows: Vec<str> = []
+    let term = std.text.ascii_lower_str(query)
+    let names: Vec<str> = []
+    for line in raw.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 { continue }
+        if parts[0].starts_with("refs/heads/") { names.push(parts[0][11..].clone()) }
+    }
+    for line in raw.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 { continue }
+        let remote = parts[0].starts_with("refs/remotes/origin/")
+        let short = if remote { std.text.strip_prefix(parts[0], "refs/remotes/origin/") ?? "" }
+            else { std.text.strip_prefix(parts[0], "refs/heads/") ?? "" }
+        if !branch_name(short) || (remote && (local || names.contains(short))) { continue }
+        let name = if remote { "origin/$short" } else { short.clone() }
+        if !std.text.ascii_lower_str(name).contains(term) { continue }
+        let held = held_by(machine, source.name, short)
+        let row = "{\"name\":${bw.q(name)},\"isDefault\":${short == def}"
+        if local {
+            row.push(",\"heldBy\":${nullable(held)}}")
+        } else {
+            let at = std.num.parse_u64(parts[1]) ?? 0
+            if at > 9_007_199_254_740 { fail guest_error() }
+            let kind = if remote { "remote" } else { "local" }
+            let taken = if current == short { "Cloud" } else { held.clone() }
+            row.push(",\"kind\":\"$kind\",\"committedAt\":${at * 1000},\"taken\":${nullable(taken)}}")
+        }
+        rows.push(row)
+        if rows.len() >= 500 { break }
+    }
+    array(rows)
+}
+
+priv fn switch_branch(guest: Guest, machine: Machine, name: str, requested: str, create: bool) -> str
+    needs { GuestOps, Progress } fails { Error }
+{
+    if !branch_name(name) || name.starts_with("origin/") { fail invalid() }
+    let plan: Vec<(str, Vec<str>)> = []
+    for source in machine.sources {
+        if source.url == "" || (requested != "" && requested != source.name) { continue }
+        let path = root(source.name)
+        verify_origin(guest, path, source.url)?
+        ensure_clean(guest, path)?
+        if held_by(machine, source.name, name) != "" { fail guest_error() }
+        let local = resolve(guest, path, "refs/heads/$name")? != ""
+        let args: Vec<str> = ["switch", "-q", "--no-overwrite-ignore"]
+        if create {
+            if local { fail guest_error() }
+            args.push("-c")
+            args.push(name.clone())
+        } else if local {
+            args.push("--no-guess")
+            args.push(name.clone())
+        } else if resolve(guest, path, "refs/remotes/origin/$name")? != "" {
+            args.push("--track")
+            args.push("-c")
+            args.push(name.clone())
+            args.push("refs/remotes/origin/$name")
+        } else { continue }
+        plan.push((path, args))
+    }
+    if plan.is_empty() { fail guest_error() }
+    for (path, args) in plan { let _ = git(guest, path, args)? }
+    result("Switched the cloud checkout to $name.", "", [])
+}
+
+priv struct Counts {
+    dirty: u64 = 0
+    ahead: u64 = 0
+    behind: u64 = 0
+    conflicts: u64 = 0
+    unpushed: u64 = 0
+    moved: bool = false
+    missing: bool = false
+    unfinished: bool = false
+    repos: Vec<str> = []
+}
+
+priv fn counts_json(row: Counts) -> str {
+    let raw = "{\"dirty\":${row.dirty},\"ahead\":${row.ahead},\"behind\":${row.behind},\"missing\":${row.missing},\"conflicts\":${row.conflicts},\"unfinished\":${row.unfinished},\"unpushed\":${row.unpushed},\"movedFromBase\":${row.moved}}"
+    if row.repos.len() > 1 { raw = bw.put(raw, "repos", array(row.repos)) }
+    raw
+}
+
+priv fn dirty(guest: Guest, path: str) -> (u64, u64) needs { Progress, GuestOps } fails { Error } {
+    let raw = run(guest, .Git, path, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])?
+    let total: u64 = 0
+    let conflicts: u64 = 0
+    for row in raw.split("\0") {
+        if row == "" { continue }
+        if row.len() < 4 || row.byte(2) != ' ' || !row.is_char_boundary(2) { fail guest_error() }
+        total += 1
+        let xy = row[0..2].clone()
+        if xy.contains("U") || xy == "AA" || xy == "DD" { conflicts += 1 }
+    }
+    (total, conflicts)
+}
+
+priv fn count(raw: str) -> u64 fails { Error } {
+    let number = std.num.parse_u64(raw) catch { _ => fail guest_error() }
+    if number > 1_000_000_000 { fail guest_error() }
+    number
+}
+
+priv fn summarize(mut counts: Counts, guest: Guest, path: str, repo: Checkout) needs { Progress, GuestOps } fails { Error } {
+    let (changes, conflicts) = dirty(guest, path)?
+    let current = head(guest, path)?
+    let ahead: u64 = 0
+    if repo.base != "" {
+        let base = ref_name(repo.base)?
+        let distance = git(guest, path, ["rev-list", "--left-right", "--count", "$base...HEAD", "--"])?.split("\t")
+        if distance.len() != 2 { fail guest_error() }
+        counts.behind += count(distance[0])?
+        ahead = count(distance[1])?
+        counts.ahead += ahead
+    }
+    let unpushed = git(guest, path, ["rev-list", "--count", "HEAD", "--not", "--remotes=origin", "--"])?
+    counts.unpushed += count(unpushed)?
+    counts.dirty += changes
+    counts.conflicts += conflicts
+    if repo.commit != "" && repo.commit != current { counts.moved = true }
+    if conflicts > 0 || resolve(guest, path, "MERGE_HEAD")? != "" || resolve(guest, path, "REBASE_HEAD")? != "" {
+        counts.unfinished = true
+    }
+    counts.repos.push("{\"name\":${bw.q(repo.source)},\"branch\":${bw.q(repo.branch)},\"baseBranch\":${nullable(repo.base)},\"dirty\":$changes,\"ahead\":$ahead}")
+}
+
+priv fn status(guest: Guest, machine: Machine) -> str needs { Progress, GuestOps } fails { Error } {
+    let current = Counts {}
+    let first = ""
+    let def = ""
+    for source in machine.sources {
+        if source.url == "" { continue }
+        let path = root(source.name)
+        verify_origin(guest, path, source.url)?
+        let branch = current_branch(guest, path)?
+        let default = default_branch(guest, path)?
+        if first == "" { first = branch.clone(); def = default.clone() }
+        let info = Checkout { source: source.name.clone(), branch, base: "origin/$default", commit: "" }
+        summarize(mut current, guest, path, info)?
+    }
+    let by_id: Vec<str> = []
+    for tree in machine.trees {
+        let counts = Counts {}
+        for repo in tree.repos {
+            if !exists(guest, tree_path(tree.id, repo.source))? { counts.missing = true; continue }
+            let path = verify_checkout(guest, machine, tree, repo)?
+            summarize(mut counts, guest, path, repo)?
+        }
+        by_id.push("${bw.q(tree.id)}:${counts_json(counts)}")
+    }
+    "{\"git\":true,\"branch\":${nullable(first)},\"defaultBranch\":${nullable(def)},\"current\":${counts_json(current)},\"worktrees\":{${std.text.join(by_id, ",")}}}"
+}
+
+priv fn branch_call(machine: Machine, name: str, args: str) -> str needs { Access } fails { Error } {
+    let place = if name == "listBranches" || name == "checkoutLocal" { bw.at(args, 2) } else { bw.at(args, 1) }
+    if place != "null" && place != "\"cloud\"" { fail invalid() }
+    let guest = start(machine.lease)?
+    match name {
+        "getWorktreeStatus" => status(guest, machine)?
+        "listBranches" => branch_list(guest, machine, select_source(machine, "")?, false, bw.unquote(bw.at(args, 1)))?
+        "listLocalBranches" => branch_list(guest, machine, select_source(machine, bw.unquote(bw.at(args, 2)))?, true, "")?
+        "checkoutLocal" => switch_branch(guest, machine, bw.unquote(bw.at(args, 1)), bw.unquote(bw.at(args, 3)), bw.at(args, 4) == "true")?
+        _ => fail invalid()
+    }
+}

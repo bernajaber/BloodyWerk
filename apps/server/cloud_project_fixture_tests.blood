@@ -1,0 +1,128 @@
+/// A self-contained Daytona HTTP boundary. Handles only the fixed operations
+/// needed to provision a project. No credential, process or socket is used.
+namespace server
+
+priv const PROVIDER_PROXY: str = "https://guest.example.invalid/proxy"
+priv const MANAGED_ORIGIN: str = "https://github.com/example-fixture/demo.git"
+priv const MANAGED_META: str = r#"{"version":1,"collections":{"projects":[{"id":"p","name":"Demo","updatedAt":10,"sources":[{"id":"s","kind":"repo","name":"demo","url":"https://github.com/example-fixture/demo.git","branch":"main"}]}]},"documents":{},"logs":{}}"#
+
+priv struct ProviderState {
+    requests: Vec<cloudproject.Request> = []
+    labels: str = ""
+    status: str = ""
+    cloned: bool = false
+    refuse_clone: bool = false
+    other_owner: bool = false
+}
+
+priv service ProviderFixture {
+    fn requests() -> Vec<cloudproject.Request>
+    fn owner_changed()
+    fn block_clone(active: bool)
+}
+
+priv fn provider_response(status: u64, body: str) -> cloudproject.Reply {
+    cloudproject.Reply { status, body: std.bytes.of_str(body) }
+}
+
+priv fn fake_tool(mut provider: ProviderState, payload: str) -> cloudproject.Reply {
+    let command = bw.text(payload, "command")
+    let response = ""
+    if command.contains("clone") {
+        if provider.refuse_clone { return provider_response(502, "fixture-provider-private-error") }
+        provider.cloned = true
+    } else if command.contains("--show-toplevel") {
+        response = "${cloudproject.WORKDIR}/demo\n"
+    } else if command.contains("get-url") { response = "$MANAGED_ORIGIN\n" }
+    else if command.contains("rev-parse") { response = "691c568314e5dfc008426af7da0232eae80db2e3\n" }
+    else if !command.contains("mkdir -p") && !command.contains("config") {
+        return provider_response(400, "fixture-provider-private-error")
+    }
+    provider_response(200, "{\"exitCode\":0,\"result\":${bw.q(response)}}")
+}
+
+priv fn fixture_wire(mut provider: ProviderState, request: cloudproject.Request) -> cloudproject.Reply {
+    provider.requests.push(request.clone())
+    if request.base == "https://app.daytona.io/api" {
+        if request.path == "/sandbox" && request.method == "POST" {
+            provider.labels = bw.raw(request.body, "labels")
+            provider.status = "started"
+            return provider_response(201, r#"{"id":"private-box"}"#)
+        }
+        if provider.status == "deleted" || provider.status == "" { return provider_response(404, "{}") }
+        if request.path == "/sandbox/private-box" {
+            if request.method == "DELETE" { provider.status = "deleted"; return provider_response(204, "") }
+            let labels = if provider.other_owner { bw.put(provider.labels, "account", bw.q("different")) } else { provider.labels.clone() }
+            return provider_response(200, "{\"id\":\"private-box\",\"state\":${bw.q(provider.status)},\"labels\":$labels,\"toolboxProxyUrl\":\"$PROVIDER_PROXY\"}")
+        }
+        if request.method == "POST" {
+            if request.path.ends_with("/stop") { provider.status = "stopped"; return provider_response(200, "{}") }
+            if request.path.ends_with("/start") { provider.status = "started"; return provider_response(200, "{}") }
+        }
+        if request.path.ends_with("/ports/8080/preview-url") {
+            return provider_response(200, r#"{"url":"https://demo-preview.daytona.works/"}"#)
+        }
+    }
+    if request.base == PROVIDER_PROXY && provider.status == "started" {
+        if request.path == "/private-box/files/info?path=%2F" { return provider_response(200, "{}") }
+        if request.path.ends_with("/process/execute") { return fake_tool(mut provider, request.body) }
+        if request.path.contains("/files/info?path=") { return provider_response(if provider.cloned { 200 } else { 404 }, "{}") }
+    }
+    provider_response(400, "fixture-provider-private-error")
+}
+
+priv layer TestProvider: cloudproject.Wire, ProviderFixture {
+    let data: std.sync.Mutex<ProviderState> = std.sync.Mutex.new(ProviderState {})
+    fn send(request: cloudproject.Request) -> cloudproject.Reply fails { cloudproject.Error } {
+        data.with { provider => fixture_wire(mut provider, request) }
+    }
+    fn requests() -> Vec<cloudproject.Request> { data.with { provider => provider.requests.clone() } }
+    fn owner_changed() { data.with { provider => provider.other_owner = true } }
+    fn block_clone(active: bool) { data.with { provider => provider.refuse_clone = active } }
+}
+
+priv bundle ProjectTest = {
+    DataIO, std.sys.Random, std.sys.Clock, std.os.Libc, Dispatch, OAuthTransport,
+    cloudproject.Wire, ProviderFixture, std.r#test.Asserts
+}
+
+priv fn fixture_account(config: Config, mut state: State, subject: str) -> (str, Request)
+    needs { ProjectTest } fails { Problem }
+{
+    let account = Login { issuer: issuer_for(config), subject: subject.clone(), email: "$subject@example.invalid", name: "Demo" }
+    let session = response_text(sign_in(config, mut state.registry, account, "Test", bw.now())?)
+    let id = bw.text(bw.raw(session, "account"), "id")
+    let req = Request { bearer_hash: digest(bw.text(session, "token")), method: "POST", path: "/api/call", version: "2", origin: "test" }
+    (id, req)
+}
+
+/// Exercise real credential resolution, admission control, worker dispatch,
+/// progress and persistence. An unexpected immediate error stays observable.
+priv fn invoke_project(config: Config, mut state: State, req: Request, raw: str) -> str needs { ProjectTest } fails { Problem } {
+    state.notices.clear()
+    let answer = route(config, mut state, req, raw, bw.now())?
+    if answer.deferred == "" { return response_text(answer) }
+    assert answer.wait_ms == CLOUD_TIMEOUT_MS && answer.deferred == state.active.ticket
+    let .Some(job) = std.mem.replace<Option<CloudJob>>(mut state.active.cloud, .None) else { fail server_error() }
+    let buffer = std.sync.Mutex.new<TurnBuffer>(TurnBuffer {})
+    let response = run_cloud(config, job, buffer)
+    project_progress(mut state, job, buffer)
+    let _ = buffer.into_inner()
+    let body = response_text(response)
+    let peers: Vec<Peer> = []
+    finish_cloud(config, mut state, mut peers, job, move response)
+    for notice in state.notices {
+        assert notice.account == job.account && !notice.payload.contains("private-box")
+        assert !notice.payload.contains("instance") && !notice.payload.contains("fixture-provider-private-error")
+    }
+    assert !body.contains("private-box") && !body.contains("fixture-provider-private-error")
+    body
+}
+
+priv fn request_count(path: str, method: str) -> u64 needs { ProviderFixture } {
+    let n: u64 = 0
+    for request in ProviderFixture.requests() {
+        if request.path == path && request.method == method { n += 1 }
+    }
+    n
+}

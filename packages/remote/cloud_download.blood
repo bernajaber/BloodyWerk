@@ -1,0 +1,156 @@
+/// Bind a cloud tree only to the registered local tree that sent or received it.
+/// A server-provided branch name can never select an existing local checkout.
+namespace remote
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct CloudLink {
+    tree: str
+    origin: str
+    identity: str
+    branch: str
+    remote_branch: str = ""
+}
+
+priv fn link_path(c: Client, repo: LocalRepo, id: str) -> str {
+    let keys: Vec<str> = [c.session.server_url.clone(), c.session.account_id.clone(), repo.project.clone(), id.clone()]
+    let identity = std.json.encode(keys)
+    "${c.dir}/cloud-${std.enc.hex_32(std.crypto.sha256(identity))}.json"
+}
+
+priv fn save_link(c: Client, repo: LocalRepo, id: str, tree: LocalTree, remote: str) -> bool needs { std.sys.Fs } {
+    if !cloudproject.valid_handle(id) { return false }
+    let link = CloudLink { tree: tree.id.clone(), identity: repo.identity.clone(), origin: repo.origin.clone(),
+        branch: tree.branch.clone(), remote_branch: remote.clone() }
+    bw.save(link_path(c, repo, id), std.json.encode(link))
+}
+
+priv fn linked_tree(c: Client, repo: LocalRepo, id: str) -> Option<(LocalTree, str)> needs { System } fails { Error } {
+    if !cloudproject.valid_handle(id) { fail problem("Expected a managed cloud worktree ID.") }
+    let path = link_path(c, repo, id)
+    let .Some(meta) = maybe_stat(path)? else { return .None }
+    if !(meta.kind is .File) || meta.nlink != 1 { fail problem(STORAGE_ERROR) }
+    let link = std.json.decode<CloudLink>(private_text(path)?) catch { _ => fail problem(STORAGE_ERROR) }
+    if link.identity != repo.identity || link.origin != repo.origin || !cloudproject.identifier(link.tree) { fail problem(CHANGED_CHECKOUT) }
+    let tree = local_tree(repo, link.tree)?
+    if tree.branch != link.branch { fail problem(CHANGED_CHECKOUT) }
+    .Some((tree, link.remote_branch.clone()))
+}
+
+priv fn known_base(repo: LocalRepo, prior: Option<(LocalTree, str)>, value: cloudproject.Arrival)
+    needs { System } fails { Error }
+{
+    same_repo(repo)?
+    if !safe_text(value.branch, 200) || value.branch.starts_with("origin/") || local_tip(repo.folder, value.base)? != value.base {
+        fail problem("Fetch the origin branches before opening this cloud checkout locally.")
+    }
+    if prior is .Some((tree, name)) {
+        unchanged(repo, tree)?
+        if value.base != tree.head || (name != "" && name != value.branch) {
+            fail problem("The local and cloud branches have diverged. Only a fast-forward is permitted.")
+        }
+        return
+    }
+    // The first import starts from a known remote-tracking commit. Never turn
+    // an arbitrary object from elsewhere in the local database into a branch.
+    let refs = git_text(repo.folder, ["for-each-ref", "--format=%(refname)", "--count=1",
+        "--contains", value.base.clone(), "refs/remotes/origin/"])?
+    if !refs.starts_with("refs/remotes/origin/") {
+        fail problem("This cloud checkout needs a shared commit from origin. Fetch the branch first.")
+    }
+}
+
+priv fn index_pack(folder: str, data: [u8]) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if data.len() < 32 || data.len() > cloudproject.MAX_TRANSFER || data[..4] != b"PACK" { fail problem(WRONG_REPLY) }
+    let items = data[8].to_u64() * 16777216 + data[9].to_u64() * 65536 + data[10].to_u64() * 256 + data[11].to_u64()
+    if items == 0 || items > 2048 { fail problem(LARGE_EDIT) }
+    let cmd = local_command(folder, ["index-pack", "--stdin", "--fix-thin", "--strict", "--max-input-size=4194304"])
+    let _ = filter_bytes(cmd, data, 256, "", WRONG_REPLY)?
+}
+
+/// Decode and check the untrusted pack in a private bare repository. Borrow
+/// base objects read-only, then re-pack just the checked, reachable range.
+/// Never use fetch refspecs, advertised remote refs or a remote filename.
+priv fn import_pack(c: Client, repo: LocalRepo, value: cloudproject.Arrival) -> u64 needs { System } fails { Error } {
+    if value.base == value.head { return 0 }
+    let data = std.enc.base64_decode_vec(value.bundle, .Standard) catch { _ => fail problem(WRONG_REPLY) }
+    if !cloudproject.valid_bundle(data, value.base, value.head) { fail problem(WRONG_REPLY) }
+    let offset = std.bytes.find(data, 0, data.len(), b"\n\n") + 2
+    let slot = bw.id()
+    if !valid_slot(slot) || (std.sys.Fs.resolve(c.dir) ?? "") != c.dir { fail problem(STORAGE_ERROR) }
+    let stage = "${c.dir}/incoming-$slot"
+    std.sys.Fs.create_dir_mode(stage, 448) catch { _ => fail problem(STORAGE_ERROR) }
+    defer { std.sys.Fs.remove_tree(stage) ?? () }
+    let _ = git_bytes(stage, ["init", "--bare", "--quiet", "--template=", "--initial-branch=main", "."])?
+    let objects = "${repo.folder}/.git/objects"
+    if (std.sys.Fs.resolve(objects) ?? "") != objects || !bw.save("$stage/objects/info/alternates", "$objects\n") {
+        fail problem(STORAGE_ERROR)
+    }
+    index_pack(stage, data[offset..])?
+    let commits = inspect_history(stage, CommitRange { base: value.base.clone(), tip: value.head.clone() }, c.session.token)?
+    let pack = local_command(stage, ["pack-objects", "--stdout", "--revs", "--no-reuse-object", "--no-reuse-delta", "--quiet"])
+    let clean = filter_bytes(pack, "${value.base}..${value.head}\n", cloudproject.MAX_TRANSFER, "", LARGE_EDIT)?
+    same_repo(repo)?
+    index_pack(repo.folder, clean.view_of())?
+    if local_tip(repo.folder, value.head)? != value.head { fail problem(WRONG_REPLY) }
+    commits
+}
+
+priv fn make_local_tree(repo: LocalRepo, arrival: cloudproject.Arrival) -> LocalTree needs { System } fails { Error } {
+    same_repo(repo)?
+    let branch = arrival.branch.clone()
+    if local_tip(repo.folder, "refs/heads/$branch")? != "" {
+        let id = bw.id()
+        if !valid_slot(id) { fail problem(STORAGE_ERROR) }
+        branch = "$branch-cloud-${id[..8]}"
+    }
+    if !cloudproject.branch_name(branch) { fail problem(WRONG_REPLY) }
+    let reference = "refs/heads/$branch"
+    // Compare-and-create. Creating a same-name branch elsewhere during the
+    // download must never cause an existing ref to be reset or overwritten.
+    let _ = git_bytes(repo.folder, ["update-ref", "--no-deref", reference.clone(), arrival.head.clone(),
+        "0000000000000000000000000000000000000000"])?
+    let args = "[${bw.q(repo.project)},{\"existing\":${bw.q(branch)},\"placement\":\"local\"}]"
+    let made = provide { std.sys.Env.Empty } { gitops.call("createWorktree", args, repo.root, repo.folder) }
+    if !bw.flag(made, "ok") {
+        fail problem("Git imported the branch but could not register a worktree. Check local worktrees before retrying.")
+    }
+    let id = bw.text(bw.raw(made, "value"), "worktreeId")
+    let tree = local_tree(repo, id)?
+    if tree.head != arrival.head || tree.branch != branch { fail problem(CHANGED_CHECKOUT) }
+    tree
+}
+
+priv fn advance_tree(repo: LocalRepo, tree: LocalTree, value: cloudproject.Arrival) -> LocalTree needs { System } fails { Error } {
+    unchanged(repo, tree)?
+    if tree.head == value.head { return tree.clone() }
+    if value.base != tree.head || !git_bytes(tree.path, ["status", "--porcelain", "-z", "--untracked-files=all"])?.is_empty() {
+        fail problem("Commit or move local edits before bringing the cloud commits into this worktree.")
+    }
+    let _ = git_bytes(tree.path, ["merge-base", "--is-ancestor", tree.head.clone(), value.head.clone()])?
+    unchanged(repo, tree)?
+    let _ = git_bytes(tree.path, ["merge", "--ff-only", "--no-stat", "--no-edit", "--no-overwrite-ignore",
+        "--no-autostash", "--no-squash", value.head.clone()])?
+    let updated = local_tree(repo, tree.id)?
+    if updated.head != value.head || updated.branch != tree.branch { fail problem(CHANGED_CHECKOUT) }
+    updated
+}
+
+priv fn receive_tree(c: Client, repo: LocalRepo, cloud: str, prior: Option<(LocalTree, str)>, raw: str) -> str
+    needs { System } fails { Error }
+{
+    let value = cloudproject.arrival(raw, repo.origin) catch { _ => fail problem(WRONG_REPLY) }
+    if !safe_content(value.branch, c.session.token) { fail problem(WRONG_REPLY) }
+    known_base(repo, prior, value)?
+    let count = import_pack(c, repo, value)?
+    let tree = if prior is .Some((before, _)) { advance_tree(repo, before, value)? } else { make_local_tree(repo, value)? }
+    let warnings: Vec<str> = []
+    if value.dirty > 0 { warnings.push("Uncommitted changes stayed in the cloud (${value.dirty} files). Commit them there to transfer them.") }
+    if !save_link(c, repo, cloud, tree, value.branch) {
+        warnings.push("Could not save the link. A later transfer might create a separate worktree.")
+    }
+    let what = if count == 0 { "Nothing new to bring" } else if count == 1 { "Brought 1 commit" } else { "Brought $count commits" }
+    let destination = if prior.is_some() { "the linked local worktree" } else { "a new local worktree" }
+    let msg = "$what into $destination."
+    "{\"message\":${bw.q(msg)},\"warnings\":${std.json.encode(warnings)},\"worktreeId\":${bw.q(tree.id)},\"conflicts\":[],\"blocked\":null}"
+}
