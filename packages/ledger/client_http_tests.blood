@@ -1,0 +1,147 @@
+/// The fixture owns both ends of an ephemeral loopback HTTP connection.
+/// The production buffer sees just a nonblocking submit/status/cancel
+/// service. A failed response and a connection that never replies exercise
+/// different parts of the delivery lifecycle.
+namespace ledger
+
+@derive(Copy, Eq)
+priv enum UploadMode { Retry, NoReply, Delayed }
+
+priv struct UploadJob {
+    body: str,
+    timeout_ms: u64,
+    state: WriteStatus = .Pending,
+    cancelled: bool = false,
+}
+
+priv struct UploadLog {
+    jobs: Vec<UploadJob> = [],
+    hits: u64 = 0,
+    received: Vec<str> = [],
+    completed: bool = false,
+}
+
+priv layer FixtureWriter(log: std.sync.Mutex<UploadLog>): TelemetryWriter {
+    fn submit(samples: Vec<TelemetrySample>, timeout_ms: u64) -> u64 fails { TelemetryFault } {
+        let items: Vec<str> = []
+        for sample in samples {
+            let item = bw.put("{}", "event", bw.q(sample.event))
+            item = bw.put(item, "distinct_id", bw.q(sample.distinct_id))
+            items.push(bw.put(item, "properties", sample.properties))
+        }
+        let body = "{\"batch\":[${std.text.join(items, ",")}]}"
+        log.with { mut t =>
+            let id = t.jobs.len()
+            t.jobs.push(UploadJob { body: body.clone(), timeout_ms })
+            id
+        }
+    }
+    fn status(ticket: u64) -> WriteStatus fails { TelemetryFault } {
+        log.with { t => t.jobs[ticket].state }
+    }
+    fn cancel(ticket: u64) {
+        log.with { mut t => t.jobs[ticket].cancelled = true }
+    }
+}
+
+priv fn upload_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+priv fn upload_read(fd: std.os.Fd, deadline: u64, log: std.sync.Mutex<UploadLog>, id: u64)
+    -> str needs { std.sys.Net, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    while batch_now() < deadline && bytes.len() < 65_536 {
+        if log.with({ t => t.jobs[id].cancelled }) { break }
+        let n = std.sys.Net.recv(fd, mut bytes) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)); continue }
+                return ""
+            }
+        }
+        if n == 0 { break }
+        let raw = bytes.to_str() ?? ""
+        let end = raw.find("\r\n\r\n") catch { NotFound {} => continue }
+        let length: u64 = 0
+        for line in raw[0..end].lines() {
+            if line.starts_with("Content-Length:") { length = std.num.parse_u64(line[15..line.len()].trim()) ?? 0 }
+        }
+        if bytes.len() - end - 4 >= length { return raw }
+    }
+    ""
+}
+
+priv fn upload_post(port: u16, id: u64, log: std.sync.Mutex<UploadLog>, job: UploadJob)
+    -> WriteStatus needs { std.sys.Net, std.sys.Clock } {
+    let deadline = batch_now() + job.timeout_ms
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { std.sys.IoError { .. } => return .Failed }
+    defer std.sys.Net.close_quiet(move socket)
+    let raw = "POST /batch HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: ${job.body.len()}\r\nConnection: close\r\n\r\n${job.body}"
+    std.sys.Net.send(socket, raw) catch { std.sys.IoError { .. } => return .Failed }
+    std.sys.Net.set_nonblocking(socket, true) catch { std.sys.IoError { .. } => return .Failed }
+    let response = upload_read(socket, deadline, log, id)
+    if response.starts_with("HTTP/1.1 200 ") { .Complete } else { .Failed }
+}
+
+priv fn upload_worker(port: u16, count: u64, log: std.sync.Mutex<UploadLog>) -> bool
+    needs { std.sys.Net, std.sys.Clock } {
+    let deadline = batch_now() + 4500
+    for i in 0..count {
+        while !log.with({ t => t.jobs.len() > i }) {
+            if batch_now() >= deadline { return false }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let job = log.with { t => t.jobs[i].clone() }
+        let result = upload_post(port, i, log, job)
+        log.with { mut t => t.jobs[i].state = result }
+    }
+    true
+}
+
+priv fn upload_server(listener: std.os.Fd, count: u64, mode: UploadMode, log: std.sync.Mutex<UploadLog>)
+    -> bool needs { std.sys.Net, std.sys.Clock } {
+    let deadline = batch_now() + 4500
+    let i: u64 = 0
+    while i < count && batch_now() < deadline {
+        let peer = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { return false }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        let request = upload_read(peer, deadline, log, i)
+        if !request.starts_with("POST /batch HTTP/1.1\r\n") { return false }
+        let end = request.find("\r\n\r\n") catch { NotFound {} => return false }
+        let packet = request[end + 4..request.len()]
+        let items = bw.items(bw.raw(packet, "batch"))
+        if items.is_empty() { return false }
+        log.with { mut t => t.hits += 1 }
+        if mode == .NoReply {
+            while batch_now() < deadline {
+                if log.with({ t => t.jobs[i].cancelled }) { return true }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            return false
+        }
+        if mode == .Delayed { std.sys.Clock.sleep(std.time.millis(120)) }
+        let reject = mode == .Retry && i == 0
+        let status = if reject { 500u64 } else { 200u64 }
+        if !reject {
+            log.with { mut t =>
+                for item in items { t.received.push(bw.text(item, "event")) }
+                t.completed = true
+            }
+        }
+        let body = if reject { "server error" } else { r#"{"status":1}"# }
+        let response = "HTTP/1.1 $status Fixture\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+        std.sys.Net.set_nonblocking(peer, false) catch { std.sys.IoError { .. } => return false }
+        std.sys.Net.send(peer, response) catch { std.sys.IoError { .. } => return false }
+        i += 1
+    }
+    i == count
+}
