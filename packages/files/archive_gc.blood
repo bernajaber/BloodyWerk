@@ -1,0 +1,149 @@
+/// Only trusted host maintenance supplies the data root. Account transfers
+/// are excluded by the host, then file state and the workspace lock are
+/// acquired in the same order as saveFile.
+namespace files
+
+priv const ORPHAN_AGE_MS: u64 = 3_600_000
+priv const STAGED_AGE_MS: u64 = 86_400_000
+
+priv fn legacy_thread_id(name: str) -> Option<str> {
+    if name.len() < 36 || !name.is_char_boundary(36) { return .None }
+    let id = std.text.ascii_lower_str(name[0..36].clone())
+    if !stage_key(id) { return .None }
+    match std.text.ascii_lower_str(name[36..].clone()) {
+        "" | ".agents" | ".turns" | ".imported" | ".json" | ".journal.jsonl" => .Some(id),
+        _ => .None,
+    }
+}
+
+priv fn reclaim_threads(root: str, rel: str, marks: workspace.ArchiveMarks, mut result: workspace.ArchiveFiles)
+    needs { std.os.Libc } fails { Error } {
+    if inspect(root, rel)?.is_none() { return }
+    let dir = directory(root, rel, false)?
+    defer dir.close_quiet()
+    let blobs: Set<str> = Set.new()
+    for name in names_in(dir, MAX_ENTRIES)? {
+        let .Some(id) = legacy_thread_id(name) else { continue }
+        if marks.threads.contains(id) || marks.threads.contains(std.text.ascii_lower_str(name)) ||
+            contains_project(marks, "$root/$rel/$name") { continue }
+        let cutoff: Option<u64> = if marks.retired.contains(id) { .None }
+            else { .Some(marks.now.saturating_sub(ORPHAN_AGE_MS)) }
+        let deleted = reclaim(dir, name, cutoff) catch {
+            Error { .. } => {
+                if !result.warnings.contains("Some thread files could not be removed safely.") {
+                    result.warnings.push("Some thread files could not be removed safely.")
+                }
+                continue
+            },
+        }
+        if !deleted { continue }
+        if rel == "threads" { result.removed_thread_entries += 1 }
+        else { let _ = blobs.insert(id.clone()) }
+    }
+    result.removed_blob_threads += blobs.len()
+}
+
+priv fn reclaim_staged(root: str, marks: workspace.ArchiveMarks, mut result: workspace.ArchiveFiles)
+    needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if marks.now < STAGED_AGE_MS || inspect(root, "staged")?.is_none() { return }
+    let pending = load_state(root, "pending.json", "[]")?
+    let keys = std.json.decode<Vec<str>>(pending) catch { _ => fail problem("Invalid preview queue.") }
+    if keys.len() > 30 { fail problem("Invalid preview queue.") }
+    let keep: Set<str> = Set.new()
+    for key in keys {
+        if !stage_key(key) { fail problem("Invalid preview key.") }
+        let _ = keep.insert(key.clone())
+        let _ = keep.insert("$key.json")
+    }
+    let dir = directory(root, "staged", false)?
+    defer dir.close_quiet()
+    for name in names_in(dir, MAX_ENTRIES)? {
+        if keep.contains(std.text.ascii_lower_str(name)) || contains_project(marks, "$root/staged/$name") { continue }
+        let key = if name.ends_with(".json") { name[0..name.len() - 5].clone() } else { name.clone() }
+        let kind = mime(ext(name))
+        if !stage_key(key) && media_kind(kind).is_empty() && !kind.starts_with("image/") && kind != "text/html" { continue }
+        let .Some(info) = entry_info(dir, name)? else { continue }
+        if !(info.kind is .File) { continue }
+        if reclaim(dir, name, .Some(marks.now - STAGED_AGE_MS))? { result.removed_staged_entries += 1 }
+    }
+}
+
+/// Legacy worktrees lived in this private namespace. Native gitops checkouts
+/// are never enumerated here. Leave all Git metadata to the Git lifecycle.
+priv fn reclaim_legacy_trees(root: str, marks: workspace.ArchiveMarks, mut result: workspace.ArchiveFiles)
+    needs { std.os.Libc } fails { Error } {
+    if marks.now < ORPHAN_AGE_MS || inspect(root, "worktrees")?.is_none() { return }
+    let dir = directory(root, "worktrees", false)?
+    defer dir.close_quiet()
+    for project in names_in(dir, MAX_ENTRIES)? {
+        if !safe_id(project, 128) { continue }
+        let .Some(parent_info) = entry_info(dir, project)? else { continue }
+        if !(parent_info.kind is .Dir) { continue }
+        let parent = open_child(dir, project, false)?
+        defer parent.close_quiet()
+        let base = "$root/worktrees/$project"
+        let changed = false
+        for name in names_in(parent, MAX_ENTRIES)? {
+            if !safe_id(name, 128) || (!name.starts_with("wt-") && !stage_key(name)) { continue }
+            let key = std.text.ascii_lower_str("$project/$name")
+            if marks.worktrees.contains(key) || std.text.ascii_lower_str(name) == marks.draft ||
+                contains_project(marks, "$base/$name") { continue }
+            let .Some(info) = entry_info(parent, name)? else { continue }
+            // Legacy directories have no trustworthy Git ownership or
+            // cleanliness evidence. rmdir never removes a user's files.
+            if !(info.kind is .Dir) || !old_entry(info, .Some(marks.now - ORPHAN_AGE_MS)) { continue }
+            if (try parent.unlink_at(name, std.os.AT_REMOVEDIR)).is_ok() {
+                changed = true
+                result.removed_worktree_dirs += 1
+            }
+        }
+        if changed && !marks.projects.contains(std.text.ascii_lower_str(project)) && !contains_project(marks, base) {
+            // rmdir succeeds only if no unknown or fresh entries remain.
+            if (try dir.unlink_at(project, std.os.AT_REMOVEDIR)).is_err() { continue }
+        }
+    }
+}
+
+/// A project folder is user data. Remove only empty, UUID-named page
+/// directories. Never recurse into page content or follow a migrated link.
+priv fn reclaim_pages(marks: workspace.ArchiveMarks, mut result: workspace.ArchiveFiles)
+    needs { std.sys.Fs, std.os.Libc } {
+    for page in marks.pages {
+        if !stage_key(page.id) || marks.threads.contains(page.id) { continue }
+        let resolved = std.sys.Fs.resolve(page.folder) ?? continue
+        if resolved != page.folder { continue }
+        for rel in [".n8n-werk/pages", ".n8n-loop/pages"] {
+            if contains_project(marks, "$resolved/$rel/${page.id}") { continue }
+            let dir = directory(resolved, rel, false) catch { Error { .. } => continue }
+            defer dir.close_quiet()
+            if (try dir.unlink_at(page.id, std.os.AT_REMOVEDIR)).is_ok() { result.removed_page_dirs += 1 }
+        }
+    }
+}
+
+priv layer LocalArchives(root: str): workspace.ArchiveStorage needs { std.sys.Fs, std.os.Libc } {
+    fn sweep(marks: workspace.ArchiveMarks) -> workspace.ArchiveFiles {
+        let report = workspace.ArchiveFiles {}
+        for rel in ["threads", "remote/blobs/threads"] {
+            reclaim_threads(root, rel, marks, mut report) catch {
+                Error { .. } => report.warnings.push("Could not verify the $rel directory."),
+            }
+        }
+        reclaim_staged(root, marks, mut report) catch {
+            Error { .. } => report.warnings.push("Could not verify staged previews."),
+        }
+        reclaim_legacy_trees(root, marks, mut report) catch {
+            Error { .. } => report.warnings.push("Could not verify legacy worktrees."),
+        }
+        reclaim_pages(marks, mut report)
+        report
+    }
+}
+
+pub fn sweep_archives(root: str, policy: workspace.ArchivePolicy) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let lock = state_lock(root) catch { Error { message } => return bw.err(message) }
+    defer lock.release()
+    let base = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => return bw.err("Cannot locate the local data directory.") }
+    provide { LocalArchives(base.clone()) } { workspace.sweep_archives(base, policy) }
+}

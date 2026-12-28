@@ -1,8 +1,9 @@
 # Desktop workspace files
 
-This Blood package implements 35 Werk desktop host invokes across `file:`, `attachment:`, `comments:`, `find:` and `listProjectArtifacts`. The six additional methods below connect a desktop event loop, preview loader and user-edit consumer. The module has two exports.
+This Blood package implements 35 Werk desktop host invokes across `file:`, `attachment:`, `comments:`, `find:` and `listProjectArtifacts`. The six additional methods below connect a desktop event loop, preview loader and user-edit consumer.
 
 - `files.methods() -> Vec<str>` returns the case-sensitive invoke names.
+- `files.comment_tool(name, input, root, cwd, thread, mut seen)` runs `list_comments` and `reply_to_comment` for a trusted local thread. Give each run a separate `Map<str, str>` of revisions and retain it across pauses. Only sent messages appear in the result. If a fetched pin changes or its number is reused, list it again before replying. A newer private draft keeps the pin open.
 - `files.call(name, args, root, cwd) -> str` accepts a JSON **array string**, absolute application data directory and absolute active checkout. It returns `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. Void results use JSON `null`.
 
 The caller supplies `std.sys.Fs`, `std.os.Libc`, `std.sys.Env`, `std.sys.Process`, `std.sys.Clock`, `std.sys.Random` and `winfiles.System`. The application provides the platform service through `host.FileSystem`. Package tests use `provide { std.sys.Host, std.os.Libc, winfiles.System }`. The file code does not invoke Git.
@@ -61,6 +62,8 @@ Comment operations are `{op:"add",group,page,version,anchor,text}`, `{op:"reply"
 
 ## Desktop integration
 
+The desktop confirms single-pin status, delete and sent operations with an optional `expected` field. Its value is the lowercase SHA-256 digest of the exact JSON row from `listComments`. The edit compares that row under the file lock and rejects a stale confirmation. A caller that omits the field retains the original edit semantics.
+
 The host owns the event loop. These additional methods use the same envelope and positional arrays as the upstream invokes.
 
 - `pollFiles([])` compares the watched checkout with its last snapshot. Forward `{dirs:[...]}` or `{failed:true}` as `filesChanged`. A null result means no notification. Polling coalesces changes, skips known build outputs and cannot report a transient change that leaves identical state between polls. A missing watch root or changed checkout disables that watch.
@@ -68,14 +71,14 @@ The host owns the event loop. These additional methods use the same envelope and
 - `findPageResult([id,active,matches])` reports a document result. Replies from superseded requests are ignored. Editor results use the upstream `findEditorResult`.
 - `readPreview([url,range?])` is a trusted scheme-loader adapter. It returns `{status,headers,body}` for a `werk-preview://` or legacy `rokura-preview://` URL. Forward headers unchanged, especially the sandbox policy. The body uses `$bytes`, or null on a 404. A single HTTP-style `bytes=...` range supports seeking. Valid responses use 200, 206 or 416. The package does not start an HTTP server or run a page renderer.
 - `clearPendingPreviews([])` releases this host's staged entries, including media descriptors. Call it at session teardown. The queue also evicts the oldest entry when adding a 31st item.
-- `listUserEdits([threadId])` returns up to 50 recent `{path,created}` records. It preserves creation across subsequent saves. This history is a best-effort hint for the active thread. A metadata failure after publication does not turn a completed file save into a failed save.
+- `listUserEdits([threadId])` returns up to 50 recent `{path,created}` records. It preserves creation across subsequent saves. The host uses `files.edit_guidance(edits)` to remind the local thread to reread these paths before editing. The reminder omits file contents. A metadata failure after publication does not turn a completed file save into a failed save.
 
 Use one private `root` per host session or coordinate its consumers. Each root has one active directory watch, one find bar and one cached filename index. A caller should validate and authorize thread access before forwarding inbound requests. The package checks thread membership through `workspace.getThreadLayout` and reads `getWorkspace`, `searchThreads` and `threadEventsSince` through the workspace RPC boundary.
 
 ### Native operations
 
 - On macOS, the package uses `open`, Safari, `osascript` and `sips`. On Linux it uses `xdg-open`, `zenity` and `gdk-pixbuf-thumbnailer`. Linux reveal opens the containing directory and browser actions use the system file association. Unsupported or missing desktop programs return errors or a null thumbnail. Project files with executable permission bits and recognized launchable file types are denied for direct opening.
-- A host that already owns a save panel can provide `BLOODYWERK_SAVE_PATH` to a single request. An empty value cancels, and a nonempty selection must be an absolute destination inside `cwd` with the appropriate extension. Otherwise the native panel starts in the checkout. A selected existing regular file is atomically replaced.
+- A host that already owns a save panel can provide `BLOODYWERK_SAVE_PATH` to a single request. An empty value cancels, and a nonempty selection must be an absolute destination inside `cwd` with the appropriate extension. The native adapter starts in Downloads only when that folder is inside the authorized checkout. Otherwise it starts at the checkout root. Linux uses the suggested file type for its filter. A selected existing regular file is atomically replaced.
 - **Headless deletion is permanent.** To use desktop Trash, set `BLOODYWERK_DESKTOP=1` on the local host, with `BLOODYWERK_OWN_MACHINE` other than `0` and `BLOODYWERK_CLOUD_ONLY` other than `1`. Desktop deletion moves the selected leaf by descriptor into a private staging directory and invokes `/usr/bin/trash` on macOS or `/usr/bin/gio trash` on Linux. This requires the same filesystem for app state and the selection. If the utility fails the host tries to restore the original path and otherwise reports the recovery location. It never switches to permanent deletion after a Trash failure. Native Put Back may refer to the staging directory.
 - All process calls use structured argument arrays. Save-panel prompts use constant code and pass names as data. Interactive native open, picker and Trash commands are tested at the argument and selection boundaries. The suite never opens a live desktop panel or touches the user's Trash.
 

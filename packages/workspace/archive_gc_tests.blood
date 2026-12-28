@@ -1,0 +1,198 @@
+namespace workspace
+
+/// These fixtures exercise the index, event journal and immutable attachment
+/// owner. Descriptor-based legacy cleanup has its own files integration tests.
+priv layer IndexOnly: ArchiveStorage {
+    fn sweep(_marks: ArchiveMarks) -> ArchiveFiles { ArchiveFiles {} }
+}
+
+priv fn run_archive_pass(root: str, now: u64, days: u64 = 3, reserved: Vec<str> = []) -> str
+    needs { StateIO, std.r#test.Asserts } {
+    let policy = ArchivePolicy { now, retention_days: days, reserved: reserved.clone() }
+    provide { IndexOnly } { sync_ok(sweep_archives(root, policy)) }
+}
+
+test "Five purged conversations stay deleted when an older desktop snapshot merges" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("archive-merge")?
+        defer temp.close_quiet()
+        let cloud = std.path.join(temp.path(), "cloud")
+        let desktop = std.path.join(temp.path(), "desktop")
+        let project = add_project(cloud, "SyncProj")
+        let ids: Vec<str> = []
+        for i in 0..5 {
+            let id = add_thread(cloud, project)
+            add_turn(cloud, id, "m$i", "old $i")
+            ids.push(id)
+        }
+        let kept = add_thread(cloud, project)
+        let _ = invoke(cloud, "archiveThreads", "[${array(ids)},true]")
+        let prior = sync_ok(snapshot(cloud))
+        assert bw.num(sync_ok(restore(desktop, prior)), "threadsAdded") == 6
+        let dir = store_dir(cloud)?
+        let index = load_store(dir)?
+        let now = bw.now() + 4 * DAY_MS
+        let first = run_archive_pass(cloud, now)
+        assert bw.raw(first, "deletedThreads") == array(ids)
+        assert bw.flag(first, "indexCommitted") && bw.flag(first, "upgraded")
+        let purged = load_store(dir)?
+        assert purged.seq == index.seq + 1 && purged.purged_threads.len() == 5
+        for t in index.threads {
+            for segment in t.log { assert !std.sys.Fs.exists(segment_path(dir, segment.key))? }
+        }
+        for id in ids {
+            assert purged.purged_threads.lookup(bw.unquote(id)) == .Some(now.to_i64())
+            assert rejected(cloud, "newThreadWithId", "[$project,$id]") == "That thread was deleted."
+        }
+        let merged = sync_ok(restore(cloud, sync_ok(snapshot(desktop))))
+        assert bw.num(merged, "threadsAdded") == 0 && bw.num(merged, "threadsUpdated") == 0
+        let current = load_store(dir)?
+        assert current.threads.len() == 1 && current.threads[0].meta.id == bw.unquote(kept)
+        assert bw.num(run_archive_pass(cloud, now + 90 * DAY_MS), "prunedTombstones") == 0
+        assert bw.num(run_archive_pass(cloud, now + 90 * DAY_MS + 1), "prunedTombstones") == 5
+        assert load_store(dir)?.purged_threads.is_empty()
+    }
+}
+
+test "Storage upgrade reclaims orphan event segments once and stays local to the installation" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("archive-upgrade")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let id = add_thread(root, add_project(root, "Sweep"))
+        add_turn(root, id, "live", "stay")
+        let dir = store_dir(root)?
+        let path = std.path.join(dir, "storage-gc.json")
+        assert bw.save(path, r#"{"version":0,"lastFullVacuumAt":77}"#)
+        let log = segment_path(dir, uuid()?)
+        let ghost = uuid()?
+        let row = "{\"type\":\"turn.started\",\"text\":\"ghost\",\"seq\":0,\"sessionId\":${bw.q(ghost)}}"
+        assert bw.save(log, "[$row]")
+        let uncertain = segment_path(dir, uuid()?)
+        assert bw.save(uncertain, "[broken]")
+        let previous = load_store(dir)?
+        let live = segment_path(dir, previous.threads[0].log[0].key)
+        assert std.sys.Fs.exists(live)? && std.sys.Fs.exists(log)?
+        let now = bw.now() + 7_200_000
+        let first = run_archive_pass(root, now)
+        assert bw.flag(first, "upgraded") && bw.flag(first, "indexCommitted")
+        assert bw.num(first, "removedEventLogs") == 1 && !std.sys.Fs.exists(log)?
+        assert bw.load(uncertain, "") == "[broken]" && std.sys.Fs.exists(live)?
+        assert bw.num(bw.load(path, ""), "version") == STORAGE_GC_VERSION
+        assert bw.num(bw.load(path, ""), "lastFullVacuumAt") == 77
+        let exported = sync_ok(snapshot(root))
+        assert !exported.contains("storage-gc.json") && !exported.contains("lastFullVacuumAt")
+        let second = run_archive_pass(root, now)
+        assert !bw.flag(second, "upgraded") && !bw.flag(second, "indexCommitted")
+        assert bw.num(second, "removedEventLogs") == 0 && sync_ok(snapshot(root)) == exported
+        let next = segment_path(dir, uuid()?)
+        assert bw.save(next, "[$row]")
+        assert bw.num(run_archive_pass(root, bw.now()), "removedEventLogs") == 0
+        let later = run_archive_pass(root, now + 1)
+        assert !bw.flag(later, "upgraded") && bw.flag(later, "indexCommitted")
+        assert bw.num(later, "removedEventLogs") == 1 && !std.sys.Fs.exists(next)?
+    }
+}
+
+test "Manual deletion prunes the draft and managed attachment and blocks stale thread import" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("archive-delete")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let project = add_project(root, "Manual")
+        let id = add_thread(root, project)
+        let shot = enqueue_test(root, id, r#"{"text":"","attachments":[{"name":"shot.png","mediaType":"image/png","data":[102,97,107,101]}]}"#)
+        let name = bw.text(bw.at(bw.raw(shot, "attachments"), 0), "id")
+        let file = blob_path(root, id, name)
+        assert bw.load(file, "") == "fake"
+        add_turn(root, id, "", "ok")
+        let stale = sync_ok(snapshot(root))
+        let _ = invoke(root, "setViewState", "[\"drafts\",{$id:\"bye\"}]")
+        let _ = invoke(root, "deleteThread", "[$id]")
+        assert !std.sys.Fs.exists(file)?
+        assert rejected(root, "getSession", "[$id]") == "Thread not found."
+        assert bw.raw(invoke(root, "getViewState", "[]"), "drafts") == "{}"
+        assert bw.num(sync_ok(restore(root, stale)), "threadsAdded") == 0
+        assert bw.num(invoke(root, "listProjectThreads", "[$project]"), "total") == 0
+    }
+}
+
+test "Archive expiration skips active leases approvals handoffs and bot reservations" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("archive-guards")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let project = add_project(root, "Guarded")
+        let ids: Vec<str> = []
+        for _ in 0..7 { ids.push(add_thread(root, project)) }
+        let _ = invoke(root, "archiveThreads", "[${array(ids)},true]")
+        let _ = invoke(root, "archiveThreads", "[[${ids[6]}],false]")
+        let turns = std.path.join(root, "turns")
+        std.sys.Fs.make_dir_all(turns)?
+        assert bw.save(std.path.join(turns, "${bw.unquote(ids[1])}.pending"), "pending")
+        assert bw.save(std.path.join(turns, "${bw.unquote(ids[2])}.app-${uuid()?}"), "handoff")
+        let review = std.path.join(root, "review-${digest(bw.unquote(ids[3]))}.active")
+        let leased = std.path.join(turns, "${bw.unquote(ids[4])}.run")
+        let now = bw.now() + 4 * DAY_MS
+        {
+            let turn = std.sys.Fs.lock_path(leased)?
+            defer std.sys.Fs.Lock.release(move turn)
+            let worker = std.sys.Fs.lock_path(review)?
+            defer std.sys.Fs.Lock.release(move worker)
+            let report = run_archive_pass(root, now, 3, [bw.unquote(ids[0])])
+            assert bw.raw(report, "deletedThreads") == "[${ids[5]}]"
+        }
+        let after = run_archive_pass(root, now, 3, [bw.unquote(ids[0])])
+        assert bw.raw(after, "deletedThreads") == "[${ids[3]},${ids[4]}]"
+        assert bw.raw(invoke(root, "getSession", "[${ids[6]}]"), "archivedAt") == "null"
+        assert bw.num(invoke(root, "listProjectThreads", "[$project]"), "total") == 4
+    }
+}
+
+test "Missing or invalid workspace indexes never authorize an archive cleanup" {
+    provide { std.sys.Host, IndexOnly } {
+        let temp = std.r#test.TempDir.with_prefix("archive-corrupt")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let dir = store_dir(root)?
+        let orphan = segment_path(dir, uuid()?)
+        assert bw.save(orphan, "preserve")
+        let policy = ArchivePolicy { now: bw.now() + DAY_MS, retention_days: 3 }
+        assert !bw.flag(sweep_archives(root, policy), "ok")
+        let path = std.path.join(dir, "index.json")
+        assert !std.sys.Fs.exists(path)?
+        for invalid in ["{}", "not JSON", "{\"schema\":1,\"schema\":2}"] {
+            assert bw.save(path, invalid)
+            assert !bw.flag(sweep_archives(root, policy), "ok")
+            assert bw.load(path, "") == invalid && bw.load(orphan, "") == "preserve"
+        }
+    }
+}
+
+test "Project deletion removes each owned attachment and draft while preserving independent data" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("archive-delete-project")?
+        defer temp.close_quiet()
+        let root = temp.join("state")?
+        let folder = temp.join("source")?
+        assert bw.save("$folder/note", "project files")
+        let p = bw.raw(invoke(root, "createProject", "[{\"name\":\"Doomed\",\"folders\":[${bw.q(folder)}]}]"), "id")
+        let old = add_thread(root, p)
+        let first = paste(root, old, "first")
+        let another = add_thread(root, p)
+        let second = paste(root, another, "another")
+        let keep = add_thread(root, add_project(root, "kept"))
+        let saved = paste(root, keep, "other")
+        let _ = invoke(root, "setViewState", "[\"drafts\",{$old:\"unsent\",$another:\"remove\",$keep:\"safe\"}]")
+        let _ = invoke(root, "setViewState", "[\"draftsAt\",{$old:1,$another:2,$keep:3}]")
+        assert std.sys.Fs.exists(blob_path(root, old, first))? && std.sys.Fs.exists(blob_path(root, another, second))?
+        let _ = invoke(root, "deleteProject", "[$p]")
+        assert !std.sys.Fs.exists(blob_path(root, old, first))? && !std.sys.Fs.exists(blob_path(root, another, second))?
+        assert bw.load(blob_path(root, keep, saved), "") == "ABC" && bw.load("$folder/note", "") == "project files"
+        let views = invoke(root, "getViewState", "[]")
+        assert bw.raw(views, "drafts") == "{$keep:\"safe\"}" && bw.raw(views, "draftsAt") == "{$keep:3}"
+        assert rejected(root, "getSession", "[$old]") == "Thread not found."
+        assert rejected(root, "getSession", "[$another]") == "Thread not found."
+        assert bw.raw(invoke(root, "getSession", "[]"), "threadId") == keep
+    }
+}

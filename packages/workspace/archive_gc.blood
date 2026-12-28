@@ -1,0 +1,188 @@
+/// The index is the authority for both expiration and orphan discovery.
+/// Selection, queue, turn state, journal publication and the final storage
+/// pass share its lock. No RPC accepts a timestamp or a retention override.
+namespace workspace
+
+priv const DAY_MS: u64 = 86_400_000
+priv const STORAGE_GC_VERSION: u64 = 1
+
+pub struct ArchivePolicy {
+    pub now: u64
+    pub retention_days: u64
+    pub reserved: Vec<str> = []
+}
+
+pub struct ArchivePage {
+    pub folder: str
+    pub id: str
+}
+
+/// This is the complete index, including archived and off-screen threads.
+/// Case-fold the disk keys so aliases cannot delete live data on macOS.
+pub struct ArchiveMarks {
+    pub now: u64
+    pub threads: Set<str> = Set.new()
+    pub projects: Set<str> = Set.new()
+    pub worktrees: Set<str> = Set.new()
+    pub draft: str = ""
+    pub folders: Vec<str> = []
+    pub pages: Vec<ArchivePage> = []
+    pub retired: Set<str> = Set.new()
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ArchiveFiles {
+    pub removed_thread_entries: u64 = 0
+    pub removed_worktree_dirs: u64 = 0
+    pub removed_staged_entries: u64 = 0
+    pub removed_blob_threads: u64 = 0
+    pub removed_page_dirs: u64 = 0
+    pub warnings: Vec<str> = []
+}
+
+/// Files owns descriptor-relative operations. Its provider cannot choose a
+/// different set of workspace records or publish an index.
+pub service ArchiveStorage {
+    fn sweep(marks: ArchiveMarks) -> ArchiveFiles
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ArchiveTree {
+    project_id: str,
+    worktree_id: str,
+    path: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ArchiveResult {
+    deleted_threads: Vec<str> = [],
+    candidate_worktrees: Vec<ArchiveTree> = [],
+    removed_worktrees: Vec<str> = [],
+    removed_event_logs: u64 = 0,
+    pruned_tombstones: u64 = 0,
+    upgraded: bool = false,
+    index_committed: bool = false,
+    @std.Json(flatten: true) files: ArchiveFiles,
+}
+
+priv fn prune_tombstones(mut db: Store, now: u64) -> u64 {
+    let expired: Vec<str> = []
+    let cutoff = now.saturating_sub(90 * DAY_MS).to_i64()
+    for id in db.purged_threads.keys_view() {
+        if db.purged_threads.lookup(id) is .Some(at) && at < cutoff { expired.push(id.clone()) }
+    }
+    for id in expired { let _ = db.purged_threads.remove(id) }
+    expired.len()
+}
+
+priv fn marks_for(db: Store, policy: ArchivePolicy) -> ArchiveMarks needs { std.sys.Fs } {
+    let marks = ArchiveMarks { now: policy.now, draft: std.text.ascii_lower_str(db.draft_tree.clone() ?? "") }
+    for id in policy.reserved { let _ = marks.threads.insert(std.text.ascii_lower_str(id)) }
+    for p in db.projects {
+        let _ = marks.projects.insert(std.text.ascii_lower_str(p.id))
+        for s in p.sources {
+            if s.path is .Some(path) {
+                marks.folders.push(std.sys.Fs.resolve(path) ?? path.clone())
+            }
+        }
+        for wt in p.worktrees {
+            let _ = marks.worktrees.insert(std.text.ascii_lower_str("${p.id}/${wt.id}"))
+            for repo in wt.repos { marks.folders.push(std.sys.Fs.resolve(repo.path) ?? repo.path.clone()) }
+        }
+    }
+    for t in db.threads {
+        let _ = marks.threads.insert(std.text.ascii_lower_str(t.meta.id))
+        if t.meta.worktree_id is .Some(id) {
+            let _ = marks.worktrees.insert(std.text.ascii_lower_str("${t.meta.project_id}/$id"))
+        }
+    }
+    for job in db.git_jobs {
+        let raw = job.encode()
+        let project = bw.text(raw, "projectId")
+        let tree = bw.text(raw, "worktreeId")
+        if tree != "" { let _ = marks.worktrees.insert(std.text.ascii_lower_str("$project/$tree")) }
+        for extra in bw.items(bw.raw(raw, "also")) {
+            let _ = marks.worktrees.insert(std.text.ascii_lower_str("$project/${bw.unquote(extra)}"))
+        }
+    }
+    marks
+}
+
+priv fn archive_transaction(root: str, policy: ArchivePolicy) -> str
+    needs { StateIO, ArchiveStorage } fails { Error, std.sys.IoError } {
+    if policy.retention_days > 365 || policy.now == 0 || policy.now > MAX_SEQ { fail problem("Invalid archive policy.") }
+    let dir = store_dir(root)?
+    let lock = lock_store(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // A missing index is not evidence that every old directory is garbage.
+    let index = std.sys.Fs.stat(std.path.join(dir, "index.json"))?
+    if !(index.kind is .File) || index.nlink != 1 { fail problem("Missing or unsafe workspace index.") }
+    let db = load_store(dir)?
+    let gc = read_archive_version(dir)?
+    let report = ArchiveResult { upgraded: gc.version < STORAGE_GC_VERSION, files: ArchiveFiles {} }
+    let before = workspace_view(db)
+    let previous = file_keys(db)
+    report.pruned_tombstones = prune_tombstones(mut db, policy.now)
+    let candidates = expired_threads(root, db, policy)?
+    let detached: Set<str> = Set.new()
+    let pages: Vec<ArchivePage> = []
+    for t in db.threads {
+        if !candidates.contains(t.meta.id) { continue }
+        report.deleted_threads.push(t.meta.id.clone())
+        if t.meta.worktree_id is .Some(id) { let _ = detached.insert("${t.meta.project_id}/$id") }
+        if !valid_uuid(t.meta.id) { continue }
+        let pi = project_index(db, t.meta.project_id)?
+        for source in db.projects[pi].sources {
+            if source.kind == "folder" && source.path is .Some(folder) {
+                pages.push(ArchivePage { folder: folder.clone(), id: t.meta.id.clone() })
+            }
+        }
+    }
+    drop_threads(mut db, candidates, policy.now)?
+    for p in db.projects {
+        for wt in p.worktrees {
+            if !detached.contains("${p.id}/${wt.id}") || !released_tree(db, p, wt) { continue }
+            report.candidate_worktrees.push(ArchiveTree {
+                project_id: p.id.clone(), worktree_id: wt.id.clone(), path: wt.repos[0].path.clone(),
+            })
+        }
+    }
+    let marks = marks_for(db, policy)
+    marks.pages = pages
+    for id in candidates.items_view() { let _ = marks.retired.insert(std.text.ascii_lower_str(id)) }
+    for id in protected_turns(root)?.items_view() { let _ = marks.threads.insert(std.text.ascii_lower_str(id)) }
+    // Include immutable orphan segments in the same durable cleanup journal.
+    // A failed publication can never collect a file from the surviving index.
+    let ghosts = orphan_logs(dir, previous, marks)?
+    for key in ghosts { let _ = previous.insert(key.clone()) }
+    if report.upgraded || report.pruned_tombstones != 0 || !candidates.is_empty() || !ghosts.is_empty() {
+        advance(mut db, before)?
+        commit(db, Journal { dir: dir.clone() }, previous)?
+        report.index_committed = true
+    }
+    report.files = ArchiveStorage.sweep(marks)
+    for key in ghosts {
+        if !(std.sys.Fs.exists(segment_path(dir, key)) ?? true) { report.removed_event_logs += 1 }
+    }
+    if report.removed_event_logs != ghosts.len() {
+        report.files.warnings.push("Some unreferenced event logs are still awaiting cleanup.")
+    }
+    if report.upgraded {
+        record_archive_version(dir, gc) catch {
+            Error { .. } | std.sys.IoError { .. } => report.files.warnings.push("Could not persist the local storage upgrade marker."),
+        }
+    }
+    std.json.encode(report)
+}
+
+pub fn sweep_archives(root: str, policy: ArchivePolicy) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ArchiveStorage } {
+    let report = archive_transaction(root, policy) catch {
+        Error { message } => return bw.err(message),
+        std.sys.IoError { .. } => return bw.err("Cannot verify the workspace for archive cleanup."),
+    }
+    bw.ok(report)
+}
