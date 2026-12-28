@@ -23,6 +23,14 @@ Both `draw_artifact` and `draw_view` accept an optional `binding: u64`. Set it w
 
 For a link context menu, pass a final `.Some(menu)` to `draw` after the phase, `draw_markdown_file` after the open handler, or `draw_artifact` and `draw_view` after the binding. The handler has type `fn(move str, f32, f32) -> Msg`. A right press or macOS Control-click supplies the validated target and the pointer position in window points. Only the ordinary open handler follows the link.
 
+## Editing Markdown
+
+`prose.editor.parse(source)` returns an editable document or `.None` when the file requires the source editor. Block nodes hold lists, task items, quotes, tables and their child nodes. Paragraph and heading spans carry text, marks and destinations. HTML, comments, frontmatter and fenced code remain inert. Parsing a destination grants no permission to open it.
+
+Use `prose.editor.save(doc)` for a file that already exists. It compares the original and current structures and reuses untouched source slices and their separators. It matches a common prefix and suffix, aligns up to 250,000 remaining block pairs, and compares equal-sized larger spans by position. For a new document or an explicit formatting pass, `prose.editor.serialize(doc)` writes canonical Markdown without consulting the original text.
+
+The editable representation accepts up to 1 MiB, 32,768 lines, 32 levels of block nesting, 16,384 table cells and 256 columns. NUL bytes and documents exceeding a block limit require source editing. Inline parsing bounds nesting, delimiter searches and repeated link destinations. A run that exceeds those limits stays literal. The parser never returns just a prefix of an editable file.
+
 ## Interactive views
 
 Keep a `prose.ViewState.new()` in desktop state. Pass a stable, unique thread and tool call ID for each card. Edits are scoped to the ID and input revision. A changed input cannot inherit another version's form values.
@@ -47,6 +55,7 @@ Build a `prose.ArtifactHistory.new()` when reducing the transcript. Count each n
 | Werk source | Blood implementation |
 | --- | --- |
 | Desktop `components/markdown.tsx`, `markdown-blocks.ts`, `file-paths.ts` | `blocks.blood`, `stream.blood`, `typography.blood`, `targets.blood`, `file.blood` |
+| Desktop `features/artifacts/doc-editor/markdown-codec.ts` | `editor_model.blood`, `editor_blocks.blood`, `editor_lists.blood`, `editor_tables.blood`, `editor_html.blood`, `editor_inline.blood`, `editor_print*.blood`, `editor_source.blood` |
 | Desktop `components/code-block.tsx`, `lib/syntax.ts` | `code.blood`, `layout.blood`, `render.blood`, `text.blood`, `ink.blood` |
 | Desktop `features/artifacts/model.ts`, `code-guide-model.ts` and protocol `host-api/preview.ts`, `code-guide.ts` | `history.blood`, `artifacts.blood`, `cards.blood`, `page.blood`, `guide.blood`, `diagram.blood` |
 | Desktop `features/views` and protocol `host-api/views.ts` | `view*.blood`, `forms.blood`, `charts.blood` |
