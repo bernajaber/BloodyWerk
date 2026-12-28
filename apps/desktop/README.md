@@ -2,6 +2,8 @@
 
 The native Blood window runs the same `werk` worker as the command line. It sends request arguments over stdin and reads the worker's responses and streaming events. Keep the worker and its helpers next to the desktop executable. For development, `BLOODYWERK_CLI` can point to an absolute path to a trusted build of `werk`.
 
+BloodyWerk keeps its own profile on normal launches. To move a legacy n8n Loop or Rokura installation to the Werk folder, see [Werk data migration](USER_DATA.md).
+
 ## Start a disposable workspace
 
 On Apple Silicon, run the following from the repository root. The commands create a new project and a separate state directory. A real model turn can still use credentials inherited from the environment.
