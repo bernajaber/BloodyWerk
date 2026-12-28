@@ -137,7 +137,7 @@ pub fn methods() -> Vec<str>
 pub fn call(name: str, args: str, root: str, cwd: str) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process }
 pub fn catalog(root: str) -> str needs { std.sys.Fs }
-pub fn rates(root: str, model: str) -> str needs { std.sys.Fs }
+pub fn rates(root: str, model: str, named: bool = false) -> str needs { std.sys.Fs }
 ```
 
 `call` accepts a JSON argument array and returns a `bw.ok` or `bw.err` envelope. The dispatcher resolves stored IDs to the private objects below. `root` is the application state directory. `cwd` is unused.
@@ -156,7 +156,7 @@ pub fn rates(root: str, model: str) -> str needs { std.sys.Fs }
 
 `catalog(root)` reads the cache without fetching or writing. It returns a raw provider array or JSON `null` if there is no usable cache. Each provider has `id`, `name`, `adapter` and `models`. Each model has `id`, `name`, `contextWindow`, `maxOutput`, `reasoning` and `releaseDate`. Known metadata adds `lab`, `capabilities`, matching `cost` and `price` objects, `supportsFast` and `fastPrice`. Failed refreshes keep the previous cache at `root/models/catalog.json`. When `getCatalog` encounters a legacy raw models.dev download, it converts it to the filtered native cache under a sibling lock and restores its modification time. The cache has no automatic expiry. `getCatalog` has a bundled fallback covering 395 tool-capable text models across five providers.
 
-`rates(root, "provider/model")` returns raw `ModelPrice` JSON or `null`, with no RPC envelope. It also accepts a serialized model object with `providerId` and `modelId`, a full `model` or `id`, or custom `price` or `cost`. Include `fast:true` on a model object for the fast rate. Rates are USD per million tokens. The highest context tier strictly below the input count overrides the corresponding base fields. Missing cache prices use the ordinary input price, and one-hour writes use the listed write price. Either makes the estimate flag true. `priceUsage` accepts the completion usage fields or the corresponding `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens` and `reasoningTokens` names.
+`rates(root, "provider/model")` returns raw `ModelPrice` JSON or `null`, with no RPC envelope. It also accepts a serialized model object with `providerId` and `modelId`, a full `model` or `id`, or custom `price` or `cost`. Saved custom models use only the user-entered rate, including when their wire model ID also appears in the catalog. For catalog models a listed price wins. A discovered rate applies when the endpoint offers a model outside the catalog. Include `fast:true` on an eligible model to use its fast rate. ChatGPT plan calls use ordinary API rates. `rates(root, model, true)` includes `modelName` for display. `settings.model_pricing(root, id)` resolves a saved picker ID or an unregistered catalog model without opening credentials. Rates are USD per million tokens. The highest context tier strictly below the input count overrides the corresponding base fields. Missing cache prices use the ordinary input price, and one-hour writes use the listed write price. Either makes the estimate flag true. `priceUsage` accepts the completion usage fields or the corresponding `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens` and `reasoningTokens` names.
 
 ## Operating limits
 
