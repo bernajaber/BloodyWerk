@@ -1,0 +1,245 @@
+/// The public IPC accepts [] or ["devhub"], never a path. The normal
+/// picker publishes one private, exclusive inbox file just for the host's
+/// preview. A pre-existing inbox or source file must never be replaced.
+namespace desktop
+
+priv struct TransferStage {
+    path: str = ""
+    stamp: Option<std.sys.Stat> = .None
+    revision: u64 = 0
+    context: str = ""
+}
+
+priv fn transfer_direct_path(path: str) -> bool needs { std.sys.Fs } {
+    if !transfer_local_path(path) { return false }
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+    if real == path { return true }
+    std.os.macos() && (path.starts_with("/tmp/") || path.starts_with("/var/")) && real == "/private$path"
+}
+
+priv fn transfer_read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !transfer_bundle_path(path) || !transfer_direct_path(path) { return .None }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return .None }
+    if before.kind != .File || before.nlink > 1 || before.len > TRANSFER_MAX_ZIP { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, TRANSFER_MAX_ZIP) catch { std.sys.IoError { .. } => return .None }
+    let after = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return .None }
+    if before != after || !transfer_zip(bytes.view_of()) { return .None }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// Publish only a fully written private file. A link into an occupied name
+/// fails atomically even if something appeared after the native dialog.
+priv fn transfer_write_new(path: str, bytes: [u8]) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.path.OsPath.from_str(path)
+    let staged = std.sys.AtomicFile.create_os(target, 0o600)?
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    defer { let _ = try std.sys.Fs.remove_os(tmp) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Ordered)?
+    let stamp = std.sys.Fs.stat_fd(fd)?
+    std.sys.Fs.link_os(tmp, target)?
+    stamp
+}
+
+priv fn transfer_publish(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    transfer_bundle_path(path) && transfer_direct_path(path) && bytes.len <= TRANSFER_MAX_ZIP &&
+        transfer_zip(bytes) && (try transfer_write_new(path, bytes)).is_ok()
+}
+
+priv fn transfer_cleanup(stage: TransferStage) -> bool needs { std.sys.Fs } {
+    let .Some(before) = stage.stamp else { return true }
+    if !stage.path.ends_with("/bundles/inbox.loopthread") || !transfer_direct_path(stage.path) { return false }
+    let now = std.sys.Fs.lstat(stage.path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return true
+        std.sys.IoError { .. } => return false
+    }
+    if now != before || now.kind != .File || now.file_id().is_none() || now.nlink > 1 { return false }
+    (try std.sys.Fs.remove(stage.path)).is_ok()
+}
+
+priv fn transfer_stage(mut s: State, mut stage: TransferStage, path: str) needs { std.sys.Fs } {
+    if !transfer_bundle_path(path) || !transfer_direct_path(path) {
+        s.error = "Choose a local .loopthread file without links."
+        return
+    }
+    let dir = "${s.data_root}/bundles"
+    let inbox = "$dir/inbox.loopthread"
+    if !transfer_local_path(s.data_root) || !transfer_direct_path(dir) || !stage.path.is_empty() {
+        s.error = "The private inbox is unavailable. Check the app data folder or wait for the previous preview."
+        return
+    }
+    if path == inbox {
+        transfer_request(mut s, "openThreadImport", "[]")
+        return
+    }
+    if path == "$dir/devhub.loopthread" {
+        s.error = "Use Preview DevHub handoff to open the pending Conveyor session."
+        return
+    }
+    if path.starts_with("${s.data_root}/") && !path.starts_with("$dir/exports/") {
+        s.error = "Choose a saved export or a file outside private app data."
+        return
+    }
+    if std.sys.Fs.exists(inbox) ?? true {
+        s.error = "The inbox already holds a thread. Move it out of the inbox before choosing another file."
+        return
+    }
+    let .Some(bytes) = transfer_read_file(path) else {
+        s.error = "Choose a readable .loopthread ZIP up to 64 MiB. Linked or changing files cannot be opened."
+        return
+    }
+    if !(std.sys.Fs.exists(dir) ?? true) {
+        if (try std.sys.Fs.create_dir_mode(dir, 0o700)).is_err() {
+            s.error = "Could not create the private inbox. Check the app data folder."
+            return
+        }
+    }
+    if !transfer_bundle_path(inbox) || !transfer_direct_path(inbox) {
+        s.error = "Check the private inbox path."
+        return
+    }
+    let .Ok(created) = (try transfer_write_new(inbox, bytes)) else {
+        s.error = "Could not stage the selected file. Check the private inbox and available disk space."
+        return
+    }
+    let stamp = std.sys.Fs.lstat(inbox) catch {
+        std.sys.IoError { .. } => {
+            s.error = "Could not verify the temporary file. Check the private inbox."
+            return
+        }
+    }
+    if stamp.kind != .File || stamp.file_id().is_none() || stamp.file_id() != created.file_id() ||
+        stamp.nlink > 1 || stamp.len != bytes.len() || stamp.modified != created.modified {
+        s.error = "The temporary file changed. Check the private inbox."
+        return
+    }
+    transfer_request(mut s, "openThreadImport", "[]")
+    stage = TransferStage { path: inbox, stamp: .Some(stamp), revision: s.revision, context: "${s.transfer_panel.serial}" }
+}
+
+priv fn transfer_in_use(stage: TransferStage, s: State, jobs: Vec<Process>) -> bool {
+    for r in s.queue {
+        if r.purpose == .TransferPanel && r.method == "openThreadImport" &&
+            r.revision == stage.revision && r.context == stage.context { return true }
+    }
+    for i in 0..jobs.len() {
+        let r = jobs[i].request
+        if r.purpose == .TransferPanel && r.method == "openThreadImport" &&
+            r.revision == stage.revision && r.context == stage.context { return true }
+    }
+    false
+}
+
+priv fn transfer_write_output(mut s: State) needs { std.sys.Fs } {
+    let path = s.transfer_panel.files.output.clone()
+    if !transfer_publish(path, s.transfer_panel.files.bytes) {
+        s.error = "Could not create the file. Choose a new name on a writable local drive."
+        s.transfer_panel.files.output = ""
+        return
+    }
+    transfer_reset(mut s, .Export)
+    s.transfer_panel.files.saved = path
+    s.notice = "Thread saved locally."
+}
+
+priv fn transfer_save_as(mut s: State, copy: bool) needs { ui.desktop.Host, std.sys.Fs } {
+    let opts = ui.desktop.SaveFileOptions {
+        title: .Some("Save a thread file"), prompt: .Some("Save")
+        default_name: .Some("thread.loopthread"), allowed_extensions: ["loopthread"]
+    }
+    let .Ok(result) = (try ui.desktop.save_file(opts)) else {
+        s.error = "The system save dialog is unavailable. Save in exports or copy the file with your file manager."
+        return
+    }
+    let .Some(path) = result else { return }
+    if !transfer_bundle_path(path) || !transfer_direct_path(path) ||
+       (!s.data_root.is_empty() && path.starts_with("${s.data_root}/") && !path.starts_with("${s.data_root}/bundles/exports/")) {
+        s.error = "Choose a .loopthread file outside private app data, without links."
+        return
+    }
+    if std.sys.Fs.exists(path) ?? true {
+        s.error = "Choose a new filename. Existing files are never overwritten."
+        return
+    }
+    if copy {
+        let .Some(bytes) = transfer_read_file(s.transfer_panel.files.saved) else {
+            s.error = "The saved export is unavailable or has changed."
+            return
+        }
+        if !transfer_publish(path, bytes) {
+            s.error = "Could not save the copy. Choose a different destination."
+            return
+        }
+        s.transfer_panel.files.saved = path
+        s.notice = "Copy saved locally."
+        return
+    }
+    s.transfer_panel.files.output = path
+    if !s.transfer_panel.files.bytes.is_empty() { transfer_write_output(mut s); return }
+    if !s.transfer_panel.reviewing || !transfer_direct(s) { return }
+    let token = transfer_token(s.transfer_panel.files)
+    transfer_request(mut s, "readThreadExport", "[${bw.q(token)}]")
+}
+
+priv fn transfer_choose(mut s: State, mut stage: TransferStage) needs { ui.desktop.Host, std.sys.Fs } {
+    let options = ui.desktop.OpenFileOptions {
+        title: .Some("Preview a thread file"), prompt: .Some("Preview")
+        allowed_extensions: ["loopthread"]
+    }
+    let .Ok(chosen) = (try ui.desktop.open_files(options)) else {
+        s.transfer_panel.files.manual = true
+        s.error = "The system picker is unavailable. Enter the file’s full path instead."
+        return
+    }
+    if chosen is .Some(paths) && paths.len() == 1 { transfer_stage(mut s, mut stage, paths[0]) }
+}
+
+/// The three page entry points stay pure. The shell calls this after polling
+/// workers so an inbox can be removed even if its preview page was closed.
+priv fn transfer_effects(mut s: State, mut stage: TransferStage, jobs: Vec<Process>) -> bool
+    needs { ui.desktop.Host, std.sys.Fs, std.sys.Env } {
+    let changed = false
+    if !stage.path.is_empty() && !transfer_in_use(stage, s, jobs) {
+        if !transfer_cleanup(stage) {
+            s.error = "Could not remove the temporary thread file. Check bundles/inbox.loopthread in app data."
+        }
+        stage = TransferStage {}
+        changed = true
+    }
+    if s.transfer_panel.delivery is .Some(save) && !save.bytes.is_empty() {
+        if transfer_publish(save.path, save.bytes) { s.notice = "Thread saved to your chosen file." }
+        else { s.error = "Could not create the chosen file. Export again with a new filename." }
+        s.transfer_panel.delivery = .None
+        changed = true
+    }
+    if s.page != .Transfer || std.os.windows() { return changed }
+    if s.transfer_panel.source.is_none() {
+        s.transfer_panel.source = .Some(std.sys.Env.var("BLOODYWERK_IMPORT_HOME") ?? "")
+        changed = true
+    }
+    let action = s.transfer_panel.native
+    if action == .Idle { return changed }
+    s.transfer_panel.native = .Idle
+    s.error = ""
+    s.notice = ""
+    match action {
+        .Idle => {}
+        .Choose => transfer_choose(mut s, mut stage)
+        .Read => {
+            let path = s.transfer_panel.files.path.trim()
+            transfer_stage(mut s, mut stage, path)
+        }
+        .SaveAs | .Copy => transfer_save_as(mut s, action == .Copy)
+        .Write => transfer_write_output(mut s)
+        .Reveal => {
+            let path = s.transfer_panel.files.saved
+            if !transfer_bundle_path(path) || !transfer_direct_path(path) || (try ui.desktop.reveal_file(path)).is_err() {
+                s.error = "Could not show the export. Copy its path to find it manually."
+            }
+        }
+    }
+    true
+}
