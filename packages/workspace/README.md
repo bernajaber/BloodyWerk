@@ -30,7 +30,7 @@ An example `eventsArray` for a complete turn follows.
 ]
 ```
 
-The store supplies missing `seq` and `sessionId`. Producers may pass sparse, increasing sequence numbers. The whole batch fails on a stale sequence, foreign session, invalid event or invalid turn transition. A withdrawn cancelled turn is removed while its sequence numbers stay reserved. Read `nextSeq` before producing numbered events.
+The store supplies missing `seq` and `sessionId`. Producers may pass sparse, increasing sequence numbers. The whole batch fails on a stale sequence, foreign session, invalid event or invalid turn transition. A cancellation or context overflow marked `withdrawn:true` removes the turn while keeping its sequence numbers reserved. Read `nextSeq` before producing numbered events.
 
 ### Projects, groups and workspace updates
 
