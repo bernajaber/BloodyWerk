@@ -1,6 +1,6 @@
 #!/bin/bash
 # Cooperative launcher for concurrent local Blood builds across checkouts.
-# Use scripts/build-queue.sh command [args ...] or --slots N, --workers N, --directory.
+# Use command [args ...], --slots N, --workers N, --check-slot on|off or --directory.
 set -euo pipefail
 case "$(uname -s)" in
     Darwin) base=$(getconf DARWIN_USER_TEMP_DIR); type=macos ;;
@@ -41,6 +41,11 @@ build_pressure() {
 }
 case "${1:-}" in
     --directory) echo "$q"; exit 0 ;;
+    --check-slot)
+        case "${2:-}" in on|off) ;; *) echo 'Choose on or off for the extra check slot.' >&2; exit 2 ;; esac
+        printf '%s\n' "$2" > "$q/check-slot.$$"
+        mv -f "$q/check-slot.$$" "$q/check-slot"
+        exit 0 ;;
     --workers)
         case "${2:-}" in auto|[1-9]|[1-5][0-9]|6[0-4]) ;; *) echo 'Choose auto or 1 to 64 compiler workers.' >&2; exit 2 ;; esac
         printf '%s\n' "$2" > "$q/workers.$$"
@@ -88,31 +93,79 @@ done
 # never preempted and the slot cap still applies to all commands.
 order=$start
 case "$kind" in check|lint) order=$((start-120000)) ;; esac
-# Queue tickets order waiting launchers. Only the oldest probes a free slot.
+# Only admit direct compiler checks to the extra slot. In particular a shell
+# command or test containing the word "check" must use a normal build slot.
+direct_check() {
+    if [ "${1##*/}" = nice ]; then
+        shift
+        if [ "${1:-}" = -n ] && [ "$#" -ge 2 ]; then shift 2; fi
+    fi
+    [ "$#" -gt 0 ] && [ "${1##*/}" = blood ] || return 1
+    shift
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --frozen|--all-errors|--offline) shift ;;
+            check) return 0 ;;
+            *) return 1 ;;
+        esac
+    done
+    return 1
+}
+normal_memory() {
+    case "$(build_pressure)" in
+        1|'some avg10=0.00 '*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+# Queue tickets order waiting launchers. Only the oldest probes a build slot.
 # A signal or a failed command releases the descriptor lock in the kernel.
 ticket="$q/wait-$order-$$"
-: > "$ticket"
+eligible=no
+if [ "${BLOOD_JOBS:-1}" = 1 ] && direct_check "$@"; then eligible=yes; fi
+printf '%s\n' "$eligible" > "$ticket"
 trap 'rm -f "$ticket"' EXIT
 trap 'exit 1' HUP INT TERM
 while :; do
+    head=yes
+    check_head=$eligible
     for first in "$q"/wait-*-*; do
         if [ "$first" = "$ticket" ]; then break; fi
         pid=${first##*-}
         case "$pid" in ''|*[!0-9]*) continue ;; esac
         if kill -0 "$pid" 2>/dev/null; then
-            sleep 0.45
-            continue 2
+            head=no
+            if [ "$check_head" = no ]; then break; fi
+            if { read -r earlier < "$first"; } 2>/dev/null && [ "$earlier" = yes ]; then
+                check_head=no
+                break
+            fi
+            continue
         fi
         rm -f "$first"
     done
+    if [ "$head" = no ] && [ "$check_head" = no ]; then sleep 0.45; continue; fi
     slots=2
     if [ -f "$q/slots" ]; then read -r slots < "$q/slots"; fi
     case "$slots" in [1-8]) ;; *) echo 'Invalid build queue size.' >&2; exit 2 ;; esac
-    for ((slot=1;slot<=slots;slot++)); do
-        exec 8>>"$q/lane-$slot"
-        if lock_build_file 8; then break 2; fi
+    if [ "$head" = yes ]; then
+        for ((slot=1;slot<=slots;slot++)); do
+            exec 8>>"$q/lane-$slot"
+            if lock_build_file 8; then break 2; fi
+            exec 8>&-
+        done
+    fi
+    # Reuse lane 3 so a previous three-slot build or a concurrent change
+    # back to three slots cannot oversubscribe the machine.
+    if [ "$check_head" = yes ] && [ "$slots" = 2 ] && [ -f "$q/check-slot" ] &&
+        read -r extra < "$q/check-slot" && [ "$extra" = on ]; then
+        exec 8>>"$q/lane-3"
+        if lock_build_file 8 && normal_memory; then
+            slot=3
+            export BLOOD_JOBS=1
+            break
+        fi
         exec 8>&-
-    done
+    fi
     sleep 0.25
 done
 rm -f "$ticket"
