@@ -87,6 +87,8 @@ The local review window keeps up to five random IDs and one-hour expiry times in
 
 An embedding that provides its own `TelemetryObservers` service can manage account scopes, merge sanitized process fields and process deferred captures. Identity labels live only in memory. Queued captures retain the label from capture time. Disabling a scope discards its pending work and leaves other scopes alone. Re-enabling the base starts a new load generation if the previous load was cancelled. Interview captures require a separate UUID and retain only approved build and form fields.
 
+`model_fields` lists the only fields an enabled observer requests from a provider. `observe_model` uses that projection to filter expected failures, drop traces and deliver a sanitized exception for an unexpected error. A disabled scope requests no fields.
+
 `browser_event` inspects an in-memory adapter envelope and can preserve its ingestion fields. Keep that result out of logs and storage. `BufferedObserver` accepts a caller-provided asynchronous `TelemetryWriter` and tracks an outstanding write until completion or its timeout, including after a threshold flush. The owner calls `TelemetryBatch.tick` to service an interval. The package ships no remote writer. The HTTP fixtures use only temporary loopback listeners.
 
 ## Source mapping and verification
