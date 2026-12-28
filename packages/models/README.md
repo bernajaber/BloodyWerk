@@ -116,11 +116,13 @@ Eligible open-source clients can use [Sign in with ChatGPT for models and infere
 
 Anthropic's [credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) preclude third-party model routing through personal Claude plan credentials. This adapter returns an actionable error for `claude-subscription` and `claude-cli`. Use an Anthropic API key here or run the official Claude Code application directly. The adapter never reads a CLI login, session file or private relay.
 
-### Private Responses history
+### Private provider history
 
 On a direct OpenAI Responses tool turn with `keySource:"credential"` and a saved `credentialId`, the result may include `value.responseState`. Keep it unchanged on that private assistant message for this run only. Exclude it from events, exports, logs, tools and usage records. It contains [completed encrypted reasoning items](https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context), order markers and fingerprints. No plaintext reasoning, summaries or credential values are stored. The adapter rebuilds visible text and calls from the ordinary message after validating them.
 
 Replay requires the same provider, canonical endpoint, model, authentication mode, saved connection, optional `cacheKey` and preceding messages. The fingerprints detect mismatches and do not establish authority. The host supplies trusted private history. Missing, oversized, malformed or mismatched state falls back to ordinary inline history. Gateways and environment-only connections use ordinary history. Every Responses request remains stateless and omits `previous_response_id`.
+
+OpenRouter Gemini tool calls can use the same private `responseState` mechanism on a saved connection. Only encrypted `google-gemini-v1` details are retained. The adapter checks their origin, model, credential, thread, transcript and tool calls before replay. It drops plaintext summaries, malformed entries, unexpected fields and stale or altered state.
 
 ## RPC and ledger integration
 
