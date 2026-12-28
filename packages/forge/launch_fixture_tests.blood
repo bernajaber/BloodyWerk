@@ -1,0 +1,188 @@
+/// Workspaces, tasks, settings patches and Git checkouts are real. Only
+/// provider responses, model availability and the session runner are scripted.
+namespace forge
+
+priv const LAUNCH_GROUP: str = r#"{"id":"g","name":"Goal","description":"","notes":"","issueIds":[],"linearProjectIds":[],"worktreeIds":[],"taskIds":[]}"#
+priv const REVIEW_ISSUES: str = r#"["ENG-1","ENG-2","ENG-3","ENG-4","ENG-5"]"#
+
+priv struct LaunchScene {
+    ctx: Context,
+    project: str,
+}
+
+priv struct RunnerTape {
+    sample: LinearCase,
+    calls: Vec<HostOp> = [],
+    pause_after: str = "",
+    decline: str = "",
+    unconfirmed: str = "",
+    git_status: Option<bool> = .None,
+}
+
+priv fn runner_case() -> RunnerTape {
+    let sample = linear_case()
+    for raw in bw.items(REVIEW_ISSUES) {
+        let id = bw.unquote(raw)
+        let issue = r#"{"title":"Task","labels":[],"team":"Engineering","status":"Todo","statusType":"unstarted","relations":{"blockedBy":[]}}"#
+        let row = bw.put(bw.put(issue, "id", raw), "url", bw.q("https://linear.app/org/issue/$id"))
+        sample.records.insert(id, row)
+    }
+    RunnerTape { sample }
+}
+
+priv service LaunchScript {
+    fn load(sample: RunnerTape)
+    fn read() -> RunnerTape
+    fn done(op: HostOp)
+    fn release()
+}
+
+priv layer RunnerLog: LaunchScript needs { std.sys.Clock } {
+    let log: std.sync.Shared<std.sync.Mutex<RunnerTape>> = std.sync.Shared.new_mutex<RunnerTape>(runner_case())
+    fn load(sample: RunnerTape) {
+        std.sync.Shared.with_mutex<RunnerTape, ()>(log, |mut data: RunnerTape| { data = sample.clone() })
+    }
+    fn read() -> RunnerTape {
+        std.sync.Shared.with_mutex<RunnerTape, RunnerTape>(log, |mut data: RunnerTape| { data.clone() })
+    }
+    fn release() {
+        std.sync.Shared.with_mutex<RunnerTape, ()>(log, |mut data: RunnerTape| { data.pause_after = "" })
+    }
+    fn done(op: HostOp) {
+        std.sync.Shared.with_mutex<RunnerTape, ()>(log, |mut data: RunnerTape| { data.calls.push(op.clone()) })
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        loop {
+            let pause = std.sync.Shared.with_mutex<RunnerTape, bool>(log, |mut data: RunnerTape| { data.pause_after == op.name })
+            if !pause || std.sys.Clock.now() >= deadline { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+}
+
+priv fn launch_ops(name: str) -> Vec<HostOp> needs { LaunchScript } {
+    LaunchScript.read().calls.filter { op => op.name == name }
+}
+
+priv fn wait_for_launch(name: str, n: u64 = 1) -> bool needs { LaunchScript, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if launch_ops(name).len() >= n { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+priv fn real_op(ctx: Context, name: str, args: str) -> str needs { HostIO } {
+    provide { LiveLocal } { Local.invoke(ctx, name, args) }
+}
+
+priv layer ProjectRunner(scene: LaunchScene): Local, TicketTurns needs { HostIO, LaunchScript } {
+    fn invoke(ctx: Context, name: str, args: str) -> str {
+        let result = match name {
+            "linear" => case_response(LaunchScript.read().sample, args),
+            "getSettings" => bw.ok(SETTINGS),
+            "launchReady" => bw.ok("true"),
+            "getWorktreeStatus" => {
+                if LaunchScript.read().git_status is .Some(git) { bw.ok("{\"git\":$git}") }
+                else { real_op(ctx, name, args) }
+            },
+            _ => real_op(ctx, name, args),
+        }
+        LaunchScript.done(HostOp { name: name.clone(), args: args.clone(), cwd: ctx.cwd.clone() })
+        result
+    }
+    fn start(thread: str, message: str) -> TicketStart {
+        let ctx = scene.ctx
+        let book = read_links(links_file(ctx.root, scene.project)) catch {
+            Problem { .. } => return .Unconfirmed("Missing link book"),
+        }
+        let entry = book.threads.get(thread) ?? "null"
+        let issue = bw.text(bw.raw(entry, "issue"), "id")
+        let config = LaunchScript.read()
+        if issue.is_empty() { return .Unconfirmed("Thread has no ticket") }
+        if issue == config.decline { return .Declined("Model offline") }
+        if issue == config.unconfirmed { return .Unconfirmed("Runner disconnected") }
+        let event = bw.put(message, "type", bw.q("turn.started"))
+        let appended = workspace.call("appendEvents", "[${bw.q(thread)},[$event]]", ctx.root, ctx.cwd)
+        if !bw.flag(appended, "ok") { return .Unconfirmed(bw.text(appended, "error")) }
+        LaunchScript.done(HostOp { name: "startTurn", args: message.clone(), cwd: thread.clone() })
+        .Started
+    }
+    fn discard_unstarted(thread: str) -> bool {
+        let ctx = scene.ctx
+        let args = "[${bw.q(thread)}]"
+        let session = bw.raw(workspace.call("getSession", args, ctx.root, ctx.cwd), "value")
+        if bw.raw(session, "queued") != "[]" || bw.raw(session, "events") != "[]" { return false }
+        LaunchScript.done(HostOp { name: "discard", args: args.clone(), cwd: thread.clone() })
+        bw.flag(workspace.call("deleteThread", args, ctx.root, ctx.cwd), "ok")
+    }
+}
+
+priv fn launch_scene(path: str, git: bool = true) -> LaunchScene
+    needs { HostIO, std.r#test.Asserts } fails { std.sys.IoError } {
+    let dir = std.sys.Fs.resolve(path)?
+    let root = "$dir/state"
+    let cwd = if git { local_origin(dir) } else { dir.clone() }
+    let created = success(workspace.call("createProject", "[{\"name\":\"Target\",\"folders\":[${bw.q(cwd)}]}]", root, cwd))
+    LaunchScene { ctx: Context { root, cwd }, project: bw.text(created, "id") }
+}
+
+priv fn launch_store(scene: LaunchScene, name: str, args: str = "[]") -> str needs { HostIO, std.r#test.Asserts } {
+    success(workspace.call(name, args, scene.ctx.root, scene.ctx.cwd))
+}
+
+priv fn save_launch_group(scene: LaunchScene, group: str, create: bool = false) needs { HostIO, std.r#test.Asserts } {
+    let option = if create { ",\"create\"" } else { "" }
+    let _ = launch_store(scene, "saveWorkspaceGroup", "[${bw.q(scene.project)},$group$option]")
+    if create {
+        // The workspace RPC seeds a pinned blank thread that the upstream
+        // store-level fixture does not create. Start each scene empty.
+        let seeded = launch_threads(scene)
+        assert seeded.len() == 1 && bw.flag(seeded[0], "pinned")
+        assert bw.text(seeded[0], "workspaceGroupId") == bw.text(group, "id")
+        let _ = launch_store(scene, "deleteThread", "[${bw.raw(seeded[0], "id")}]")
+        assert launch_threads(scene).is_empty()
+    }
+}
+
+priv fn launch_project(scene: LaunchScene) -> str needs { HostIO, std.r#test.Asserts } {
+    by_id(bw.items(bw.raw(launch_store(scene, "getWorkspace"), "projects")), scene.project)
+}
+
+priv fn launch_threads(scene: LaunchScene) -> Vec<str> needs { HostIO, std.r#test.Asserts } {
+    bw.items(bw.raw(launch_store(scene, "getWorkspace"), "threads"))
+}
+
+priv fn configured_request(scene: LaunchScene, name: str, args: str) -> str needs { HostIO, LaunchScript } {
+    provide { RecordedCommands, ProjectRunner(scene) } { handle_with_turns(scene.ctx, name, args) }
+}
+
+// Each overlapping RPC owns its own environment and simulated network.
+// HOME stays absent, selecting Git's file-only, no-global-config mode.
+priv fn runner_request(scene: LaunchScene, name: str, args: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, LaunchScript } {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+        std.sim.SimNet } {
+        std.sys.Env.Test.set("BLOODYWERK_FORGE_LAUNCH", "1")
+        std.sys.Env.Test.set("BLOODYWERK_LINEAR_ACCOUNT", "fixture")
+        configured_request(scene, name, args)
+    }
+}
+
+priv fn run_review(scene: LaunchScene, selected: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, LaunchScript } {
+    runner_request(scene, "launchProjectTickets", "[${bw.q(scene.project)},\"g\",${array(selected)}]")
+}
+
+priv fn reviewed_batch(scene: LaunchScene) -> Vec<str> needs { HostIO, LaunchScript, std.r#test.Asserts } {
+    save_launch_group(scene, bw.put(LAUNCH_GROUP, "issueIds", REVIEW_ISSUES), true)
+    let args = "[${bw.q(scene.project)},\"g\",\"refresh\"]"
+    let plan = bw.raw(success(runner_request(scene, "projectTicketPlan", args)), "plan")
+    let rows: Vec<str> = []
+    for raw in bw.items(REVIEW_ISSUES) {
+        let ticket = ticket_for(plan, bw.unquote(raw))
+        std.r#test.assert_msg(bw.text(ticket, "state") == "ready" && !bw.text(ticket, "revision").is_empty(), plan)
+        rows.push(bw.put(pick(ticket, ["branch","revision"]), "issueId", raw))
+    }
+    rows
+}
