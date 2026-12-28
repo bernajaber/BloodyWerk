@@ -15,6 +15,9 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `context(root, cwd, prompt, skills_dir, selection, ephemeral)` | `{rules, memory, skills}` with effective names, descriptions, scopes, files, locations and `required` | Fs, Env, Clock |
 | `load_skill(root, cwd, skills_dir, selection, ephemeral, name)` | JSON string containing instructions, supporting file names and any local notes | Fs, Env, Clock |
 | `load_skill_file(root, cwd, skills_dir, selection, ephemeral, name, file)` | JSON string containing a relative supporting file, or instructions for an empty file argument | Fs, Env, Clock |
+| `list_session_skills(session, project)` | Skills, sources and problems from explicit session roots | Fs, Env |
+| `skills_for_session(session)` | Active tool descriptions and skill context, refreshed from the catalog | Fs, Env, RemoteSkills |
+| `run_load_skill(mut session, input, approval_scope)` | Raw tool response containing `ok`, `output` and `summary` | Fs, Env, RemoteSkills |
 | `observe(root, cwd, thread, events)` | `{observed, saved, proposed}` | Fs, Env, Clock, Random |
 | `recall(root, cwd, thread, request_json)` | `{text, entries, last}` | Fs, Clock |
 | `memory(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Clock, Random |
@@ -227,6 +230,10 @@ Only explicit `inspectSkillRepo`, git `addSkillSource` and `syncSkillSource` can
 
 `openSkill` delegates a listed regular `SKILL.md` to macOS `open` or Linux `xdg-open`. On Linux, reveal opens the parent directory. Unsupported platforms and rejected OS requests return errors. Loading a skill never launches a desktop program.
 
+For explicit session roots, pass a `SkillSession` with the trusted app, home and project directories. Set `global_enabled` independently of `ephemeral` to select home skills. Use the `LocalSkills` layer for local-only access. The optional `RemoteSkills` service supplies MCP skill summaries, verified instructions, supporting files, live approval policy and cancellation. A local name takes precedence over a remote name. Read usage events with `take_skill_events`.
+
+Create a fresh session per conversation and use a separate approval scope for each child agent. The host must bind each approval key to the server, resource and content version, enforce resource limits, and check `skill_approved(access, key)` before reading a remote supporting file. Only loading instructions can remember consent. File reads alone do not grant it.
+
 ### Learned-skill maintenance
 
 Learned skills are local to a mapped project. A repository skill can shadow a learned one. The tool refuses to modify the repository copy and a note on an external skill stays in local metadata. Supporting files must be safe relative paths with no hidden or symbolic-link components. Instructions have a 20,000-character limit. A skill may have up to 40 supporting files of at most 1 MB apiece. Each project may have up to 50 learned skills. Notes retain up to 8,000 characters. Metadata retains 100 changes, 200 uses and 20 evaluation cases per skill.
@@ -274,7 +281,7 @@ The credential guard recognizes common key shapes, private keys, signed token sh
 
 This is a local Blood port of the above interfaces. It uses a new on-disk layout and does not directly open Werk databases or histories. The host provides checkout and group metadata. The default memory tool searches retained notes and turn excerpts. The archive API additionally reads authorized history supplied by its host. Named-group context requires a thread-aware tool or recall request. The generic `context` function has no thread identity. The separate context package handles request compaction and repeated-read reduction.
 
-Review, discovery and filing use local rules plus optional host-provided inference. The package has no built-in provider connections, background scheduler, vector retrieval, remote MCP skill discovery or cloud memory sync. A static script scan cannot resolve arbitrary dynamically constructed commands. The frontmatter reader supports the upstream top-level string subset, including indented and block values. It is not a full YAML implementation. Matching uses the upstream ASCII search-term strategy and a local field-weighted ranker. Unicode normalization does not implement full NFKC. The bundled documents are derived from the pinned n8n Werk `packages/host/skills` under Apache-2.0. See the repository license and notice.
+Review, discovery and filing use local rules plus optional host-provided inference. The package has no built-in provider connections, background scheduler, vector retrieval, MCP transport or cloud memory sync. A static script scan cannot resolve arbitrary dynamically constructed commands. The frontmatter reader supports the upstream top-level string subset, including indented and block values. It is not a full YAML implementation. Matching uses the upstream ASCII search-term strategy and a local field-weighted ranker. Unicode normalization does not implement full NFKC. The bundled documents are derived from the pinned n8n Werk `packages/host/skills` under Apache-2.0. See the repository license and notice.
 
 ## Verification
 
