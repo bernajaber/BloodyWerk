@@ -95,6 +95,13 @@ if [ "$platform" = macos ]; then
 fi
 cp "$rg_bin" "$tmp/bin/rg"
 ln -s "$git_bin" "$tmp/bin/git"
+# Script fixtures invoke node by name. Their subprocesses must use the
+# same verified runtime as the test runner, including inside bubblewrap.
+if [ "$platform" = linux ]; then
+    ln -s /runtime/node "$tmp/bin/node"
+else
+    ln -s "$node" "$tmp/bin/node"
+fi
 runtime_info() {
         if [ "$platform" = linux ]; then printf '%s %s\n' "$(id -u)" "$(id -g)"; fi
         shasum -a 256 < "$node"
