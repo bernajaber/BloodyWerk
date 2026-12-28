@@ -6,11 +6,34 @@ Choose **Manually** to end the recording with **Finish**. **After a pause** ends
 
 The transcript goes into the editor for review. Short commands such as “Send it”, “Cancel”, “New thread” or “Stop generating” can offer a button. Choose the button to confirm or **Use as text** to keep the words. The helper cannot run commands, send messages, change threads or call tools. It accepts one utterance per launch. There is no background listener or global microphone shortcut.
 
+In the foreground chat window, **Command+Shift+Space** opens the microphone review or finishes an active recording. The corresponding control binding is **Control+Shift+Space** on other platforms. Microphone capture currently requires macOS. In manual mode, Space is also available when the page has focus. Text fields, buttons, modal dialogs, menus and shortcut capture keep their normal keys.
+
+## Review local actions
+
+Choose the waveform button in the toolbar to type a request. During a recording you can also say “Werk, open waiting thread” or “BloodyWerk, toggle sidebar”. The prefix opens the same review panel with the transcript ready to edit. Ordinary speech stays in the draft. Choose **Review** to inspect the next operation. Check the destination, the text and any listed files, then use the labeled action button to confirm it. **Cancel** discards the pending step. It cannot undo an operation already sent to the host.
+
+Requests include “open settings voice”, “read this tab”, “send message Check the release notes” and “type in terminal git status”. Typing in a terminal leaves Return to you. “Run in terminal” explicitly submits a single line. Terminal actions require a local checkout. Use **Guide** to see the current workspace, available views and local command API. The last six requests and outcomes are kept in memory. “End voice session” clears them after review.
+
+The keyboard input also accepts a structured request or a short app script. Spoken transcripts cannot select these grammars. For example, the following script asks you to confirm the matching thread, waits for it to open and then asks to read that view.
+
+```text
+await app.threads.switch('Fix auth')
+return await app.view.read()
+```
+
+```json
+{"tool":"send_message","args":{"text":"Please check the release notes","include_draft":true}}
+```
+
+A Blood interpreter parses the script locally. It supports simple values, objects, arrays, conditionals, selected array callbacks and explicitly named app methods. It rejects ambient globals, dynamic calls, loops and arbitrary file or process access. A request can contain at most 12,288 UTF-8 bytes, 1,024 syntax nodes and 20 desktop operations. A script can update a draft, navigate, read context or propose work through the same desktop actions as the panel. Each host operation needs review, including reads. Git staging adds a review of the discovered paths. Review comments appear in the final message before you confirm it. Thread history retains its own confirmation for renames, archives, deletion and forks. Attachments and persistent permission rules require their usual desktop controls. Changes to the active workspace, draft, selection or approval can invalidate a review. A later failure leaves earlier confirmed operations in effect.
+
 ## Privacy and provider choice
 
 **On this Mac** uses Apple Speech with on-device recognition required. It asks macOS for Microphone and Speech Recognition permissions. If the locale, system language data or recognizer does not support on-device transcription, the request stops. There is no cloud fallback. Check **System Settings → Privacy & Security** for permissions and **Keyboard → Dictation** for language support.
 
 **Cloud models** use the selected provider’s realtime WebSocket service with system TLS. Each launch requires separate consent to share audio. The helper sends microphone audio, the selected model and voice configuration, and a short dictation instruction. It sends no project files, chat history, app snapshot or tool definitions. The selected provider’s retention terms and usage charges apply. Spoken replies are optional. Playback uses the received mono 24 kHz audio after capture stops. Only input transcription events can populate the editor.
+
+For **xAI** only, the microphone review can also show **Share thread title with xAI for this recording**. The option starts off for every recording. Select it only if you want the displayed title to help transcription. A changed title requires another review. During a recording that began with title sharing enabled, **Share this new title with xAI** sends the newly displayed value. No title follows navigation or edits automatically. Only the exact confirmed title is eligible. The local command panel’s context, editor selection, recent requests and draft stay out of the provider session.
 
 | Destination | Models in Settings | Audio input | Authentication |
 | --- | --- | --- | --- |
@@ -43,6 +66,7 @@ Use a new helper for every utterance. After a user confirms, write one UTF-8 JSO
 
 - `provider` defaults to `apple`. A cloud provider must be explicit and requires `networkConsent:true`. `root` is the absolute application data directory for the saved settings resolver. Supply it for cloud input unless using the environment-only resolver.
 - `mode` is `ptt` for manual finish or `vad` for local voice detection. `locale` is an optional Apple locale identifier. Cloud `model` accepts the configured ID with or without its provider prefix. `voice` selects a supported speaker for that provider. `spokenReplies` defaults to false. For Apple, an explicit helper request for spoken feedback plays a fixed local acknowledgement.
+- For xAI, an approved title adds both `"titleConsent":true` and `"title":"Release notes"` to the start message. A separately reviewed replacement uses `{"op":"title","titleConsent":true,"title":"Updated release notes"}` on the same pipe. Titles must be nonempty, single-line text of at most 180 UTF-8 bytes. Replacements require initial title consent. While an xAI response is in progress, only the last approved replacement is retained. The helper waits for `response.done` before emitting the update and for `session.updated` before the next one. Cancellation clears queued titles.
 - Write `{"op":"finish"}` followed by a newline to end capture. A finish before listening cancels startup. Write `{"op":"cancel"}` or close stdin to discard. Closing stdin after a finish also cancels. A second start is invalid.
 - The helper emits newline-delimited JSON to stdout. Status values are `authorizing`, `connecting`, `listening`, `thinking` and `speaking`. Level values are numbers from 0 to 1. Partial transcripts replace the previous preview. Exactly one terminal event is expected while the output pipe remains open.
 
@@ -61,6 +85,8 @@ Capture is bounded at 55 seconds. Automatic mode times out after ten seconds wit
 ## Verification and upstream mapping
 
 ```sh
+blood --frozen check apps/desktop
+blood --frozen test apps/desktop -k 'Native voice'
 blood --frozen check packages/platform
 blood --frozen test packages/platform --engine native
 blood --frozen build platform.microphone.main -o build/bin/bloodywerk-mic --release --opt z --lto full
@@ -68,4 +94,6 @@ blood --frozen build platform.microphone.main -o build/bin/bloodywerk-mic --rele
 
 The tests use injected permission states, synthetic samples, provider events and temporary data. macOS tests also construct in-memory `AVAudioPCMBuffer` objects and WebSocket metadata and exercise a callback on a worker thread. They never start the audio engine, request permissions, play sound or open a provider connection. Live recognition quality, device behavior and account-specific service availability need a separate user-initiated check on an authorized Mac.
 
-The source mapping follows Werk’s `features/voice/voice-models.ts`, `realtime-client.ts`, `ws-realtime-clients.ts` and `use-voice-control.ts`. See [the helper protocol](../packages/platform/voice_media.blood), [provider envelopes](../packages/platform/voice_media_wire.blood), [capture lifecycle](../packages/platform/voice_media_turn.blood) and [desktop integration](../apps/desktop/voice.blood). The [local Objective-C block support](../notices/objc/README.md) is adapted from the pinned Blood release.
+The desktop tests exercise the native toolbar, review cards, editor selection, session changes and host request queue with synthetic replies. The [case register](../parity/pairs/voice.tsv) records the scope of corresponding upstream assertions. Provider tests retain the official endpoints and simulate curl timeouts through an in-memory transport. They never contact an external account.
+
+The source mapping follows Werk’s `features/voice/voice-models.ts`, `realtime-client.ts`, `ws-realtime-clients.ts`, `use-voice-control.ts`, `voice-actions.ts` and `voice-script-runner.ts`. See [the helper protocol](../packages/platform/voice_media.blood), [provider envelopes](../packages/platform/voice_media_wire.blood), [capture lifecycle](../packages/platform/voice_media_turn.blood) and [desktop integration](../apps/desktop/voice.blood). The [local Objective-C block support](../notices/objc/README.md) is adapted from the pinned Blood release.
