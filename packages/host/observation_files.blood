@@ -16,50 +16,89 @@ priv fn file_scope(r: Run) -> bool {
         !app_bot_turn(r.options) && (core.offers(r.tools,"read_file") || core.offers(r.tools,"run_script"))
 }
 
-/// Attach only successful tool names and paths from the host's transcript.
-/// Tool output, shell commands and the rest of the step remain private.
-priv fn script_paths(r: Run) -> Map<str,str> {
-    let paths: Map<str,str> = Map.new()
+/// Use only recorded, unambiguous completions. The event log may include a
+/// provider ID reused on a later turn. Never borrow steps across such calls.
+priv fn script_step_index(r: Run) -> Map<str,str> {
+    let index: Map<str,str> = Map.new()
     let seen = Set.new<str>()
     for event in bw.items(all_events(r)) {
         if bw.text(event,"type") != "tool.finished" { continue }
         let id = bw.text(event,"callId")
+        if id.is_empty() { continue }
         if !seen.insert(id.clone()) {
-            // IDs can be reused in a later turn. Never pair a step with
-            // another call just because the provider reused its ID.
-            let _ = paths.remove(id)
+            let _ = index.remove(id)
             continue
         }
         let steps: Vec<str> = []
         for step in bw.items(bw.raw(event,"scriptSteps")) {
-            let name = bw.text(step,"tool")
-            let path = bw.text(step,"subject")
-            if bw.text(step,"status") != "ok" || !one_of(["read_file","write_file","edit_file","multi_edit"],name) ||
-                path.is_empty() || path.len() >= 256 { continue }
-            let input = "{\"path\":${bw.q(path)}}"
-            if sandbox.file_key("read_file",input,r.cwd).is_none() { continue }
-            steps.push("{\"tool\":${bw.q(name)},\"subject\":${bw.q(path)},\"status\":\"ok\"}")
+            let tool = bw.text(step,"tool")
+            let subject = bw.text(step,"subject")
+            if subject.is_empty() { continue }
+            if tool != "run_command" {
+                if !one_of(["read_file","write_file","edit_file","multi_edit"],tool) ||
+                    bw.text(step,"status") != "ok" || subject.len() >= 256 { continue }
+                let input = bw.put("{}","path",bw.q(subject))
+                if sandbox.file_key("read_file",input,r.cwd).is_none() { continue }
+            }
+            steps.push(copy_into(step,["tool","subject","status","exitCode"],"{}"))
         }
-        if !steps.is_empty() { paths.insert(id,core.array(steps)) }
+        if !steps.is_empty() { index.insert(id,core.array(steps)) }
     }
-    paths
+    index
+}
+
+/// Reconstruct marks from exactly the compacted messages. A script can
+/// construct a path or command from private file contents. It belongs in
+/// neither the ledger nor the changed-files hint unless the model saw it.
+priv fn observed_prefix(r: Run, covers: u64) -> Vec<str> {
+    if covers == 0 || covers > r.turn.messages.len() || !file_scope(r) { return [] }
+    let messages = context.observer_rows(core.array(r.turn.messages.slice(0,covers)))
+    let scripts = script_step_index(r)
+    let pending: Map<str,str> = Map.new()
+    let seen = Set.new<str>()
+    for row in mut messages {
+        let role = bw.text(row,"role")
+        if role != "tool" && role != "assistant" { continue }
+        let parts = bw.items(bw.raw(row,"content"))
+        for part in mut parts {
+            let id = bw.text(part,"toolCallId")
+            if role == "assistant" {
+                if bw.text(part,"type") != "tool-call" || id.is_empty() { continue }
+                if !seen.insert(id.clone()) { let _ = pending.remove(id); continue }
+                if bw.text(part,"toolName") == "run_script" { pending.insert(id,bw.raw(part,"input")) }
+                continue
+            }
+            if bw.text(part,"type") != "tool-result" { continue }
+            // Imported provider marks are not authoritative tool receipts.
+            part = knowledge.with_script_steps(part,"",[])
+            let .Some(input) = pending.remove(id) else { continue }
+            if bw.text(part,"toolName") != "run_script" { continue }
+            let .Some(steps) = scripts.lookup(id) else { continue }
+            part = knowledge.with_script_steps(part,input,bw.items(steps))
+        }
+        if role == "tool" { row = bw.put(row,"content",core.array(parts)) }
+    }
+    messages
+}
+
+priv fn without_ledger(record: str) -> str {
+    if bw.raw(record,"codingLedger") == "null" { record.clone() } else { bw.put(record,"codingLedger","null") }
+}
+
+/// A checkpoint never supplies the ledger. Rebuild it from the matching
+/// history on activation and again if a warm cache reuses that prefix.
+priv fn active_observation(r: Run, record: str) -> str {
+    let messages = observed_prefix(r,bw.num(record,"covers"))
+    if messages.is_empty() { return without_ledger(record) }
+    let .Some(text) = knowledge.render_coding_ledger(knowledge.coding_ledger(messages)) else {
+        return without_ledger(record)
+    }
+    bw.put(record,"codingLedger",bw.q(text))
 }
 
 priv fn files_before(r: Run, covers: u64, previous: str = "{}") -> str needs { std.os.Libc } {
-    if !file_scope(r) || covers > r.turn.messages.len() { return "{}" }
-    let messages = context.observer_rows(core.array(r.turn.messages.slice(0,covers)))
-    let scripts = script_paths(r)
-    for row in mut messages {
-        if bw.text(row,"role") != "tool" { continue }
-        let parts = bw.items(bw.raw(row,"content"))
-        for part in mut parts {
-            if bw.text(part,"toolName") != "run_script" { continue }
-            let steps = scripts.lookup(bw.text(part,"toolCallId")) ?? "[]"
-            if steps == "[]" { continue }
-            part = bw.put(part,"providerOptions","{\"rokura\":{\"scriptSteps\":$steps}}")
-        }
-        row = bw.put(row,"content",core.array(parts))
-    }
+    let messages = observed_prefix(r,covers)
+    if messages.is_empty() { return "{}" }
     let files = knowledge.touched_files_with(messages) { tool,input =>
         if !one_of(["read_file","write_file","edit_file","multi_edit"],tool) ||
             sandbox.file_key(tool,input,r.cwd).is_none() { [] }

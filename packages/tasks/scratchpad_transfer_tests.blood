@@ -1,0 +1,129 @@
+namespace tasks
+
+priv fn race_pad_version(root: str, expected: u64)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.r#test.Asserts } {
+    let input = "{\"padId\":\"concurrent\",\"key\":\"shared\",\"expectedVersion\":$expected}"
+    let first = "[${bw.put(input,"content",bw.q("first"))}]"
+    let second = "[${bw.put(input,"content",bw.q("second"))}]"
+    let (a,b) = scope {
+        let left = fork { call("upsertScratchpadEntry",first,root,root) }
+        let right = fork { call("upsertScratchpadEntry",second,root,root) }
+        (left.join_ok(),right.join_ok())
+    }
+    assert bw.flag(a,"ok") != bw.flag(b,"ok")
+    let loser = if bw.flag(a,"ok") { b } else { a }
+    assert bw.text(loser,"code") == "SCRATCHPAD_VERSION_CONFLICT"
+    assert bw.num(loser,"actual") == expected + 1 && bw.raw(loser,"expected") == "$expected"
+}
+
+test "Scratchpad storage serializes competing inserts and edits then applies literal filters before limiting" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bw-pad-race")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        race_pad_version(root,0)
+        race_pad_version(root,1)
+        let query = r#"[{"padId":"concurrent"}]"#
+        let entry = bw.at(rpc_value(root,"readScratchpadEntries",query)?,0)
+        assert bw.num(entry,"version") == 2
+        let entries: Vec<str> = []
+        for i in 0..101 {
+            let row = bw.put(bw.put(entry,"id",bw.q("id-$i")),"key",bw.q("key-$i"))
+            row = bw.put(row,"content",if i == 0 { bw.q("100%_exact") } else { bw.q("newer") })
+            entries.push(bw.put(row,"updatedAt","${bw.num(entry,"updatedAt") + i}"))
+        }
+        let pads = rpc_value(root,"listScratchpadPads")?
+        assert scratchpad_restore(root,"{\"pads\":$pads,\"entries\":${array(entries)}}") == bw.ok("null")
+        let page = bw.items(rpc_value(root,"readScratchpadEntries",query)?)
+        assert page.len() == 100 && bw.text(page[0],"key") == "key-100" && bw.text(page[99],"key") == "key-1"
+        let filter = r#"[{"padId":"concurrent","search":"%_EXACT","limit":1}]"#
+        let matches = bw.items(rpc_value(root,"readScratchpadEntries",filter)?)
+        assert matches.len() == 1 && bw.text(matches[0],"key") == "key-0"
+        assert !bw.flag(scratchpad_restore(root,r#"{"pads":[],"entries":"invalid"}"#),"ok")
+        assert bw.items(rpc_value(root,"readScratchpadEntries",filter)?) == matches
+    }
+}
+
+priv fn pad_revision(method: str, args: str, mut document: str) -> str needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let reply = scratchpad_apply(method,args,document)
+    if !bw.flag(reply,"ok") { fail bad(bw.text(reply,"error")) }
+    let result = bw.raw(reply,"value")
+    document = bw.text(result,"document")
+    bw.raw(result,"value")
+}
+
+test "Scratchpad storage round trips authors TTL data and deletions through a revisioned document" {
+    provide { std.sys.Host } {
+        let a = std.r#test.TempDir.with_prefix("bw-pad-a")?
+        defer a.close_quiet()
+        let b = std.r#test.TempDir.with_prefix("bw-pad-b")?
+        defer b.close_quiet()
+        let now = bw.now() - 10000
+        let day: u64 = 86_400_000
+        let pad = r#"{"id":"status-ledger","ttlMs":86400000}"#
+        let data = r#"{"team":"platform","shipped":["PR #9"]}"#
+        let note = "{\"padId\":\"status-ledger\",\"key\":\"2026-11-28:platform\",\"content\":\"All green\",\"data\":$data,\"actor\":\"Director\"}"
+        let _ = scratch_call("upsertScratchpadPad",[pad],a.path(),now)?
+        let saved = scratch_call("upsertScratchpadEntry",[note],a.path(),now)?
+        let snapshot = bw.raw(scratchpad_snapshot(a.path()),"value")
+        let result = scratchpad_document(snapshot)
+        assert bw.flag(result,"ok")
+        let doc = bw.raw(result,"value")
+        let id = r#"["status-ledger"]"#
+        let query = r#"[{"padId":"status-ledger"}]"#
+        assert bw.num(pad_revision("getScratchpadPad",id,mut doc)?,"ttlMs") == day
+        let entries = bw.items(pad_revision("readScratchpadEntries",query,mut doc)?)
+        assert entries.len() == 1 && bw.text(entries[0],"key") == "2026-11-28:platform"
+        assert bw.text(entries[0],"updatedBy") == "Director" && bw.num(entries[0],"expiresAt") == now + day
+        assert scratchpad_restore(b.path(),pad_revision("snapshot","[]",mut doc)?) == bw.ok("null")
+        assert bw.num(rpc_value(b.path(),"getScratchpadPad",id)?,"ttlMs") == day
+        let copied = bw.items(rpc_value(b.path(),"readScratchpadEntries",query)?)
+        assert copied.len() == 1 && copied[0] == saved && bw.raw(copied[0],"data") == data
+        assert bw.num(copied[0],"expiresAt") == now + day
+        assert pad_revision("deleteScratchpadPad",id,mut doc)? == "true"
+        assert scratchpad_restore(b.path(),pad_revision("snapshot","[]",mut doc)?) == bw.ok("null")
+        assert rpc_value(b.path(),"listScratchpadPads")? == "[]"
+        assert rpc_value(a.path(),"readScratchpadEntries",query)? == "[$saved]"
+    }
+}
+
+test "Scratchpad storage imports a legacy ledger and orphan once while preserving the source" {
+    provide { std.sys.Host } {
+        let from = std.r#test.TempDir.with_prefix("bw-pad-legacy")?
+        defer from.close_quiet()
+        let to = std.r#test.TempDir.with_prefix("bw-pad-destination")?
+        defer to.close_quiet()
+        let root = to.path()
+        let now = bw.now() - 5000
+        let created = now - 10000
+        let expires = now + WEEK_MS
+        let pad = "{\"id\":\"status-ledger\",\"title\":\"Status Ledger\",\"description\":\"Daily updates\",\"kind\":\"status-ledger\",\"createdAt\":$created,\"updatedAt\":$now}"
+        let data = r#"{"team":"eng","shipped":["port"]}"#
+        let note = "{\"id\":\"sp_legacy_1\",\"padId\":\"status-ledger\",\"key\":\"2026-12-15:eng\",\"content\":\"Legacy\\u0000entry content\",\"data\":$data,\"version\":2,\"createdBy\":\"Dev\",\"updatedBy\":\"EM\",\"createdAt\":$created,\"updatedAt\":$now}"
+        let orphan = "{\"id\":\"sp_legacy_orphan\",\"padId\":\"trace-audit\",\"key\":\"2026-12-15:audit\",\"content\":\"Audit clean\",\"data\":null,\"version\":1,\"createdBy\":\"Inquisitor\",\"updatedBy\":\"Inquisitor\",\"createdAt\":$now,\"updatedAt\":$now,\"expiresAt\":$expires}"
+        let raw = "{\"v\":1,\"pads\":[$pad],\"entries\":[$note,$orphan]}\n"
+        let source = std.path.join(from.path(),"scratchpad.json")
+        assert bw.save(source,raw)
+        let receipt = scratchpad_import_once(root,from.path())
+        assert bw.flag(receipt,"ok") && bw.num(bw.raw(receipt,"value"),"entries") == 2
+        assert bw.items(rpc_value(root,"listScratchpadPads")?).len() == 2
+        let ledger = rpc_value(root,"getScratchpadPad",r#"["status-ledger"]"#)?
+        assert bw.num(ledger,"ttlMs") == WEEK_MS && bw.num(ledger,"entryCount") == 1
+        let entries = bw.items(rpc_value(root,"readScratchpadEntries",r#"[{"padId":"status-ledger"}]"#)?)
+        assert entries.len() == 1 && bw.text(entries[0],"id") == "sp_legacy_1"
+        assert bw.text(entries[0],"content") == "Legacy�entry content" && bw.num(entries[0],"version") == 2
+        assert bw.raw(entries[0],"data") == data && bw.num(entries[0],"expiresAt") == expires
+        let audit = bw.items(rpc_value(root,"readScratchpadEntries",r#"[{"padId":"trace-audit"}]"#)?)
+        assert audit.len() == 1 && bw.text(audit[0],"id") == "sp_legacy_orphan"
+        assert bw.load(source,"") == raw
+        assert scratchpad_import_once(root,from.path()) == bw.ok("null")
+        for id in ["status-ledger","trace-audit"] {
+            assert rpc_value(root,"deleteScratchpadPad","[${bw.q(id)}]")? == "true"
+        }
+        assert scratchpad_import_once(root,from.path()) == bw.ok("null")
+        assert rpc_value(root,"listScratchpadPads")? == "[]" && bw.load(source,"") == raw
+        for name in ["restore","scratchpad_restore","scratchpad_import_once","scratchpad_document"] {
+            assert rejected(root,name,"[]")
+        }
+    }
+}

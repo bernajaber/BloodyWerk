@@ -7,6 +7,9 @@ Each `WorkspaceMount` has a display name and an existing absolute directory.
 Keep the instance private to the thread. `local_mounts` returns a copy of
 the active bindings. `retarget_local` validates the entire replacement
 before publishing it. A failed replacement leaves the workspace intact.
+The default `.Checkout` relation treats matching mount names as moves.
+Pass `.Unrelated` when switching projects, so matching names alone do
+not suggest that a file moved to a different project.
 
 `resolve_local` returns a `LocalLocation` containing a mount, a path relative
 to that mount and its absolute spelling. A multi-root workspace requires a
@@ -68,7 +71,9 @@ disposable directories. They do not run Git, a shell or a kernel sandbox.
 
 `BoxProvider` supplies creation, start, stop, deletion, directory creation,
 text writes, byte reads, stat and listing. `box_text` validates UTF-8.
-Missing files report `ENOENT` on read and an absent stat. The native
+Missing files report `ENOENT` on read and an absent stat. A provider
+can omit the file kind by setting `directory_known` to false. In that
+case a successful list call confirms a requested directory. The native
 `MemoryBoxes` layer implements this interface entirely in memory. Each
 layer owns at most eight independent volumes, each limited to 2,048
 entries, 8 MiB of text and 4 MiB per file. Modification times advance
@@ -132,3 +137,58 @@ opening without an exit record reports exit code 1. For a socket backend,
 call `connected` only on acknowledgement, then `socket_closed` at close.
 Opening failures never emit a process exit. Tests use an in-memory
 terminal and a disposable loopback peer. No host shell is installed.
+
+### Daytona provider boundary
+
+Create an options value with `daytona_options(control, proxy)` using
+the host's selected HTTPS bases. Install `DaytonaBoxes(options)` over
+`DaytonaTransport` and `CloudHost`. Box metadata must confirm the host's
+proxy. The package has no implementation that makes a live request,
+stores credentials or opens a cloud account. Its test transport uses
+reserved test names, a virtual clock and scripted responses.
+
+A start checks the guest file service even if box metadata says it is
+running. A root stat returning 404 proves the service is reachable.
+A stopped machine response stays distinct from a missing file. When
+the control plane is stale the provider waits for the readiness deadline,
+requests a start and checks again. The injected host performs each delay.
+The default interval is one second and the toolbox deadline is 30 seconds.
+Each waiting phase has a separate ceiling of 4,096 attempts.
+
+The optional `DaytonaProcesses` layer uses `.Capture` for separate stdout
+and stderr, or `.Streaming` for log snapshots. An unlimited request also
+uses streaming. Each stream reads the final log after its exit status,
+delivers only new text and closes the session on completion, cancellation
+or failure. Five consecutive unsuccessful polls end a request. The
+transport and host delays must share a monotonic clock.
+
+`DaytonaTerminals` requires a separate `DaytonaSockets` capability. A
+socket must acknowledge the requested terminal before it consumes a
+registry slot. The backend owns its live transport and forwards its
+events. Creation requests shared caches and a login shell. An unsuccessful
+shell setup can be retried when the first terminal opens. Installation,
+directory creation and execution remain typed requests throughout.
+
+### Remote provider
+
+`RemoteBoxes(remote_options(workdir)?)` adapts the remote storage RPC
+to `BoxProvider` and `RemoteText`. Install a private `RemoteTransport`
+and a `CloudHost` observer. The host supplies the workspace and owns
+the connection. The RPC envelope contains the operation and arguments.
+An HTTP 401 calls the transport's expiry handler. A refusal inside a
+successful response stays a provider error. Directory creation is an
+explicit host capability because the storage RPC has no mkdir operation.
+
+`remote_run` and `remote_terminal` also require `RemoteStreams`. The
+injected implementation owns the network resource for each handle and
+must return from a receive within the caller's budget. Execution returns
+the final result once and delivers only actual chunks to the listener.
+An absent streaming endpoint permits one buffered RPC. A dropped stream
+after the server accepts a command never causes a second submission.
+
+The terminal is a linear value. Pump it from the host event loop and
+use `defer close_remote_terminal(move terminal)` immediately after open.
+Closing a live terminal requests a kill. Closing after natural exit or
+unexpected EOF only releases the stream. The test peer uses the private
+in-memory provider and fixtures with virtual time. The package contains
+no remote server, credential exchange or connection to a real account.

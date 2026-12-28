@@ -1,0 +1,113 @@
+/// The provider runs each direct guest job in a new, short-lived session.
+/// Only the session created here can be polled or closed. The caller cannot
+/// select a toolbox endpoint, attach to another job or target a project.
+namespace cloudproject
+
+priv fn session_request(guest: Guest, suffix: str, method: str, body: str, limit: u64, deadline: u64) -> Request {
+    let req = toolbox(guest, "/process/session$suffix")
+    req.method = method.clone()
+    req.body = body.clone()
+    req.limit = limit
+    req.deadline = deadline
+    req
+}
+
+/// Cancellation must never suppress cleanup. Give that one call its own
+/// short budget, even when the command deadline has already passed.
+priv fn close_session(guest: Guest, session: str) -> bool needs { Wire, std.sys.Clock } {
+    let end = std.sys.Clock.now().saturating_add(3_000_000_000)
+    let req = session_request(guest, "/$session", "DELETE", "", 4096, end)
+    let result = Wire.send(req) catch { Error { .. } => return false }
+    result.status == 404 || (result.status >= 200 && result.status < 300)
+}
+
+priv fn command_result(code: u64, text: str, timeout: bool) -> str {
+    "{\"exitCode\":$code,\"stdout\":${bw.q(text)},\"stderr\":\"\",\"timedOut\":${std.json.encode(timeout)}}"
+}
+
+priv fn poll_log(guest: Guest, path: str, mut previous: str, limit: u64, end: u64)
+    needs { Lifecycle } fails { Error }
+{
+    let request = session_request(guest, "$path/logs", "GET", "", limit, end)
+    let reply = Wire.send(request)?
+    checked(reply)?
+    if reply.body.len() > limit { fail too_big() }
+    let current = std.bytes.to_str(reply.body) catch { _ => fail failed() }
+    if !current.starts_with(previous) || current.contains("\0") { fail failed() }
+    if current.len() > previous.len() {
+        let delta = current[previous.len()..].clone()
+        if !Progress.chunk(delta) { fail failed() }
+        previous = current
+    }
+}
+
+priv fn poll_session(guest: Guest, session: str, command: str, opts: ExecOptions) -> str needs { Lifecycle } fails { Error } {
+    checkpoint()?
+    let run = "cd ${quote(opts.cwd)} && sh -c ${quote(command)}"
+    let data = "{\"command\":${bw.q(run)},\"runAsync\":true}"
+    let start_end = std.sys.Clock.now().saturating_add(8_000_000_000)
+    let start = session_request(guest, "/$session/exec", "POST", data, 4096, start_end)
+    let id = bw.text(json_body(Wire.send(start)?)?, "cmdId")
+    if !segment(id) { fail failed() }
+    let path = "/$session/command/$id"
+    let end = std.sys.Clock.now().saturating_add(opts.timeout_ms * 1_000_000)
+    let text = ""
+    let done: Option<u64> = .None
+    while true {
+        if Progress.cancelled() { return command_result(137, text, false) }
+        let now = std.sys.Clock.now()
+        if now >= end { return command_result(137, text, true) }
+        let request_end = std.num.min(end, now.saturating_add(3_000_000_000))
+        poll_log(guest, path, mut text, opts.limit, request_end) catch {
+            e => {
+                if Progress.cancelled() { return command_result(137, text, false) }
+                if std.sys.Clock.now() >= end { return command_result(137, text, true) }
+                fail e
+            }
+        }
+        if Progress.cancelled() { return command_result(137, text, false) }
+        if done is .Some(code) { return command_result(code, text, false) }
+        if std.sys.Clock.now() >= end { return command_result(137, text, true) }
+        let status = session_request(guest, path, "GET", "", 16384, request_end)
+        let value = json_body(Wire.send(status)?)?
+        if !value.starts_with("{") { fail failed() }
+        let raw = bw.raw(value, "exitCode")
+        if raw != "null" {
+            let code = std.json.decode<u64>(raw) catch { _ => fail failed() }
+            if code > 255 { fail failed() }
+            // A final log read picks up output written between the last
+            // snapshot and the provider announcing command completion.
+            done = .Some(code)
+            continue
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    fail failed()
+}
+
+priv fn stream_exec(lease: Lease, command: str, opts: ExecOptions) -> str needs { Access } fails { Error } {
+    let guest = start(lease)?
+    stream_guest(guest, command, opts)?
+}
+
+priv fn stream_guest(guest: Guest, command: str, opts: ExecOptions) -> str needs { Access } fails { Error } {
+    checkpoint()?
+    let session = "werk-${opaque()?}"
+    let data = "{\"sessionId\":${bw.q(session)}}"
+    let end = std.sys.Clock.now().saturating_add(8_000_000_000)
+    let req = session_request(guest, "", "POST", data, 4096, end)
+    let pending = try Wire.send(req)
+    let .Ok(response) = pending else {
+        let _ = close_session(guest, session)
+        fail failed()
+    }
+    checked(response)?
+    let result = try poll_session(guest, session, command, opts)
+    if !close_session(guest, session) {
+        fail problem(502, "CLOUD_CLEANUP", "The guest job may still be running. Check the machine before retrying.")
+    }
+    match result {
+        .Ok(value) => value
+        .Err(err) => fail err
+    }
+}

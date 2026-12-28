@@ -1,0 +1,174 @@
+/// A connected host owns one controller per authenticated account. The
+/// machine service resolves the account's mounts and opens PTYs there.
+/// No local supervisor, shell binary or host path serves a machine ID.
+namespace terminalhost
+
+pub struct ShellMount {
+    pub name: str
+    pub path: str
+}
+
+@derive(std.Json)
+pub struct ShellOpen {
+    pub id: str
+    pub project: str
+    pub worktree: str
+    pub cwd: str
+    pub cols: u64
+    pub rows: u64
+    pub env: Vec<str>
+    pub nonce: str
+}
+
+/// An accepted open completes asynchronously with connected or exited.
+/// Releasing an opening handle must also cancel the in-flight request.
+pub service MachineShell {
+    fn mounts(project: str, worktree: str) -> Vec<ShellMount> from {}
+    fn open_shell(spec: ShellOpen) -> bool
+    fn resize_shell(id: str, cols: u64, rows: u64) -> bool
+    fn write_shell(id: str, data: str) -> bool
+    fn release_shell(id: str)
+}
+
+pub service TerminalEvents {
+    fn push(name: str, body: str)
+}
+
+pub bundle Connected = { MachineShell, TerminalEvents, std.sys.Clock, std.sys.Random }
+
+@derive(Copy, Eq)
+priv enum ShellPhase { Idle, Opening, Ready, Exited }
+
+priv struct RunningShell {
+    job: Job
+    folder: str
+    phase: ShellPhase = .Idle
+    cols: u64 = 0
+    rows: u64 = 0
+    requested_cols: u64 = 0
+    requested_rows: u64 = 0
+    requests: CredentialRequests = CredentialRequests { nonce: "" }
+    capture: Capture = Capture { tty: true }
+    pending: str = ""
+    due: u64 = 0
+    code: Option<i32> = .None
+}
+
+pub struct HostTerminals {
+    priv shells: Vec<RunningShell> = []
+}
+
+pub fn HostTerminals.new() -> HostTerminals { HostTerminals {} }
+
+priv fn shell_index(tabs: HostTerminals, id: str) -> Option<u64> {
+    for i in 0..tabs.shells.len() {
+        if tabs.shells[i].job.key == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn send_output(mut shell: RunningShell) needs { TerminalEvents } {
+    if shell.pending.is_empty() { return }
+    let data = bw.q(std.mem.take(mut shell.pending))
+    TerminalEvents.push("terminalData", "{\"id\":${bw.q(shell.job.key)},\"data\":$data,\"end\":${shell.capture.end}}")
+}
+
+priv fn shell_output(mut shell: RunningShell, text: str) needs { std.sys.Clock, TerminalEvents } {
+    if text.is_empty() { return }
+    let now = now_ms()
+    append_screen(mut shell.capture, text)
+    if shell.pending.is_empty() { shell.due = now.saturating_add(16) }
+    shell.pending.push(text)
+    if now >= shell.due || shell.pending.len() >= SCREEN_SLACK { send_output(mut shell) }
+}
+
+/// Call on a frame timer. Snapshots and exits also flush immediately.
+pub fn HostTerminals.flush_due(mut tabs: HostTerminals) needs { std.sys.Clock, TerminalEvents } {
+    let now = now_ms()
+    for shell in mut tabs.shells {
+        if now >= shell.due { send_output(mut shell) }
+    }
+}
+
+pub fn HostTerminals.output(mut tabs: HostTerminals, id: str, data: str)
+    needs { GitHelper, TerminalEvents, std.sys.Clock } {
+    let .Some(i) = shell_index(tabs, id) else { return }
+    let phase = tabs.shells[i].phase
+    if phase != .Ready && phase != .Opening { return }
+    let visible = filter_requests(mut tabs.shells[i].requests, id, data)
+    shell_output(mut tabs.shells[i], visible)
+}
+
+pub fn HostTerminals.exited(mut tabs: HostTerminals, id: str, code: i32) needs { TerminalEvents } {
+    let .Some(i) = shell_index(tabs, id) else { return }
+    if tabs.shells[i].phase == .Exited || tabs.shells[i].phase == .Idle { return }
+    tabs.shells[i].phase = .Exited
+    tabs.shells[i].code = .Some(code)
+    tabs.shells[i].requests = CredentialRequests { nonce: "" }
+    send_output(mut tabs.shells[i])
+    TerminalEvents.push("terminalExit", "{\"id\":${bw.q(id)},\"exitCode\":$code}")
+    send_tabs(tabs, tabs.shells[i].job.scope)
+}
+
+priv fn failed_connection(mut tabs: HostTerminals, i: u64) needs { TerminalEvents, std.sys.Clock } {
+    let id = tabs.shells[i].job.key.clone()
+    shell_output(mut tabs.shells[i], "\x1b[31mCouldn't start the shell: the machine is unavailable.\x1b[0m\r\n")
+    tabs.exited(id, -1)
+}
+
+pub fn HostTerminals.connected(mut tabs: HostTerminals, id: str) needs { MachineShell, TerminalEvents, std.sys.Clock } {
+    let .Some(i) = shell_index(tabs, id) else {
+        // An already-cancelled connection may finish after the tab closed.
+        MachineShell.release_shell(id)
+        return
+    }
+    if tabs.shells[i].phase != .Opening { return }
+    tabs.shells[i].phase = .Ready
+    let cols = tabs.shells[i].requested_cols
+    let rows = tabs.shells[i].requested_rows
+    if (cols != tabs.shells[i].cols || rows != tabs.shells[i].rows) && !MachineShell.resize_shell(id, cols, rows) {
+        MachineShell.release_shell(id)
+        failed_connection(mut tabs, i)
+    }
+}
+
+priv fn machine_resize(mut tabs: HostTerminals, i: u64, cols: u64, rows: u64)
+    needs { Connected } fails { Problem } {
+    let id = tabs.shells[i].job.key.clone()
+    match tabs.shells[i].phase {
+        .Exited => return
+        .Ready => {
+            if !MachineShell.resize_shell(id, cols, rows) { fail problem("Could not resize the shell.") }
+            return
+        }
+        .Opening => {
+            tabs.shells[i].requested_cols = cols
+            tabs.shells[i].requested_rows = rows
+            return
+        }
+        .Idle => {}
+    }
+    tabs.shells[i].requests = credential_requests()?
+    tabs.shells[i].phase = .Opening
+    tabs.shells[i].cols = cols
+    tabs.shells[i].rows = rows
+    tabs.shells[i].requested_cols = cols
+    tabs.shells[i].requested_rows = rows
+    let scope = tabs.shells[i].job.scope.clone()
+    let spec = ShellOpen {
+        id, project: scope.project.clone(), worktree: scope.tree.clone(), cwd: scope.cwd.clone(), cols, rows,
+        env: ["TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=n8n Werk"],
+        nonce: tabs.shells[i].requests.nonce.clone(),
+    }
+    shell_output(mut tabs.shells[i], "\x1b[2mConnecting to the machine…\x1b[0m\r\n")
+    if !MachineShell.open_shell(spec) { failed_connection(mut tabs, i) }
+}
+
+priv fn close_shell(shell: RunningShell) needs { MachineShell } {
+    if shell.phase == .Opening || shell.phase == .Ready { MachineShell.release_shell(shell.job.key) }
+}
+
+pub fn HostTerminals.shutdown(mut tabs: HostTerminals) needs { MachineShell } {
+    for shell in tabs.shells { close_shell(shell) }
+    tabs.shells.clear()
+}

@@ -1,0 +1,132 @@
+namespace host
+
+test "The host validates thread rename arguments before publishing exactly one durable change" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-thread-dispatch")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let id = new_thread(h, r#"{"id":"t1"}"#)?
+            assert id == "t1"
+            let before = workspace_value(h, "getWorkspaceChanges", "[null]")?
+            let cursor = bw.raw(bw.at(before, 0), "cursor")
+            let _ = verified(call("renameThread", r#"["t1","New title"]"#, h.root, h.cwd))
+            assert bw.text(selected_session(h, id)?, "threadTitle") == "New title"
+            let wrong = call("renameThread", r#"["t1",42]"#, h.root, h.cwd)
+            assert !bw.flag(wrong, "ok") && bw.text(wrong, "error").contains("renameThread")
+            let unknown = call("noSuchCall", "[]", h.root, h.cwd)
+            assert !bw.flag(unknown, "ok") && bw.text(unknown, "error") == "Unknown method"
+            let updates = workspace_value(h, "getWorkspaceChanges", "[$cursor]")?
+            assert bw.items(updates).len() == 1 && bw.text(bw.at(updates, 0), "kind") == "delta"
+            let final = selected_session(h, id)?
+            assert bw.text(final, "threadId") == "t1" && bw.text(final, "threadTitle") == "New title"
+        }
+    }
+}
+
+/// Exercise the JSON byte codec on each side of the in-memory protocol port.
+/// The host receives its ordinary JSON argument tuple and runs the real handler.
+priv struct ThreadPort {
+    client: protocol.RpcPeer = protocol.RpcPeer.new()
+    server: protocol.RpcPeer = protocol.RpcPeer.new()
+    events: Vec<str> = []
+}
+
+priv layer ThreadMessageEvents(log: std.sync.Mutex<Vec<str>>): Progress {
+    fn cancelled() -> bool { false }
+    fn event(json: str) { log.with { rows => rows.push(json.clone()) } }
+}
+
+priv fn thread_port_dispatch(h: Home, name: str, args: str, log: std.sync.Mutex<Vec<str>>)
+    -> str needs { Services } fails { Problem } {
+    provide { ThreadMessageEvents(log) } { dispatch(h, name, args)? }
+}
+
+priv fn thread_port_call(mut port: ThreadPort, h: Home, method: str, input: str) -> str
+    needs { Services } fails { Problem } {
+    let .Ok(request) = port.client.begin(method, input) else { fail problem("Cannot frame $method.") }
+    let .Request { id, name, args } = port.server.receive(request) else { fail problem("Expected a request.") }
+    if method != name || protocol.local_only(name) { fail problem("Invalid remote method.") }
+    let .Ok(typed) = protocol.decode_wire(args) else { fail problem("Could not decode the wire payload.") }
+    let log = std.sync.Mutex.new<Vec<str>>([])
+    let result = try thread_port_dispatch(h, name, protocol.encode_wire(typed), log)
+    let events = log.into_inner()
+    for event in events {
+        let wire = port.server.push("event", event)
+        let .Pushed(push) = port.client.receive(wire) else { fail problem("Expected a pushed event.") }
+        if push.name != "event" { fail problem("Unexpected event channel.") }
+        port.events.push(push.payload.clone())
+    }
+    let value = match result { .Ok(reply) => unwrap(reply)?, .Err(error) => fail error }
+    let reply = port.server.reply(id, .Ok(value))
+    let .Reply { id: received, result: .Ok(output) } = port.client.receive(reply) else { fail problem("Expected a reply.") }
+    if id != received || port.client.waiting() != 0 { fail problem("Unmatched request.") }
+    output.clone()
+}
+
+test "A pasted text attachment keeps its Unicode bytes after a JSON message and a saved session read" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("loop-json")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+            let provider = "{\"providerId\":\"custom\",\"adapter\":\"openai-compatible\",\"name\":\"fake\",\"baseURL\":${bw.q(url)}}"
+            let prefs = verified(call("addCredential", "[$provider]", h.root, h.cwd))
+            let credential = bw.raw(bw.at(bw.raw(prefs, "credentials"), 0), "id")
+            let fake = "{\"kind\":\"custom\",\"modelId\":\"fake\",\"name\":\"fake\",\"credentialId\":$credential,\"contextWindow\":100000,\"reasoning\":[]}"
+            let configured = verified(call("addModels", "[[$fake]]", h.root, h.cwd))
+            let model = bw.raw(bw.at(bw.raw(configured, "models"), 0), "id")
+            let _ = verified(call("updateSettings", "[{\"defaultModelId\":$model}]", h.root, h.cwd))
+            let port = ThreadPort {}
+            let source = "{\"kind\":\"folder\",\"path\":${bw.q(h.cwd)}}"
+            let project = thread_port_call(mut port, h, "createProject", "[{\"name\":\"demo\",\"sources\":[$source]}]")?
+            let text = "line one\nline two, with ünïcödé\n"
+            let file = "{\"name\":\"notes.txt\",\"mediaType\":\"text/plain\",\"data\":${protocol.encode_bytes(text)}}"
+            let args = "[{\"text\":\"read this\",\"attachments\":[$file]}]"
+            let answer = stream_reply([
+                r#"{"id":"t","choices":[{"delta":{"role":"assistant"}}]}"#,
+                r#"{"id":"t","choices":[{"delta":{"content":"ok"}}]}"#,
+                r#"{"id":"t","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+                "[DONE]",
+            ])
+            scope {
+                let replies = fork { serve(listener, [answer.clone(), fixture_reply(400, r#"{"error":{"message":"unused"}}"#)]) }
+                let sent = try thread_port_call(mut port, h, "sendMessage", args)
+                let requests = replies.join_ok()
+                if sent is .Err(err) { fail err }
+                assert requests.len() == 2 && request_body(requests[0]).contains("read this")
+                assert bw.text(request_body(requests[0]), "model") == "fake"
+            }
+            let finished: Vec<str> = []
+            for live in port.events {
+                if bw.text(live, "type") == "turn.finished" { finished.push(live.clone()) }
+            }
+            assert finished.len() == 1 && bw.text(finished[0], "status") == "completed"
+            let usage = bw.raw(finished[0], "usage")
+            assert bw.num(usage, "inputTokens") == 1 && bw.num(usage, "outputTokens") == 1
+            let session = thread_port_call(mut port, h, "getSession", "[]")?
+            let id = bw.raw(session, "threadId")
+            assert bw.raw(finished[0], "sessionId") == id
+            assert identifier(bw.unquote(id)) && bw.raw(session, "projectId") == bw.raw(project, "id")
+            assert bw.text(session, "status") == "idle" && bw.raw(session, "queued") == "[]"
+            let attachment = ""
+            let completed = false
+            let answer_text = ""
+            for event in bw.items(bw.raw(session, "events")) {
+                if bw.text(event, "type") == "assistant.delta" { answer_text.push(bw.text(event, "text")) }
+                if bw.text(event, "type") == "turn.finished" { completed = bw.text(event, "status") == "completed" }
+                if bw.text(event, "type") != "turn.started" { continue }
+                for saved in bw.items(bw.raw(event, "attachments")) {
+                    if bw.text(saved, "name") == "notes.txt" { attachment = bw.text(saved, "id") }
+                }
+            }
+            assert completed && answer_text == "ok" && !attachment.is_empty()
+            let lookup = "[$id,${bw.q(attachment)}]"
+            assert bw.unquote(thread_port_call(mut port, h, "attachmentText", lookup)?) == text
+            assert port.client.close().is_empty() && port.server.close().is_empty()
+        }
+    }
+}

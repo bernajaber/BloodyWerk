@@ -152,6 +152,49 @@ test -x build/bin/werk
 install_reference() {
     env -i HOME="$tmp/home" TMPDIR="$tmp/tmp" CI=true PATH="$PATH" "$@"
 }
+# The pinned terminal tests import node-pty eagerly. Its npm tarball has
+# no Linux binary. Compile just its reviewed Unix target with the bundled
+# Node headers, inside an offline namespace. No install hooks or downloads.
+prepare_linux_pty() (
+    local pkg="$tmp/ref/node_modules/.pnpm/node-pty@1.1.0/node_modules/node-pty"
+    local napi="$tmp/ref/node_modules/.pnpm/node-addon-api@7.1.1/node_modules/node-addon-api"
+    local headers
+    headers=$(cd "$(dirname "$(readlink -f "$node")")/../include/node" && pwd -P)
+    [ -f "$headers/node_api.h" ] && [ -f "$napi/napi.h" ] || exit 1
+    cd "$pkg"
+    [ "$(pwd -P)" = "$pkg" ] && [ ! -L src ] && [ ! -L src/unix ] && [ ! -L src/unix/pty.cc ] || exit 1
+    printf '%s  src/unix/pty.cc\n' 5e1005d6bdcfbe97b486ee415419fe7adae99035047f07340fbad36419e0bae6 | shasum -a 256 -c -
+    mkdir build build/Release
+    /usr/bin/bwrap --die-with-parent --new-session --unshare-all --unshare-user \
+        --disable-userns --cap-drop ALL --clearenv --setenv PATH /usr/bin:/bin \
+        --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /bin /bin \
+        --dev /dev --proc /proc --tmpfs /tmp --ro-bind "$headers" /node --ro-bind "$napi" /napi \
+        --ro-bind "$pkg/src/unix" /src --bind "$pkg/build/Release" /out --chdir /tmp \
+        -- /usr/bin/g++ -std=c++17 -O2 -Wall -fPIC -shared -pthread -D_FORTIFY_SOURCE=2 \
+            -DNODE_GYP_MODULE_NAME=pty -DNAPI_CPP_EXCEPTIONS -I/node -I/napi /src/pty.cc -lutil -o /out/pty.node
+    [ -s build/Release/pty.node ]
+)
+# pnpm skips lifecycle scripts. The pinned Linux archive ships its shared
+# libraries without links. Prepare those links before the reference is
+# mounted read-only, using only the reviewed names from pg-symlinks.json.
+prepare_linux_postgres() (
+    cd "$1"
+    [ "$(pwd -P)" = "$1" ] && [ ! -L lib ] && [ ! -L pg-symlinks.json ] || exit 1
+    printf '%s  pg-symlinks.json\n' 4d6f8c95e9e50784db1a50339a33202f6908c7f1dd71636e9315c16ed33a88ba | shasum -a 256 -c -
+    cd lib
+    for source in libecpg.so.6.17 libecpg_compat.so.3.17 libicudata.so.60.2 libicui18n.so.60.2 \
+        libicuuc.so.60.2 libpgtypes.so.3.17 libpq.so.5.17; do
+        [ -f "$source" ] && [ ! -L "$source" ] || exit 1
+        for target in "${source%.*}" "${source%.*.*}"; do
+            if [ -L "$target" ]; then
+                [ "$(readlink "$target")" = "$source" ] || exit 1
+            else
+                [ ! -e "$target" ] || exit 1
+                ln -s "$source" "$target"
+            fi
+        done
+    done
+)
 if [ -s "$scheduled" ]; then (
     cd "$tmp"
     install_reference npm install --prefix "$tmp/pm" --ignore-scripts --no-audit --no-fund pnpm@12.4.2
@@ -159,6 +202,12 @@ if [ -s "$scheduled" ]; then (
     install_reference "$tmp/pm/node_modules/.bin/pnpm" install --frozen-lockfile --ignore-scripts
 ); fi
 if [ "$platform" = linux ]; then
+    if grep -Fq $'\tapps/desktop/test/terminals.test.ts\t' "$scheduled"; then
+        prepare_linux_pty
+    fi
+    if [ -s "$scheduled" ] && [ "$(uname -m)" = x86_64 ]; then
+        prepare_linux_postgres "$tmp/ref/node_modules/.pnpm/@embedded-postgres+linux-x64@17.12.0-beta.19/node_modules/@embedded-postgres/linux-x64/native"
+    fi
     # initdb and Git resolve the unprivileged namespace user by ID. Do
     # not expose host accounts or any other account database.
     printf 'test:x:%s:%s:Fixture:/tmp/h:/bin/sh\n' "$(id -u)" "$(id -g)" > "$tmp/passwd"
@@ -209,7 +258,7 @@ run_reference() (
     fi
 )
 run_module() {
-    local module=$1 key source pattern profile test_isolation
+    local module=$1 key source pattern profile test_isolation started=$SECONDS count=0
     printf 'Starting %s reference fixtures\n' "$module"
     while IFS=$'\t' read -r key source pattern; do
         profile=$(mktemp -d "$tmp/p.XXXXXXXX")
@@ -228,8 +277,11 @@ run_module() {
                 apps/desktop/test/account-manager.test.ts|apps/desktop/test/window-bounds.test.ts)
                     # The CommonJS desktop imports host canvas assets. Let
                     # Node install Werk's raw hooks in the test process.
+                    # The child's namedExports deprecation would become a
+                    # diagnostic TAP record on stdout. Preserve strict TAP
+                    # parsing and all test names, results, plans and exits.
                     test_isolation=process
-                    set -- --experimental-test-module-mocks
+                    set -- --experimental-test-module-mocks --disable-warning=DeprecationWarning
                     ;;
                 apps/desktop/test/preview.test.ts|apps/desktop/test/browser-navigation.test.ts|\
                 apps/desktop/test/cli-install.test.ts|apps/desktop/test/keep-awake.test.ts|apps/desktop/test/updater.test.ts)
@@ -257,18 +309,21 @@ run_module() {
             printf '%s\n' "$result" > "$tmp/run/$key.exit"
             printf 'Reference exit %s  %s\n' "$result" "$source"
         )
+        count=$((count + 1))
     done < "$tmp/run/$module.tsv"
+    printf 'Completed %s reference fixtures (%s files, %s seconds)\n' "$module" "$count" "$((SECONDS - started))"
 }
-# Two workers per hosted VM. Both run the same immutable snapshot. The
-# profiles, TAP files and child processes are disjoint across modules.
-run_module desktop &
-worker=$!
-run_module core
-wait "$worker"
-run_module host &
-worker=$!
-run_module protocol
-wait "$worker"
+# Start the long host suite immediately. Both workers read the same
+# immutable snapshot and own disjoint profiles and TAP files. Reap both
+# before verifying or cleaning up the shared reference checkout.
+(run_module host; run_module protocol) &
+host_worker=$!
+(run_module core; run_module desktop) &
+core_worker=$!
+failed=0
+wait "$host_worker" || failed=1
+wait "$core_worker" || failed=1
+if [ "$failed" != 0 ]; then exit 1; fi
 verify_reference
 if [ "$mode" = incremental ]; then
     "$tmp/pairwerk" cache-store "$platform" "$tmp/run" "$cache"

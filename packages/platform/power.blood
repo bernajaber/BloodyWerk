@@ -11,6 +11,12 @@ priv struct WorkingAgent { threadId: str, title: str, waiting: bool }
 priv struct Work { agents: Vec<WorkingAgent>, commands: u64, queued: u64 }
 
 @derive(std.Json)
+priv struct PowerChoice {
+    mode: str = "off"
+    keepDisplay: bool = false
+}
+
+@derive(std.Json)
 priv struct PowerState {
     mode: str = "off"
     keepDisplay: bool = false
@@ -24,6 +30,10 @@ priv service Power {
     fn owner() -> u64 fails { Error }
     fn held(dir: str, id: str) -> bool
     fn start(root: str, dir: str, id: str, display: bool) fails { Error }
+    fn live_display() -> bool { false }
+    fn display(_dir: str, _id: str, _on: bool) fails { Error } { fail wake_error() }
+    fn release(_dir: str, _id: str) fails { Error } {}
+    fn changed(_view: str) {}
 }
 
 priv fn mode_valid(mode: str) -> bool { mode == "off" || mode == "agents" || mode == "always" }
@@ -38,11 +48,30 @@ priv fn valid_work(work: Work) -> bool {
 }
 
 priv fn power_state(path: str) -> PowerState needs { std.sys.Fs } {
-    let raw = load_json(path, "", 1_048_576) ?? ""
-    let state = std.json.decode<PowerState>(raw) catch { std.json.Bad { .. } => return PowerState {} }
-    if !mode_valid(state.mode) { return PowerState {} }
-    if state.work is .Some(work) { if !valid_work(work) { return PowerState {} } }
-    state
+    let raw = load_json(path, "{}", 1_048_576) ?? ""
+    let choice = std.json.decode<PowerChoice>(raw) ?? return PowerState {}
+    if !mode_valid(choice.mode) { return PowerState {} }
+    let dir = std.path.parent(path) ?? return PowerState {}
+    // Migrate the old combined file on the next write. A malformed or
+    // out-of-sync runtime record can never grant a lease on its own.
+    let runtime = if bw.keys(raw).contains("reportedAt") { raw.clone() }
+        else { load_json("$dir/awake-session.json", "{}", 1_048_576) ?? "" }
+    let prefs = PowerState { mode: choice.mode.clone(), keepDisplay: choice.keepDisplay }
+    let session = std.json.decode<PowerState>(runtime) ?? return prefs
+    if session.mode != choice.mode || session.keepDisplay != choice.keepDisplay { return prefs }
+    if session.work is .Some(work) && !valid_work(work) { return prefs }
+    session
+}
+
+priv fn save_power(dir: str, state: PowerState, preference: bool) needs { std.sys.Fs } fails { Error } {
+    let path = "$dir/awake.json"
+    let old = load_json(path, "{}", 1_048_576) ?? ""
+    if preference || bw.keys(old).contains("reportedAt") {
+        let choice = PowerChoice { mode: state.mode.clone(), keepDisplay: state.keepDisplay }
+        let next = std.json.encode(choice)
+        if old != next { save_json(path, next)? }
+    }
+    save_json("$dir/awake-session.json", std.json.encode(state))?
 }
 
 priv fn work_current(state: PowerState, now: u64) -> bool {
@@ -53,7 +82,10 @@ priv fn wanted(state: PowerState, now: u64) -> bool {
     if state.mode == "always" { return true }
     if state.mode != "agents" || !work_current(state, now) { return false }
     let .Some(work) = state.work else { return false }
-    !work.agents.is_empty()
+    // A paused approval counts for deferred updates, but only a running
+    // thread requests sleep prevention.
+    for agent in work.agents { if !agent.waiting { return true } }
+    false
 }
 
 priv fn patch_power(mut state: PowerState, raw: str) fails { Error } {
@@ -78,11 +110,7 @@ priv fn power_command(os: std.os.Os, launcher: str, root: str, id: str, display:
     if !valid_uuid(id) || !root.starts_with("/") || has_control(root) ||
         !launcher.starts_with("/") || !launcher.ends_with("/werk") || has_control(launcher) { fail invalid() }
     let cmd = match os {
-        .MacOs => {
-            let inhibit = std.sys.command("/usr/bin/caffeinate")
-            std.sys.arg(mut inhibit, if display { "-dis" } else { "-is" })
-            inhibit
-        }
+        .MacOs => std.sys.command(launcher)
         .Linux => {
             let inhibit = std.sys.command("/usr/bin/systemd-inhibit")
             inhibit.args = [if display { "--what=sleep:idle" } else { "--what=sleep" },
@@ -91,7 +119,8 @@ priv fn power_command(os: std.os.Os, launcher: str, root: str, id: str, display:
         }
         _ => fail wake_error()
     }
-    for arg in [launcher.clone(), "rpc", "platformHoldAwake", "[]"] { std.sys.arg(mut cmd, arg) }
+    if os == .Linux { std.sys.arg(mut cmd, launcher) }
+    for arg in ["rpc", "platformHoldAwake", "[]"] { std.sys.arg(mut cmd, arg) }
     cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "BLOODYWERK_HOME=$root", "BLOODYWERK_AWAKE_LEASE=$id"])
     cmd.cwd = "/"
     cmd.timeout_ns = 5_000_000_000
@@ -99,7 +128,9 @@ priv fn power_command(os: std.os.Os, launcher: str, root: str, id: str, display:
 }
 
 priv fn actual_hold(dir: str, id: str) -> bool needs { std.sys.Fs } {
-    if !valid_uuid(id) || bw.unquote(load_json("$dir/awake-ready.json", "", 256) ?? "") != id {
+    if !valid_uuid(id) { return false }
+    let ready = bw.unquote(load_json("$dir/awake-ready.json", "", 256) ?? "")
+    if ready != id && ready != "$id/display" {
         return false
     }
     let result = std.sys.Fs.try_lock_path("$dir/awake-held") catch { std.sys.IoError { .. } => return false }
@@ -135,7 +166,7 @@ priv fn start_inhibitor(cmd: std.sys.Command, dir: str, id: str)
     fail wake_error()
 }
 
-priv layer NativePower: Power needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv layer NativePower: Power needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     fn owner() -> u64 fails { Error } {
         let pid = std.sys.Process.pid()
         if !(std.sys.Process.self_path() ?? "").ends_with("/werk") { return pid.to_u64() }
@@ -153,6 +184,26 @@ priv layer NativePower: Power needs { std.sys.Process, std.sys.Fs, std.sys.Env }
 
     fn held(dir: str, id: str) -> bool { actual_hold(dir, id) }
 
+    fn live_display() -> bool { std.os.macos() }
+
+    fn display(dir: str, id: str, on: bool) fails { Error } {
+        let expected = ready_id(id, on)
+        for _ in 0..80 {
+            if !actual_hold(dir, id) { fail wake_error() }
+            if bw.unquote(load_json("$dir/awake-ready.json", "", 256) ?? "") == expected { return }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        fail wake_error()
+    }
+
+    fn release(dir: str, id: str) fails { Error } {
+        for _ in 0..80 {
+            if !actual_hold(dir, id) { return }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        fail problem("The previous sleep inhibitor has not yet stopped.")
+    }
+
     fn start(root: str, dir: str, id: str, display: bool) fails { Error } {
         let exe = cli_env().launcher
         if !executable(exe) { fail wake_error() }
@@ -167,6 +218,16 @@ priv fn same_lease(state: PowerState, id: str, now: u64) -> bool {
     state.lease == id && state.owner >= 2 && state.owner <= std.sys.PID_MAX && wanted(state, now)
 }
 
+/// Invalidate on disk before waiting for the worker. A late acknowledgement
+/// must not revive a request that the window was told failed.
+priv fn revoke_hold(dir: str, mut state: PowerState) needs { std.sys.Fs, Power } fails { Error } {
+    let id = state.lease.clone()
+    state.lease = ""
+    state.owner = 0
+    save_power(dir, state, false)?
+    if !id.is_empty() { Power.release(dir, id)? }
+}
+
 /// Only the inhibitor child receives this random capability. Even with a
 /// matching lease this can only wait for the state to change, never signal
 /// or run a process. Signal zero checks owner existence without sending one.
@@ -178,24 +239,16 @@ priv fn hold_awake(root: str) -> str
     let path = "$dir/awake.json"
     let guard = lock("$dir/awake-held")?
     defer std.sys.Fs.Lock.release(move guard)
-    let started = false
-    loop {
-        let state = power_state(path)
-        if !same_lease(state, id, bw.now()) || (try std.sys.Process.kill(state.owner, 0)).is_err() { break }
-        if !started {
-            save_json("$dir/awake-ready.json", bw.q(id))?
-            started = true
-        }
-        std.sys.Clock.sleep(std.time.nanos(500_000_000))
-        continue
+    let first = current_hold(path, id) ?? fail wake_error()
+    provide { NativeHold(dir, id) } {
+        run_hold(std.os.target(), std.sys.Process.pid().to_u64(), first)?
     }
-    if !started { fail wake_error() }
     "null"
 }
 
 priv fn power(name: str, args: Vec<str>, root: str) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Power } fails { Error } {
-    let read = name == "keepAwake" || name == "updateRunningWork"
+    let read = name == "keepAwake" || name == "updateRunningWork" || name == "platformReleaseAwake"
     if (read && !args.is_empty()) || (!read && args.len() != 1) { fail invalid() }
     let dir = platform_dir(root)?
     let path = "$dir/awake.json"
@@ -204,9 +257,18 @@ priv fn power(name: str, args: Vec<str>, root: str) -> str
     let state = power_state(path)
     let now = bw.now()
     if !work_current(state, now) { state.work = .None; state.reportedAt = 0 }
-    if name == "updateRunningWork" { return std.json.encode(state.work) }
+    if name == "updateRunningWork" { return std.json.encode(update_activity(dir, state, now)) }
     let active = wanted(state, now) && Power.held(dir, state.lease)
     if name == "keepAwake" { return power_view(state, active) }
+    if name == "platformReleaseAwake" {
+        if state.lease.is_empty() || state.owner != Power.owner()? { return "null" }
+        state.work = .None
+        state.reportedAt = 0
+        revoke_hold(dir, mut state)?
+        return "null"
+    }
+    let previous = power_view(state, active)
+    let previous_lease = state.lease.clone()
     let previous_display = state.keepDisplay
     if name == "setKeepAwake" { patch_power(mut state, args[0])? }
     else if name == "platformRunningWork" {
@@ -219,21 +281,28 @@ priv fn power(name: str, args: Vec<str>, root: str) -> str
         state.reportedAt = now
     } else { fail invalid() }
     let on = wanted(state, now)
-    let acquire = on && (!active || previous_display != state.keepDisplay)
+    let swap = on && active && previous_display != state.keepDisplay && Power.live_display()
+    let acquire = on && (!active || (previous_display != state.keepDisplay && !swap))
     if acquire {
         state.lease = new_id()?
         state.owner = Power.owner()?
     } else if !on { state.lease = ""; state.owner = 0 }
-    save_json(path, std.json.encode(state))?
-    if acquire {
-        Power.start(root, dir, state.lease, state.keepDisplay) catch { Error { message } => {
-            state.lease = ""
-            state.owner = 0
-            save_json(path, std.json.encode(state))?
-            fail problem(message)
-        } }
+    save_power(dir, state, name == "setKeepAwake")?
+    if !previous_lease.is_empty() && state.lease != previous_lease { Power.release(dir, previous_lease)? }
+    if acquire || swap {
+        let changed = if swap { try Power.display(dir, state.lease, state.keepDisplay) }
+            else { try Power.start(root, dir, state.lease, state.keepDisplay) }
+        if changed is .Err(err) {
+            revoke_hold(dir, mut state)?
+            fail problem(err.message)
+        }
     }
     let held = on && Power.held(dir, state.lease)
-    if on && !held { fail wake_error() }
-    power_view(state, held)
+    if on && !held {
+        revoke_hold(dir, mut state)?
+        fail wake_error()
+    }
+    let view = power_view(state, held)
+    if view != previous { Power.changed(view) }
+    view
 }

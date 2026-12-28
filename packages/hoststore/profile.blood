@@ -1,0 +1,231 @@
+/// A profile owns a file store and either a native archive or an explicit
+/// PostgreSQL account. Archive recovery only recognizes volumes created
+/// here. It never opens or moves a raw PostgreSQL data directory.
+namespace hoststore
+
+pub enum Destination { Archive, Database(Database) }
+
+pub struct Profile {
+    priv dir: str,
+    priv account: str,
+    priv target: Destination,
+}
+
+@derive(Copy, Eq)
+pub enum Mode { Files, Archive, Postgres }
+
+@derive(Copy, Eq)
+pub enum Direction { Import, Export }
+
+pub struct Opened {
+    pub store: Storage,
+    pub mode: Mode,
+    pub direction: Option<Direction> = .None,
+    pub copied: CopyCount = CopyCount {},
+}
+
+priv fn private_folder(root: str, name: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let path = "$root/$name"
+    let created = try std.sys.Fs.create_dir_mode(path,0o700)
+    if created is .Err(error) && !(error.kind is .Exists) { fail disk_error() }
+    let info = std.sys.Fs.stat(path) catch { _ => fail disk_error() }
+    if info.kind != .Dir || (std.sys.Fs.resolve(path) ?? "") != path ||
+       (!std.os.windows() && (info.mode & 0o077) != 0) { fail disk_error() }
+    path
+}
+
+pub fn profile(root: str, account: str, target: Destination) -> Profile needs { std.sys.Fs } fails { Failure } {
+    if !std.path.is_abs(root) || !simple_id(account) { fail problem("A local profile and an account are required.") }
+    let base = std.sys.Fs.resolve(root) catch { _ => fail disk_error() }
+    let identity = match target {
+        .Archive => "archive:$account"
+        .Database(db) => {
+            if db.account != account { fail problem("Account does not match the database.") }
+            "postgres:127.0.0.1:${db.port}:${db.name}:${db.role}:$account:${db.ca}"
+        }
+    }
+    let id = std.enc.hex_str(std.crypto.sha256(identity))
+    let dir = private_folder(base,"hoststore-$id")?
+    let _ = private_folder(dir,"database")?
+    Profile { dir, account: account.clone(), target: target.clone() }
+}
+
+priv fn profile_time(now: u64) -> str fails { Failure } {
+    if now >= 9_223_372_036_854 { fail problem("Invalid storage activation time.") }
+    std.time.format_rfc3339(std.time.Timestamp { ns:(now*1_000_000).to_i64() })
+}
+
+priv fn marked_at(raw: str) -> Option<u64> {
+    let value = raw.trim()
+    let stamp = if value.starts_with("{") { bw.text(value,"at") } else { value.clone() }
+    let .Ok(t) = (try std.time.parse_rfc3339(stamp)) else { return .None }
+    if t.ns < 0 { return .None }
+    .Some(t.ns.to_u64()/1_000_000)
+}
+
+pub fn Profile.in_use(p: Profile) -> bool needs { std.sys.Fs } fails { Failure } {
+    text_file("${p.dir}/database/in-use",4096)?.is_some()
+}
+
+priv fn archive_stamp(p: Profile) -> str { "hoststore-v1 ${std.enc.hex_str(std.crypto.sha256(p.account))}\n" }
+
+priv fn readable_archive(p: Profile, dir: str) -> bool needs { std.sys.Fs } {
+    if (std.sys.Fs.resolve(dir) ?? "") != dir { return false }
+    let .Ok(raw) = (try text_file("$dir/archive-format",256)) else { return false }
+    raw == .Some(archive_stamp(p))
+}
+
+priv fn open_volume(p: Profile, name: str, allow_new: bool) -> Storage needs { std.sys.Fs } fails { Failure } {
+    let parent = "${p.dir}/database"
+    let path = "$parent/$name"
+    let exists = std.sys.Fs.exists(path) catch { _ => fail disk_error() }
+    if !exists {
+        if !allow_new { fail problem("Missing active storage archive.") }
+        let dir = private_folder(parent,name)?
+        save_file("$dir/archive-format",archive_stamp(p),256)?
+    }
+    if !readable_archive(p,path) { fail problem("Unrecognized storage archive.") }
+    file_store(path,p.account)?
+}
+
+priv fn page_from_snapshot(snapshot: Snapshot) -> Vec<StoredRecord> fails { Failure } {
+    let .Some(image) = snapshot.data.lookup(RECORD_KEY) else { return [] }
+    unpacked_records(image)?
+}
+
+priv fn merge_thread_records(mut restored: Snapshot, current: Snapshot, chosen: Set<str>) fails { Failure } {
+    let base = page_from_snapshot(restored)?
+    let incoming = page_from_snapshot(current)?
+    let projects = Set.new<str>()
+    let required = Set.new<str>()
+    let threads = RecordChange { kind:"threads" }
+    let add = RecordChange { kind:"projects" }
+    for row in base {
+        if row.kind == "projects" && !row.removed { let _ = projects.insert(row.id.clone()) }
+    }
+    for row in incoming {
+        if row.removed || row.kind != "threads" || !chosen.contains(row.id) { continue }
+        threads.upsert.push(row.data.clone())
+        let project = bw.text(row.data,"projectId")
+        if !project.is_empty() && !projects.contains(project) { let _ = required.insert(project) }
+    }
+    if threads.upsert.is_empty() { return }
+    for row in incoming {
+        if !row.removed && row.kind == "projects" && required.contains(row.id) { add.upsert.push(row.data.clone()) }
+    }
+    if add.upsert.len() != required.len() { fail problem("A newer thread is missing its project record.") }
+    let merged = apply_changes(base,stored_records_by_id(base),[add,threads])?
+    let rows: Vec<str> = []
+    for row in merged { rows.push(packed_record(row)) }
+    let image = Image { head: Head { id:RECORD_KEY.clone(), version:1 } }
+    image.columns.insert(CATALOG.clone(),rows)
+    restored.data.insert(RECORD_KEY.clone(),image)
+}
+
+priv fn restore_decision(mut prior: Snapshot, current: Snapshot, at: Option<u64>) -> Option<u64> fails { Failure } {
+    let newest: u64 = 0
+    let baseline: u64 = 0
+    let time = at ?? std.u64.MAX
+    for key in prior.data.keys_view() {
+        if key.starts_with("t/") && prior.data.lookup(key) is .Some(item) {
+            newest = std.num.max(newest,item.head.updated)
+        }
+    }
+    for key in current.data.keys_view() {
+        if key.starts_with("t/") && current.data.lookup(key) is .Some(item) && item.head.updated <= time {
+            baseline = std.num.max(baseline,item.head.updated)
+        }
+    }
+    if newest <= baseline { return .None }
+    let chosen = Set.new<str>()
+    for key in current.data.keys_view() {
+        if !key.starts_with("t/") { continue }
+        let .Some(item) = current.data.lookup(key) else { fail corruption() }
+        if item.head.updated <= time { continue }
+        if prior.data.lookup(key) is .Some(old) && old.head.updated >= item.head.updated { continue }
+        prior.data.insert(key.clone(),item)
+        let _ = chosen.insert(key[2..key.len()].clone())
+    }
+    merge_thread_records(mut prior,current,chosen)?
+    .Some(chosen.len())
+}
+
+priv fn rename_archive(from: str, to: str) needs { std.sys.Fs } fails { Failure } {
+    if (std.sys.Fs.exists(to) ?? true) { fail problem("A previous archive backup is still present.") }
+    std.sys.Fs.rename(from,to) catch { _ => fail disk_error() }
+}
+
+priv fn recover_archive(p: Profile, raw: str, now: u64) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let dir = "${p.dir}/database"
+    let aside = "$dir/set-aside"
+    let active = "$dir/active"
+    let backup = "$dir/replaced"
+    let checked = "$dir/set-aside-checked"
+    let stamp = profile_time(now)?
+    if !(std.sys.Fs.exists(aside) ?? false) || text_file(checked,4096)?.is_some() { return }
+    if !readable_archive(p,aside) {
+        save_file(checked,"skipped:unreadable $stamp\n",4096)?
+        return
+    }
+    if !(std.sys.Fs.exists(active) ?? true) {
+        let _ = capture(open_volume(p,"set-aside",false)?,now)?
+        advance_activation(p.dir)?
+        rename_archive(aside,active)?
+        save_file(checked,"restored:missing-pg $stamp\n",4096)?
+        return
+    }
+    let live = open_volume(p,"active",false)?
+    let previous = open_volume(p,"set-aside",false)?
+    let before = heads(live)?
+    let expected = heads(previous)?
+    let current = capture(live,now)?
+    let prior = capture(previous,now)?
+    let .Some(count) = restore_decision(mut prior,current,marked_at(raw))? else {
+        save_file(checked,"skipped:pg-newer $stamp\n",4096)?
+        return
+    }
+    if count != 0 { install(prior,previous,now,.Some(expected))? }
+    if !stable(before,heads(live)?) { fail conflict() }
+    advance_activation(p.dir)?
+    rename_archive(active,backup)?
+    rename_archive(aside,active) catch {
+        error => {
+            let _ = try rename_archive(backup,active)
+            fail error
+        }
+    }
+    let status = if count == 0 { "restored" } else { "restored:merged=$count" }
+    save_file(checked,"$status $stamp\n",4096)?
+}
+
+pub fn Profile.open(p: Profile, enabled: bool, now: u64) -> Opened needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let stamp = profile_time(now)?
+    let guard = std.sys.Fs.lock_path("${p.dir}/activation") catch { _ => fail disk_error() }
+    defer guard.release()
+    let marker = "${p.dir}/database/in-use"
+    let use_mark = text_file(marker,4096)?
+    let folder = private_folder(p.dir,"files")?
+    let files = file_store(folder,p.account)?
+    files.mirror = "${p.dir}/settings.json"
+    if !enabled && use_mark.is_none() { return mounted(p,Opened { store: files, mode:.Files })? }
+    let mode = if p.target is .Archive { Mode.Archive } else { Mode.Postgres }
+    let db = match p.target {
+        .Archive => {
+            if use_mark is .Some(mark) { recover_archive(p,mark,now)? }
+            open_volume(p,"active",use_mark.is_none())?
+        }
+        .Database(config) => postgres_store(config)?
+    }
+    db.mirror = files.mirror.clone()
+    if enabled {
+        if use_mark.is_some() { return mounted(p,Opened { store: db, mode })? }
+        let copied = copy_storage(files,db,now)?
+        advance_activation(p.dir)?
+        save_file(marker,"$stamp\n",4096)?
+        return mounted(p,Opened { store: db, mode, direction:.Some(.Import), copied })?
+    }
+    let copied = copy_storage(db,files,now)?
+    advance_activation(p.dir)?
+    std.sys.Fs.remove(marker) catch { _ => fail disk_error() }
+    mounted(p,Opened { store: files, mode:.Files, direction:.Some(.Export), copied })?
+}

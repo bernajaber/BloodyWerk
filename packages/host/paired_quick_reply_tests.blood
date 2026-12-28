@@ -1,0 +1,241 @@
+/// Werk packages/core/test/session/session.test.ts (Apache-2.0).
+/// The foreground utility is fixed by the test, never interpreted from a
+/// model's argument. Each child has a private HOME and an empty parent
+/// environment. The session, queue receipts and reply callback are live.
+namespace host
+
+priv const CANCEL_COMMAND: str = "echo started; sleep 5"
+priv const TASK_SENDER: str = r#"{"kind":"task","fromId":"bot-1","fromName":"Reviewer"}"#
+
+priv struct QuickTrace {
+    live: Vec<str> = []
+    callbacks: Vec<str> = []
+    history: Vec<str> = []
+    accepted: bool = false
+    stopped: bool = false
+}
+
+priv layer QuickEvents(root: str, thread: str, message: str, mode: str, log: std.sync.Mutex<QuickTrace>):
+    Progress needs { Services } {
+    fn cancelled() -> bool { log.with { t => t.stopped } }
+
+    fn event(row: str) {
+        let sent = log.with { t => t.live.push(row.clone()); t.accepted }
+        let trigger = if mode == "cancel" { "tool.output" } else { "tool.started" }
+        if sent || bw.text(row,"type") != trigger { return }
+        let input = queue_input(thread,message,"steer")
+        if mode == "task" { input = "[${bw.put(bw.at(input,0),"intent",TASK_SENDER)}]" }
+        let response = workspace.queue_for_host(root,"queueMessage",input,.Steer)
+        let item = bw.raw(bw.raw(response,"value"),"value")
+        log.with { mut t =>
+            t.accepted = bw.flag(item,"steering")
+            t.stopped = t.accepted && mode == "cancel"
+        }
+    }
+}
+
+priv fn short_command(home: Home, command: str) -> std.sys.Command fails { Problem } {
+    let cmd = std.sys.command(if command == CANCEL_COMMAND { "/bin/sh" } else { "/bin/sleep" })
+    cmd.args = match command {
+        "sleep 1" => ["1"]
+        "sleep 0.3" => ["0.3"]
+        "sleep 0.2" => ["0.2"]
+        "echo started; sleep 5" => ["-c","echo started; exec sleep 5"]
+        _ => fail problem("Unexpected command in the steering fixture.")
+    }
+    cmd.cwd = home.cwd.clone()
+    cmd.env = .Some(["HOME=${home.root}","LC_ALL=C","PATH=/usr/bin:/bin"])
+    cmd.timeout_ns = 6_000_000_000
+    cmd
+}
+
+priv fn live_utility(home: Home, mut r: Run, command: str, mode: str, log: std.sync.Mutex<QuickTrace>)
+    needs { Runtime } fails { Problem, std.sys.IoError } {
+    let cmd = short_command(home,command)?
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .MergeStdout
+    let child = std.sys.spawn_io(cmd,opts)?
+    defer child.abort()
+    child.close_stdin()
+    let output = ""
+    if command == CANCEL_COMMAND {
+        let bytes = std.bytes.Bytes.new()
+        let _ = child.read_stdout_within(mut bytes,3_000_000_000)?
+        output = std.text.from_utf8_lossy(bytes.view_of())
+        if output != "started\n" { fail problem("The child did not announce its start.") }
+        let id = bw.q(r.turn.calls[r.turn.cursor].id)
+        core.emit(mut r.turn,"tool.output","\"callId\":$id,\"chunk\":${bw.q(output)}")
+        publish(home,mut r)?
+    }
+    let cursor = ReplyCursor {}
+    // A short poll while the command is alive also exercises duplicate
+    // suppression for a callback that chooses not to reply.
+    if !((try child.wait_within(1_000_000)) is .Ok(.None)) {
+        fail problem("The fixture child stopped before its waiter.")
+    }
+    for _ in 0..2 {
+        let result = poll_quick_reply(home.root,home.cwd,r.token,mut r.turn,mut cursor) { history,message =>
+            log.with { mut t => t.callbacks.push(message.clone()); t.history = history.clone() }
+            if mode == "skip" { .None } else { .Some("On it, adding $message.") }
+        }
+        if result is .Err(reason) { fail problem(reason) }
+        if Progress.cancelled() { break }
+    }
+    if !Progress.cancelled() && child.wait_within(3_000_000_000)? != .Some(.Code(0)) {
+        fail problem("The child did not finish successfully.")
+    }
+    // A stopped command returns its partial output. The next foreground
+    // check observes cancellation before trying to claim another message.
+    core.tool_result(mut r.turn,true,"Finished",output,bw.now())
+}
+
+priv layer QuickCommand(command: str, mode: str, log: std.sync.Mutex<QuickTrace>): Foreground needs { Runtime } {
+    fn execute(home: Home, mut r: Run, call: core.Call, _scripts: scriptkit.SessionState) -> bool fails { Problem } {
+        let input = "{\"command\":${bw.q(command)}}"
+        if call.name != "run_command" || call.invalid || !core.offers(r.tools,call.name) || call.input != input ||
+            saved_tool_rule(home,r,call)? == "deny" { fail problem("Unexpected command request.") }
+        core.begin_tool(mut r.turn,bw.now())
+        publish(home,mut r)?
+        if r.turn.policy == "ask" && !r.turn.approved {
+            core.pause(mut r.turn,bw.id(),core.action_for(call))
+            return true
+        }
+        if r.turn.policy != "yolo" && !r.turn.approved { fail problem("Missing command approval.") }
+        if check_cancel(home,mut r) { return true }
+        live_utility(home,mut r,command,mode,log) catch {
+            std.sys.IoError { .. } => fail problem("The disposable command failed.")
+            Problem { message } => fail problem(message)
+        }
+        true
+    }
+}
+
+priv fn quick_run(h: Home, mut r: Run, id: str, command: str, message: str, mode: str, log: std.sync.Mutex<QuickTrace>)
+    -> str needs { Services } fails { Problem } {
+    provide { QuickEvents(h.root,id,message,mode,log) } {
+        provide { QuickCommand(command,mode,log) } {
+            drive(h,mut r)?
+            if mode == "cancel" {
+                if r.turn.status != "awaiting-approval" || bw.text(r.turn.action,"command") != CANCEL_COMMAND {
+                    fail problem("Expected the fixed output command to await approval.")
+                }
+                publish(h,mut r)?
+                let response = "{\"requestId\":${bw.q(r.turn.pending)},\"decision\":\"approve\"}"
+                if !resolve_turn_approval(h,mut r,response) { fail problem("The command approval was not accepted.") }
+                drive(h,mut r)?
+            }
+            finalize_run(h,mut r)?
+        }
+    }
+}
+
+priv fn command_steer(h: Home, command: str, prompt: str, message: str, mode: str, final_text: str)
+    -> (RecoveredStream,QuickTrace,str) needs { GitTest } fails { Problem, std.sys.IoError } {
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let options = loop_prompt(std.sys.Net.local_port(listener)?,prompt)
+    if mode != "cancel" { options = bw.put(options,"policy",bw.q("yolo")) }
+    let id = new_thread(h,options)?
+    let r = prepare(h,id,normalize_options(options)?,bw.id())?
+    r.tools = sandbox.definitions(r.turn.policy,false)
+    r.system_prompt = context.system(r.options,h.cwd,"{}",r.tools)
+    let input = "{\"command\":${bw.q(command)}}"
+    let scripts: Vec<str> = [tool_reply("run_command",input),text_reply(final_text)]
+    let log = std.sync.Mutex.new<QuickTrace>(QuickTrace {})
+    let done = std.sync.Atomic.new<u32>(0)
+    let (attempt,requests) = scope {
+        let server = fork { serve_steps(listener,scripts,done) }
+        let trial = try quick_run(h,mut r,id,command,message,mode,log)
+        done.store(1,std.sync.Ordering.Release)
+        (trial,server.join_ok())
+    }
+    let trace = log.into_inner()
+    let run = match attempt { .Ok(value) => value, .Err(e) => fail e }
+    let info = selected_session(h,id)?
+    let saved = session_events(h,id,info)?
+    assert trace.accepted && core.array(trace.live) == bw.raw(run,"events")
+    // The event journal drops a duplicated output chunk after the final
+    // result has committed it. Compare all the remaining sequence numbers.
+    let persisted: Vec<str> = []
+    for event in trace.live {
+        if bw.text(event,"type") != "tool.output" { persisted.push(event.clone()) }
+    }
+    assert bw.items(saved).len() == persisted.len()
+    for i in 0..persisted.len() {
+        let row = bw.at(saved,i)
+        assert bw.raw(row,"seq") == bw.raw(persisted[i],"seq")
+        assert bw.text(row,"type") == bw.text(persisted[i],"type") && bw.text(row,"text") == bw.text(persisted[i],"text")
+        assert bw.raw(row,"output") == bw.raw(persisted[i],"output")
+    }
+    let result = RecoveredStream { run,requests,live:trace.live.clone(),saved,history:core.array(r.turn.messages) }
+    (result,trace,bw.raw(info,"queued"))
+}
+
+test "Cancelling on command output leaves a newly steered message untaken" {
+    provide { GitTestHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-steer-cancel")?
+        defer tmp.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+        let (turn,trace,queued) = command_steer(h,CANCEL_COMMAND,"format it","use tabs","cancel","Using tabs.")?
+        assert trace.stopped && trace.callbacks.is_empty() && turn.requests.len() == 1
+        assert bw.flag(repaired_events(turn.run,"approval.resolved")[0],"approved")
+        assert bw.text(repaired_events(turn.run,"tool.output")[0],"chunk") == "started\n"
+        assert queue_texts(turn.saved,"tool.output").is_empty()
+        assert bw.text(repaired_events(turn.run,"tool.finished")[0],"output") == "started\n"
+        assert queue_texts(turn.saved,"turn.steered").is_empty() && queue_texts(turn.saved,"turn.replied").is_empty()
+        let last = turn.live[turn.live.len()-1]
+        assert bw.text(last,"type") == "turn.finished" && bw.text(last,"status") == "cancelled"
+        for row in bw.items(turn.history) { assert !bw.flag(row,"steered") }
+        assert bw.items(queued).len() == 1 && bw.text(bw.at(queued,0),"text") == "use tabs"
+    }
+}
+
+test "A running command shows a steer and its immediate reply once before the tool finishes" {
+    provide { GitTestHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-quick-now")?
+        defer tmp.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+        let (turn,trace,queued) = command_steer(h,"sleep 1","friday","monday","answer","Friday and Monday: done.")?
+        assert queued == "[]" && trace.callbacks == ["monday"] && core.array(trace.history).contains("friday")
+        let events = turn.live
+        assert queue_texts(turn.saved,"turn.steered") == ["monday"]
+        assert queue_texts(turn.saved,"turn.replied") == ["On it, adding monday."]
+        let steer = bw.num(repaired_events(turn.run,"turn.steered")[0],"seq")
+        let finish = bw.num(repaired_events(turn.run,"tool.finished")[0],"seq")
+        assert steer < finish && bw.text(events[steer+1],"type") == "turn.replied"
+        assert turn.requests.len() == 2 && bw.text(turn.run,"status") == "completed"
+        let prompt = request_body(turn.requests[1])
+        assert prompt.contains("monday") && prompt.contains("answered at once on your behalf")
+        assert prompt.contains("On it, adding monday.") && !prompt.contains("Your next response MUST include visible text")
+    }
+}
+
+test "A skipped quick reply leaves the steer for the agent after the command finishes" {
+    provide { GitTestHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-quick-skip")?
+        defer tmp.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+        let (turn,trace,queued) = command_steer(h,"sleep 0.3","go","also this","skip","Done.")?
+        assert queued == "[]" && trace.callbacks == ["also this"]
+        assert queue_texts(turn.saved,"turn.replied").is_empty() && queue_texts(turn.saved,"turn.steered") == ["also this"]
+        let steer = repaired_events(turn.run,"turn.steered")[0]
+        assert bw.num(steer,"seq") > bw.num(repaired_events(turn.run,"tool.finished")[0],"seq")
+        assert turn.requests.len() == 2 && request_body(turn.requests[1]).contains("Your next response MUST include visible text")
+    }
+}
+
+test "A steered task preserves its sender and waits for the command without a quick reply" {
+    provide { GitTestHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-quick-task")?
+        defer tmp.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+        let (turn,trace,queued) = command_steer(h,"sleep 0.2","go","queued task follow-up","task","Done.")?
+        assert queued == "[]" && trace.callbacks.is_empty()
+        assert queue_texts(turn.saved,"turn.replied").is_empty() && queue_texts(turn.saved,"turn.steered") == ["queued task follow-up"]
+        let steer = repaired_events(turn.run,"turn.steered")[0]
+        assert bw.num(steer,"seq") > bw.num(repaired_events(turn.run,"tool.finished")[0],"seq")
+        let intent = bw.raw(steer,"intent")
+        assert bw.text(intent,"kind") == "task" && bw.text(intent,"fromId") == "bot-1" && bw.text(intent,"fromName") == "Reviewer"
+        assert turn.requests.len() == 2 && !request_body(turn.requests[1]).contains("Your next response MUST include visible text")
+    }
+}

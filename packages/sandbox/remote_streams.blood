@@ -1,0 +1,142 @@
+/// The injected transport holds the actual response bodies. Handles remain
+/// local to a layer. Zero means no body was acquired.
+namespace sandbox
+
+@derive(Copy)
+pub enum RemoteChannel { Execution, Terminal }
+
+@derive(Copy)
+pub struct RemoteStart {
+    pub handle: u64 = 0
+    pub status: u64 = 200
+}
+
+pub enum RemoteRead { Waiting, Bytes(Vec<u8>), Eof }
+
+@derive(Copy)
+pub enum RemoteInput { Write, Resize, Kill }
+
+pub service RemoteStreams {
+    fn open(channel: RemoteChannel, document: str) -> RemoteStart fails { BoxError }
+    fn receive(handle: u64, budget_ms: u64) -> RemoteRead fails { BoxError }
+    fn input(action: RemoteInput, document: str) fails { BoxError }
+    fn close(handle: u64)
+    fn now_ms() -> u64
+}
+
+priv fn remote_opened(start: RemoteStart) -> u64 needs { RemoteStreams, RemoteTransport } fails { BoxError } {
+    if start.status < 200 || start.status >= 300 {
+        if start.handle != 0 { RemoteStreams.close(start.handle) }
+        fail remote_status(start.status)
+    }
+    if start.handle == 0 { fail BoxError { status: 502, message: "Cloud sandbox returned an empty stream." } }
+    start.handle
+}
+
+priv fn remote_result(raw: str, limit: u64) -> BoxOutput fails { BoxError } {
+    let code = std.json.decode<i32>(bw.raw(raw, "exitCode")) ?? fail remote_malformed()
+    let stdout = std.json.decode<str>(bw.raw(raw, "stdout")) ?? fail remote_malformed()
+    let stderr = std.json.decode<str>(bw.raw(raw, "stderr")) ?? fail remote_malformed()
+    let capture = BoxCapture {}
+    // Stream chunks have already been delivered. Assemble the final return
+    // value without sending the provider's stdout a second time.
+    provide { QuietBoxListener } {
+        collect_frame(mut capture, stdout, false, limit)?
+        collect_frame(mut capture, stderr, true, limit)?
+    }
+    collected(move capture, if bw.flag(raw, "timedOut") { .None } else { .Some(code) }, limit)
+}
+
+priv struct RemoteLog {
+    line: std.bytes.Bytes = std.bytes.Bytes.new()
+    capture: BoxCapture = BoxCapture {}
+    final_result: Option<BoxOutput> = .None
+    total: u64 = 0
+}
+
+priv fn remote_line(mut log: RemoteLog, limit: u64) needs { BoxListener } fails { BoxError } {
+    let raw = log.line.to_str() ?? fail remote_malformed()
+    log.line.clear()
+    if raw.trim().is_empty() { return }
+    if !bw.unique_json(raw) { fail remote_malformed() }
+    match bw.text(raw, "type") {
+        "ping" => ()
+        "error" => fail remote_fault(raw),
+        "chunk" => {
+            if log.final_result.is_some() { fail remote_malformed() }
+            let data = std.json.decode<str>(bw.raw(raw, "data")) ?? fail remote_malformed()
+            collect_frame(mut log.capture, data, false, limit)?
+        }
+        "result" => {
+            if log.final_result.is_some() { fail remote_malformed() }
+            log.final_result = .Some(remote_result(bw.raw(raw, "value"), limit)?)
+        }
+        _ => fail remote_malformed(),
+    }
+}
+
+priv fn remote_receive(handle: u64, request: BoxRun, limit: u64) -> BoxOutput
+    needs { RemoteStreams, BoxListener } fails { BoxError } {
+    let log = RemoteLog {}
+    let start = RemoteStreams.now_ms()
+    for _ in 0..131072 {
+        if BoxListener.aborted() { return collected(move log.capture, .Some(137), limit) }
+        let elapsed = RemoteStreams.now_ms().saturating_sub(start)
+        if request.timeout_ms != 0 && elapsed >= request.timeout_ms {
+            return collected(move log.capture, .None, limit)
+        }
+        let budget = if request.timeout_ms == 0 { 50 } else { std.num.min<u64>(50, request.timeout_ms - elapsed) }
+        let read = try RemoteStreams.receive(handle, budget)
+        if read.is_err() && BoxListener.aborted() { return collected(move log.capture, .Some(137), limit) }
+        match read? {
+            .Waiting => ()
+            .Bytes(bytes) => {
+                if bytes.len() > 1_048_576 || log.total + bytes.len() > 32 * 1024 * 1024 { fail box_limit() }
+                log.total += bytes.len()
+                for byte in bytes {
+                    if byte == '\n' { remote_line(mut log, limit)? }
+                    else if log.line.len() >= 8 * 1024 * 1024 { fail box_limit() }
+                    else { log.line.push_byte(byte) }
+                }
+            }
+            .Eof => {
+                if log.line.len() > 0 { remote_line(mut log, limit)? }
+                let .Some(result) = log.final_result else {
+                    fail BoxError { status: 502, kind: .InFlight, message: "Cloud sandbox exec stream ended before returning a result." }
+                }
+                return result
+            }
+        }
+    }
+    fail box_limit()
+}
+
+/// A 404 from the stream endpoint before any response body is accepted is
+/// the only case where a legacy buffered request is safe.
+pub fn remote_run(options: RemoteOptions, id: str, request: BoxRun) -> BoxOutput
+    needs { RemoteTransport, RemoteStreams, BoxListener } fails { BoxError } {
+    let limit = run_size(request)?
+    if BoxListener.aborted() { fail aborted_run() }
+    let .Command(command) = request.invocation else { fail invalid_box("Expected a remote command") }
+    let cwd = if request.cwd.is_empty() { options.workdir.clone() } else { request.cwd.clone() }
+    if !box_path(options.workdir, cwd) { fail invalid_box("Path is outside the box workspace") }
+    let shell = if request.shell is .Zsh { "zsh" } else { "sh" }
+    let settings = "{\"cwd\":${bw.q(cwd)},\"env\":${std.json.encode(request.env)},\"timeoutMs\":${request.timeout_ms},"
+    settings.push("\"shell\":${bw.q(shell)},\"maxOutputBytes\":$limit}")
+    let box_id = remote_box_id(id)?
+    let body = "{\"id\":$box_id,\"command\":${bw.q(command)},\"opts\":$settings}"
+    let open = RemoteStreams.open(.Execution, body)?
+    if open.status == 404 {
+        if open.handle != 0 { RemoteStreams.close(open.handle) }
+        let result = remote_result(remote_rpc("exec", [box_id, bw.q(command), settings])?, limit)?
+        if !result.stdout.is_empty() { BoxListener.chunk(result.stdout) }
+        return result
+    }
+    let handle = remote_opened(open)?
+    defer RemoteStreams.close(handle)
+    let result = try remote_receive(handle, request, limit)
+    if result is .Err(error) {
+        fail BoxError { kind: .InFlight, status: error.status, message: error.message.clone() }
+    }
+    result?
+}

@@ -1,0 +1,87 @@
+namespace knowledge
+
+// Increment from the current locked document in the conflict branch. Concurrent
+// requests for different ids must preserve each other's counts. Do not persist
+// missed, hidden, stale or expired entry ids, or any query text.
+priv fn postgres_read_count_statement() -> str {
+    """
+${pg_memory_request()}
+, counts AS (
+    SELECT m.id, count(*) AS n
+      FROM request r JOIN memories m ON m.account_id=r.tenant
+      CROSS JOIN LATERAL jsonb_array_elements_text(r.spec->'ids') k(id)
+     WHERE m.id=k.id AND m.status='active'
+       AND (m.expires IS NULL OR m.expires>(r.spec->>'now')::bigint)
+       AND (r.allowed IS NULL OR m.visibility=ANY(r.allowed))
+     GROUP BY m.id
+), increments AS (
+    SELECT jsonb_object_agg(id,jsonb_build_object('count',n,'lastAt',r.spec->'now')) AS body
+      FROM counts CROSS JOIN request r
+), recorded AS (
+    INSERT INTO documents AS d(account_id,name,body,version)
+    SELECT tenant,'memory/reads.json',body::text,nextval('versions')
+      FROM request CROSS JOIN increments WHERE body IS NOT NULL
+    ON CONFLICT (account_id,name) DO UPDATE SET
+        body=(d.body::jsonb || (
+            SELECT jsonb_object_agg(i.key,jsonb_build_object(
+                'count',least(9007199254740991,coalesce((d.body::jsonb->i.key->>'count')::numeric,0)
+                                               + (i.value->>'count')::numeric),
+                'lastAt',greatest(coalesce((d.body::jsonb->i.key->>'lastAt')::bigint,0),
+                                  (i.value->>'lastAt')::bigint)))
+              FROM jsonb_each(excluded.body::jsonb) i
+        ))::text,version=excluded.version,updated_at=now()
+    RETURNING version
+)
+SELECT coalesce((SELECT sum(n) FROM counts),0) AS reads,(SELECT version FROM recorded) AS version
+"""
+}
+
+/// Count occurrences as supplied, including repeated reads in one request.
+/// Hosts discard a rejected or failed telemetry write without losing search hits.
+pub fn postgres_memory_note_reads(ids: Vec<str>, now: u64) -> str {
+    if now > 9007199254740991 { return bw.err("Invalid read timestamp.") }
+    for id in ids {
+        if !within(id, 1, 200) || id.contains(std.text.from_scalar(0)) { return bw.err("Invalid memory id.") }
+    }
+    postgres_plan(postgres_read_count_statement(), "{\"ids\":${string_array(ids)},\"now\":$now}")
+}
+
+// Decide which rows to retain from the post-expiration state. Update or
+// delete each target at most once, even when many pending cards expire at once.
+priv fn postgres_expire_statement() -> str {
+    """
+${pg_memory_request()}
+, candidates AS MATERIALIZED (
+    SELECT p.account_id,p.id,p.status,p.created_at,p.decided_at
+      FROM memory_proposals p CROSS JOIN request r
+     WHERE p.account_id=r.tenant
+       AND (p.status<>'pending' OR p.created_at<(r.spec->>'now')::bigint-${WEEK_MS})
+     ORDER BY p.id FOR UPDATE OF p
+), ranked AS MATERIALIZED (
+    SELECT c.*, (r.spec->>'now')::bigint AS ts,
+           row_number() OVER (ORDER BY
+             CASE WHEN c.status='pending' THEN (r.spec->>'now')::bigint ELSE coalesce(c.decided_at,c.created_at) END DESC,
+             c.created_at DESC,c.id) AS pos
+      FROM candidates c CROSS JOIN request r
+), expired AS (
+    UPDATE memory_proposals p
+       SET status='expired',decided_at=c.ts,
+           data=(p.data::jsonb || jsonb_build_object('status','expired','decidedAt',c.ts))::json
+      FROM ranked c
+     WHERE p.account_id=c.account_id AND p.id=c.id AND c.status='pending' AND c.pos<=200
+    RETURNING p.id
+), pruned AS (
+    DELETE FROM memory_proposals p USING ranked c
+     WHERE p.account_id=c.account_id AND p.id=c.id AND c.pos>200
+    RETURNING p.id
+)
+SELECT (SELECT count(*) FROM expired) AS expired,(SELECT count(*) FROM pruned) AS pruned
+"""
+}
+
+/// Run as the authorized account owner before reading proposals and after
+/// deciding one. An idempotent pass preserves every unexpired pending card.
+pub fn postgres_memory_expire(now: u64) -> str {
+    if now > 9007199254740991 { return bw.err("Invalid proposal timestamp.") }
+    postgres_plan(postgres_expire_statement(), "{\"now\":$now}")
+}

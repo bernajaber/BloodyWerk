@@ -1,0 +1,151 @@
+namespace ledger
+
+/// Prepare a capture at event time. A later identify, reset or properties
+/// update must not reassign something waiting for a lazy observer to load.
+priv fn prepare_capture(c: TelemetryClient, item: TelemetryEvent, scope: str, override_id: str,
+    error: str) -> Option<TelemetrySample> {
+    let event = item.event
+    let properties = item.properties
+    if !c.enabled(scope) || !valid_props(properties) || event.is_empty() || event.len() > 128 { return .None }
+    if !override_id.is_empty() && !allowed_id(override_id) { return .None }
+    let fields = c.base.properties.clone()
+    let id = active_id(c.base)
+    let group: u64 = 0
+    if !scope.is_empty() {
+        let .Some(user) = c.scopes.get_view(scope) else { return .None }
+        fields = overlay_props(fields, user.properties)
+        id = active_id(user)
+        group = user.group
+    }
+    fields = overlay_props(fields, scrub_properties(properties))
+    if !override_id.is_empty() { id = override_id.clone() }
+    if event.starts_with("user_interview_") {
+        if !uuid(override_id) { return .None }
+        fields = unlink_properties(fields)
+    }
+    .Some(TelemetrySample { group, event: event.clone(), properties: fields, distinct_id: id, error: error.clone() })
+}
+
+priv fn publish_sample(r: Receiver, sample: TelemetrySample) -> bool needs { TelemetryObservers } {
+    let outgoing = sample.clone()
+    if r.deferred && !outgoing.distinct_id.is_empty() {
+        outgoing.properties = bw.put(outgoing.properties, "distinct_id", bw.q(outgoing.distinct_id))
+    }
+    notify_observer(r.name, .Capture(outgoing))
+}
+
+priv fn dispatch_sample(mut c: TelemetryClient, sample: TelemetrySample) -> bool needs { TelemetryObservers } {
+    let accepted = false
+    for r in mut c.receivers {
+        if r.loaded {
+            if publish_sample(r, sample) { accepted = true }
+        } else if r.queue.len() < 256 && start_observer(mut r) {
+            r.queue.push(sample.clone())
+            accepted = true
+        }
+    }
+    accepted
+}
+
+pub fn TelemetryClient.track(mut c: TelemetryClient, event: str, properties: str = "{}", scope: str = "")
+    -> bool needs { TelemetryObservers } {
+    c.track_event(TelemetryEvent { event: event.clone(), properties: properties.clone() }, scope)
+}
+
+pub fn TelemetryClient.track_event(mut c: TelemetryClient, item: TelemetryEvent, scope: str = "",
+    distinct_id: str = "") -> bool needs { TelemetryObservers } {
+    let .Some(sample) = prepare_capture(c, item, scope, distinct_id, "") else { return false }
+    dispatch_sample(mut c, sample)
+}
+
+pub fn TelemetryClient.track_graph(mut c: TelemetryClient, event: str, nodes: Vec<PropertyNode>,
+    scope: str = "", distinct_id: str = "") -> bool needs { TelemetryObservers } {
+    if !c.enabled(scope) { return false }
+    c.track_event(TelemetryEvent { event: event.clone(), properties: scrub_property_graph(nodes) }, scope, distinct_id)
+}
+
+pub fn TelemetryClient.capture_error(mut c: TelemetryClient, error: str, context: str, scope: str = "") -> bool
+    needs { TelemetryObservers } {
+    if !c.enabled(scope) || error.len() > 65_536 { return false }
+    let clean = scrub_error(error)
+    if ignored_resize(bw.text(clean, "message")) { return false }
+    let item = TelemetryEvent { event: r"$exception", properties: context.clone() }
+    let .Some(sample) = prepare_capture(c, item, scope, "", clean) else { return false }
+    dispatch_sample(mut c, sample)
+}
+
+priv fn initialize_observer(mut r: Receiver, registered: str, ok: bool) needs { TelemetryObservers } {
+    r.pending = false
+    if !ok || !notify_observer(r.name, .Initialize(TelemetryPrivacy {})) {
+        r.queue.clear()
+        return
+    }
+    if registered != "{}" { let _ = notify_observer(r.name, .Register(registered.clone())) }
+    if !notify_observer(r.name, .Enabled(true)) {
+        r.queue.clear()
+        return
+    }
+    r.loaded = true
+    for item in r.queue { let _ = publish_sample(r, item) }
+    r.queue.clear()
+}
+
+/// A late loader callback carries the generation supplied to Load. Consent
+/// changes invalidate the previous generation even after a fresh opt-in.
+pub fn TelemetryClient.loaded(mut c: TelemetryClient, target: str, generation: u64, ok: bool)
+    needs { TelemetryObservers } {
+    if !c.enabled() { return }
+    for r in mut c.receivers {
+        if r.name == target && r.pending && generation == r.generation {
+            initialize_observer(mut r, register_fields(c.base), ok)
+        }
+    }
+}
+
+priv fn finish_loading(mut c: TelemetryClient) needs { TelemetryObservers } {
+    if !c.enabled() { return }
+    for r in mut c.receivers {
+        if r.pending {
+            let ready = notify_observer(r.name, .AwaitLoad(r.generation))
+            initialize_observer(mut r, register_fields(c.base), ready)
+        }
+    }
+}
+
+pub fn TelemetryClient.flush(mut c: TelemetryClient) needs { TelemetryObservers } {
+    if !c.enabled() { return }
+    finish_loading(mut c)
+    for r in c.receivers {
+        if r.loaded { let _ = notify_observer(r.name, .Flush) }
+    }
+}
+
+pub fn TelemetryClient.shutdown(mut c: TelemetryClient, scope: str = "") needs { TelemetryObservers } {
+    if c.closed { return }
+    if !scope.is_empty() {
+        drop_queued(mut c, scope)
+        let _ = c.scopes.remove(scope)
+        return
+    }
+    // Observers apply their own shutdown deadlines. A blocking ordinary
+    // flush first would defeat the shorter deadline on a stalled writer.
+    finish_loading(mut c)
+    for r in c.receivers {
+        if r.loaded { let _ = notify_observer(r.name, .Shutdown) }
+    }
+    c.receivers.clear()
+    c.scopes = Map.new()
+    c.base = Audience {}
+    c.closed = true
+}
+
+/// The built-in observer has no network capability. It rechecks profile
+/// consent at the point of the write, even for delayed events.
+pub layer LocalCounters(root: str): TelemetryObservers needs { std.sys.Fs, std.sys.Env } {
+    fn notify(name: str, message: TelemetryNotice) -> bool fails { TelemetryFault } {
+        if name != "local" { return false }
+        let .Capture(sample) = message else { return true }
+        if !sample.error.is_empty() { return capture_error(root, sample.error, sample.properties) }
+        track_batch(root, [TelemetryEvent { event: sample.event.clone(), properties: sample.properties.clone() }])
+    }
+}

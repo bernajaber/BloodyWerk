@@ -1,0 +1,118 @@
+/// The lease worker, rather than a short-lived RPC, owns the macOS
+/// assertions. Changing the display choice replaces just the primary
+/// assertion. Release the AC assertion on every worker exit.
+/// Its -w argument also protects against a crashed worker.
+namespace platform
+
+priv fn ready_id(id: str, display: bool) -> str {
+    if display { "$id/display" } else { id.clone() }
+}
+
+priv fn mac_hold_command(pid: u64, flag: str) -> std.sys.Command fails { Error } {
+    if pid < 2 || pid > std.sys.PID_MAX || (flag != "-s" && flag != "-i" && flag != "-di") { fail invalid() }
+    let cmd = std.sys.argv_command(["/usr/bin/caffeinate", flag.clone(), "-w", "$pid"])
+    cmd.cwd = "/"
+    cmd.env = .Some(["LC_ALL=C", "PATH=/usr/bin:/bin"])
+    cmd
+}
+
+priv fn current_hold(path: str, id: str) -> Option<bool> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let state = power_state(path)
+    if !same_lease(state, id, bw.now()) {
+        // A display swap writes preference and session in separate atomic
+        // renames. Recheck a mixed pair before giving up the existing hold.
+        std.sys.Clock.sleep(std.time.millis(25))
+        state = power_state(path)
+    }
+    if !same_lease(state, id, bw.now()) || (try std.sys.Process.kill(state.owner, 0)).is_err() { return .None }
+    .Some(state.keepDisplay)
+}
+
+priv struct HoldAC {
+    active: bool = false
+    child: Option<std.sys.IoChild> = .None
+}
+
+priv service HoldDriver {
+    fn supplement(command: std.sys.Command, options: std.sys.SpawnOptions) -> HoldAC fails { Error }
+    fn stop(move ac: HoldAC)
+    // A new display choice means retry with that blocker. None means stop.
+    fn block(command: Option<std.sys.Command>, display: bool, mut ac: HoldAC) -> Option<bool> fails { Error }
+}
+
+/// An AC helper is best effort. Reap a failed or exited child without ending
+/// the primary assertion, and leave no stale handle for the next display swap.
+priv fn hold_ac_status(mut ac: HoldAC, running: bool) needs { std.sys.Process } {
+    if running || !ac.active { return }
+    ac.active = false
+    if move ac.child.take() is .Some(child) { child.abort() }
+}
+
+priv fn hold_ac_poll(mut ac: HoldAC) needs { std.sys.Process } {
+    if !ac.active { return }
+    let .Some(child) = ac.child.take() else { return }
+    let running = (try child.try_wait()) is .Ok(.None)
+    if move std.mem.replace(mut ac.child, .Some(move child)) is .Some(old) { old.abort() }
+    hold_ac_status(mut ac, running)
+}
+
+priv fn run_hold(os: std.os.Os, pid: u64, initial: bool) needs { HoldDriver } fails { Error } {
+    if os != .MacOs && os != .Linux { fail wake_error() }
+    let ac = if os == .MacOs { HoldDriver.supplement(mac_hold_command(pid, "-s")?, hold_options(true)) ?? HoldAC {} }
+        else { HoldAC {} }
+    defer HoldDriver.stop(move ac)
+    if os == .Linux {
+        // The worker was launched inside systemd-inhibit.
+        let _ = HoldDriver.block(.None, initial, mut ac)?
+        return
+    }
+    let display = initial
+    loop {
+        let cmd = mac_hold_command(pid, if display { "-di" } else { "-i" })?
+        let .Some(next) = HoldDriver.block(.Some(cmd), display, mut ac)? else { return }
+        if next == display { fail wake_error() }
+        display = next
+        continue
+    }
+}
+
+priv fn hold_options(detached: bool) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached
+    }
+}
+
+priv fn hold_process(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
+    std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => fail wake_error() }
+}
+
+priv layer NativeHold(dir: str, id: str): HoldDriver needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn supplement(command: std.sys.Command, options: std.sys.SpawnOptions) -> HoldAC fails { Error } {
+        HoldAC { active: true, child: .Some(hold_process(command, options)?) }
+    }
+
+    fn stop(move ac: HoldAC) {
+        if move ac.child is .Some(child) { child.abort() }
+    }
+
+    fn block(command: Option<std.sys.Command>, display: bool, mut ac: HoldAC) -> Option<bool> fails { Error } {
+        let ready = "$dir/awake-ready.json"
+        let path = "$dir/awake.json"
+        let .Some(cmd) = command else {
+            save_json(ready, bw.q(id))?
+            while current_hold(path, id).is_some() { std.sys.Clock.sleep(std.time.millis(500)) }
+            return .None
+        }
+        let child = hold_process(cmd, hold_options(false))?
+        defer child.abort()
+        if !((try child.wait_within(25_000_000)) is .Ok(.None)) { fail wake_error() }
+        save_json(ready, bw.q(ready_id(id, display)))?
+        loop {
+            if !((try child.wait_within(250_000_000)) is .Ok(.None)) { fail wake_error() }
+            hold_ac_poll(mut ac)
+            let next = current_hold(path, id)
+            if next != .Some(display) { return next }
+            continue
+        }
+    }
+}

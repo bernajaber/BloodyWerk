@@ -1,0 +1,365 @@
+/// Opt in with the marked cloudstore fixture. A second test-only mode
+/// initializes a new, short-lived native server wholly inside TempDir.
+namespace hoststore
+
+priv struct Fixture {
+    db: Database,
+    root: str,
+    bin: str,
+}
+
+priv fn fresh_hex(len: u64) -> str needs { std.sys.Random } fails { Failure } {
+    let bits = std.sys.Random.bytes(len) catch { _ => fail problem("PostgreSQL fixture needs local randomness.") }
+    std.enc.hex_str(bits)
+}
+
+priv fn assigned_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.local_port(socket)?
+}
+
+priv fn fixture_process(root: str, program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(["LC_ALL=C", "PATH=/usr/bin:/bin", "HOME=$root", "TMPDIR=$root"])
+    cmd.timeout_ns = 30_000_000_000
+    cmd
+}
+
+priv fn fixture_prepare(root: str, bin: str, account: str) -> Fixture
+    needs { std.sys.Host, std.r#test.Asserts } fails { Failure, std.sys.IoError }
+{
+    let psql = std.sys.Env.var_non_empty("BLOODYWERK_HOSTSTORE_EMBEDDED_PSQL") ?? ""
+    assert std.path.is_abs(bin) && std.path.is_abs(psql) && psql.ends_with("/psql")
+    let pg = "$root/data"
+    let port = assigned_port()?
+    assert port > 1024 && port != 5432 && !std.sys.Fs.exists(pg)?
+    let password = fresh_hex(32)?
+    let ca = "$root/ca.crt"
+    let db = loopback(psql, port, "werk_cloudstore_fixture", "werk_fixture", password, ca, account)?
+    let openssl = if std.sys.Fs.exists("/opt/homebrew/opt/openssl@3/bin/openssl")? {
+        "/opt/homebrew/opt/openssl@3/bin/openssl"
+    } else { "/usr/bin/openssl" }
+    let cert = fixture_process(root, openssl, [
+        "req","-x509","-newkey","rsa:2048","-nodes","-days","1","-sha256","-subj","/CN=fixture.invalid",
+        "-addext","subjectAltName=IP:127.0.0.1","-keyout","$root/server.key","-out",ca
+    ])
+    let generated = std.sys.Process.run_status(cert)?
+    assert (generated.status is .Code(0))
+    let pwfile = "$root/bootstrap"
+    assert bw.save(pwfile, "${fresh_hex(32)?}\n")
+    let init = fixture_process(root, "$bin/initdb", [
+        "-D",pg.clone(),"--username=werk_bootstrap","--auth-host=scram-sha-256","--auth-local=reject",
+        "--pwfile=$pwfile","--no-sync","--no-instructions","--locale=C","--encoding=UTF8"
+    ])
+    let created = std.sys.Process.run_status(init)?
+    std.sys.Fs.remove(pwfile)?
+    std.r#test.assert_msg((created.status is .Code(0)), "initdb could not initialize a fresh disposable cluster.")
+    check_cluster(pg)?
+    // Only the newly created offline catalog is available during bootstrap.
+    // No TCP server or socket exists until the restricted database is ready.
+    let initdb = "CREATE DATABASE werk_cloudstore_fixture;\n"
+    let schema = """
+CREATE ROLE werk_fixture LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '$password';
+GRANT CONNECT, TEMPORARY ON DATABASE werk_cloudstore_fixture TO werk_fixture;
+CREATE SCHEMA bloodywerk_store_v1 AUTHORIZATION werk_fixture;
+CREATE TABLE public.bloodywerk_fixture (id int PRIMARY KEY);
+INSERT INTO public.bloodywerk_fixture VALUES (17);
+GRANT SELECT ON public.bloodywerk_fixture TO werk_fixture;
+"""
+    for (dbname,sql) in [("template1",initdb), ("werk_cloudstore_fixture","$schema\n")] {
+        let offline = fixture_process(root, "$bin/postgres", ["--single", "-D",pg.clone(),"-c","exit_on_error=on",dbname.clone()])
+        let setup = std.sys.spawn_stdin(offline)?
+        setup.write_all(sql) catch { err => { setup.abort(); fail err } }
+        setup.close_stdin()
+        let result = setup.close()?
+        std.r#test.assert_msg((result.status is .Code(0)) && !result.stderr.contains("ERROR:"),
+            "The offline PostgreSQL fixture could not prepare its private catalog.")
+    }
+    assert bw.save("$pg/pg_hba.conf","hostssl werk_cloudstore_fixture werk_fixture 127.0.0.1/32 scram-sha-256\n")
+    Fixture { db, root: root.clone(), bin: bin.clone() }
+}
+
+priv fn pg_fixture(path: str) -> Fixture needs { std.sys.Host, std.r#test.Asserts } fails { Failure, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(path)?
+    let bin = std.sys.Env.var_non_empty("BLOODYWERK_HOSTSTORE_EMBEDDED_BIN") ?? ""
+    let psql = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_PSQL") ?? ""
+    if bin.is_empty() && psql.is_empty() { std.r#test.skip("Requires the disposable cloudstore PostgreSQL fixture.") }
+    let account = "hostfixture_${fresh_hex(16)?}"
+    if !bin.is_empty() {
+        assert psql.is_empty()
+        return fixture_prepare(root, bin, account)?
+    }
+    let ca = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_CA") ?? ""
+    let raw = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_PORT") ?? ""
+    let port = std.num.parse_u64(raw) ?? 0
+    assert port > 0 && port <= 65535 && "$port" == raw
+    let password = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_PASSWORD") ?? ""
+    let db = loopback(psql, port.to_u16(), "werk_cloudstore_fixture", "werk_fixture", password, ca, account)?
+    Fixture { db, root, bin }
+}
+
+priv fn fixture_start(f: Fixture) -> Option<EmbeddedServer> needs { std.sys.Host } fails { Failure } {
+    if f.bin.is_empty() { return .None }
+    let started = launch_embedded(f.root,"${f.bin}/postgres",f.db.ca,"${f.root}/server.key",f.db)?
+    .Some(move started)
+}
+
+priv fn fixture_stop(move started: Option<EmbeddedServer>) needs { std.sys.Process, std.r#test.Asserts } {
+    if move started is .Some(server) {
+        let clean = server.stop()
+        std.r#test.assert_msg(clean,"The disposable PostgreSQL server did not exit cleanly.")
+    }
+}
+
+test "Host PostgreSQL keeps timers advancing during a CPU intensive server query" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("host-pg-cpu")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        let started = fixture_start(f)?
+        defer fixture_stop(move started)
+        let session = pg_begin(f.db, true)?
+        defer pg_close(move session)
+        let (rows, begin, tick, end) = scope {
+            let finished = std.sync.Latch.new(1)
+            let before = std.sys.Clock.now()
+            let timer = fork {
+                if finished.wait_timeout(std.time.millis(10)) { 0u64 } else { std.sys.Clock.now() }
+            }
+            let result = try pg_query(mut session, "SELECT count(*)::text FROM generate_series(1,300000) AS g WHERE md5(g::text) LIKE 'a%'")
+            let after = std.sys.Clock.now()
+            finished.count_down()
+            (result, before, timer.join_ok(), after)
+        }
+        let count = match rows { .Ok(value) => value, .Err(error) => fail error }
+        assert (std.num.parse_u64(count.trim()) ?? 0) > 0
+        assert tick >= begin + 10_000_000 && tick < end
+        pg_commit(mut session)?
+    }
+}
+
+test "Host PostgreSQL retains SQLSTATE and rolls back the entire failed write transaction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("host-pg-rollback")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        let started = fixture_start(f)?
+        defer fixture_stop(move started)
+        let session = pg_begin(f.db)?
+        defer pg_close(move session)
+        let _ = pg_query(mut session, "CREATE TEMPORARY TABLE items (id int PRIMARY KEY, label text NOT NULL)")?
+        let _ = pg_query(mut session, "INSERT INTO pg_temp.items VALUES (1,${bind("first")})")?
+        pg_commit(mut session)?
+        pg_check(mut session, f.db, false)?
+        let _ = pg_query(mut session, "INSERT INTO pg_temp.items VALUES (2,${bind("rolled-back")})")?
+        let duplicate = try pg_query(mut session, "INSERT INTO pg_temp.items VALUES (1,${bind("duplicate")})")
+        let code = match duplicate { .Err(err) => err.code.clone(), .Ok(_) => "" }
+        assert code == "23505"
+        let _ = pg_query(mut session, "ROLLBACK")?
+        pg_check(mut session, f.db, true)?
+        assert pg_query(mut session, "SELECT id,label FROM pg_temp.items ORDER BY id")? == "1|first\n"
+        let payload = "';\n\\quit\n\\echo ! 00000\n😀"
+        let echoed = pg_query(mut session, "SELECT encode(convert_to(${bind(payload)},'UTF8'),'hex')")?
+        assert unbind(echoed.trim())? == payload
+        pg_commit(mut session)?
+    }
+}
+
+priv fn fresh_store(db: Database) -> Storage needs { std.sys.Random, std.sys.Process } fails { Failure } {
+    let other = db.clone()
+    other.account = "hostfixture_${fresh_hex(16)?}"
+    postgres_store(other)?
+}
+
+test "Live PostgreSQL exercises the complete thread cache and journal scenarios on isolated accounts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("host-pg-cache")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        let started = fixture_start(f)?
+        defer fixture_stop(move started)
+        check_cache_hits(fresh_store(f.db)?)?
+        check_old_events(fresh_store(f.db)?)?
+        check_version_changes(fresh_store(f.db)?)?
+        check_lru(fresh_store(f.db)?)?
+        check_failed_write(fresh_store(f.db)?)?
+        check_forget(fresh_store(f.db)?)?
+        check_events_only(fresh_store(f.db)?)?
+        check_shared_reads(fresh_store(f.db)?)?
+        check_incremental(fresh_store(f.db)?)?
+        check_exposed_delta(fresh_store(f.db)?)?
+        check_late_output(fresh_store(f.db)?)?
+    }
+}
+
+test "Live PostgreSQL coordinates multiple record writers documents and thread leases across accounts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("host-pg-multi")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        let started = fixture_start(f)?
+        defer fixture_stop(move started)
+        let own = postgres_store(f.db)?
+        check_deletions(file_store(tmp.path(),f.db.account)?, own)?
+        let replacement = fresh_store(f.db)?
+        check_replaced_rows(file_store(tmp.path(),replacement.account)?,replacement)?
+        check_revisions(fresh_store(f.db)?)?
+        check_batch(fresh_store(f.db)?)?
+        check_order(fresh_store(f.db)?)?
+        check_expiry(fresh_store(f.db)?)?
+        check_shared_views(fresh_store(f.db)?)?
+        check_deferred(fresh_store(f.db)?)?
+        let other = fresh_store(f.db)?
+        assert other.document("settings.json")?.is_none()
+        let log = thread_log(other)
+        assert log.read("t-shared")? == ThreadData {}
+    }
+}
+
+priv fn insert_legacy_rows(db: Database) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let sql = pg_begin(db)?
+    defer pg_close(move sql)
+    let versions = relation("migrations")?
+    assert pg_query(mut sql,"DELETE FROM $versions WHERE version=19 AND account_id=$ACCOUNT RETURNING version")? == "19\n"
+    for (name,raw,_) in legacy_bodies() {
+        let table = relation(name)?
+        let _ = pg_query(mut sql,"INSERT INTO $table(id,idx,body,hash) VALUES ('t-mig19',0,${bind(raw)}::json,'old-hash')")?
+    }
+    let messages = relation(MESSAGES)?
+    let _ = pg_query(mut sql,"INSERT INTO $messages(id,idx,body,hash) VALUES ('t-mig19',1,${bind(LITERAL_MESSAGE)}::json,'lit-hash')")?
+    pg_commit(mut sql)?
+}
+
+priv fn read_repaired_rows(db: Database) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let sql = pg_begin(db,true)?
+    defer pg_close(move sql)
+    for (name,_,expected) in legacy_bodies() {
+        let table = relation(name)?
+        let rows = pg_query(mut sql, """
+SELECT encode(convert_to(body::text,'UTF8'),'hex'),hash,body::jsonb IS NOT NULL FROM $table
+WHERE account_id=$ACCOUNT AND id='t-mig19' ORDER BY idx
+""")?.lines()
+        let digest = std.enc.base64_str(std.crypto.sha1(expected),.Standard)
+        assert rows[0] == "${std.enc.hex_str(expected)}|$digest|t"
+        if name == MESSAGES {
+            assert rows.len() == 2 && rows[1] == "${std.enc.hex_str(LITERAL_MESSAGE)}|lit-hash|t"
+            assert pg_query(mut sql,"SELECT body->>'role' FROM $table WHERE id='t-mig19' AND idx=0")? == "assistant\n"
+        }
+    }
+    let events = relation(EVENTS)?
+    assert pg_query(mut sql,"SELECT count(*) FROM $events WHERE id='t/t-werk-87' AND body->>'type'='turn.finished'")? == "2\n"
+    let notes = relation(CATALOG)?
+    assert pg_query(mut sql,"SELECT body->>'title' FROM $notes WHERE id='t-mig19'")? == "rec �\n"
+    let memories = relation("memories")?
+    assert pg_query(mut sql,"SELECT body->>'text' FROM $memories WHERE id='t-mig19'")? == "mem �\n"
+    let scratch = relation("scratchpad_entries")?
+    assert pg_query(mut sql,"SELECT body->>'note' FROM $scratch WHERE id='t-mig19'")? == "sp �\n"
+    pg_commit(mut sql)?
+}
+
+test "Live PostgreSQL repairs a stuck journal and runs migration nineteen exactly once under row security" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("host-pg-migration")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        let started = fixture_start(f)?
+        defer fixture_stop(move started)
+        assert migrate(f.db)? == [1u64,19u64]
+        check_recovery(postgres_store(f.db)?)?
+        insert_legacy_rows(f.db)?
+        assert migrate(f.db)? == [19u64]
+        assert migrate(f.db)?.is_empty()
+        read_repaired_rows(f.db)?
+        let another = f.db.clone()
+        another.account = "hostfixture_${fresh_hex(16)?}"
+        let sql = pg_begin(another)?
+        defer pg_close(move sql)
+        let table = relation(MESSAGES)?
+        assert pg_query(mut sql,"SELECT count(*) FROM $table")? == "0\n"
+        let raw = "INSERT INTO $table(account_id,id,idx,body,hash) VALUES (${bind(f.db.account)},'cross',0,'{}','bad')"
+        let result = try pg_query(mut sql,raw)
+        let code = match result { .Ok(_) => "", .Err(err) => err.code.clone() }
+        assert code == "42501"
+    }
+}
+
+test "Live PostgreSQL holds a key lock through commit and releases it for a waiting writer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("host-pg-locks")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        let started = fixture_start(f)?
+        defer fixture_stop(move started)
+        let a = pg_begin(f.db)?
+        defer pg_close(move a)
+        let b = pg_begin(f.db)?
+        defer pg_close(move b)
+        let key = "bloodywerk:host:${f.db.account}:t/t1"
+        pg_lock(mut a,key)?
+        let probe = "SELECT pg_try_advisory_xact_lock(hashtextextended(${bind(key)},1927301))"
+        assert pg_query(mut b,probe)? == "f\n"
+        pg_commit(mut a)?
+        assert pg_query(mut b,probe)? == "t\n"
+        pg_commit(mut b)?
+    }
+}
+
+priv fn fresh_profile(path: str, db: Database) -> Profile needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+    let cfg = db.clone()
+    cfg.account = "hostfixture_${fresh_hex(16)?}"
+    profile(path,cfg.account,.Database(cfg.clone()))?
+}
+
+test "Live PostgreSQL imports files preserves an active database and exports deletions and settings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("host-pg-switch")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        let started = fixture_start(f)?
+        defer fixture_stop(move started)
+        check_roundtrip(fresh_profile(tmp.path(),f.db)?,.Postgres)?
+        check_inactive_clients(fresh_profile(tmp.path(),f.db)?)?
+        check_active_wins(fresh_profile(tmp.path(),f.db)?)?
+        check_reimport(fresh_profile(tmp.path(),f.db)?)?
+        check_retry(fresh_profile(tmp.path(),f.db)?)?
+    }
+}
+
+test "Live PostgreSQL schedules one hundred document saves while a timer advances" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("host-pg-docs")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        let started = fixture_start(f)?
+        defer fixture_stop(move started)
+        let store = postgres_store(f.db)?
+        let before = std.sys.Clock.now()
+        let (responses,tick,end) = scope {
+            let finished = std.sync.Latch.new(1)
+            let timer = fork {
+                if finished.wait_timeout(std.time.millis(5)) { 0u64 } else { std.sys.Clock.now() }
+            }
+            // Bound simultaneous connections below the fixture's limit.
+            let saved = std.tasks.for_n_bounded<str>(100,6, |i: u64| -> str {
+                let client = store.clone()
+                client.write_document("doc-$i.json","{\"i\":$i}") catch { err => return err.code.clone() }
+                "saved"
+            })
+            let done = std.sys.Clock.now()
+            finished.count_down()
+            (saved,timer.join_ok(),done)
+        }
+        assert responses.len() == 100
+        for result in responses { assert result == "saved" }
+        assert tick >= before + 5_000_000 && tick < end
+        let sql = pg_begin(f.db,true)?
+        defer pg_close(move sql)
+        let table = relation("documents")?
+        let query = "SELECT count(*),count(DISTINCT id) FROM $table WHERE id='d/doc-'||(body->>'i')||'.json'"
+        assert pg_query(mut sql,query)? == "100|100\n"
+        pg_commit(mut sql)?
+    }
+}

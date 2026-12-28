@@ -1,0 +1,147 @@
+/// Werk packages/core/test/context/{git-status,system-prompt}.test.ts
+/// (Apache-2.0). GitTestHost supplies no account, global configuration
+/// or process environment. Each checkout belongs to its temporary home.
+namespace host
+
+priv fn one_folder(dir: str, interval: u64 = 30_000) -> WorkspaceWatch {
+    watch_workspace([WatchFolder { name:"repo",dir:dir.clone() }],interval)
+}
+
+priv fn workspace_repo(base: str, initial: bool = true) -> Home needs { GitTest } fails { std.sys.IoError } {
+    let h = isolated_home(std.sys.Fs.resolve(base)?)?
+    let _ = fixture_git(h.cwd,["init","-q","-b","main"])?
+    if initial { git_test_commit(h.cwd,"a.txt","a\n")? }
+    h
+}
+
+/// Count actual status invocations below the sharing layer. Hold the first
+/// read until both consumers have started, independent of runner load.
+priv layer CountGitStatus(requests: std.sync.Atomic<u32>, ready: std.sync.WaitFlag):
+    gitops.WorkspaceScans needs { std.sys.Process, std.sys.Fs } {
+    fn scan(dir: str) -> Option<gitops.WorkspaceStatus> {
+        gitops.scan_workspace(dir) { args =>
+            if !args.contains("status") { return true }
+            let n = requests.fetch_add(1,std.sync.Ordering.AcqRel)
+            n != 0 || ready.wait_timeout(5_000_000_000)
+        }
+    }
+}
+
+priv layer CountGitReaders(readers: std.sync.Atomic<u32>, ready: std.sync.WaitFlag):
+    gitops.WorkspaceScans needs { gitops.WorkspaceScans } {
+    fn scan(dir: str) -> Option<gitops.WorkspaceStatus> {
+        let n = readers.fetch_add(1,std.sync.Ordering.AcqRel)
+        if n == 1 { ready.notify_all() }
+        gitops.WorkspaceScans.scan(dir)
+    }
+}
+
+priv fn new_workspace_turn(prompt: str) -> core.Turn needs { std.sys.Clock } {
+    let opts = "{\"policy\":\"auto\",\"prompt\":${bw.q(prompt)}}"
+    core.start("session","",opts,"[]",core.role_message("user",prompt),0,bw.now())
+}
+
+test "The first turn check and snapshot share one live Git status and group the untracked folder" {
+    provide { GitTestHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-shared-status")?
+        defer tmp.close_quiet()
+        let h = workspace_repo(tmp.path())?
+        assert bw.save("${h.cwd}/untracked-folder/x.txt","x\n") && bw.save("${h.cwd}/untracked-folder/y.txt","y\n")
+        let watch = one_folder(h.cwd)
+        let source = workspace_source(h,h.cwd,[],"")
+        source.options = bw.put(source.options,"policy",bw.q("auto"))
+        let turn = new_workspace_turn("hello")
+        let calls = std.sync.Atomic.new<u32>(0)
+        let readers = std.sync.Atomic.new<u32>(0)
+        let ready = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move ready)
+        let rows = counted_announcement(mut turn,source,mut watch,calls,readers,ready)
+        assert readers.load(std.sync.Ordering.Acquire) == 2 && calls.load(std.sync.Ordering.Acquire) == 1
+        assert rows.len() >= 3 && rows[2].title == "Git status" && rows[2].snapshot
+        assert rows[2].body.contains("?? untracked-folder/") && !rows[2].body.contains("untracked-folder/x.txt")
+        assert !turn.messages[0].contains("<system_reminder>") && !watch.step.is_empty()
+        assert watch.step.contains("untracked-folder/x.txt") && watch.step.contains("untracked-folder/y.txt")
+        watch.pending = "pending changes"
+        let saved = watch.step.clone()
+        assert counted_announcement(mut turn,source,mut watch,calls,readers,ready).is_empty()
+        assert readers.load(std.sync.Ordering.Acquire) == 2 && calls.load(std.sync.Ordering.Acquire) == 1
+        assert watch.pending == "pending changes" && watch.step == saved
+    }
+}
+
+priv fn counted_announcement(mut turn: core.Turn, source: context.WorkspaceSource, mut watch: WorkspaceWatch,
+    calls: std.sync.Atomic<u32>, readers: std.sync.Atomic<u32>, ready: std.sync.WaitFlag)
+    -> Vec<context.ContextSection> needs { GitTest } {
+    provide { CountGitStatus(calls,ready), gitops.SharedWorkspaceScans, CountGitReaders(readers,ready) } {
+        announce_watched_workspace(mut turn,source,mut watch,bw.now()) ?? []
+    }
+}
+
+priv fn counted_exchange(listener: std.os.Fd, mut turn: core.Turn, source: context.WorkspaceSource, mut watch: WorkspaceWatch,
+    calls: std.sync.Atomic<u32>, readers: std.sync.Atomic<u32>, ready: std.sync.WaitFlag)
+    needs { GitTest } fails { std.sys.IoError } {
+    provide { CountGitStatus(calls,ready), gitops.SharedWorkspaceScans, CountGitReaders(readers,ready) } {
+        assert announce_watched_workspace(mut turn,source,mut watch,bw.now()).is_some()
+        let result = send_cached_exchange(listener,source,mut turn,[],"ok","openai/gpt-6")?
+        assert result.history.len() == 2 && result.body.contains("hello") && result.body.contains("No uncommitted changes.")
+        assert readers.load(std.sync.Ordering.Acquire) == 2 && calls.load(std.sync.Ordering.Acquire) == 1
+        assert bw.save("${source.cwd}/after.txt","new")
+        let next = gitops.WorkspaceScans.scan(source.cwd) ?? gitops.WorkspaceStatus { porcelain:"" }
+        assert next.porcelain.contains("?? after.txt") && calls.load(std.sync.Ordering.Acquire) == 2
+    }
+}
+
+test "The first model request shares a Git status and a completed read releases it for the next scan" {
+    provide { GitTestHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-turn-status")?
+        defer tmp.close_quiet()
+        let h = workspace_repo(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let watch = one_folder(h.cwd)
+        let source = workspace_source(h,h.cwd,[],"")
+        source.options = bw.put(source.options,"policy",bw.q("auto"))
+        let turn = new_workspace_turn("hello")
+        assert core.watch_history(mut turn)
+        let calls = std.sync.Atomic.new<u32>(0)
+        let readers = std.sync.Atomic.new<u32>(0)
+        let ready = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move ready)
+        counted_exchange(listener,mut turn,source,mut watch,calls,readers,ready)?
+    }
+}
+
+test "Environment and skill facts include instructions and initial status with exact prompt budgets and no snapshot reminder" {
+    provide { GitTestHost, gitops.LocalWorkspaceScans, gitops.SharedWorkspaceScans } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-watch-facts")?
+        defer tmp.close_quiet()
+        let h = workspace_repo(tmp.path(),false)?
+        assert bw.save("${h.cwd}/new.txt","hi") && bw.save("${h.cwd}/AGENTS.md","Use tabs.")
+        let watch = one_folder(h.cwd)
+        let skills = context.PromptSection { slot:"skills",title:"Skills",body:"guidance",facts:"- deploy" }
+        let source = workspace_source(h,h.cwd,[skills],"")
+        let now = bw.now()
+        let turn = new_workspace_turn("first")
+        let rows = announce_watched_workspace(mut turn,source,mut watch,now) ?? []
+        let titles: Vec<str> = []
+        for row in rows { titles.push(row.title.clone()) }
+        assert titles == ["Environment","Top-level entries","Git status","Skills","Tool catalog","Project instructions"]
+        let text = context.render_context(rows)
+        assert text.starts_with("<context>\n# Environment\n- Workspace root: ${h.cwd}")
+        let year = std.time.utc(std.time.Timestamp { ns:now.to_i64()*1_000_000 }).date.year
+        assert text.contains("Today's date: $year-") && text.contains("# Skills\n- deploy")
+        assert text.contains("Branch: No commits yet on main\n?? AGENTS.md\n?? new.txt")
+        assert text.contains("# Project instructions\nThese project conventions") && text.contains("they win.\n## AGENTS.md\nUse tabs.")
+        let sizes = context.prompt_sizes("system",rows)
+        assert sizes.rules == "# Project instructions\n${rows[5].body}\n\n".len()
+        assert sizes.skills > 0 && sizes.mcp > 0 && sizes.system > "system".len()
+        assert sizes.in_messages == sizes.system-"system".len()+sizes.rules+sizes.skills+sizes.mcp
+        let next = core.start("session","",source.options,core.array(turn.messages),core.role_message("user","second"),0,now)
+        let later = announce_watched_workspace(mut next,source,mut watch,now) ?? []
+        let names: Vec<str> = []
+        for row in later { names.push(row.title.clone()) }
+        assert names == ["Environment","Skills","Tool catalog","Project instructions"]
+        assert context.reminder(context.state_of(rows),context.state_of(later),"[]").is_empty()
+        assert bw.text(next.messages[next.messages.len()-1],"content") == "second"
+    }
+}

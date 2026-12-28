@@ -1,0 +1,139 @@
+/// The host schema shares the application's database and role with the
+/// object store. Only host-owned relations are created or changed.
+namespace hoststore
+
+priv fn host_tables() -> Vec<str> { [
+    "thread_messages", "thread_events", "thread_journal", "records", "documents",
+    "memories", "memory_proposals", "log_entries", "org_events", "scratchpad_entries"
+] }
+
+priv const HOST_SCHEMA: str = "bloodywerk_store_v1"
+priv const ACCOUNT: str = "current_setting('bloodywerk.host_account',true)"
+
+priv fn row_hash(json: str) -> str {
+    std.enc.base64_str(std.crypto.sha1(json), .Standard)
+}
+
+/// Validate and repair exactly one JSON column. Hashes of unaffected
+/// rows must remain unchanged, including pre-existing opaque digests.
+pub fn repair_row(body: str, hash: str) -> (str, str) fails { Failure } {
+    let clean = sanitize_json(body)?
+    if clean == body { return (clean, hash.clone()) }
+    let next = row_hash(clean)
+    (clean, next)
+}
+
+priv fn relation(name: str) -> str fails { Failure } {
+    if !host_tables().contains(name) && name != "heads" && name != "migrations" {
+        fail problem("Unknown host table.")
+    }
+    "$HOST_SCHEMA.host_$name"
+}
+
+priv fn pg_install_table(mut sql: std.sys.PipeChild, name: str) needs { std.sys.Process } fails { Failure } {
+    let table = relation(name)?
+    let fields = match name {
+        "migrations" => "version integer NOT NULL, PRIMARY KEY(account_id,version)"
+        "heads" => "id text NOT NULL, stamp bigint NOT NULL CHECK(stamp>0), state json NOT NULL, PRIMARY KEY(account_id,id)"
+        _ => "id text NOT NULL, idx bigint NOT NULL CHECK(idx>=0), body json NOT NULL, hash text NOT NULL, PRIMARY KEY(account_id,id,idx)"
+    }
+    let _ = pg_query(mut sql, "CREATE TABLE $table (account_id text NOT NULL DEFAULT $ACCOUNT, $fields)")?
+    let _ = pg_query(mut sql, "ALTER TABLE $table ENABLE ROW LEVEL SECURITY")?
+    let _ = pg_query(mut sql, "ALTER TABLE $table FORCE ROW LEVEL SECURITY")?
+    let _ = pg_query(mut sql, "CREATE POLICY host_tenant ON $table USING(account_id=$ACCOUNT) WITH CHECK(account_id=$ACCOUNT)")?
+}
+
+/// Keep each scan bounded and avoid evaluating any JSON operators until
+/// legacy unpaired UTF-16 units and NULs have been removed. Row security
+/// stays on throughout, including for the owner who runs the migration.
+priv fn pg_repair_table(mut sql: std.sys.PipeChild, table: str) needs { std.sys.Process } fails { Failure } {
+    let cursor = ""
+    loop {
+        let rows = pg_query(mut sql, """
+SELECT encode(convert_to(id,'UTF8'),'hex'),idx,encode(convert_to(body::text,'UTF8'),'hex'),
+       encode(convert_to(hash,'UTF8'),'hex')
+FROM $table WHERE account_id=$ACCOUNT $cursor ORDER BY id,idx LIMIT 128 FOR UPDATE
+""")?
+        if rows.is_empty() { break }
+        for row in rows.lines() {
+            let f = row.split("|")
+            if f.len() != 4 { fail connection_lost() }
+            let id = bind(unbind(f[0])?)
+            let idx = std.num.parse_u64(f[1]) catch { _ => fail connection_lost() }
+            let body = unbind(f[2])?
+            let (fixed, digest) = repair_row(body, unbind(f[3])?)?
+            if body != fixed {
+                let _ = pg_query(mut sql, """
+UPDATE $table SET body=${bind(fixed)}::json,hash=${bind(digest)}
+WHERE account_id=$ACCOUNT AND id=$id AND idx=$idx
+""")?
+            }
+            cursor = "AND (id,idx)>($id,$idx)"
+        }
+    }
+}
+
+priv fn pg_lock(mut sql: std.sys.PipeChild, key: str, shared: bool = false) needs { std.sys.Process } fails { Failure } {
+    let function = if shared { "pg_advisory_xact_lock_shared" } else { "pg_advisory_xact_lock" }
+    let _ = pg_query(mut sql, "SELECT $function(hashtextextended(${bind(key)},1927301))")?
+}
+
+/// Reopening an incomplete schema must not bypass the database's account
+/// policies. Test the effective role, ownership and enabled policy on
+/// every relation before attempting the first account migration.
+priv fn verify_tables(mut sql: std.sys.PipeChild) needs { std.sys.Process } fails { Failure } {
+    let names = host_tables()
+    names.push("heads")
+    names.push("migrations")
+    let expected: Vec<str> = []
+    for name in names { expected.push("'host_$name'") }
+    let query = """
+SELECT count(*) FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace
+WHERE s.nspname='$HOST_SCHEMA' AND c.relname IN (${std.text.join(expected,",")})
+ AND c.relkind='r' AND c.relowner=current_user::regrole AND c.relrowsecurity
+ AND c.relforcerowsecurity AND row_security_active(c.oid)
+ AND (SELECT count(*) FROM pg_catalog.pg_policy p WHERE p.polrelid=c.oid)=1
+ AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy p WHERE p.polrelid=c.oid
+    AND p.polname='host_tenant' AND p.polcmd='*' AND p.polqual IS NOT NULL AND p.polwithcheck IS NOT NULL)
+"""
+    if pg_query(mut sql,query)? != "${names.len()}\n" { fail problem("The host storage schema is incomplete or lacks account isolation.") }
+}
+
+/// Migration markers are per account. A single transaction guards DDL,
+/// row repair and marker publication so interrupted work is safe to retry.
+pub fn migrate(db: Database) -> Vec<u64> needs { std.sys.Process } fails { Failure } {
+    let sql = pg_begin(db)?
+    defer pg_close(move sql)
+    pg_lock(mut sql, "bloodywerk:host:schema")?
+    let versions = relation("migrations")?
+    let exists = pg_query(mut sql, "SELECT to_regclass('$versions') IS NOT NULL")? == "t\n"
+    if !exists {
+        pg_install_table(mut sql, "migrations")?
+        pg_install_table(mut sql, "heads")?
+        let _ = pg_query(mut sql, "CREATE SEQUENCE $HOST_SCHEMA.host_versions")?
+        for name in host_tables() { pg_install_table(mut sql, name)? }
+        let events = relation("thread_events")?
+        let _ = pg_query(mut sql, "CREATE INDEX host_finished_turns ON $events(account_id,id,idx) WHERE body->>'type'='turn.finished'")?
+        let _ = pg_query(mut sql, "CREATE INDEX host_started_turns ON $events(account_id,id,idx) WHERE body->>'type'='turn.started'")?
+    }
+    verify_tables(mut sql)?
+    let seen = pg_query(mut sql, "SELECT version FROM $versions WHERE account_id=$ACCOUNT ORDER BY version")?.lines()
+    for version in seen {
+        if version != "1" && version != "19" {
+            fail Failure { code:"IncompatibleStorage", message:"Unsupported host storage schema version." }
+        }
+    }
+    let ran: Vec<u64> = []
+    if !seen.contains("1") {
+        let _ = pg_query(mut sql, "INSERT INTO $versions(version) VALUES(1)")?
+        ran.push(1)
+    }
+    if !seen.contains("19") {
+        for name in host_tables() { pg_repair_table(mut sql, relation(name)?)? }
+        let _ = pg_query(mut sql, "INSERT INTO $versions(version) VALUES(19)")?
+        ran.push(19)
+    }
+    pg_commit(mut sql)?
+    ran
+}

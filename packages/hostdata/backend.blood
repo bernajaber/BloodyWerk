@@ -1,0 +1,147 @@
+/// File and memory backends share the same record, document and log code.
+/// The directory is selected by the host. Names below it are untrusted.
+namespace hostdata
+
+@derive(Show)
+pub struct Error { pub message: str, pub conflict: Option<Conflict> = .None }
+priv fn problem(message: str) -> Error { Error { message: message.clone() } }
+priv fn require(ok: bool, message: str) fails { Error } { if !ok { fail problem(message) } }
+
+priv const IO: str = "Local storage is unavailable or unsafe."
+priv const LIMIT: u64 = 64 * 1024 * 1024
+priv const RECORD_FILE: str = ".hostdata-records"
+priv const LOCK_FILE: str = ".hostdata-lock"
+
+priv struct Entry { bytes: Vec<u8>, version: u64 }
+
+pub struct Backend {
+    root: str = ""
+    memory: Map<str, Entry> = []
+    serial: u64 = 0
+    writes: u64 = 0
+}
+
+pub fn memory() -> Backend { Backend {} }
+pub fn write_count(backend: Backend) -> u64 { backend.writes }
+
+priv fn stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => fail problem(IO)
+    }
+    .Some(info)
+}
+
+priv fn directory(path: str, create: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    if stat(path)?.is_none() {
+        if !create { return false }
+        if (try std.sys.Fs.create_dir_mode(path, 0o700)) is .Err(e) { require(e.kind is .Exists, IO)? }
+        sync_parent(parent_dir(path)?)?
+    }
+    let .Some(info) = stat(path)? else { fail problem(IO) }
+    require(info.kind is .Dir, IO)?
+    true
+}
+
+priv fn parent_dir(path: str) -> str fails { Error } {
+    std.path.parent_in(std.path.host_flavor(), path) catch { _ => fail problem(IO) }
+}
+
+priv fn sync_parent(dir: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { _ => fail problem(IO) }
+}
+
+/// The caller supplies a private local root or a fresh leaf below an
+/// existing trusted directory. No account or environment fallback.
+pub fn files(root: str) -> Backend needs { std.sys.Fs } fails { Error } {
+    require(bw.local_path(root) && root.len() > 1, "Expected an absolute storage directory.")?
+    let _ = directory(root, true)?
+    Backend { root: root.clone() }
+}
+
+priv fn leaf(name: str) -> bool {
+    name.len() <= 255 && bw.windows_leaf(name) && !name.lower().starts_with(".hostdata-")
+}
+
+priv fn checked_name(name: str) fails { Error } {
+    let parts = name.split("/")
+    let bad = "Invalid local storage name."
+    require(name != "" && name.len() <= 4096 && parts.len() <= 32, bad)?
+    for part in parts { require(leaf(part), bad)? }
+}
+
+/// Check every directory below the private root without following links.
+/// Writers may create missing parents. A read never creates anything.
+priv fn locate(root: str, name: str, create: bool) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    require(directory(root, false)?, IO)?
+    let path = root.clone()
+    let parts = name.split("/")
+    for i in 0..parts.len() - 1 {
+        path = std.path.join(path, parts[i])
+        if !directory(path, create)? { return .None }
+    }
+    path = std.path.join(path, parts[parts.len() - 1])
+    if stat(path)? is .Some(info) { require(info.kind is .File && info.nlink == 1, IO)? }
+    .Some(path)
+}
+
+priv fn read_bytes(backend: Backend, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    if backend.root == "" {
+        let .Some(entry) = backend.memory.get_view(name) else { return .None }
+        return .Some(entry.bytes.clone())
+    }
+    let .Some(path) = locate(backend.root, name, false)? else { return .None }
+    let .Some(before) = stat(path)? else { return .None }
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail problem(IO) }
+    defer std.sys.Fs.close_quiet(move file)
+    let info = std.sys.Fs.stat_fd(file) catch { _ => fail problem(IO) }
+    require(info.kind is .File && info.nlink == 1 && info.inode == before.inode && info.dev == before.dev, IO)?
+    let raw = std.sys.Fs.read_regular_bounded_fd(file, LIMIT) catch { _ => fail problem(IO) }
+    let after = std.sys.Fs.stat_fd(file) catch { _ => fail problem(IO) }
+    require(after.nlink == 1 && info.changed.ns == after.changed.ns && raw.len() == info.len, IO)?
+    .Some(std.bytes.Bytes.into_vec(move raw))
+}
+
+priv fn write_bytes(mut backend: Backend, name: str, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    require(data.len() <= LIMIT, "Storage entry exceeds 64 MiB.")?
+    if backend.root == "" {
+        backend.serial += 1
+        let buffer = std.bytes.Bytes.new()
+        buffer.push_bytes(data)
+        let bytes = std.bytes.Bytes.into_vec(move buffer)
+        backend.memory.insert(name.clone(), Entry { bytes, version: backend.serial })
+        return
+    }
+    let .Some(path) = locate(backend.root, name, true)? else { fail problem(IO) }
+    let next = std.sys.AtomicFile.create(path, 0o600) catch { _ => fail problem(IO) }
+    next.write_all(data) catch {
+        _ => { std.sys.AtomicFile.abort(move next); fail problem(IO) }
+    }
+    std.sys.AtomicFile.commit_durable(move next, .Stable) catch { _ => fail problem("Could not confirm durable replacement.") }
+}
+
+priv fn remove_entry(mut backend: Backend, name: str) needs { std.sys.Fs } fails { Error } {
+    if backend.root == "" { let _ = backend.memory.remove(name); return }
+    let .Some(path) = locate(backend.root, name, false)? else { return }
+    if stat(path)?.is_none() { return }
+    std.sys.Fs.remove(path) catch { _ => fail problem(IO) }
+    sync_parent(parent_dir(path)?)?
+}
+
+/// The lock name remains stable while record snapshots and log files are
+/// atomically replaced. Independent opens serialize read-modify-write.
+priv fn exclusive(backend: Backend) -> Option<std.os.Fd> needs { std.sys.Fs } fails { Error } {
+    if backend.root == "" { return .None }
+    let .Some(path) = locate(backend.root, LOCK_FILE, false)? else { fail problem(IO) }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) catch { _ => fail problem(IO) }
+    errdefer std.sys.Fs.close_quiet(move file)
+    let info = std.sys.Fs.stat_fd(file) catch { _ => fail problem(IO) }
+    require(info.kind is .File && info.nlink == 1, IO)?
+    if !std.os.windows() { std.sys.set_file_mode(file, 0o600) catch { _ => fail problem(IO) } }
+    std.sys.Fs.lock(file, .Exclusive) catch { _ => fail problem(IO) }
+    .Some(move file)
+}
+
+priv fn release(move held: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move held is .Some(file) { std.sys.Fs.close_quiet(move file) }
+}

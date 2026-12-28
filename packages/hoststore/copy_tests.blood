@@ -1,0 +1,119 @@
+namespace hoststore
+
+priv fn check_deletions(files: Storage, db: Storage) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let from_files = open_records(files)?
+    let project = r#"{"id":"p-a","name":"Project A","sources":[]}"#
+    from_files.commit([RecordChange { kind:"projects",upsert:[project] }])?
+    let copied = copy_storage(files, db, 1)?
+    assert copied.records == 1
+    let stored = open_records(db)?
+    assert bw.text(stored.rows("projects")[0],"id") == "p-a"
+    stored.commit([RecordChange { kind:"projects",remove:["p-a"] }])?
+    assert stored.rows("projects").is_empty()
+    assert stored.tombstones("projects") == ["p-a"]
+    assert open_records(files)?.rows("projects").len() == 1
+    let _ = copy_storage(db,files,2)?
+    assert open_records(files)?.rows("projects").is_empty()
+}
+
+test "Copying back a database deletion removes the destination project from durable files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("host-copy")?
+        defer tmp.close_quiet()
+        let files = file_store(tmp.path(),"local")?
+        let store = std.path.join(tmp.path(),"store")
+        std.sys.Fs.make_dir_all(store)?
+        check_deletions(files,file_store(store,"local")?)?
+    }
+}
+
+test "Copying another account or replacing a leased destination preserves all existing data" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("host-copy-guard")?
+        defer tmp.close_quiet()
+        let original = file_store(tmp.path(),"a")?
+        let other = file_store(tmp.path(),"b")?
+        original.write_document("settings.json",r#"{"policy":"ask"}"#)?
+        other.write_document("settings.json",r#"{"theme":"dark"}"#)?
+        assert (try copy_storage(original,other,3)).is_err()
+        assert other.document("settings.json")? == .Some(r#"{"theme":"dark"}"#)
+        let dir = std.path.join(tmp.path(),"store")
+        std.sys.Fs.make_dir_all(dir)?
+        let destination = file_store(dir,"a")?
+        let log = thread_log(destination)
+        log.write("busy",generated_turns(3))?
+        assert log.acquire_lease("busy","host",100,1)?
+        assert (try copy_storage(original,destination,100)).is_err()
+        let fresh = thread_log(destination)
+        assert fresh.read("busy")? == generated_turns(3)
+        assert destination.document("settings.json")?.is_none()
+        let _ = copy_storage(original,destination,101)?
+        assert destination.document("settings.json")? == .Some(r#"{"policy":"ask"}"#)
+        fresh.forget()
+        assert fresh.read("busy")? == ThreadData {}
+    }
+}
+
+test "A durable transfer intent is replayed after interruption before any new file reader is served" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("host-copy-replay")?
+        defer tmp.close_quiet()
+        let source = file_store(tmp.path(),"a")?
+        source.write_document("one","1")?
+        source.write_document("two","2")?
+        let dir = std.path.join(tmp.path(),"destination")
+        std.sys.Fs.make_dir_all(dir)?
+        let target = file_store(dir,"a")?
+        target.write_document("one","0")?
+        let root = match target.backend { .Files(path) => path.clone(), .Postgres(_) => "" }
+        assert !root.is_empty()
+        let image = capture(source,5)?
+        let batch = replacements(image, heads(target)?,5)?
+        let pending: Vec<Head> = []
+        for item in batch {
+            let key = storage_key(item.before.id)?
+            pending.push(file_stage(root,key,item.before,item.next,item.tails)?)
+        }
+        assert pending.len() == 2
+        assert target.document("one")? == .Some("0")
+        assert target.document("two")?.is_none()
+        assert bw.save("$root/transfer.pending",std.json.encode(pending))
+        let first = storage_key(pending[0].id)?
+        assert bw.save("$root/$first.head",std.json.encode(pending[0]))
+        let restarted = file_store(dir,"a")?
+        assert restarted.document("two")? == .Some("2")
+        assert restarted.document("one")? == .Some("1")
+        assert !std.sys.Fs.exists("$root/transfer.pending")?
+    }
+}
+
+priv fn check_replaced_rows(source: Storage, target: Storage)
+    needs { std.sys.Host, std.r#test.Asserts } fails { Failure }
+{
+    let current = open_records(target)?
+    current.commit([RecordChange { kind:"threads", upsert:[
+        r#"{"id":"one","title":"old"}"#, r#"{"id":"two","title":"absent after import"}"#
+    ] }])?
+    let stale = open_records(target)?
+    let incoming = open_records(source)?
+    incoming.commit([RecordChange { kind:"threads", upsert:[r#"{"id":"one","title":"new"}"#] }])?
+    assert bw.num(incoming.rows("threads")[0],"rev") == bw.num(current.rows("threads")[0],"rev")
+    let _ = copy_storage(source,target,42)?
+    let edits = current.ensure_fresh()?
+    assert edits.len() == 2 && edits[0].id == "one" && bw.text(edits[0].data,"title") == "new"
+    assert edits[1].id == "two" && edits[1].removed && edits[1].data == "null"
+    assert current.ensure_fresh()?.is_empty()
+    let result = try stale.commit([RecordChange { kind:"threads", upsert:[r#"{"id":"one","title":"lost update"}"#] }])
+    assert result is .Err(e) && e.code == "RevConflict"
+    let final_rows = open_records(target)?.rows("threads")
+    assert final_rows == incoming.rows("threads") && stale.rows("threads") == final_rows
+}
+
+test "Snapshot replacement refreshes equal revision rows and reports removals without losing newer data" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("host-import-revisions")?
+        defer tmp.close_quiet()
+        let from = private_folder(std.sys.Fs.resolve(tmp.path())?,"from")?
+        check_replaced_rows(file_store(from,"a")?,file_store(tmp.path(),"a")?)?
+    }
+}

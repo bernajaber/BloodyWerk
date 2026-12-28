@@ -1,0 +1,190 @@
+/// Files and PostgreSQL publish the same heads. Each head is the commit
+/// point for its ordered row sets. A writer must present the exact stamp
+/// it observed before replacing any suffix.
+namespace hoststore
+
+priv enum Backend { Files(str), Postgres(Database) }
+
+@derive(Copy, Eq)
+pub struct IoCount {
+    pub reads: u64 = 0,
+    pub written_rows: u64 = 0,
+    pub commits: u64 = 0,
+}
+
+pub struct Storage {
+    priv backend: Backend,
+    priv account: str,
+    priv mirror: str = "",
+    priv activation: Option<Activation> = .None,
+    priv io: IoCount = IoCount {},
+}
+
+pub fn Storage.counts(store: Storage) -> IoCount { store.io }
+
+priv fn disk_error() -> Failure { problem("Cannot read or publish the local storage generation.") }
+priv fn corruption() -> Failure { problem("The stored rows do not match their manifest.") }
+priv fn conflict() -> Failure { Failure { code: "RevConflict", message: "Another writer changed this record." } }
+
+pub fn file_store(path: str, account: str) -> Storage needs { std.sys.Fs } fails { Failure } {
+    if !simple_id(account) || !std.path.is_abs(path) { fail problem("Explicit account and storage folder required.") }
+    let root = std.sys.Fs.resolve(path) catch { _ => fail disk_error() }
+    let folder = "$root/host-${std.enc.hex_str(std.crypto.sha256(account))}"
+    let created = try std.sys.Fs.create_dir_mode(folder,0o700)
+    if created is .Err(error) && !(error.kind is .Exists) { fail disk_error() }
+    if (std.sys.Fs.resolve(folder) ?? "") != folder { fail disk_error() }
+    let info = std.sys.Fs.stat(folder) catch { _ => fail disk_error() }
+    if info.kind != .Dir || (!std.os.windows() && (info.mode & 0o077) != 0) { fail disk_error() }
+    Storage { backend: .Files(folder), account: account.clone() }
+}
+
+pub fn postgres_store(db: Database) -> Storage needs { std.sys.Process } fails { Failure } {
+    let _ = migrate(db)?
+    Storage { backend: .Postgres(db.clone()), account: db.account.clone() }
+}
+
+@derive(std.Json, Eq)
+priv struct Piece {
+    column: str,
+    generation: u64,
+    count: u64,
+}
+
+@derive(std.Json)
+priv struct Head {
+    id: str,
+    stamp: u64 = 0,
+    version: u64 = 0,
+    size: u64 = 0,
+    journal: u64 = 0,
+    lease: str = "",
+    expires: u64 = 0,
+    updated: u64 = 0,
+    pieces: Vec<Piece> = [],
+}
+
+priv fn column_count(head: Head, column: str) -> u64 {
+    let count: u64 = 0
+    for piece in head.pieces { if piece.column == column { count += piece.count } }
+    count
+}
+
+priv fn read_head(doc: str, id: str) -> Head fails { Failure } {
+    if !bw.unique_json(doc) { fail corruption() }
+    let head = std.json.decode<Head>(doc) catch { _ => fail corruption() }
+    if head.id != id || head.stamp == 0 || head.version > head.stamp || head.journal > head.stamp ||
+       head.pieces.len() > 512 || head.stamp >= 9_223_372_036_854_775_807 { fail corruption() }
+    let latest = Map.new<str,u64>()
+    for piece in head.pieces {
+        if !host_tables().contains(piece.column) || piece.count == 0 || piece.count > 1_000_000 ||
+           piece.generation > head.stamp || piece.generation <= (latest.lookup(piece.column) ?? 0) { fail corruption() }
+        latest.insert(piece.column.clone(), piece.generation)
+    }
+    head
+}
+
+priv struct Read {
+    columns: Vec<str> = [],
+    cached_stamp: u64 = 0,
+}
+
+priv struct Image {
+    head: Head,
+    columns: Map<str, Vec<str>> = Map.new(),
+}
+
+priv fn image_rows(image: Image, name: str) -> Vec<str> {
+    image.columns.lookup(name) ?? []
+}
+
+priv struct Tail {
+    column: str,
+    prefix: u64 = 0,
+    rows: Vec<str> = [],
+}
+
+priv fn storage_key(id: str) -> str fails { Failure } {
+    if id.is_empty() || id.len() > 2048 || id.contains("\0") { fail problem("Invalid storage key.") }
+    std.enc.hex_str(std.crypto.sha256(id))
+}
+
+priv fn new_head(before: Head, patches: Vec<Tail>) -> Head fails { Failure } {
+    let result = before.clone()
+    result.stamp += 1
+    let changed = Set.new<str>()
+    for patch in patches {
+        if !host_tables().contains(patch.column) || !changed.insert(patch.column.clone()) ||
+           patch.prefix > column_count(before, patch.column) || patch.prefix + patch.rows.len() > 1_000_000 { fail corruption() }
+        let kept: Vec<Piece> = []
+        let remaining = patch.prefix
+        for piece in result.pieces {
+            if piece.column != patch.column { kept.push(piece.clone()); continue }
+            if remaining == 0 { continue }
+            let len = if piece.count < remaining { piece.count } else { remaining }
+            kept.push(Piece { column: piece.column.clone(), generation: piece.generation, count: len })
+            remaining -= len
+        }
+        if !patch.rows.is_empty() {
+            kept.push(Piece { column: patch.column.clone(), generation: result.stamp, count: patch.rows.len() })
+        }
+        result.pieces = move kept
+    }
+    result
+}
+
+priv fn load_image(mut store: Storage, id: str, request: Read) -> Image
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let key = storage_key(id)?
+    for name in request.columns { if !host_tables().contains(name) { fail corruption() } }
+    match store.backend {
+        .Files(root) => file_read(root, id, key, request, mut store.io)?
+        .Postgres(db) => pg_read(db, id, request, mut store.io)?
+    }
+}
+
+priv fn publish(mut store: Storage, before: Head, tails: Vec<Tail>) -> Head
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let settings = before.id == "d/settings.json" && !store.mirror.is_empty()
+    let guard = authorize_write(store,settings)?
+    defer release_write(move guard)
+    let key = storage_key(before.id)?
+    let clean: Vec<Tail> = []
+    for tail in tails {
+        let rows: Vec<str> = []
+        for raw in tail.rows { rows.push(sanitize_json(raw)?) }
+        clean.push(Tail { column: tail.column.clone(), prefix: tail.prefix, rows })
+    }
+    let head = new_head(before, clean)?
+    let next = match store.backend {
+        .Files(root) => file_publish(root, key, before, head, clean)?
+        .Postgres(db) => pg_publish(db, before, head, clean)?
+    }
+    for patch in clean { store.io.written_rows += patch.rows.len() }
+    store.io.commits += 1
+    if settings && clean.len() == 1 && clean[0].rows.len() == 1 {
+        save_file(store.mirror,clean[0].rows[0],64*1024*1024)?
+    }
+    next
+}
+
+priv fn heads(s: Storage) -> Vec<Head> needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    match s.backend {
+        .Files(root) => file_heads(root)?
+        .Postgres(db) => pg_heads(db)?
+    }
+}
+
+pub fn Storage.epoch(s: Storage) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    match s.backend {
+        .Files(root) => file_epoch(root)?
+        .Postgres(db) => {
+            let sql = pg_begin(db)?
+            defer pg_close(move sql)
+            let number = pg_query(mut sql, "SELECT nextval('$HOST_SCHEMA.host_versions')")?
+            pg_commit(mut sql)?
+            std.num.parse_u64(number.trim()) catch { _ => fail corruption() }
+        }
+    }
+}

@@ -58,6 +58,32 @@ Start by opening a tab, then send its first resize. This allocates a real contro
 
 All four shell configuration fields are required. Use an absolute shell path or the empty string for the host's absolute `SHELL` with `/bin/sh` fallback. Empty args default to `-l`. Quoted arguments are split without expansion. Use `env: [{key,value}]` for explicit shell settings. Invalid or duplicate names, loader variables and shell startup controls such as `BASH_ENV` are rejected. Shell arguments are visible to the OS. Keep credentials out of them. Child environments are built from a restricted baseline, project metadata and explicit settings. The shell's own login files can still affect its environment.
 
+## Connected machine terminals
+
+A connected host can retain `terminalhost.HostTerminals.new()` for one authenticated account and call `host.connected_call` with that controller and the ordinary RPC arguments. The adapter supplies `MachineShell` to resolve permitted mounts and open, write, resize and release shells. Connect, output and exit callbacks go to `connected`, `output` and `exited`. Call `flush_due` on a frame timer. The `TerminalEvents` service receives `terminalData`, `terminalExit` and `tabsChanged` payloads. Route those only to authorized clients for that account. On checkout or project removal call `close_place` or `close_project`, and call `shutdown` when the account disconnects.
+
+The first resize opens the shell. The newest requested dimensions take effect on connection. Output uses the same bounded history and cumulative UTF-16 offsets as local terminals, including incremental `terminalRead` polling. Taking a snapshot or receiving an exit flushes pending data first. Restarting replaces the shell ID while retaining the tab ID and title.
+
+The adapter owns a private, session-bound Git reply channel. A matching helper request reaches `GitHelper.reply_to_github` with an ID, nonce and username. The provider must verify the pending request and its authorization, answer it privately and return whether credentials were available. The controller passes no token in the shell startup environment or ordinary input. As with any terminal, output printed by a program is visible to its viewers.
+
+The desktop sends cloud thread and worktree IDs without substituting a local checkout. The stateless RPC entry and HTTP server refuse interactive cloud terminals when there is no connected provider.
+
+### Private provider pipe
+
+An embedding provider can also start `bloodywerk-terminal --connected` once per authenticated account with private pipes for stdin and stdout. The worker rejects TTY input or output. It starts no shell or network listener and never resolves a machine folder on disk. Send one UTF-8 JSON object per line, at most 6,300,000 bytes. Each reply contains a normal RPC envelope in `reply` and an ordered `effects` array for the provider.
+
+| Input `op` | Other fields | Purpose |
+| --- | --- | --- |
+| `call` | `method`, `args` | Dispatch a machine tab or terminal operation. For open and restart, the provider adds a trusted `target` with the exact cloud `place` and a `folders` array of authorized name and path pairs. The grant applies to that call alone. |
+| `connected` | `id` | Confirm the shell and apply pending dimensions. |
+| `output` | `id`, `data`, optional `gitAvailable` | Submit up to 256 KiB of text from the shell. The helper decision defaults to unavailable. |
+| `exit` | `id`, `code` | Finish a shell and publish the final data, exit and tab list. |
+| `flush` | | Flush due output on the provider's frame timer. |
+| `closePlace` or `closeProject` | `place` or `projectId` | Release matching shells and clear their tabs. |
+| `shutdown` | | Release all remaining handles and finish the session. |
+
+The provider consumes `open`, `resize`, `write` and `release` effects privately. An `open` spec includes a nonce for the session's Git helper. A `gitReply` effect identifies the nonce and the username or null. Verify the pending helper request before answering, and keep any credential on the provider's private helper channel. Forward only authorized `event` bodies and RPC replies to viewers. Never pass a viewer's frame, target or helper decision directly to this pipe. On EOF the worker sends any final release effects. The provider must also cancel its outstanding handles if the pipe fails.
+
 ## Scripts, hooks and teardown
 
 | Method | Arguments | Value |
@@ -110,7 +136,7 @@ A terminal has a waiting deadline and gets a fresh budget on first resize. Worke
 
 A stop allows a short grace period for hangup or termination before escalating on the owned, unreaped process group. macOS also supports forced termination of a separate foreground job through the PTY. Linux has more limited PTY signals. An escaped process or a process that survives an abrupt supervisor loss may need separate attention. The host reports interrupted workers as failed and never sends a signal based on a PID saved in state.
 
-Poll `terminalRead`, `terminalSnapshot`, `getTabs` and `listScripts` for updates. This package has no push event transport, cloud worker, Windows backend or Git credential integration.
+Poll `terminalRead`, `terminalSnapshot`, `getTabs` and `listScripts` for updates to local jobs. Only a connected provider can receive machine terminal events and handle private Git replies. The local supervisor runs on macOS and Linux.
 
 ## Pane handoff
 
@@ -134,9 +160,17 @@ Tickets stay `pending` until acknowledged as `succeeded` or `failed`, or until t
 
 ## Local appearance
 
-`terminalAppearance` reads visual and terminal behavior values from supported literal settings in Ghostty, kitty, Alacritty, WezTerm, Warp, Zed, VS Code, Cursor and, on macOS, Apple Terminal and iTerm2. The recommendation uses local terminal hints, explicit preferences and modification times. The parsers support 31 named palettes plus aliases and the Apple Terminal Basic fallback. Config files are size limited. Relative includes must stay under their configuration root. The importer does not execute Lua, includes, profile commands or shell expansions. It excludes environment variables, launch settings and key bindings.
+`terminalAppearance` reads visual and terminal behavior values from supported literal settings in Ghostty, kitty, Alacritty, WezTerm, Warp, Zed, VS Code, Cursor and, on macOS, Apple Terminal and iTerm2. It also understands mounted Windows Terminal JSONC profiles when `WT_SESSION` and `LOCALAPPDATA` are supplied. The recommendation uses local terminal hints, explicit preferences and modification times. The parsers support 31 named palettes plus aliases and the Apple Terminal Basic fallback. Config files are size limited. Relative includes must stay under their configuration root. The importer does not execute Lua, includes, profile commands or shell expansions. It excludes environment variables, launch settings and key bindings.
 
-This is a subset of the native applications' settings languages. Complex expressions, full TOML and Lua semantics, opaque Apple archives and non-sRGB iTerm colors can be omitted. Unsupported or absent settings may produce a partial profile or no profile. On macOS `listInstalledFonts` reads bounded SFNT metadata from standard system and user font directories. On Linux it uses `/usr/bin/fc-list`. Fixed-pitch classification falls back to name hints when metadata is absent.
+This is a subset of the native applications' settings languages. The iTerm2 importer keeps separate light and dark palettes. It converts Display P3 and calibrated Generic RGB values to sRGB, using calibrated RGB when a color has no tag. Conversion uses standard color-space matrices and can differ slightly from the operating system’s rendering. Complex expressions, full TOML and Lua semantics and opaque Apple archives can be omitted. Unsupported or absent settings may produce a partial profile or no profile. On macOS `listInstalledFonts` reads bounded SFNT metadata from standard system and user font directories. On Linux it uses `/usr/bin/fc-list`. Fixed-pitch classification falls back to name hints when metadata is absent.
+
+The desktop inherits type size, line height and family from the active theme when a terminal profile and the user's edits leave those fields unset. It chooses an installed fixed-width face from the selected family and the theme stack, then falls back to system mono. Symbol coverage depends on installed fonts. The **Appearance** tab lets users change the font, ligatures, cursor, scrollback and copy preferences. Ligature overrides require native OpenType feature support. A refused save keeps the edits in the current window. **Retry save** tries again and **Revert** restores the last saved preferences.
+
+## Terminal output
+
+Choose **Output** on a local terminal to open a file reference from its visible screen in the current checkout. A line number in a diagnostic such as `src/app.ts:42:10` selects that line. Hidden text, machine paths and OSC 7 directory hints cannot change the checkout used for a read.
+
+With **Show clipboard requests** enabled, an OSC 52 write changes the button to **Review copy**. Use **Copy text** to accept the latest request or **Dismiss** to discard it. A replacement snapshot or shell exit cancels pending requests. Clipboard queries receive no reply. The native VT parser requires standard padded Base64 and caps OSC payloads at 16 KiB. The window rejects embedded NUL characters.
 
 ## Upstream sources
 
@@ -160,3 +194,5 @@ BLOOD_NO_VERDICT_CACHE=1 BLOODYWERK_TERMINAL_WORKER="$PWD/.local/terminalhost/bl
 ```
 
 The worker tests explicitly skip if the executable setting is absent. Use `--tag integration` to select native integration tests. They use temporary directories, synthetic preferences, real subprocesses and PTYs, and ephemeral loopback listener fixtures. The macOS plist fixtures use the system `plutil`. The Linux target has been checked through cross-compilation to IR only. Runtime verification was on macOS.
+
+The shell launch and connected PTY tests run without a packaged worker. They require a controlling PTY, `/bin/sh`, `stty`, Git and standard POSIX utilities. On macOS install the Command Line Tools or Xcode. The tests use an empty private home and fixed commands. The Git probes disable prompts, network protocols and external configuration. A one-use pipe supplies synthetic data after the controller acknowledges the matching request.

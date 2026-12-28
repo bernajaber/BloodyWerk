@@ -1,0 +1,203 @@
+namespace host
+
+/// Pause after the real workspace index has recorded the new checkout,
+/// either before or after the child and its initial queue entry commit.
+priv layer StarterCheckoutGate(path: str, child: str, committed: bool, entered: std.sync.Latch, resume: std.sync.Latch):
+    std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(from, to)?
+        if to != path || entered.try_wait() { return }
+        let index = std.sys.Fs.read_text(path) ?? ""
+        let project = bw.at(bw.raw(index, "projects"), 0)
+        let trees = bw.items(bw.raw(project, "worktrees"))
+        if trees.len() != 1 || bw.text(trees[0], "id").is_empty() { return }
+        let present = false
+        for row in bw.items(bw.raw(index, "threads")) {
+            if bw.text(bw.raw(row, "meta"), "id") == child { present = true }
+        }
+        if present != committed { return }
+        entered.count_down()
+        if !resume.wait_timeout(std.time.millis(10_000)) { fail std.sys.io(.TimedOut, "child checkout") }
+    }
+    ..
+}
+
+priv fn starter_edit_connection(h: Home, credential: str, replacement: str) -> str needs { Services } {
+    if replacement.is_empty() { return settings.call("removeCredential", "[$credential]", h.root, h.cwd) }
+    let edit = "{\"baseURL\":${bw.q(replacement)}}"
+    settings.call("updateCredential", "[$credential,$edit]", h.root, h.cwd)
+}
+
+priv fn starter_at_gate(h: Home, mut r: Run, child: str, committed: bool, entered: std.sync.Latch, resume: std.sync.Latch)
+    needs { GitTest, Progress } fails { Problem } {
+    let path = std.path.join(h.root, "workspace/index.json")
+    provide { StarterCheckoutGate(path, child, committed, entered, resume) } { app_finish_step(h, mut r)? }
+}
+
+priv fn starter_during_checkout(h: Home, mut r: Run, child: str, credential: str, replacement: str, committed: bool)
+    -> str needs { GitTest, Progress } fails { Problem } {
+    let entered = std.sync.Latch.new(1)
+    let resume = std.sync.Latch.new(1)
+    let (applied, changed) = scope {
+        let other = fork {
+            defer resume.count_down()
+            if !entered.wait_timeout(std.time.millis(12_000)) { bw.err("Checkout never reached publication.") }
+            else { starter_edit_connection(h, credential, replacement) }
+        }
+        let applied = try starter_at_gate(h, mut r, child, committed, entered, resume)
+        (applied, other.join_ok())
+    }
+    std.r#test.assert_msg(bw.flag(changed, "ok"), "$changed ${app_last(r)}")
+    if applied is .Err(problem) { fail problem }
+    bw.raw(changed, "value")
+}
+
+priv fn starter_changed_route(dir: str, branch: str, existing: bool, replace: bool, committed: bool)
+    needs { GitTest, Progress } fails { Problem, std.sys.IoError } {
+    let h = starter_repository(dir)?
+    if existing { let _ = fixture_git(h.cwd, ["branch", branch.clone()])? }
+    let original = fixture_git(h.cwd, ["rev-parse", "main"])?
+    let before = fixture_git(h.cwd, ["worktree", "list", "--porcelain"])?
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let alternate = fixture_listener()?
+    defer std.sys.Net.close_quiet(move alternate)
+    let (model, _, credential) = app_fixture_models(h, std.sys.Net.local_port(listener)?)
+    let r = app_live_model(h, model, "ask")?
+    assert saved_parent_model(r.options) && bw.raw(r.options, "connectionId") == credential
+    let route = child_model_route(h, model)?
+    let input = "{\"action\":\"start\",\"title\":\"t\",\"prompt\":\"p\",\"branch\":${bw.q(branch)},\"existing\":$existing}"
+    app_step(h, mut r, "werk_threads", input, "")?
+    let plan = app_test_approval(r, "thread")
+    let child = bw.text(plan, "threadId")
+    assert !child.is_empty() && bw.text(plan, "modelId") == model
+    assert !r.turn.action.contains(route) && !r.turn.action.contains("127.0.0.1")
+    assert bw.flag(bw.raw(plan, "newWorktree"), "existing") == existing
+    assert starter_checkouts(h, r.turn.project)?.is_empty() && (try selected_session(h, child)).is_err()
+
+    let replacement = if replace { "http://127.0.0.1:${std.sys.Net.local_port(alternate)?}/v1" } else { "" }
+    let view = starter_during_checkout(h, mut r, child, credential, replacement, committed)?
+    if replace {
+        assert bw.text(bw.at(bw.raw(view, "credentials"), 0), "baseURL") == replacement
+        assert child_model_route(h, model)? != route
+    } else {
+        assert bw.raw(view, "credentials") == "[]" && (try child_model_route(h, model)).is_err()
+    }
+    let result = app_last(r)
+    assert bw.text(result, "type") == "tool.finished" && !result.contains("127.0.0.1") && !result.contains(route)
+    assert bw.text(selected_session(h, "")?, "threadId") == r.turn.id
+    assert bw.text(selected_session(h, r.turn.id)?, "status") == "running"
+    assert fixture_git(h.cwd, ["rev-parse", "main"])? == original
+    assert !still_pending(listener) && !still_pending(alternate)
+    let trees = starter_checkouts(h, r.turn.project)?
+    if committed {
+        assert bw.flag(result, "ok") && bw.text(result, "output").contains("queued message")
+        let session = selected_session(h, child)?
+        let queued = bw.items(bw.raw(session, "queued"))
+        assert trees.len() == 1 && bw.text(session, "worktreeId") == bw.text(trees[0], "id")
+        assert bw.text(session, "modelId") == model && bw.raw(session, "events") == "[]"
+        assert queued.len() == 1 && bw.text(queued[0], "text") == "p"
+        assert !std.sys.Fs.exists(app_ticket(h, child, bw.text(queued[0], "id")))?
+    } else {
+        let message = bw.text(result, "output")
+        let cause = if replace { "connection changed during checkout" } else { "No key" }
+        std.r#test.assert_msg(!bw.flag(result, "ok") && message.contains(cause) &&
+            message.contains("Removed the unused worktree."), message)
+        assert trees.is_empty() && (try selected_session(h, child)).is_err()
+        assert fixture_git(h.cwd, ["worktree", "list", "--porcelain"])? == before
+        assert std.sys.Fs.list("${h.root}/gitops/worktrees")?.is_empty()
+        let listed = fixture_git(h.cwd, ["branch", "--list", branch.clone()])?
+        if existing {
+            assert listed == branch && fixture_git(h.cwd, ["rev-parse", branch.clone()])? == original
+        } else { assert listed.is_empty() }
+    }
+}
+
+test "Withdrawing the saved connection during a child checkout rolls back the unused tree and its new branch" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("starter-missing-key")?
+        defer dir.close_quiet()
+        starter_changed_route(dir.path(), "fix/c", false, false, false)?
+    }
+}
+
+test "Losing the selected connection before child creation preserves the existing branch and tip" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("starter-keep-branch")?
+        defer dir.close_quiet()
+        starter_changed_route(dir.path(), "stack/keep-me", true, false, false)?
+    }
+}
+
+test "A replacement endpoint for the same model and credential cannot take over a child checkout" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("starter-replaced")?
+        defer dir.close_quiet()
+        starter_changed_route(dir.path(), "fix/replaced", false, true, false)?
+    }
+}
+
+test "Changing the model endpoint after commit keeps the child and draft but grants no worker ticket" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("starter-committed")?
+        defer dir.close_quiet()
+        starter_changed_route(dir.path(), "fix/committed", false, true, true)?
+    }
+}
+
+test "A reviewed child branch rejects both a substituted model and a changed endpoint before checkout" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("starter-stale")?
+        defer dir.close_quiet()
+        let h = starter_repository(dir.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let alternate = fixture_listener()?
+        defer std.sys.Net.close_quiet(move alternate)
+        let (model, other, credential) = app_fixture_models(h, std.sys.Net.local_port(listener)?)
+        let r = app_live_model(h, model, "ask")?
+        let command = r#"{"action":"start","title":"t","prompt":"p","branch":"fix/stale"}"#
+        app_step(h, mut r, "werk_threads", command, "")?
+        let plan = app_test_approval(r, "thread")
+        assert bw.text(plan, "modelId") == model
+        let action = bw.put(r.turn.action, "proposal", bw.put(plan, "modelId", bw.q(other)))
+        assert (try app_review_choice(r.turn.action, action)).is_err()
+        let endpoint = "http://127.0.0.1:${std.sys.Net.local_port(alternate)?}/v1"
+        let view = verified(starter_edit_connection(h, credential, endpoint))
+        assert bw.text(bw.at(bw.raw(view, "credentials"), 0), "baseURL") == endpoint
+        app_finish_step(h, mut r)?
+        let result = app_last(r)
+        std.r#test.assert_msg(!bw.flag(result, "ok") && bw.text(result, "output").contains("changed after review"), result)
+        assert !result.contains(endpoint) && !still_pending(listener) && !still_pending(alternate)
+        assert starter_checkouts(h, r.turn.project)?.is_empty()
+        assert fixture_git(h.cwd, ["branch", "--list", "fix/stale"])?.is_empty()
+        assert (try selected_session(h, bw.text(plan, "threadId"))).is_err()
+        assert bw.text(selected_session(h, "")?, "threadId") == r.turn.id
+    }
+}
+
+test "A temporary parent endpoint stays private and leaves the child message queued for a local choice" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("starter-temporary")?
+        defer dir.close_quiet()
+        let h = starter_repository(dir.path())?
+        let r = app_live(h, "ask")?
+        assert !saved_parent_model(r.options) && bw.text(r.options, "baseUrl") == "http://127.0.0.1:1/v1"
+        let command = r#"{"action":"start","title":"t","prompt":"p","branch":"fix/temp"}"#
+        app_step(h, mut r, "werk_threads", command, "")?
+        let plan = app_test_approval(r, "thread")
+        assert !r.turn.action.contains("127.0.0.1")
+        app_finish_step(h, mut r)?
+        assert app_test_success(r).contains("temporary model endpoint is not forwarded")
+        let child = bw.text(plan, "threadId")
+        let session = selected_session(h, child)?
+        let trees = starter_checkouts(h, r.turn.project)?
+        assert trees.len() == 1 && bw.text(session, "worktreeId") == bw.text(trees[0], "id")
+        assert bw.text(bw.at(bw.raw(trees[0], "repos"), 0), "branch") == "fix/temp"
+        let queued = bw.items(bw.raw(session, "queued"))
+        assert queued.len() == 1 && bw.text(queued[0], "text") == "p" && bw.raw(queued[0], "typed") == "null"
+        assert !session.contains("127.0.0.1") && bw.raw(session, "events") == "[]"
+        assert !std.sys.Fs.exists(app_ticket(h, child, bw.text(queued[0], "id")))?
+        assert bw.text(selected_session(h, "")?, "threadId") == r.turn.id
+    }
+}

@@ -2,6 +2,8 @@
 
 The native Blood window runs the same `werk` worker as the command line. It sends request arguments over stdin and reads the worker's responses and streaming events. Keep the worker and its helpers next to the desktop executable. For development, `BLOODYWERK_CLI` can point to an absolute path to a trusted build of `werk`.
 
+BloodyWerk keeps its own profile on normal launches. To move a legacy n8n Loop or Rokura installation to the Werk folder, see [Werk data migration](USER_DATA.md).
+
 ## Start a disposable workspace
 
 On Apple Silicon, run the following from the repository root. The commands create a new project and a separate state directory. A real model turn can still use credentials inherited from the environment.
@@ -37,6 +39,14 @@ Choose **Check other apps** to scan local settings for connections, projects and
 
 In **Providers**, open a model to change its context limit. Choose an adjacent preset or type a custom token count. Clear the field to use the full window. Bifrost model details show which provider receives the request. For a custom model, leave all four prices blank to clear pricing or enter both input and output rates. Cache rates are optional.
 
+## Appearance
+
+On macOS and Linux, open **Appearance and mods → Appearance** to pick a theme and file icon pack. **Light** and **Dark** keep their setting when the computer changes appearance. On macOS, **System** follows the application appearance. A theme that supplies just one color mode temporarily overrides the preference. Other windows read a saved preference when you return to them. A failed save leaves the choice in effect for the current session.
+
+**Open themes folder** prepares missing examples. Each theme folder can contain a `theme.css` file with native color overrides. Hex colors, CSS color names, RGB, OKLCH and two-color sRGB mixes are supported. Use `--color-attention-ink` for text and `--color-primary` for artwork. Use `--color-floor-hover` for hover and `--color-selected` for selected controls. A theme can set `color-scheme` to `light` or `dark` to lock the mode. Selected packs reload when you return to a local window. Use **Refresh** to rescan all folders after editing.
+
+File and attachment lists use the selected pack’s static SVGs. Exact filenames take priority over compound extensions and then generic file icons. If an open-folder icon is missing, the closed-folder icon is used. A removed pack falls back to the built-in symbols and can be restored with **Refresh**.
+
 ## Working across views
 
 In **Files**, right-click a file or folder. **Copy Tree Path** keeps the workspace folder label. **Copy Relative Path** removes that first segment for nested items. **Copy Path** requests the full local path when available and falls back to the displayed tree path for remote workspaces.
@@ -44,6 +54,8 @@ In **Files**, right-click a file or folder. **Copy Tree Path** keeps the workspa
 When **Browser** covers Chat, a question can appear directly above the browser. Choose **Open chat** to review other requests and approvals. Closing **Usage** returns to the rail page you opened it from. Opening another rail page or switching threads clears that return destination.
 
 In **Skills and servers**, open a server to inspect granted tools. On a large tool list, search names and descriptions or choose a subject group. The Read or Write label shows the saved grant. The icon is a hint based on the tool name.
+
+In **Issues and planning → Projects**, choose **Catch up** to see a local project's questions and outcomes. Matching prompts share a card, and each recipient has a separate **Open chat** button. Review and answer in that thread. **Resume thread** selects the last idle conversation or a previously read one. Merged pull requests come from the project's cached checkout results. Open **Pull requests → Worktrees** to refresh those results.
 
 ## Window position
 
@@ -61,11 +73,15 @@ To request follow-up ideas, enable **Prompt suggestions** in Settings and approv
 
 ## Workspace images and unsaved edits
 
-Open **Workspaces**, edit a workspace and select **Workspace settings**. Choose a local PNG, JPEG, WebP or GIF, or use **Paste image** to read a PNG from the clipboard. The editor accepts one raster image up to 8 MiB and 12 megapixels, with a maximum of 16,384 pixels on either side. It creates a static PNG up to 128 pixels on its longest edge. Simple static SVG files up to 64 KiB keep their vector data. Scripts, external references, styles, transforms and unsupported shapes are refused. The local file path stays out of the workspace record.
+Open **Workspaces**, edit a workspace and select **Workspace settings**. Search icons by name or keyword. For example, “git branch” finds the branch icon and “delete” also finds the trash can. The picker starts with the original 40 workspace icons. Scroll near the bottom to reveal another 96 choices or use the arrow buttons to change pages. With an icon focused, use the arrow keys to move through the grid and press Enter or Space to choose it. Starting a search returns to the top. Older Lucide names still resolve to their current drawings.
+
+Paste an emoji into the search field to use the first emoji in the text. The shuffle button pairs an original icon with a vivid color. You can also choose any of the 16 swatches yourself.
+
+Choose a local PNG, JPEG, WebP or GIF, or use **Paste image** to read a PNG from the clipboard. The editor accepts one raster image up to 8 MiB and 12 megapixels, with a maximum of 16,384 pixels on either side. It creates a static PNG up to 128 pixels on its longest edge. Simple static SVG files up to 64 KiB keep their vector data. Scripts, external references, styles, transforms and unsupported shapes are refused. The local file path stays out of the workspace record.
 
 **Restore icon** returns to the original image or glyph. **Remove image** keeps the underlying glyph and color. **Clear** removes the icon. Choose **Done** and **Review** to inspect the draft before saving. A changed workspace is checked again before the update. If you leave the editor with unsaved changes, **Keep editing** preserves them. Undoing all edits clears the prompt.
 
-The workspace list keeps up to twelve visible icons in memory. Scrolling away, filtering a row out or changing its image releases the old texture. An unsupported or damaged image falls back to the workspace initials.
+The workspace list and sidebar share up to twelve image slots. The list gets priority when both are open. An image stays in memory while either copy is visible and has a slot. Changing an image releases its old texture. A damaged image or a tile waiting for a slot shows the workspace initials.
 
 ## Link and page previews
 
@@ -112,6 +128,14 @@ On macOS and Linux, a connected window can receive `werk_panes` requests from a 
 - Browser requests with a URL require approval for that URL and a macOS browser helper.
 - A temporary pane normally closes at the end of the turn. Choose **Keep this tab open** to retain it. Editing the file, changing the dock or dragging the divider also retains it.
 - A request can address an existing pane, move an owned terminal tab or split a group. The renderer protects Chat, terminal termination and unsaved file edits. Windows uses manual panes without the model-driven renderer.
+
+## Model costs
+
+Hover over a turn’s cost or a subagent group’s cost to see how much your subscription covers. Select it to keep the explanation open. A turn total already includes the subagents it started. Expand **Tool details** for an individual subagent’s cost.
+
+A **plan** amount estimates the cost at API rates and carries no extra charge. **Plan + API** includes both the estimate and separately billed calls. **Estimated** means the model lacked a specific rate for some tokens. **Partial** means some calls had no recorded price. A known zero appears as **$0.00**. A turn with no known prices shows no cost.
+
+Select the usage total beside the composer to see the **Usage** page. Filter the report by project, bot, model or activity. Choose **Token details** to inspect input, output, cache reads and cache writes.
 
 ## Move files and folders
 

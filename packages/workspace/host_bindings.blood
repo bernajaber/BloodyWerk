@@ -1,0 +1,204 @@
+/// Project rows shared by an account and checkout paths owned by one host.
+/// Adapted from Werk's host-bindings.ts (Apache-2.0). The storage adapter
+/// supplies a trusted host id and account-scoped records, never RPC input.
+namespace workspace
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct CheckoutBinding {
+    repo_root: str = ""
+    path: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct HostPaths {
+    id: str
+    host_id: str
+    project_id: str
+    @std.Json(omit_empty: true) rev: Option<u64> = .None
+    sources: Map<str,str> = Map.new()
+    worktrees: Map<str,Vec<CheckoutBinding>> = Map.new()
+}
+
+pub struct SplitProject {
+    pub project: str
+    pub binding: str
+}
+
+pub struct HostBindingView {
+    pub projects: Vec<str> = []
+    pub project_repairs: Vec<str> = []
+    pub binding_repairs: Vec<str> = []
+    pub repair_pending: bool = false
+}
+
+priv fn host_binding(host_id: str, project_id: str) -> HostPaths {
+    HostPaths { id: "$host_id:$project_id",host_id: host_id.clone(),project_id: project_id.clone() }
+}
+
+priv fn split_binding_record(record: ProjectRecord, host_id: str) -> SplitProject fails { Error } {
+    let binding = host_binding(host_id,record.id)
+    let sources: Vec<str> = []
+    for row in record.sources {
+        if bw.text(row,"kind") == "folder" && has(row,"path") {
+            binding.sources.insert(bw.text(row,"id"),bw.text(row,"path"))
+        }
+        sources.push(if has(row,"path") { without(row,["path"]) } else { row.clone() })
+    }
+    let trees: Vec<str> = []
+    for tree in record.trees {
+        if bw.text(tree,"placement") == "cloud" { trees.push(tree.clone()); continue }
+        let paths: Vec<CheckoutBinding> = []
+        let members: Vec<str> = []
+        for repo in bw.items(bw.raw(tree,"repos")) {
+            paths.push(CheckoutBinding { repo_root: bw.text(repo,"repoRoot"),path: bw.text(repo,"path") })
+            members.push(without(repo,["path","repoRoot"]))
+        }
+        binding.worktrees.insert(bw.text(tree,"id"),paths)
+        trees.push(bw.put(tree,"repos",array(members)))
+    }
+    let project = binding_patch(record,sources,trees)?
+    let paths = std.json.encode(binding)
+    if paths.len() > LEGACY_METADATA_LIMIT { fail problem("Host binding is too large.") }
+    SplitProject { project,binding: paths }
+}
+
+/// Write both outputs in a single transaction. Only project is a shared
+/// project record. The binding belongs in the private hostBindings table.
+pub fn split_host_project(project: str, host_id: str) -> SplitProject fails { BindingError } {
+    let host = portable_id(host_id) catch { Error { message } => fail BindingError { message } }
+    let source = binding_record(project) catch { Error { message } => fail BindingError { message } }
+    split_binding_record(source,host) catch { Error { message } => fail BindingError { message } }
+}
+
+priv fn binding_path(raw: str, data_dir: str) -> str fails { Error } {
+    check_length(raw,0,4096,"host path")?
+    if raw.contains("\0") { fail problem("Invalid host path.") }
+    let path = resolve_stored_data_path(raw,data_dir)
+    check_length(path,0,4096,"host path")?
+    path
+}
+
+priv fn normalized_binding(raw: str, data_dir: str) -> (HostPaths,bool) fails { Error } {
+    let binding = decode<HostPaths>(raw,"host binding")?
+    let id = portable_id(binding.project_id)?
+    if binding.id != "${binding.host_id}:$id" || binding.sources.len() > MAX_SYNC_ROWS ||
+        binding.worktrees.len() > MAX_SYNC_ROWS { fail problem("Invalid host binding identity or size.") }
+    let changed = false
+    for key in binding.sources.keys() {
+        let _ = portable_id(key)?
+        let original = binding.sources.lookup(key) ?? ""
+        let path = binding_path(original,data_dir)?
+        if path != original { changed = true; binding.sources.insert(key.clone(),path) }
+    }
+    for key in binding.worktrees.keys() {
+        let _ = portable_id(key)?
+        let rows = binding.worktrees.lookup(key) ?? []
+        if rows.len() > 100 { fail problem("Too many checkout paths.") }
+        for row in mut rows {
+            let path = binding_path(row.path,data_dir)?
+            let root = binding_path(row.repo_root,data_dir)?
+            if path != row.path || root != row.repo_root { changed = true }
+            row.path = path
+            row.repo_root = root
+        }
+        binding.worktrees.insert(key.clone(),rows)
+    }
+    (binding,changed)
+}
+
+/// Rebind only when all stale ids for a given basename point to one folder.
+/// An ambiguous pair stays unresolved. A path on a shared row is never used.
+priv fn joined_binding(record: ProjectRecord, paths: HostPaths) -> (str,bool,bool) fails { Error } {
+    let current = Set.new<str>()
+    for source in record.sources {
+        if bw.text(source,"kind") == "folder" { let _ = current.insert(bw.text(source,"id")) }
+    }
+    let orphan: Map<str,str> = Map.new()
+    for key in paths.sources.keys_view() {
+        if current.contains(key) { continue }
+        let path = paths.sources.lookup(key) ?? ""
+        if path.is_empty() { continue }
+        let name = std.path.file_name_in(binding_flavor(path),path) ?? ""
+        if name.is_empty() { continue }
+        let old = orphan.lookup(name) ?? path.clone()
+        orphan.insert(name,if old == path { path } else { "" })
+    }
+    let rebound = false
+    let rows: Vec<str> = []
+    for source in record.sources {
+        if bw.text(source,"kind") != "folder" {
+            rows.push(if has(source,"path") { without(source,["path"]) } else { source.clone() })
+            continue
+        }
+        let path = paths.sources.lookup(bw.text(source,"id")) ?? ""
+        if path.is_empty() {
+            path = orphan.lookup(bw.text(source,"name")) ?? ""
+            if !path.is_empty() { rebound = true }
+        }
+        rows.push(bw.put(source,"path",bw.q(path)))
+    }
+    let sources = merged_source_rows(rows)
+    let collapsed = sources.len() != rows.len()
+    let trees: Vec<str> = []
+    for tree in record.trees {
+        if bw.text(tree,"placement") == "cloud" { trees.push(tree.clone()); continue }
+        let bound = paths.worktrees.lookup(bw.text(tree,"id")) ?? []
+        let repos = bw.items(bw.raw(tree,"repos"))
+        for i in 0..repos.len() {
+            let selected = bound.get_cloned(i) ?? CheckoutBinding {}
+            let repo = bw.put(repos[i],"repoRoot",bw.q(selected.repo_root))
+            repos[i] = bw.put(repo,"path",bw.q(selected.path))
+        }
+        trees.push(bw.put(tree,"repos",array(repos)))
+    }
+    (binding_patch(record,sources,trees)?,collapsed,rebound)
+}
+
+priv fn binding_view(host_id: str, data_dir: str, projects: Vec<str>, bindings: Vec<str>) -> HostBindingView fails { Error } {
+    let _ = portable_id(host_id)?
+    if projects.len() > MAX_SYNC_ROWS || bindings.len() > MAX_SYNC_ROWS { fail problem("Too many host records.") }
+    let active: Map<str,HostPaths> = Map.new()
+    let repairs: Map<str,str> = Map.new()
+    let bytes: u64 = 0
+    for raw in bindings {
+        bytes += raw.len()
+        if bytes > MAX_SYNC_BYTES || raw.len() > LEGACY_METADATA_LIMIT || !bw.unique_json(raw) {
+            fail problem("Invalid host binding.")
+        }
+        if bw.text(raw,"hostId") != host_id { continue }
+        let (row,changed) = normalized_binding(raw,data_dir)?
+        if active.contains(row.project_id) { fail problem("Duplicate host binding.") }
+        if changed { repairs.insert(row.project_id.clone(),std.json.encode(row)) }
+        active.insert(row.project_id.clone(),row)
+    }
+    let known = Set.new<str>()
+    let view = HostBindingView {}
+    for raw in projects {
+        bytes += raw.len()
+        if bytes > MAX_SYNC_BYTES { fail problem("Too many project bytes.") }
+        let project = binding_record(raw)?
+        if !known.insert(project.id.clone()) { fail problem("Duplicate project record.") }
+        let paths = active.remove(project.id) ?? host_binding(host_id,project.id)
+        let (visible,collapsed,rebound) = joined_binding(project,paths)?
+        if collapsed || rebound {
+            let split = split_binding_record(binding_record(visible)?,host_id)?
+            if collapsed { view.project_repairs.push(split.project.clone()) }
+            let update = split.binding.clone()
+            if paths.rev is .Some(revision) { update = bw.put(update,"rev",std.json.encode(revision)) }
+            repairs.insert(project.id.clone(),update)
+        }
+        view.projects.push(visible)
+    }
+    view.binding_repairs = repairs.values()
+    view.repair_pending = !view.project_repairs.is_empty() || !view.binding_repairs.is_empty()
+    view
+}
+
+/// Return the host's local view and a separate repair batch. A caller with
+/// its own transaction can use this directly without implementing a service.
+pub fn join_host_projects(host_id: str, data_dir: str, projects: Vec<str>, bindings: Vec<str>)
+    -> HostBindingView fails { BindingError } {
+    binding_view(host_id,data_dir,projects,bindings) catch { Error { message } => fail BindingError { message } }
+}

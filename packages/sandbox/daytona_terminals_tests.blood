@@ -1,0 +1,103 @@
+namespace sandbox
+
+priv struct SocketLog {
+    requests: Vec<DaytonaConnect> = []
+    writes: Vec<str> = []
+    sizes: Vec<TerminalSize> = []
+    closed: Vec<u64> = []
+    exits: Vec<i32> = []
+}
+
+priv service SocketTrace { fn log() -> SocketLog }
+
+priv layer FakeSockets(response: DaytonaHandshake): DaytonaSockets, TerminalEvents, SocketTrace {
+    let state: Mutex<SocketLog> = Mutex.new(SocketLog {})
+    fn log() -> SocketLog { state.with { trace => trace.clone() } }
+    fn connect(request: DaytonaConnect) -> DaytonaHandshake fails { BoxError } {
+        state.with { trace => trace.requests.push(request.clone()) }
+        response.clone()
+    }
+    fn write(_handle: u64, data: str) { state.with { trace => trace.writes.push(data.clone()) } }
+    fn resize(_handle: u64, size: TerminalSize) { state.with { trace => trace.sizes.push(size) } }
+    fn close(handle: u64) { state.with { trace => trace.closed.push(handle) } }
+    fn data(_text: str) {}
+    fn exit(code: i32) { state.with { trace => trace.exits.push(code) } }
+}
+
+test "A refused Daytona terminal connection fails opening with code 1006 without emitting an exit or reserving a slot" {
+    let settings = daytona_test_options()?
+    let closed = DaytonaHandshake.Closed { code: 1006, reason: "" }
+    provide { FakeDaytona("b-pty"), DaytonaBoxes(settings), FakeSockets(closed), DaytonaTerminals } {
+        DaytonaFixture.response(DaytonaReply { body: r#"{"exitCode":0,"result":"/usr/bin/zsh\n"}"# })
+        let registry = PtyRegistry.new()
+        let terminal = BoxTerminal { cwd: "/home/daytona/workspace" }
+        let .Err(error) = try registry.open("fixture", "b-pty", terminal) else { assert false; return }
+        assert error.message == "The machine refused the shell (1006)." && registry.count("fixture") == 0
+        let trace = SocketTrace.log()
+        assert trace.exits.is_empty() && trace.requests.len() == 1 && trace.closed.is_empty()
+        assert trace.requests[0].url.starts_with("wss://tb.test/b-pty/process/pty/create-connect?id=loop-")
+        assert trace.requests[0].url.ends_with("&cols=80&rows=24&cwd=%2Fhome%2Fdaytona%2Fworkspace")
+        assert trace.requests[0].timeout_ms == 15000 && trace.requests[0].keepalive_ms == 20000
+    }
+}
+
+test "Daytona creation requests shared caches and retries shell setup before passing SHELL and TERM to a terminal" {
+    let settings = daytona_test_options()?
+    let connected = DaytonaHandshake.Reply { handle: 42, control: r#"{"type":"control","status":"connected"}"# }
+    provide { FakeDaytona("b2"), DaytonaBoxes(settings), FakeSockets(connected), DaytonaTerminals, DaytonaProcesses(.Capture) } {
+        DaytonaFixture.response(DaytonaReply { body: r#"{"id":"b2","state":"started"}"# })
+        DaytonaFixture.response(DaytonaReply { status: 404 })
+        DaytonaFixture.response(DaytonaReply { body: r#"{"exitCode":0,"result":""}"# })
+        DaytonaFixture.response(DaytonaReply { body: r#"{"exitCode":1,"result":"apt failed"}"# })
+        let id = BoxProvider.create(BoxCreate {})?
+        assert id == "b2" && DaytonaFixture.trace().queued.is_empty()
+        let log = DaytonaFixture.trace()
+        let .Create(create) = log.requests[0].body else { assert false; return }
+        assert create.snapshot == "daytona-medium" && create.labels.get("app")? == "rokura"
+        assert create.auto_stop_minutes == 15 && create.auto_archive_minutes == 1440 && create.auto_delete_minutes == 7200
+        let .Caches(caches) = log.requests[3].body else { assert false; return }
+        assert caches.get("PNPM_STORE_DIR")? == ".cache/pnpm-store"
+        assert caches.get("npm_config_cache")? == ".cache/npm" && caches.get("UV_CACHE_DIR")? == ".cache/uv"
+        assert log.requests[4].body is .LoginShell(.Zsh)
+        DaytonaFixture.response(DaytonaReply { body: r#"{"exitCode":0,"result":"Cloning...\n/usr/bin/zsh\n"}"# })
+        let terminal = BoxTerminal { cwd: "/home/daytona/workspace" }
+        terminal.env.insert("TERM", "xterm-256color")
+        let registry = PtyRegistry.new()
+        let key = registry.open("fixture", id, terminal)?
+        let trace = SocketTrace.log()
+        assert trace.requests.len() == 1
+        let protocols = trace.requests[0].protocols
+        assert protocols.len() == 2 && protocols[1] == "X-Daytona-Pty-Exit-Control"
+        let encoded = protocols[0].strip_prefix("X-Daytona-Pty-Envs~")?
+        let env = std.text.from_utf8(std.enc.base64_decode_vec(encoded, .UrlNoPad)?)?
+        assert bw.text(env, "SHELL") == "/usr/bin/zsh" && bw.text(env, "TERM") == "xterm-256color"
+        assert registry.write("fixture", key, "hello\n") && registry.resize("fixture", key, TerminalSize { cols: 95, rows: 33 })
+        assert registry.kill("fixture", key)
+        assert SocketTrace.log().closed == [42] && SocketTrace.log().writes == ["hello\n"]
+        assert SocketTrace.log().sizes[0].cols == 95 && SocketTrace.log().sizes[0].rows == 33
+        assert DaytonaGateway.shell(id)? == .Some("/usr/bin/zsh")
+        let count: u64 = 0
+        for request in DaytonaFixture.trace().requests { if request.body is .LoginShell(.Zsh) { count += 1 } }
+        assert count == 2
+        DaytonaFixture.response(DaytonaReply { body: r#"{"exitCode":0,"result":"ok\n"}"# })
+        let run = BoxRun { invocation: .Command(r"echo $ZSH_VERSION"), shell: .Zsh }
+        let completed = local_box_run(id, run)?
+        assert completed.exit_code == .Some(0)
+        let jobs = DaytonaFixture.trace().requests
+        let .Execute { run: sent, .. } = jobs[jobs.len() - 1].body else { assert false; return }
+        assert sent.shell is .Zsh && sent.invocation is .Command(r"echo $ZSH_VERSION")
+    }
+}
+
+test "An unanswered socket acknowledgement closes the acquired transport without firing a process exit" {
+    let settings = daytona_test_options()?
+    let opening = DaytonaHandshake.Reply { handle: 8, control: r#"{"type":"control","status":"error"}"# }
+    provide { FakeDaytona("pending"), DaytonaBoxes(settings), FakeSockets(opening), DaytonaTerminals } {
+        let registry = PtyRegistry.new()
+        let .Err(failure) = try registry.open("test", "pending", BoxTerminal { cwd: DAYTONA_WORKDIR })
+            else { assert false; return }
+        assert failure.message == "The machine's shell couldn't start." && registry.count("test") == 0
+        let trace = SocketTrace.log()
+        assert trace.closed == [8] && trace.exits.is_empty()
+    }
+}

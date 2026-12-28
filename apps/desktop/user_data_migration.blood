@@ -1,0 +1,194 @@
+/// One-time maintenance for a selected Werk installation. The ordinary
+/// BloodyWerk profile and launch path never call this code.
+namespace desktop.migration
+
+priv const PENDING: str = ".worktree-repair-pending"
+
+@derive(Show)
+priv struct Problem { message: str }
+
+priv fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Resolution {
+    dir: str
+    left_behind: Option<str> = .None
+    migrated_from: Option<str> = .None
+    backup: Option<str> = .None
+    linked: bool = false
+    repair_pending: bool = false
+    move_failed: bool = false
+}
+
+priv struct Plan {
+    target: str
+    source: str = ""
+    legacy: bool = false
+    left: Option<str> = .None
+    before: Option<std.sys.FileId> = .None
+    incoming: Option<std.sys.FileId> = .None
+}
+
+priv fn clean_path(path: str) -> bool {
+    if !bw.local_path(path) || path == "/" || path.starts_with("//") || std.path.normalize(path) != path { return false }
+    for c in path.chars() { if c < 32 || c == 127 { return false } }
+    true
+}
+
+/// Only real directories can be selected. In particular, a backward link on
+/// the second launch is neither a candidate nor an abandoned second profile.
+priv fn directory(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        e => fail e
+    }
+    if info.kind != .Dir { return .None }
+    if info.file_id().is_none() || std.sys.Fs.resolve(path)? != path {
+        fail problem("The selected directory has a link or lacks a stable identity.")
+    }
+    info.file_id()
+}
+
+priv fn check_root(root: str) -> std.sys.FileId needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if std.os.windows() || !clean_path(root) { fail problem("Use a canonical absolute application-data directory on macOS or Linux.") }
+    directory(root)? ?? fail problem("Choose an existing application-data directory without links.")
+}
+
+priv fn exclusive(root: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let id = check_root(root)?
+    let fd = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    if std.sys.Fs.stat_fd(fd)?.file_id() != .Some(id) || check_root(root)? != id {
+        fail problem("The application-data directory changed. Close both apps and try again.")
+    }
+    fd
+}
+
+priv fn has_app_state(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for marker in bw.items(protocol.APP_STATE_MARKERS_JSON) {
+        if std.sys.Fs.exists("$dir/${bw.unquote(marker)}")? { return true }
+    }
+    false
+}
+
+priv fn occupied(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("$dir/$PENDING")? || has_app_state(dir)?
+}
+
+priv fn inspect(root: str) -> Plan needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let _ = check_root(root)?
+    let target = "$root/n8n Werk"
+    let prior = "$root/n8n Loop"
+    let older = "$root/Rokura"
+    let before = directory(target)?
+    if before.is_none() && std.sys.Fs.exists(target)? { fail problem("The Werk destination is a link or a file.") }
+    let first = directory(prior)?
+    let other = directory(older)?
+    let plan = Plan { target, before }
+    let source = if first.is_some() { prior.clone() } else if other.is_some() { older.clone() } else { return plan }
+    if before.is_some() && (occupied(plan.target)? || !has_app_state(source)?) {
+        plan.left = .Some(source)
+        return plan
+    }
+    plan.legacy = first.is_some()
+    plan.incoming = if plan.legacy { first } else { other }
+    plan.source = source
+    if plan.legacy && other.is_some() { plan.left = .Some(older) }
+    plan
+}
+
+priv fn needs_worktree_repair(dir: str) -> bool needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let marker = "$dir/$PENDING"
+    if !std.sys.Fs.exists(marker)? { return false }
+    let info = std.sys.Fs.lstat(marker)?
+    if info.kind != .File || info.nlink != 1 || info.len != 1 ||
+        (std.sys.Fs.read_regular_bounded_nofollow(marker, 1)?.to_str() ?? "") != "1" {
+        fail problem("Check the unexpected worktree repair marker before continuing.")
+    }
+    true
+}
+
+/// Publish a complete marker without overwriting a pre-existing entry. It
+/// travels inside the directory, including across a crash during migration.
+priv fn mark_pending(dir: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if needs_worktree_repair(dir)? { return .None }
+    let dest = std.path.OsPath.from_str("$dir/$PENDING")
+    let staged = std.sys.AtomicFile.create_os(dest, 0o600)?
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    defer { std.sys.Fs.remove_os(tmp) ?? () }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "1")?
+    std.sys.Fs.sync(fd, .Ordered)?
+    let id = std.sys.Fs.stat_fd(fd)?.file_id() ?? fail problem("Cannot verify the worktree repair marker.")
+    std.sys.Fs.link_os(tmp, dest)?
+    .Some(id)
+}
+
+priv fn remove_owned(path: str, id: std.sys.FileId) needs { std.sys.Fs } {
+    let .Ok(info) = (try std.sys.Fs.lstat(path)) else { return }
+    // remove unlinks one file or an empty directory. It never removes a tree.
+    if info.file_id() == .Some(id) { std.sys.Fs.remove(path) ?? () }
+}
+
+/// Reserve an empty target before renaming. When a cache already exists,
+/// exchange it into a unique sibling first. Never discard a displaced cache.
+priv fn move_profile(plan: Plan) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+    let stub = plan.before.is_some()
+    let reserve = if stub { "${plan.target}.stub-${bw.id()}" } else { plan.target.clone() }
+    std.sys.Fs.create_dir_mode(reserve, 0o700)?
+    let id = directory(reserve)? ?? fail problem("Could not reserve the Werk destination.")
+    errdefer remove_owned(reserve, id)
+    if stub {
+        if directory(plan.target)? != plan.before || occupied(plan.target)? {
+            fail problem("The existing Werk profile changed during migration.")
+        }
+        std.sys.Fs.exchange(reserve, plan.target)?
+    }
+    errdefer {
+        if stub && (directory(plan.target) ?? .None) == .Some(id) && (directory(reserve) ?? .None) == plan.before {
+            std.sys.Fs.exchange(reserve, plan.target) ?? ()
+        }
+    }
+    if directory(plan.target)? != .Some(id) || directory(plan.source)? != plan.incoming ||
+        (stub && (directory(reserve)? != plan.before || occupied(reserve)? || !has_app_state(plan.source)?)) {
+        fail problem("The profile changed while reserving its new location.")
+    }
+    // POSIX refuses to replace a nonempty directory. New data in the
+    // reservation aborts the move instead of disappearing under it.
+    std.sys.Fs.rename(plan.source, plan.target)?
+    if stub { .Some(reserve) } else { .None }
+}
+
+priv fn resolve_and_migrate(root: str) -> Resolution
+    needs { std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+    let guard = exclusive(root)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let plan = inspect(root)?
+    let result = Resolution { dir: plan.target.clone(), left_behind: plan.left.clone() }
+    if plan.source.is_empty() {
+        if plan.before.is_some() { result.repair_pending = needs_worktree_repair(plan.target)? }
+        return result
+    }
+    let marker: Option<std.sys.FileId> = if plan.legacy { mark_pending(plan.source)? } else { .None }
+    result.backup = move_profile(plan) catch {
+        _ => {
+            if marker is .Some(id) { remove_owned("${plan.source}/$PENDING", id) }
+            if directory(plan.source)? != plan.incoming || directory(plan.target)? != plan.before {
+                fail problem("The profile changed during migration. Check its folders and preserved cache before continuing.")
+            }
+            result.dir = plan.source.clone()
+            result.move_failed = true
+            return result
+        }
+    }
+    if directory(plan.target)? != plan.incoming { fail problem("Verify the moved directory before using it.") }
+    if plan.legacy {
+        result.migrated_from = .Some(plan.source.clone())
+        result.linked = (try std.sys.Fs.symlink(plan.target, plan.source)).is_ok()
+        result.repair_pending = needs_worktree_repair(plan.target)?
+    }
+    result
+}

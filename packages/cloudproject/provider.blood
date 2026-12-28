@@ -19,21 +19,34 @@ pub fn create_size(args: str) -> str fails { Error } {
 priv struct ExecOptions {
     cwd: str = WORKDIR
     timeout: u64 = 55
+    timeout_ms: u64 = 55000
     limit: u64 = 262144
 }
 
-priv fn exec_options(raw: str) -> ExecOptions fails { Error } {
+priv fn exec_options(raw: str, streaming: bool = false) -> ExecOptions fails { Error } {
     let opts = ExecOptions {}
     if raw == "null" { return opts }
-    if !fields(raw, ["cwd", "timeoutMs", "maxOutputBytes"]) { fail invalid() }
+    if streaming {
+        // BoxRun always serializes these two defaults. Accept their exact
+        // neutral values only. Neither value is forwarded to the provider.
+        if !fields(raw, ["cwd", "env", "shell", "timeoutMs", "maxOutputBytes"]) { fail invalid() }
+        let keys = bw.keys(raw)
+        if keys.contains("env") && !fields(bw.raw(raw, "env"), []) { fail invalid() }
+        if keys.contains("shell") && bw.text(raw, "shell") != "sh" { fail invalid() }
+    } else if !fields(raw, ["cwd", "timeoutMs", "maxOutputBytes"]) { fail invalid() }
     if bw.raw(raw, "cwd") != "null" {
         opts.cwd = bw.text(raw, "cwd")
         if !guest_path(opts.cwd) { fail invalid() }
     }
     if bw.raw(raw, "timeoutMs") != "null" {
-        let ms = bw.num(raw, "timeoutMs")
-        if ms < 1 || ms > 55000 { fail invalid() }
-        opts.timeout = (ms + 999) / 1000
+        let ms = std.json.decode<u64>(bw.raw(raw, "timeoutMs")) catch { _ => fail invalid() }
+        if streaming {
+            if ms > 120000 { fail invalid() }
+            opts.timeout_ms = if ms == 0 { 120000 } else { ms }
+        } else {
+            if ms < 1 || ms > 55000 { fail invalid() }
+            opts.timeout = (ms + 999) / 1000
+        }
     }
     if bw.raw(raw, "maxOutputBytes") != "null" {
         let bytes = bw.num(raw, "maxOutputBytes")
@@ -51,11 +64,20 @@ priv fn file_stat(guest: Guest, path: str) -> str needs { Wire, Progress } fails
     let size = std.json.decode<u64>(bw.raw(raw, "size")) catch { _ => fail failed() }
     let time = std.time.parse_rfc3339(bw.text(raw, "modTime")) ?? std.time.Timestamp { ns: 0 }
     let ms: u64 = if time.ns > 0 { (time.ns / 1000000).to_u64() } else { 0 }
-    "{\"size\":$size,\"mtimeMs\":$ms}"
+    let stat = "{\"size\":$size,\"mtimeMs\":$ms}"
+    if !bw.keys(raw).contains("isDir") { return stat }
+    let kind = bw.raw(raw, "isDir")
+    if kind != "true" && kind != "false" { fail failed() }
+    bw.put(stat, "dir", kind)
 }
 
 priv fn directory(guest: Guest, path: str) -> str needs { Wire, Progress } fails { Error } {
-    let raw = json_body(checked_send(toolbox(guest, file_path("", path)?))?)?
+    checkpoint()?
+    let req = toolbox(guest, file_path("", path)?)
+    let reply = Wire.send(req)?
+    if reply.status == 404 { fail direct_missing() }
+    if reply.body.len() > req.limit { fail too_big() }
+    let raw = json_body(reply)?
     if !raw.trim().starts_with("[") { fail failed() }
     let entries: Vec<str> = []
     for item in bw.items(raw) {
@@ -63,17 +85,33 @@ priv fn directory(guest: Guest, path: str) -> str needs { Wire, Progress } fails
         let dir = bw.raw(item, "isDir")
         if name == ".git" { continue }
         if !safe_relative(name) || name.contains("/") || (dir != "true" && dir != "false") { fail failed() }
+        if !transfer_path(name) || edit_stage_path("$WORKDIR/$name") { continue }
         if entries.len() >= 10000 { fail too_big() }
         entries.push("{\"name\":${bw.q(name)},\"dir\":$dir}")
     }
     array(entries)
 }
 
+// Only a missing machine may tell the native provider to replace its box.
+// File absence uses the file error understood by sandbox.RemoteBoxes.
+priv fn direct_missing() -> Error {
+    problem(404, "ENOENT", "The guest file or directory was not found.")
+}
+
+priv fn write_direct(guest: Guest, path: str, text: str) needs { Access } fails { Error } {
+    let staged = "$WORKDIR/.edit-${opaque()?}"
+    defer { let _ = try GuestOps.run(guest, .Unlink, "", [staged.clone()]) }
+    checkpoint()?
+    GuestOps.put(guest, staged, text)?
+    let _ = run(guest, .PutRegular, WORKDIR, [path.clone(), staged.clone()])?
+}
+
 priv fn file_operation(lease: Lease, op: str, args: Vec<str>) -> str needs { Access } fails { Error } {
     let expected: u64 = if op == "writeFile" { 3 } else { 2 }
     if args.len() != expected { fail invalid() }
     let path = bw.unquote(args[1])
-    if !guest_path(path) || (path == WORKDIR && op != "list" && op != "stat") { fail invalid() }
+    if !guest_path(path) || (path == WORKDIR && op != "list" && op != "stat" && op != "mkdir") { fail invalid() }
+    if path != WORKDIR && (!transfer_path(path[WORKDIR.len() + 1..].clone()) || edit_stage_path(path)) { fail denied() }
     let data = ""
     if op == "writeFile" {
         data = std.json.decode<str>(args[2]) catch { _ => fail invalid() }
@@ -81,16 +119,28 @@ priv fn file_operation(lease: Lease, op: str, args: Vec<str>) -> str needs { Acc
     }
     let guest = start(lease)?
     match op {
-        "list" => directory(guest, path)?
-        "stat" => file_stat(guest, path)?
-        "writeFile" => {
-            let parent = std.path.parent(path) catch { _ => fail invalid() }
-            mkdir(guest, parent)?
-            GuestOps.put(guest, path, data)?
+        "mkdir" => {
+            if path == WORKDIR { mkdir(guest, WORKDIR)? }
+            else { let _ = run(guest, .MakeDir, WORKDIR, [path.clone()])? }
             "null"
         }
+        "list" => {
+            checkpoint()?
+            if GuestOps.run(guest, .CheckDirectory, path, [path.clone()])?.code != 0 { fail direct_missing() }
+            directory(guest, path)?
+        }
+        "stat" => {
+            checkpoint()?
+            let action = if path == WORKDIR { Action.CheckDirectory } else { Action.InspectPath }
+            if GuestOps.run(guest, action, WORKDIR, [path.clone()])?.code != 0 { return "null" }
+            file_stat(guest, path)?
+        }
+        "writeFile" => { write_direct(guest, path, data)?; "null" }
         "readFile" | "readBytes" => {
-            let bytes = GuestOps.get(guest, path)?
+            checkpoint()?
+            let output = GuestOps.run(guest, .ReadRegular, WORKDIR, [path.clone()])?
+            if output.code != 0 { fail direct_missing() }
+            let bytes = decode_regular(output, MAX_TRANSFER)?
             if op == "readBytes" { return bw.q(std.enc.base64_str(bytes, .Standard)) }
             bw.q(std.text.from_utf8(bytes) catch { _ => fail failed() })
         }
@@ -98,8 +148,16 @@ priv fn file_operation(lease: Lease, op: str, args: Vec<str>) -> str needs { Acc
     }
 }
 
-pub fn provider_call(lease: Lease, op: str, raw: str, allow_exec: bool) -> str needs { Access } fails { Error } {
+@derive(Copy)
+pub enum Delivery {
+    Buffered
+    Stream
+}
+
+pub fn provider_call(lease: Lease, op: str, raw: str, allow_exec: bool, delivery: Delivery = .Buffered) -> str needs { Access } fails { Error } {
     if !lease.project.is_empty() || !bw.unique_json(raw) || !raw.starts_with("[") { fail denied() }
+    let streaming = delivery is .Stream
+    if streaming && op != "exec" { fail denied() }
     let args = bw.items(raw)
     if args.is_empty() || bw.unquote(args[0]) != lease.handle { fail denied() }
     match op {
@@ -114,13 +172,14 @@ pub fn provider_call(lease: Lease, op: str, raw: str, allow_exec: bool) -> str n
             if args.len() != 2 { fail invalid() }
             preview(lease, args[1])?
         }
-        "stat" | "list" | "readFile" | "readBytes" | "writeFile" => file_operation(lease, op, args)?
+        "stat" | "list" | "mkdir" | "readFile" | "readBytes" | "writeFile" => file_operation(lease, op, args)?
         "exec" => {
             if !allow_exec { fail denied() }
             if args.len() != 2 && args.len() != 3 { fail invalid() }
-            let opts = exec_options(args.get(2) ?? "null")?
+            let opts = exec_options(args.get(2) ?? "null", streaming)?
             let command = bw.unquote(args[1])
             if command.trim().is_empty() || command.contains("\0") || command.len() > 65536 { fail invalid() }
+            if streaming { return stream_exec(lease, command, opts)? }
             let guest = start(lease)?
             let out = run_remote(guest, command, opts.cwd, opts.timeout, opts.limit, "{}")?
             "{\"exitCode\":${out.code},\"stdout\":${bw.q(out.text)},\"stderr\":\"\"}"

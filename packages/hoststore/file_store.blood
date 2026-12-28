@@ -1,0 +1,181 @@
+/// Each file transaction holds one account lock. Immutable suffixes
+/// are durable before the head changes. Failed publications keep every
+/// prior segment available for readers and can safely retry the same stamp.
+namespace hoststore
+
+priv fn file_lock(root: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Failure } {
+    let guard = std.sys.Fs.lock_path("$root/lock") catch { _ => fail disk_error() }
+    errdefer guard.release()
+    finish_transfer(root)?
+    guard
+}
+
+priv fn text_file(file: str, limit: u64) -> Option<str> needs { std.sys.Fs } fails { Failure } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, limit) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => fail disk_error()
+    }
+    .Some(bytes.to_str() catch { _ => fail corruption() })
+}
+
+priv fn save_file(file: str, text: str, limit: u64) needs { std.sys.Fs } fails { Failure } {
+    if text.len() > limit { fail problem("A storage block exceeds its size limit.") }
+    std.sys.Fs.write_durable(file, text, .Stable) catch { _ => fail disk_error() }
+}
+
+priv fn file_head(root: str, id: str, key: str) -> Head needs { std.sys.Fs } fails { Failure } {
+    let .Some(doc) = text_file("$root/$key.head", 262144)? else { return Head { id: id.clone() } }
+    read_head(doc, id)?
+}
+
+priv fn chunk_path(root: str, key: str, name: str, generation: u64) -> str {
+    "$root/$key.$name.$generation.rows"
+}
+
+priv fn file_column(root: str, key: str, head: Head, name: str, mut io: IoCount) -> Vec<str>
+    needs { std.sys.Fs } fails { Failure }
+{
+    let rows: Vec<str> = []
+    for piece in head.pieces {
+        if piece.column != name { continue }
+        let path = chunk_path(root, key, name, piece.generation)
+        io.reads += 1
+        let .Some(data) = text_file(path, 64 * 1024 * 1024)? else { fail corruption() }
+        let doc = sanitize_json(data)?
+        let values = bw.items(doc)
+        if values.len() < piece.count { fail corruption() }
+        for i in 0..piece.count { rows.push(values[i].clone()) }
+    }
+    rows
+}
+
+priv fn file_read(root: str, id: str, key: str, request: Read, mut io: IoCount) -> Image
+    needs { std.sys.Fs } fails { Failure }
+{
+    let lock = file_lock(root)?
+    defer lock.release()
+    io.reads += 1
+    let head = file_head(root, id, key)?
+    let image = Image { head: head.clone() }
+    if request.cached_stamp != head.stamp {
+        for name in request.columns {
+            image.columns.insert(name.clone(), file_column(root, key, head, name, mut io)?)
+        }
+    }
+    image
+}
+
+priv fn file_publish(root: str, key: str, before: Head, updated: Head, patches: Vec<Tail>) -> Head
+    needs { std.sys.Fs } fails { Failure }
+{
+    let lock = file_lock(root)?
+    defer lock.release()
+    let next = file_stage(root,key,before,updated,patches)?
+    save_file("$root/$key.head", std.json.encode(next), 262144)?
+    discard_old(root,key,before,next)
+    next
+}
+
+priv fn file_stage(root: str, key: str, before: Head, updated: Head, patches: Vec<Tail>) -> Head
+    needs { std.sys.Fs } fails { Failure }
+{
+    let old = file_head(root, before.id, key)?
+    if old.stamp != before.stamp { fail conflict() }
+    let next = updated.clone()
+    for patch in patches {
+        let rows = patch.rows.clone()
+        // Bound read amplification without rewriting long unchanged
+        // prefixes on each individual append.
+        if patch.prefix > 0 && next.pieces.len() > 32 {
+            let io = IoCount {}
+            let prev = file_column(root, key, old, patch.column, mut io)?
+            rows = []
+            for i in 0..patch.prefix { rows.push(prev[i].clone()) }
+            for row in patch.rows { rows.push(row.clone()) }
+            let pieces: Vec<Piece> = []
+            for item in next.pieces { if item.column != patch.column { pieces.push(item.clone()) } }
+            pieces.push(Piece { column: patch.column.clone(), generation: next.stamp, count: rows.len() })
+            next.pieces = move pieces
+        }
+        if rows.is_empty() { continue }
+        let path = chunk_path(root, key, patch.column, next.stamp)
+        save_file(path, "[${std.text.join(rows,",")}]", 64 * 1024 * 1024)?
+    }
+    next
+}
+
+priv fn discard_old(root: str, key: str, old: Head, next: Head) needs { std.sys.Fs } {
+    for item in old.pieces {
+        let referenced = false
+        for part in next.pieces {
+            if part.column == item.column && part.generation == item.generation { referenced = true; break }
+        }
+        if !referenced {
+            let path = chunk_path(root, key, item.column, item.generation)
+            std.sys.Fs.remove(path) ?? ()
+        }
+    }
+}
+
+priv fn file_heads(root: str) -> Vec<Head> needs { std.sys.Fs } fails { Failure } {
+    let lock = file_lock(root)?
+    defer lock.release()
+    list_file_heads(root)?
+}
+
+priv fn list_file_heads(root: str) -> Vec<Head> needs { std.sys.Fs } fails { Failure } {
+    let list = std.sys.Fs.list(root) catch { _ => fail disk_error() }
+    let result: Vec<Head> = []
+    for item in list {
+        if !item.name.ends_with(".head") { continue }
+        let .Some(doc) = text_file("$root/${item.name}", 262144)? else { fail corruption() }
+        let id = bw.text(doc, "id")
+        if item.name != "${storage_key(id)?}.head" { fail corruption() }
+        result.push(read_head(doc, id)?)
+    }
+    result
+}
+
+priv fn file_epoch(root: str) -> u64 needs { std.sys.Fs } fails { Failure } {
+    let lock = file_lock(root)?
+    defer lock.release()
+    let raw = text_file("$root/epoch", 24)? ?? "0"
+    let last = std.num.parse_u64(raw) catch { _ => fail corruption() }
+    if last >= 9_223_372_036_854_775_807 { fail corruption() }
+    let next = last + 1
+    save_file("$root/epoch", "$next", 24)?
+    next
+}
+
+/// All row fragments precede this durable intent. Reopening any client
+/// completes interrupted head publication while holding the account lock.
+priv fn finish_transfer(root: str) needs { std.sys.Fs } fails { Failure } {
+    let marker = "$root/transfer.pending"
+    let .Some(raw) = text_file(marker,64*1024*1024)? else { return }
+    if !bw.unique_json(raw) || !raw.starts_with("[") { fail corruption() }
+    let seen = Set.new<str>()
+    let batch: Vec<Head> = []
+    for doc in bw.items(raw) {
+        let id = bw.text(doc,"id")
+        if !seen.insert(id.clone()) { fail corruption() }
+        let head = read_head(doc,id)?
+        let key = storage_key(id)?
+        let old = file_head(root,id,key)?
+        if old.stamp == head.stamp {
+            if std.json.encode(old) != std.json.encode(head) { fail corruption() }
+        } else if old.stamp + 1 != head.stamp { fail conflict() }
+        let io = IoCount {}
+        for name in host_tables() {
+            if column_count(head, name) != 0 { let _ = file_column(root,key,head,name,mut io)? }
+        }
+        batch.push(head)
+    }
+    for head in batch {
+        let key = storage_key(head.id)?
+        let old = file_head(root,head.id,key)?
+        if old.stamp == head.stamp { continue }
+        save_file("$root/$key.head",std.json.encode(head),262144)?
+        discard_old(root,key,old,head)
+    }
+    std.sys.Fs.remove(marker) catch { _ => fail disk_error() }
+}

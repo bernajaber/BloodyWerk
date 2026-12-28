@@ -9,7 +9,10 @@ priv fn lock_thread(home: Home, id: str) -> std.sys.Fs.Lock needs { Services } f
         std.sys.IoError { .. } => fail problem("Could not prepare the turn directory.")
     }
     std.sys.Fs.lock_path_within(turn_path(home.root,id,"run"),std.time.millis(25)) catch {
-        std.sys.IoError { .. } => fail problem("Another turn is already running in this thread.")
+        std.sys.IoError { kind, .. } => {
+            if (kind is .TimedOut) || (kind is .WouldBlock) { fail problem("The agent is still working in this thread.") }
+            fail problem("Could not lock this thread.")
+        }
     }
 }
 
@@ -41,25 +44,29 @@ priv fn consume(home: Home, id: str) needs { std.sys.Fs } fails { Problem } {
     }
 }
 
+priv fn review_connection(home: Home, run: Run) -> (str,str,str) needs { Services } fails { Problem } {
+    let info = selected_session(home,run.turn.id)?
+    let prefs = unwrap(settings.call("getSettings","[]",home.root,home.cwd))?
+    let policy = first(bw.text(info,"threadPolicy"),first(bw.text(prefs,"policy"),"ask"))
+    let expected = first(bw.text(run.options,"appNextModel"),bw.text(run.options,"modelSpec"))
+    if run.turn.policy != policy || bw.text(info,"modelId") != expected ||
+        bw.flag(info,"memoryOff") != bw.flag(run.options,"memoryOff") {
+        fail problem("Thread settings changed. Decline this request and run the task again.")
+    }
+    (info,prefs,checked_connection(home,run.options)?)
+}
+
 priv fn resume(home: Home, id: str, approval: str, token: str) -> Run needs { Services } fails { Problem } {
     let run = load_pending(home,id)?
     let reviewed_path = ""
     let reviewed_rules = "[]"
     if bw.text(approval,"decision") == "approve" {
-        let info = selected_session(home,id)?
-        let prefs = unwrap(settings.call("getSettings","[]",home.root,home.cwd))?
-        let policy = first(bw.text(info,"threadPolicy"),first(bw.text(prefs,"policy"),"ask"))
-        let expected = first(bw.text(run.options,"appNextModel"),bw.text(run.options,"modelSpec"))
-        if run.turn.policy != policy || bw.text(info,"modelId") != expected ||
-            bw.flag(info,"memoryOff") != bw.flag(run.options,"memoryOff") {
-            fail problem("Thread settings changed. Decline this request and run the task again.")
-        }
-        let _ = checked_connection(home,run.options)?
+        let (info,prefs,_) = review_connection(home,run)?
+        verify_script_write_card(home,run,info)?
         reviewed_rules = bw.raw(prefs,"rules")
         reviewed_path = reviewed_write(home,run,approval,info,reviewed_rules)?
     }
-    let response = app_review_response(mut run,approval)?
-    if !resolve_turn_approval(home,mut run,response) {
+    if !answer_reviewed_turn(home,mut run,approval)? {
         fail problem("This response does not match the outstanding approval.")
     }
     if !run.turn.approved { run.script_review = "" }
@@ -100,10 +107,16 @@ priv layer LocalExecution: Foreground {
 /// Keep parallel dispatch a direct call. A service wrapping the parallel
 /// map would pass its entire runtime, including the foreground environment,
 /// through the worker boundary. Only IndependentTools and Clock cross it.
-priv fn dispatch_foreground(home: Home, mut r: Run, call: core.Call, scripts: scriptkit.SessionState, outputs: TurnOutputs)
-    needs { Runtime, Foreground, IndependentTools } fails { Problem } {
-    if Foreground.execute(home,mut r,call,scripts)? { return }
-    if !independent_step(home,mut r,outputs)? { tool_step_with_state(home,mut r,call,scripts,outputs)? }
+priv fn dispatch_foreground(home: Home, mut r: Run, call: core.Call, scripts: scriptkit.SessionState, outputs: TurnOutputs,
+    mut watch: WorkspaceWatch) needs { Runtime, Foreground, IndependentTools, gitops.WorkspaceScans } fails { Problem } {
+    if !watch.folders.is_empty() && r.turn.cursor == 0 { before_workspace_tools(mut watch) }
+    if !Foreground.execute(home,mut r,call,scripts)? && !independent_step(home,mut r,outputs)? {
+        tool_step_with_state(home,mut r,call,scripts,outputs)?
+    }
+    if !watch.folders.is_empty() && r.turn.status == "running" && r.turn.cursor == r.turn.calls.len() {
+        after_workspace_tools(mut watch,bw.now())
+        core.append_reminder(mut r.turn,take_workspace_note(mut watch))
+    }
 }
 
 /// Both loops publish from the same foreground owner. The observer worker
@@ -123,6 +136,12 @@ priv fn drive(base: Home, mut r: Run) needs { Runtime, Foreground, IndependentTo
 
 priv fn drive_with_outputs(base: Home, mut r: Run, outputs: TurnOutputs)
     needs { Runtime, Foreground, IndependentTools } fails { Problem } {
+    let watch = watch_workspace([])
+    provide { gitops.LocalWorkspaceScans } { drive_with_workspace(base,mut r,outputs,mut watch)? }
+}
+
+priv fn drive_with_workspace(base: Home, mut r: Run, outputs: TurnOutputs, mut watch: WorkspaceWatch)
+    needs { Runtime, Foreground, IndependentTools, gitops.WorkspaceScans } fails { Problem } {
     let scripts = scriptkit.session_state()
     defer scripts.close()
     defer finish_script_jobs(base,mut r,scripts)
@@ -131,7 +150,7 @@ priv fn drive_with_outputs(base: Home, mut r: Run, outputs: TurnOutputs)
         publish_step(home,mut r,scripts)?
         if check_cancel(home,mut r) { break }
         if core.current(r.turn) is .Some(call) {
-            dispatch_foreground(home,mut r,call,scripts,outputs)?
+            dispatch_foreground(home,mut r,call,scripts,outputs,mut watch)?
             if r.turn.guard.stopped { take_steers(home,mut r)? }
         }
         else {
@@ -139,17 +158,14 @@ priv fn drive_with_outputs(base: Home, mut r: Run, outputs: TurnOutputs)
             after_step_notes(mut r)
             take_steers(home,mut r)?
             if r.turn.status != "running" { break }
-            model_step(home,mut r,scripts,outputs)?
+            model_step(home,mut r,scripts,outputs,mut watch)?
             if r.turn.status == "completed" { take_steers(home,mut r)? }
         }
     }
 }
 
-priv fn finalize_run(base: Home, mut r: Run) -> str needs { Runtime } fails { Problem } {
-    let home = at_home(base.root,r.cwd)
-    let duration = elapsed(r.turn.start)
-    let usage = ledger.total(core.array(r.turn.rows))
-    if r.turn.status == "awaiting-approval" {
+priv fn save_pending(home: Home, mut r: Run) needs { Services } fails { Problem } {
+    if r.turn.status == "awaiting-approval" && r.turn.persistence_offset < r.turn.events.len() {
         if !persistent(r) { fail problem("This turn cannot pause for approval.") }
         if !r.pending_images.is_empty() || !r.pending_image_notes.is_empty() {
             fail problem("Cannot save an unfinished image result in an approval.")
@@ -163,8 +179,9 @@ priv fn finalize_run(base: Home, mut r: Run) -> str needs { Runtime } fails { Pr
         r.turn.persistence_offset = offset
         if !saved { core.terminate(mut r.turn,"failed","Could not save the pending approval.") }
     }
-    if r.turn.status != "awaiting-approval" && r.mcp_question.is_some() { clear_mcp_question(home,mut r) }
-    core.finish(mut r.turn,usage,duration)
+}
+
+priv fn publish_pending_or_final(home: Home, mut r: Run) needs { Runtime } fails { Problem } {
     publish(home,mut r) catch {
         Problem { message } => {
             if r.turn.status == "awaiting-approval" {
@@ -174,6 +191,16 @@ priv fn finalize_run(base: Home, mut r: Run) -> str needs { Runtime } fails { Pr
             fail problem(message)
         }
     }
+}
+
+priv fn finalize_run(base: Home, mut r: Run) -> str needs { Runtime } fails { Problem } {
+    let home = at_home(base.root,r.cwd)
+    let duration = elapsed(r.turn.start)
+    let usage = ledger.total(core.array(r.turn.rows))
+    save_pending(home,mut r)?
+    if r.turn.status != "awaiting-approval" && r.mcp_question.is_some() { clear_mcp_question(home,mut r) }
+    core.finish(mut r.turn,usage,duration)
+    publish_pending_or_final(home,mut r)?
     let result = result_with_artifacts(r,usage,duration)
     acknowledge_job(home,bw.text(r.options,"dispatchId"),result)?
     if persistent(r) && r.turn.status == "completed" { let _ = app_wake(home,r.turn.id) }
@@ -185,17 +212,19 @@ priv fn run_locked(home: Home, options: str, id: str) -> str needs { Runtime } f
     result
 }
 
-priv fn run_locked_collect(home: Home, options: str, id: str) -> (str,Option<Run>) needs { Runtime } fails { Problem } {
+priv fn run_locked_collect(home: Home, options: str, id: str, wake: QuestionWake = QuestionWake {}) -> (str,Option<Run>) needs { Runtime } fails { Problem } {
     let token = bw.id()
     if token == "" { fail problem("Cannot allocate a turn identifier.") }
     let marker = turn_path(home.root,id,"active")
     let cancel = turn_path(home.root,id,"cancel")
     discard_file(cancel)
     if !bw.save(marker,token) { fail problem("Cannot start this turn.") }
-    defer discard_file(marker)
+    let released = false
+    defer { if !released { discard_file(marker) } }
     defer discard_file(cancel)
     let approval = bw.raw(options,"approval")
-    let r = if approval != "null" { resume(home,id,approval,token)? }
+    let r = if !wake.message.is_empty() { resume_steered_question(home,id,wake,token)? }
+        else if approval != "null" { resume(home,id,approval,token)? }
         else {
             // An archive may have interrupted the saved turn while its
             // publisher still owned this lease. Recheck before blocking.
@@ -214,11 +243,21 @@ priv fn run_locked_collect(home: Home, options: str, id: str) -> (str,Option<Run
     defer { if !dispatch.is_empty() { discard_file(binding) } }
     let recovery = remember_local_run(home, r)
     defer forget_local_run(home, id, recovery)
-    work(home,mut r) catch {
-        Problem { message } => {
-            if r.turn.persistence_offset == 0 { fail problem(message) }
-            core.terminate(mut r.turn,"failed",message)
+    while true {
+        work(home,mut r) catch {
+            Problem { message } => {
+                if r.turn.persistence_offset == 0 { fail problem(message) }
+                core.terminate(mut r.turn,"failed",message)
+            }
         }
+        if !steer_published_question(home,mut r)? { break }
+    }
+    // A saved ask_user card can be resumed as soon as this lease ends.
+    // Stop advertising the active token before its final cancellation
+    // check so a stop already delivered to this owner wins over a steer.
+    if r.turn.status == "awaiting-approval" && own_question(r) {
+        released = (try std.sys.Fs.remove(marker)).is_ok()
+        if check_cancel(home,mut r) { consume(home,id)? }
     }
     let result = finalize_run(home,mut r)?
     if keep_observations(r) && (r.turn.status == "completed" || r.turn.status == "context-full") {
@@ -244,8 +283,23 @@ priv fn run(home: Home, options: str) -> str needs { Runtime } fails { Problem }
     result
 }
 
-priv fn run_once(home: Home, options: str, id: str) -> str needs { Runtime } fails { Problem } {
-    let (result,follow) = foreground_turn(home,options,id)?
+priv fn run_once(home: Home, options: str, id: str, wake: QuestionWake = QuestionWake {}) -> str needs { Runtime } fails { Problem } {
+    let (result,follow) = foreground_turn(home,options,id,wake)?
+    let prior = wake.request.clone()
+    while true {
+        let .Some((selected,next)) = released_question_wake(home,id,result,prior) else { break }
+        let (resumed,observation) = foreground_turn(selected,"{}",id,next) catch {
+            Problem { message } => {
+                // A stale notification leaves the question parked. Surface
+                // errors after consumption rather than returning a dead card.
+                if std.sys.Fs.exists(pause_file(selected,id)) ?? false { break }
+                fail problem(message)
+            }
+        }
+        prior = next.request.clone()
+        result = move resumed
+        follow = move observation
+    }
     if move follow is .Some(completed) {
         let selected = at_home(home.root,completed.cwd)
         let r = move completed
@@ -254,7 +308,7 @@ priv fn run_once(home: Home, options: str, id: str) -> str needs { Runtime } fai
     result
 }
 
-priv fn foreground_turn(home: Home, options: str, id: str) -> (str,Option<Run>) needs { Runtime } fails { Problem } {
+priv fn foreground_turn(home: Home, options: str, id: str, wake: QuestionWake = QuestionWake {}) -> (str,Option<Run>) needs { Runtime } fails { Problem } {
     let ephemeral = bw.flag(options,"ephemeral")
     let lock = lock_thread(home,id)?
     defer std.sys.Fs.Lock.release(move lock)
@@ -266,7 +320,7 @@ priv fn foreground_turn(home: Home, options: str, id: str) -> (str,Option<Run>) 
     // Release the active marker before draining Git jobs which were
     // blocked on this turn. An outstanding approval still holds the queue.
     defer { if !std.os.windows() && !ephemeral { after_git_turn(selected,id) } }
-    run_locked_collect(selected,options,id)?
+    run_locked_collect(selected,options,id,wake)?
 }
 
 pub fn stream_turn(args: str, root: str, cwd: str) -> str needs { Services, Progress } {

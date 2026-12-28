@@ -152,6 +152,27 @@ test "Manual resume delivers the pending bot task despite recent user activity" 
     }
 }
 
+/// Stop the real worker when it has armed its stall timer. The test can
+/// archive the thread before advancing the shared clock past the deadline.
+priv layer BotTimerGate(armed: std.sync.Latch, release: std.sync.Latch): std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) {
+        if d.ns == 40_000_000 {
+            armed.count_down()
+            if release.wait_timeout(std.time.millis(8000)) { return }
+        }
+        std.sys.Clock.sleep(d)
+    }
+    ..
+}
+
+priv fn armed_bot_timer(h: Home, id: str, message: str, armed: std.sync.Latch, release: std.sync.Latch,
+    starts: std.sync.Shared<std.sync.Mutex<u64>>) -> u8 needs { Services } {
+    let marker = turn_path(h.root,id,"active")
+    provide { BotTimerGate(armed,release), QueueTurnWrites(marker,true,starts) } {
+        queue_worker(h,id,message)
+    }
+}
+
 test "A stale bot timer cannot start a turn on an archived thread" {
     provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
         provide { std.sys.Env.Empty } {
@@ -168,9 +189,21 @@ test "A stale bot timer cannot start a turn on an archived thread" {
                 let item = queue_bot(h,id,"Should not unarchive","bot-1","Bot")
                 check_pause(h,id,"working")?
                 assert workspace.delivery(h.root,id).wake == bw.text(item,"id")
-                let _ = workspace_value(h,"archiveThreads","[[${bw.q(id)}],true]")?
-                std.sys.Clock.Test.advance(std.time.millis(50))
-                assert worker(bot_worker_request(h,id,item)) == 0
+                let armed = std.sync.Latch.new(1)
+                let release = std.sync.Latch.new(1)
+                let starts = std.sync.Shared.new_mutex<u64>(0)
+                defer std.sync.Shared.release_mutex(move starts)
+                let message = bw.text(item,"id")
+                scope {
+                    let timer = fork { armed_bot_timer(h,id,message,armed,release,starts) }
+                    let waiting = armed.wait_timeout(std.time.millis(4000))
+                    let archive = try workspace_value(h,"archiveThreads","[[${bw.q(id)}],true]")
+                    std.sys.Clock.Test.advance(std.time.millis(50))
+                    release.count_down()
+                    let status = timer.join_ok()
+                    assert waiting && archive.is_ok() && status == 0
+                }
+                assert queue_writes(starts) == 0
                 let session = selected_session(h,id)?
                 assert bw.raw(session,"events") == "[]" && bw.raw(session,"queued") == "[]"
                 assert bw.raw(session,"archivedAt") != "null"
@@ -220,33 +253,54 @@ test "A bot drain retains manual resume through its start and resets on new acti
 test "A rejected bot start leaves its text and resume state intact for a retry" {
     provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
         provide { std.sys.Env.Empty } {
-            let tmp = std.r#test.TempDir.with_prefix("bw-bot-retry")?
-            defer tmp.close_quiet()
-            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
-            let listener = fixture_listener()?
-            defer std.sys.Net.close_quiet(move listener)
-            let id = queue_thread(h,listener)?
-            set_stall(h,id,60000)
-            let item = provide { std.sys.Clock.Test } {
-                std.sys.Clock.Test.advance(std.time.millis(1000))
-                user_activity(h,id)
-                let row = queue_bot(h,id,"Retryable bot item","bot-1","Bot")
-                check_pause(h,id,"working")?
-                row
+            for reject_start in [true,false] {
+                let tmp = std.r#test.TempDir.with_prefix("bw-bot-retry")?
+                defer tmp.close_quiet()
+                let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+                let listener = fixture_listener()?
+                defer std.sys.Net.close_quiet(move listener)
+                let id = queue_thread(h,listener)?
+                set_stall(h,id,60000)
+                let resume = "[${bw.q(id)},false]"
+                let attempts = std.sync.Shared.new_mutex<u64>(0)
+                defer std.sync.Shared.release_mutex(move attempts)
+                let marker = turn_path(h.root,id,"active")
+                provide { std.sys.Clock.Test } {
+                    std.sys.Clock.Test.advance(std.time.millis(1000))
+                    user_activity(h,id)
+                    let item = queue_bot(h,id,"Retryable bot item","bot-1","Bot")
+                    check_pause(h,id,"working")?
+                    let reply = if reject_start {
+                        provide { QueueTurnWrites(marker,true,attempts), Quiet } {
+                            bw.ok(queue_rpc(h,"setBotQueuePaused",resume)?)
+                        }
+                    } else {
+                        let lock = lock_thread(h,id)?
+                        defer std.sys.Fs.Lock.release(move lock)
+                        call("setBotQueuePaused",resume,h.root,h.cwd)
+                    }
+                    let _ = verified(reply)
+                    assert queue_writes(attempts) == (if reject_start { 1 } else { 0 })
+                    let session = selected_session(h,id)?
+                    assert bw.items(bw.raw(session,"queued")) == [item] && bw.raw(session,"events") == "[]"
+                    check_pause(h,id,"")?
+                    let _ = verified(call("setThreadActivity","[${bw.q(id)},{\"composing\":true}]",h.root,h.cwd))
+                    check_pause(h,id,"typing")?
+                }
+                scope {
+                    let fixture = fork { serve(listener,[text_reply("Ready.")]) }
+                    let response = provide { std.sys.Clock.Test } {
+                        std.sys.Clock.Test.advance(std.time.millis(1000))
+                        call("setBotQueuePaused",resume,h.root,h.cwd)
+                    }
+                    let requests = fixture.join_ok()
+                    let _ = verified(response)
+                    assert requests.len() == 1 && request_body(requests[0]).contains("Retryable bot item")
+                }
+                let done = selected_session(h,id)?
+                assert queue_texts(bw.raw(done,"events"),"turn.started") == ["Retryable bot item"]
+                assert bw.raw(done,"queued") == "[]"
             }
-            let lock = lock_thread(h,id)?
-            let response = call("setBotQueuePaused","[${bw.q(id)},false]",h.root,h.cwd)
-            std.sys.Fs.Lock.release(move lock)
-            let _ = verified(response)
-            let session = selected_session(h,id)?
-            assert bw.items(bw.raw(session,"queued")) == [item] && bw.raw(session,"events") == "[]"
-            check_pause(h,id,"")?
-            let _ = verified(call("setThreadActivity","[${bw.q(id)},{\"composing\":true}]",h.root,h.cwd))
-            check_pause(h,id,"typing")?
-            let _ = naming_call(h,listener,"setBotQueuePaused","[${bw.q(id)},false]",[text_reply("Ready.")])
-            let done = selected_session(h,id)?
-            assert queue_texts(bw.raw(done,"events"),"turn.started") == ["Retryable bot item"]
-            assert bw.raw(done,"queued") == "[]"
         }
     }
 }

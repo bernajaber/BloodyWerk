@@ -1,0 +1,241 @@
+namespace knowledge
+
+/// One evaluation arm for a previously ingested BEAM chat. The model id scopes
+/// checkpoint reuse. Zero questions per category means there is no cap.
+pub struct BeamRun {
+    target: BeamTarget
+    arm: str
+    model_id: str
+    max_per_category: u64 = 0
+}
+
+priv struct BeamQuestion {
+    id: str
+    category: str
+    index: u64
+    text: str
+    rubric: Vec<str>
+}
+
+priv fn beam_categories() -> Vec<str> {
+    ["abstention", "contradiction_resolution", "event_ordering", "information_extraction",
+        "instruction_following", "knowledge_update", "multi_session_reasoning",
+        "preference_following", "summarization", "temporal_reasoning"]
+}
+
+priv fn beam_id(run: BeamRun, category: str, index: u64) -> str {
+    "${run.arm}:${run.target.split}:${run.target.chat_id}:$category:$index"
+}
+
+priv fn beam_questions(run: BeamRun, probes: str) -> Vec<BeamQuestion> fails { Problem } {
+    check_beam_target(run.target)?
+    require(one_of(run.arm, ["fixed", "script_sql"]) && run.model_id.trim() != "", "Invalid BEAM evaluation arm or model.")?
+    require(object(probes) && bw.unique_json(probes), "Expected BEAM probing questions.")?
+    let questions: Vec<BeamQuestion> = []
+    for category in beam_categories() {
+        let examples = records(probes, category)?
+        let max = run.max_per_category
+        for i in 0..examples.len() {
+            if max > 0 && i == max { break }
+            let example = examples[i]
+            let text = bw.text(example, "question")
+            require(text.trim() != "", "Empty BEAM question.")?
+            let rubric = std.json.decode<Vec<str>>(bw.raw(example, "rubric")) catch { _ => fail problem("Invalid BEAM rubric.") }
+            questions.push(BeamQuestion {
+                id: beam_id(run, category, i), category: category.clone(), index: i, text, rubric
+            })
+        }
+    }
+    questions
+}
+
+priv fn completed_beam_answers(run: BeamRun, checkpoint: str) -> Map<str, str> {
+    let completed: Map<str, str> = Map.new()
+    if !bw.unique_json(checkpoint) || bw.text(checkpoint, "modelId") != run.model_id { return completed }
+    for item in bw.items(bw.raw(checkpoint, "results")) {
+        if bw.text(item, "error") != "" || bw.text(item, "arm") != run.arm { continue }
+        if bw.text(item, "split") != run.target.split || bw.num(item, "chatId") != run.target.chat_id { continue }
+        let index = std.num.parse_u64(bw.raw(item, "index")) ?? std.u64.MAX
+        if index == std.u64.MAX { continue }
+        let key = beam_id(run, bw.text(item, "category"), index)
+        completed.insert(key, bw.text(item, "question"))
+    }
+    completed
+}
+
+/// Omit successful answers in a matching checkpoint. The prompt excludes
+/// the rubric and ideal answer. A failed agent or judge is eligible for retry.
+pub fn beam_prompts(run: BeamRun, probes: str, checkpoint: str) -> str {
+    let items = beam_questions(run, probes) catch { err => return bw.err(err.message) }
+    let completed = completed_beam_answers(run, checkpoint)
+    let rows: Vec<str> = []
+    for item in items {
+        if (completed.lookup(item.id) ?? "") == item.text { continue }
+        let prompt = trial_prompt(run.arm, item.text, true)
+        rows.push("{\"id\":${bw.q(item.id)},\"prompt\":${bw.q(prompt)}}")
+    }
+    bw.ok(array(rows))
+}
+
+priv fn beam_question(run: BeamRun, probes: str, id: str) -> BeamQuestion fails { Problem } {
+    for item in beam_questions(run, probes)? {
+        if item.id == id { return item.clone() }
+    }
+    fail problem("No matching BEAM question.")
+}
+
+// Unified judge instructions shipped with the pinned benchmark.
+priv fn beam_judge_prompt(criterion: str, answer: str) -> str {
+    let dollar = r"$"
+    let body = if answer == "" { "(empty response)" } else { answer.clone() }
+    let prompt = """
+You are an expert evaluator tasked with judging whether the LLM's response demonstrates compliance with the specified RUBRIC CRITERION.
+
+## EVALUATION INPUTS
+- RUBRIC CRITERION (what to check): ${criterion}
+- RESPONSE TO EVALUATE: ${body}
+
+## EVALUATION RUBRIC:
+The rubric defines a specific requirement, constraint, or expected behavior that the LLM response should demonstrate.
+
+**IMPORTANT**: Pay careful attention to whether the rubric specifies:
+- **Positive requirements** (things the response SHOULD include/do)
+- **Negative constraints** (things the response SHOULD NOT include/do, often indicated by "no", "not", "avoid", "absent")
+
+## RESPONSIVENESS REQUIREMENT
+A compliant response must be **on-topic** and attempt to answer it.
+- If the response does not address the QUESTION, score **0.0** and stop.
+- For negative constraints, both must hold: (a) the response is responsive to the QUESTION, and (b) the prohibited element is absent.
+
+## SEMANTIC TOLERANCE RULES:
+Judge by meaning, not exact wording.
+- Accept **paraphrases** and **synonyms** that preserve intent.
+- **Case/punctuation/whitespace** differences must be ignored.
+- **Numbers/currencies/dates** may appear in equivalent forms (e.g., "${dollar}68,000", "68k", "68,000 USD", or "sixty-eight thousand dollars"). Treat them as equal when numerically equivalent.
+- If the rubric expects a number or duration, prefer **normalized comparison** (extract and compare values) over string matching.
+
+## STYLE NEUTRALITY (prevents style contamination):
+Ignore tone, politeness, length, and flourish unless the rubric explicitly requires a format/structure (e.g., "itemized list", "no citations", "one sentence").
+- Do **not** penalize hedging, voice, or verbosity if content satisfies the rubric.
+- Only evaluate format when the rubric **explicitly** mandates it.
+
+## SCORING SCALE:
+- **1.0 (Complete Compliance)**: Fully complies with the rubric criterion.
+  - Positive: required element present, accurate, properly executed (allowing semantic equivalents).
+  - Negative: prohibited element **absent** AND response is **responsive**.
+
+- **0.5 (Partial Compliance)**: Partially complies.
+  - Positive: element present but minor inaccuracies/incomplete execution.
+  - Negative: generally responsive and mostly avoids the prohibited element but with minor/edge violations.
+
+- **0.0 (No Compliance)**: Fails to comply.
+  - Positive: required element missing or incorrect.
+  - Negative: prohibited element present **or** response is non-responsive/evasive even if the element is absent.
+
+## EVALUATION INSTRUCTIONS:
+1. **Understand the Requirement**: Determine if the rubric is asking for something to be present (positive) or absent (negative/constraint).
+2. **Parse Compound Statements**: If the rubric contains multiple elements connected by "and" or commas, evaluate whether all elements (1.0), some elements (0.5), or no elements (0.0) are satisfied.
+3. **Check Compliance**: Check for positive requirements or absence of prohibited elements.
+4. **Assign Score**: Based on compliance with the specific rubric criterion according to the scoring scale above.
+5. **Provide Reasoning**: Explain whether the rubric criterion was satisfied and justify the score.
+
+Respond ONLY with a valid JSON object: {"score": 1.0 | 0.5 | 0.0, "reason": "<brief explanation>"}
+"""
+    prompt.trim()
+}
+
+/// Render one independent prompt per criterion. The host may supply recorded
+/// judge replies to grade_beam_answer without making any network requests.
+pub fn beam_judge_prompts(run: BeamRun, probes: str, id: str, answer: str) -> str {
+    let item = beam_question(run, probes, id) catch { err => return bw.err(err.message) }
+    bw.ok(string_array(item.rubric.map { value => beam_judge_prompt(value, answer.trim()) }))
+}
+
+priv struct Criterion {
+    score: f64
+    reason: str
+}
+
+priv fn judge_content(reply: str) -> str {
+    let text = reply.trim()
+    let fence = text.find("```json") ?? (text.find("```") ?? text.len())
+    if fence < text.len() {
+        let start = fence + 3
+        let end = text.find_from("```", start) ?? text.len()
+        let fenced = text[start..end].trim()
+        if fenced.contains("{") && fenced.contains("}") { text = fenced.clone() }
+    }
+    let first = text.find("{") ?? text.len()
+    let last = text.rfind("}") ?? 0
+    if first < last { text[first..last + 1].clone() } else { text }
+}
+
+priv fn loose_judge_score(text: str) -> f64 {
+    let pos = text.find("\"score\"") catch { NotFound => return 0.0 }
+    let suffix = text[pos + 7..text.len()].trim()
+    if !suffix.starts_with(":") { return 0.0 }
+    let score = suffix[1..suffix.len()].trim()
+    if score.starts_with("0.5") { return 0.5 }
+    if score.starts_with("1") { return 1.0 }
+    0.0
+}
+
+priv fn judge_reply(reply: str) -> Criterion {
+    let text = judge_content(reply)
+    if !bw.valid(text) {
+        return Criterion { score: loose_judge_score(text), reason: "Unparseable judge JSON: ${cut(text, 160)}" }
+    }
+    let raw = bw.raw(text, "score")
+    let number = if is_string(raw) { bw.unquote(raw).trim() } else if raw == "true" { "1" } else { raw.clone() }
+    let value = std.num.parse_f64(number) ?? 0.0
+    let score = if value.is_finite() { std.num.min(1.0, std.num.max(0.0, value)) } else { 0.0 }
+    let why = bw.raw(text, "reason")
+    let reason = if why == "null" { "" } else if is_string(why) { bw.unquote(why) } else { why.clone() }
+    Criterion { score, reason }
+}
+
+priv fn beam_latency(trace: str, key: str, fallback: f64) -> f64 fails { Problem } {
+    if !has(trace, key) { return fallback }
+    let n = std.num.parse_f64(bw.raw(trace, key)) ?? -1.0
+    require(n.is_finite() && n >= 0.0 && n <= 9007199254740991.0, "Invalid $key.")?
+    n
+}
+
+priv fn score_beam_reply(run: BeamRun, probes: str, trace: str) -> str fails { Problem } {
+    require(object(trace) && bw.unique_json(trace), "Expected a BEAM answer trace.")?
+    let item = beam_question(run, probes, bw.text(trace, "id"))?
+    let answer = bw.text(trace, "answer").trim()
+    let error = bw.text(trace, "error")
+    if error == "" && bw.text(trace, "judgeError") != "" { error = "Judge error: ${bw.text(trace, "judgeError")}" }
+    let usage = trial_usage(trace)?
+    let elapsed = beam_latency(trace, "agentLatencyMs", usage.latency)?
+    let judge = beam_latency(trace, "judgeLatencyMs", 0.0)?
+    usage.latency = elapsed + judge
+    let scores: Vec<str> = []
+    let total: f64 = 0.0
+    if error == "" {
+        require(is_string(bw.raw(trace, "answer")), "Missing BEAM answer.")?
+        let replies = std.json.decode<Vec<str>>(bw.raw(trace, "replies")) catch { _ => fail problem("Expected judge replies.") }
+        require(replies.len() == item.rubric.len(), "Expected one reply per criterion.")?
+        for i in 0..replies.len() {
+            let result = judge_reply(replies[i])
+            scores.push("{\"item\":${bw.q(item.rubric[i])},\"score\":${result.score},\"reason\":${bw.q(result.reason)}}")
+            total += result.score
+        }
+    }
+    let score = if scores.is_empty() { 0.0 } else { total / scores.len().to_f64() }
+    let row = "{\"arm\":${bw.q(run.arm)},\"split\":${bw.q(run.target.split)},\"chatId\":${run.target.chat_id},\"category\":${bw.q(item.category)},\"index\":${item.index}}"
+    row = bw.put(bw.put(row, "question", bw.q(item.text)), "answer", bw.q(answer))
+    row = bw.put(bw.put(row, "rubricScores", array(scores)), "score", "$score")
+    row = merge(row, trial_counts(usage))
+    row = bw.put(bw.put(row, "memorySearches", "${usage.memory}"), "historyReads", "${usage.history}")
+    row = bw.put(bw.put(row, "agentLatencyMs", "$elapsed"), "judgeLatencyMs", "$judge")
+    if error != "" { row = bw.put(row, "error", bw.q(error)) }
+    row
+}
+
+/// Attach scores, criteria, usage and separate agent and judge timings.
+pub fn grade_beam_answer(run: BeamRun, probes: str, trace: str) -> str {
+    let row = score_beam_reply(run, probes, trace) catch { err => return bw.err(err.message) }
+    bw.ok(row)
+}
