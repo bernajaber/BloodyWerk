@@ -1,0 +1,153 @@
+namespace host
+
+priv fn paired_siblings() -> str {
+    batch_reply([batch_call("call-1","spawn_agent",r#"{"description":"One","task":"First"}"#),
+        batch_call("call-2","spawn_agent",r#"{"description":"Two","task":"Second"}"#)])
+}
+
+priv fn paired_agent_order(result: str) -> Vec<str> {
+    let order: Vec<str> = []
+    for row in bw.items(bw.raw(result,"events")) {
+        let kind = bw.text(row,"type")
+        if kind == "agent.started" || kind == "agent.finished" { order.push("$kind:${bw.text(row,"callId")}") }
+    }
+    order
+}
+
+test "A saved concurrency limit of one runs siblings in call order" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-serial-slots")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = turn_options(std.sys.Net.local_port(listener)?,"two things")
+        let _ = verified(call("updateSettings",r#"[{"subagentMaxConcurrent":1}]"#,h.root,h.cwd))
+        let (result,sent) = paired_agent_run(h,listener,opts,[paired_siblings(),paired_answer("First done."),
+            paired_answer("Second done."),paired_answer("Both done.")])?
+        std.r#test.assert_msg(sent.len() == 4,result)
+        assert paired_agent_order(result) == ["agent.started:call-1","agent.finished:call-1","agent.started:call-2","agent.finished:call-2"]
+        assert sent[1].contains("First") && !sent[1].contains("Second")
+        assert sent[2].contains("Second") && !sent[2].contains("First done.")
+        assert sent[3].contains("First done.") && sent[3].contains("Second done.")
+    }
+}
+
+/// Neither child gets an answer until both sockets hold a complete HTTP
+/// request. This fails if the scheduler simply reorders serial events.
+priv fn paired_parallel_server(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net,std.sys.Clock } fails { Problem } {
+    let initial = serve(listener,[paired_siblings()])
+    if initial.len() != 1 { fail problem("The parent did not request its tools.") }
+    let deadline = std.sys.Clock.now()+6_000_000_000
+    let one = overlap_socket(listener,deadline)?
+    defer std.sys.Net.close_quiet(move one)
+    let first = request_body(read_fixture(one,deadline))
+    let two = overlap_socket(listener,deadline)?
+    defer std.sys.Net.close_quiet(move two)
+    let second = request_body(read_fixture(two,deadline))
+    let a = bw.text(bw.at(bw.raw(first,"messages"),1),"content")
+    let b = bw.text(bw.at(bw.raw(second,"messages"),1),"content")
+    if !one_of(["First","Second"],a) || !one_of(["First","Second"],b) || a == b {
+        fail problem("Sibling prompts were not isolated.")
+    }
+    let _ = try std.sys.Net.send(two,paired_answer("$b done."))
+    let _ = try std.sys.Net.send(one,paired_answer("$a done."))
+    let tail = serve(listener,[paired_answer("Both done.")])
+    if tail.len() != 1 { fail problem("The parent did not resume.") }
+    [first,second,request_body(tail[0])]
+}
+
+priv fn paired_parallel_request(h: Home, options: str, stop: std.sync.Atomic<u32>) -> str needs { Services } {
+    provide { AgentStop(stop) } { stream_turn("[$options]",h.root,h.cwd) }
+}
+
+test "Two active subagents overlap requests and publish ordered private results" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-parallel-slots")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = turn_options(std.sys.Net.local_port(listener)?,"two things")
+        let _ = verified(call("updateSettings",r#"[{"subagentMaxConcurrent":2}]"#,h.root,h.cwd))
+        let stop = std.sync.Atomic.new<u32>(0)
+        let (result,sent) = scope {
+            let server = fork {
+                let requests = try paired_parallel_server(listener)
+                if requests.is_err() { stop.store(1,std.sync.Ordering.Release) }
+                requests
+            }
+            let response = paired_parallel_request(h,opts,stop)
+            let requests = server.join_ok()
+            let values = match requests {
+                .Err(e) => { std.r#test.assert_msg(false,e.message); fail e }
+                .Ok(value) => value
+            }
+            (unwrap(response)?,values)
+        }
+        assert bw.text(result,"text") == "Both done."
+        assert sent.len() == 3 && paired_agent_tools(sent[0]) == ["run_script"] && paired_agent_tools(sent[1]) == ["run_script"]
+        let order = paired_agent_order(result)
+        assert order == ["agent.started:call-1","agent.started:call-2","agent.finished:call-1","agent.finished:call-2"]
+        let rows = paired_agent_events(bw.raw(result,"events"),"tool.finished")
+        assert rows.len() == 2 && bw.text(rows[0],"output") == "First done." && bw.text(rows[1],"output") == "Second done."
+        assert sent[2].contains("First done.") && sent[2].contains("Second done.")
+        let thread = bw.text(result,"threadId")
+        assert agent_report(files.load_agent_record(h.root,thread,"call-1")) == "First done."
+        assert agent_report(files.load_agent_record(h.root,thread,"call-2")) == "Second done."
+        let finish = paired_agent_events(bw.raw(result,"events"),"turn.finished")
+        assert finish.len() == 1 && bw.raw(finish[0],"usage") == r#"{"inputTokens":40,"outputTokens":20}"#
+    }
+}
+
+test "Cancellation at sibling publication starts no providers or child records" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-cancel-admission")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        let r = app_live_model(h,models.main,"ask")?
+        r.turn.calls = [paired_agent_call("call-1",r#"{"task":"First"}"#),paired_agent_call("call-2",r#"{"task":"Second"}"#)]
+        let outputs = turn_outputs(.None)
+        defer close_turn_outputs(move outputs)
+        let started = provide { StopAtBatch } { agent_batch(h,mut r,outputs)? }
+        assert started && r.turn.status == "cancelled" && !still_pending(listener)
+        let rows = core.array(r.turn.events)
+        assert paired_agent_events(rows,"agent.started").is_empty()
+        let finished = paired_agent_events(rows,"tool.finished")
+        assert finished.len() == 2
+        for row in finished {
+            assert !bw.flag(row,"ok") && bw.text(row,"output").contains("Cancelled before the subagent started")
+            assert bw.raw(row,"startedAt") == "null" && bw.raw(row,"finishedAt") == "null"
+            assert files.load_agent_record(h.root,r.turn.id,bw.text(row,"callId")) == "null"
+        }
+    }
+}
+
+test "Concurrent resume calls reserve a single writer for each saved agent" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("agent-one-writer")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let models = paired_agent_models(h,std.sys.Net.local_port(listener)?)
+        let r = app_live_model(h,models.main,"ask")?
+        paired_seed_child(h,mut r,"call-1","Find login","Check","running","Initial findings.")?
+        let input = r#"{"task":"Find login","resume":"call-1"}"#
+        let calls: Vec<str> = [batch_call("call-2","spawn_agent",input),batch_call("call-3","spawn_agent",input)]
+        let (result,sent) = paired_agent_run(h,listener,paired_next_agent(r,"resume twice"),[
+            batch_reply(calls),paired_answer("One report."),paired_answer("Done.")])?
+        std.r#test.assert_msg(sent.len() == 3,result)
+        let rows = bw.raw(result,"events")
+        assert paired_agent_events(rows,"agent.started").len() == 1
+        let receipts = paired_agent_events(rows,"tool.finished")
+        assert receipts.len() == 2 && bw.flag(receipts[0],"ok") && !bw.flag(receipts[1],"ok")
+        assert bw.text(receipts[1],"output") == "Subagent call-1 is already running."
+        assert sent[2].contains("One report.") && sent[2].contains("already running")
+        let events = bw.raw(paired_agent_saved(h,r,"call-1")?,"events")
+        assert paired_agent_events(events,"turn.started").len() == 2 && agent_report(events) == "One report."
+    }
+}
