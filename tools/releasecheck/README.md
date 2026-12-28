@@ -20,6 +20,7 @@ BLOOD_NO_VERDICT_CACHE=1 "$queue" "$blood" --frozen test releasecheck
 "$queue" "$blood" --frozen build releasecheck.main -o "$work/releasecheck"
 "$work/releasecheck" version 1.2.9
 "$work/releasecheck" version 1.2.9 minor
+"$work/releasecheck" audit tools/releasecheck/fixtures/release-policy.txt
 ```
 
 Git must be installed for the history and proposal checks. Use a trusted, private, disposable copy of a complete repository with a local main tracking ref and release tags. The Git subprocess has a fixed environment, no inherited user configuration, disabled hooks, disabled lazy fetching and no allowed transport protocols. A missing object fails the check. Tests create separate temporary repositories with synthetic commits and local tracking refs. A test can apply the proposed bytes only inside its own fixture.
@@ -99,10 +100,10 @@ The following paths belong under `n8n-io/werk/`. The [test fixtures](fixture_tes
 
 Inputs on stdin and Git output are bounded at 16 MiB. Updater and workflow documents are bounded at 1 MiB. The updater reader supports the block style used by Electron Builder, including reordered ZIP and DMG entries, quoted strings, comments and CRLF. It rejects aliases, flow mappings, complex escaping and unsupported indentation. It hashes regular files in 256 KiB chunks. It does not run `codesign`, `plutil` or notarization tools.
 
-The workflow audit reads selected block mappings and folded expressions in the pinned layout. Its policy checks follow the original string assertions. Other YAML layouts and expression evaluation are outside its scope. The tests keep a reduced policy excerpt with command bodies omitted. For a full-file review run `releasecheck audit` on the archived `.github/workflows/release.yml` and compare its Git blob with [the source inventory](../../upstream/files.tsv). No active workflow, release builder or hosted runner is exercised.
+The workflow audit reads selected block mappings and folded expressions in the pinned layout. Its policy checks follow the original string assertions. Other YAML layouts and expression evaluation are outside its scope. The [text fixture](fixtures/release-policy.txt) is an unmodified copy of the public `.github/workflows/release.yml` from [the pinned source](../../upstream/werk.rev). It contains no secret values. The tests parse it as data and modify copies in memory to check rejection paths. No active workflow, release builder or hosted runner is exercised.
 
 The [pair ledger](../../parity/pairs/releasecheck.tsv) records the assertions reviewed against the four upstream files. A mapping does not count as execution evidence. The original version and preflight files use Node built-ins. Versioning injects mock responses. Preflight spawns the Node executable with artificial flags and rejects reruns before lookup. The metadata and plan files also import `yaml` 2.9.1 from the root package. The latter requires a local Git executable, temporary repositories, a private plan file and the original workflow resource. None of those tests requires live release credentials or network access.
 
-The workflow rows at lines 487 and 533 are partial. Both native tests compare their extracted policy with the SHA-256 recorded by auditing all 392 lines of the archived file. The pinned Git blob is `7835e495e35d824d61d5a7c7dccea7621fd8d69b`. To review a new pin, inspect the relevant fields and conditions in the new source before updating the excerpt and digest.
+The two workflow checks read all 392 lines of the fixture. They restore repository line endings on CRLF checkouts, require the Git blob `7835e495e35d824d61d5a7c7dccea7621fd8d69b` to match [the source inventory](../../upstream/files.tsv) and check the SHA-256 of the policy fields. Run the tests from the repository root. When the pin changes, compare the original file, review the relevant conditions, then update the snapshot and digests together.
 
 Derived from n8n Werk under [Apache 2.0](../../LICENSE). See [NOTICE](../../NOTICE).
