@@ -94,6 +94,10 @@ If a managed worktree folder was deleted outside Werk, removing it also clears i
 
 A sync input has `strategy` set to `merge` or `rebase` and a boolean `commit`. A true commit flag authorizes a preliminary work-in-progress commit. The commit stops if it would also include files outside a subfolder project. A true `switchMain` authorizes moving Local to the merge target. A successful worktree merge normally closes the source worktree. A conflict leaves the relevant checkout available for resolution. Use the opaque `checkout` ID and path from the returned conflict state. A resolution is `{"kind":"text","text":"..."}`, `{"kind":"mine"}` or `{"kind":"theirs"}`. During rebase, mine is the user's rebased branch. Either side may represent a deletion. Finish can stop again at another rebase conflict.
 
+During a worktree merge, Git labels saved Local edits with both branch names and a unique identifier. If an integration fails without conflicts, recovery checks the current merge and original branch or detached commit before reapplying those edits. When recovery cannot finish, the error identifies the saved stash and any integration that still needs attention.
+
+`worktree_mounts` takes registered sources and a stored worktree. Each Git folder projects onto the linked checkout at the same relative path. Unrelated folders stay shared. The caller validates these paths before granting access.
+
 ## Desktop branch controls
 
 These functions take the caller's current data and return display decisions. The caller owns selection, rendering, prompts and dispatch.
@@ -154,5 +158,6 @@ The protocol reference is Werk's `packages/protocol/src/host-api/{ipc-channels,i
 | `worktrees_tests`, `integrate_tests`, `conflicts_tests` | `src/worktrees/worktrees.ts`, `src/worktrees/worktree-service.ts`, `src/git/conflicts.ts`, `test/worktrees.test.ts`, `test/worktree-service.test.ts`, and the stale-ID guard in `build/upstream/werk.patch` |
 | `jobs_tests` | `src/git/git-queue.ts`, `test/git-queue.test.ts` |
 | `copy_tests`, `git_copy_tests`, `git_thread_start_tests` | `test/worktrees.test.ts`, `test/worktree-copy-setting.test.ts`, `test/worktree-service.test.ts` |
+| `merge_recovery_tests`, `git_place_tests` | `test/worktrees.test.ts`, `test/worktree-service.test.ts`, `src/sources.ts` |
 | `staged_diff_tests`, `thread_branches_tests` | `test/commit-message-handlers.test.ts`, `test/thread-branches.test.ts` |
 | `branch_controls_tests`, `error_summary_tests`, `marker_tests`, `tab_diffs_tests`, `finished_tests` | Desktop tests under `apps/desktop/test` for source-control-action, stale-branch, git-error, conflicts, tab-diffs and worktree-finished |
