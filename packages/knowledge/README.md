@@ -257,7 +257,7 @@ Build a fresh `MemoryArchive {}` with `load_memory_archive(mut archive, account,
 
 `run_memory_sql(archive, sql)` evaluates a read-only SQL subset in Blood. The available relations are `memories`, `events` and `search_events(query, source, since, until, limit)`. Supported forms include projections, comparisons, `LIKE`, `ILIKE`, inner joins, common tables, subqueries, `COUNT(*)`, `GROUP BY`, `UNION ALL`, ordering and pagination. Results include `rows`, `truncated` and `elapsedMs`. At most 100 rows are returned. A simple query evaluates output expressions after ordering and pagination. Grouped projections and sort keys may refer only to grouped columns or aggregates. Common tables and union branches share a 64 MiB budget for projected values. Each projection and set of sort keys has a 32 MiB limit. The interpreter also limits nesting and work and checks elapsed time during evaluation. `run_memory_sql_with_options` accepts a timeout in milliseconds. No query text reaches a server or shell. PostgreSQL-specific syntax, catalog access, server roles and ranking functions are outside this interpreter.
 
-For the read-only `mem` script namespace, register the entries in `memory_script_catalog()` and supply `memory_script_guidance()` to the model. Provide `MemorySqlTelemetry` or `NoMemorySqlTelemetry` and dispatch `query` and `read_history` through `memory_script_tool(archive, name, input)`. Both tools use the same authorized snapshot. A query takes a JSON object containing `sql`. History requires a `thread_id` from that snapshot. The host should parse the query output as JSON and return history output as text. `query_memory(archive, input)` remains available for direct query calls. It records duration, row count, truncation and success. Treat diagnostic messages as private.
+For the read-only `mem` script namespace, register the entries in `memory_script_catalog()` and supply `memory_script_guidance()` to the model. Provide `MemorySqlTelemetry` or `NoMemorySqlTelemetry` and dispatch `query` and `read_history` through `memory_script_tool(archive, name, input)`. Both tools use the same authorized snapshot. A query takes a JSON object containing `sql`. History requires a `thread_id` from that snapshot. Hosts can use `read_memory_history(archive, input)` directly to recheck visibility and copy only the selected turn. The host should parse the query output as JSON and return history output as text. `query_memory(archive, input)` remains available for direct query calls. It records duration, row count, truncation and success. Treat diagnostic messages as private.
 
 ### Events, review and recall
 
@@ -358,6 +358,20 @@ Each render creates and removes its own private learned-skill store, with local 
 
 For `evaluate_classifier`, use the same input as `classify_candidates`. Each item also needs a `kind` array of acceptable labels and may specify the expected `about` subject. The classifier receives the statement, scope and provenance. The report includes `passed`, `total`, `correct`, `errors`, `uncued`, `general` and `usage`. Misclassifications appear in the report. Invalid inputs, cancellation and generation failures use the error envelope. Tests use deterministic fixture replies for the 20 pinned statements.
 
+The skill export tests share three inventory procedures across two sessions in one temporary workspace. They switch the saved ledger format between sessions, check a one-off override, and run the release checks in a temporary directory with a private home. The assertions use the recorded exit status even when output looks like a successful exit.
+
+### Replaying retrieval evaluations
+
+Both `fixed` and `script_sql` accept recorded answers. No download, agent or judge runs inside this package. Keep the trusted labels separate from what the participant receives.
+
+1. Call `retrieval_prompts(arm, questions)` with the labeled questions as a vector of JSON strings. Apply each returned `callerAcls` to the archive before exposing tools. Send only the prompt to the participant. The fixed arm uses search and history. The script arm uses the read-only `mem` namespace.
+2. Record one JSON object per `id`, with an `answer` or an `error`. Include `inputTokens`, `outputTokens`, `latencyMs` and the tool `events` array to measure cost. When events are unavailable, provide `toolCalls`, `memoryCalls`, `historyCalls`, `sqlCalls` and `sqlErrors`. Omitted counts default to zero.
+3. Call `evaluate_retrieval_answers(arm, questions, traces)`. It matches ids, checks forbidden patterns before required facts, and reports access leaks, failures, usage and per-category totals. The 14 pinned questions and example traces in `retrieval_trial_tests.blood` exercise the scorer. The examples are synthetic and say nothing about model accuracy.
+
+For BEAM, supply local chat and probe JSON. Start with `beam_targets("100K:1-4,10M:all")` or a smaller selection. For each `BeamTarget`, call `prepare_beam_history(mut batch, target, chat)` with a fresh `ArchiveBatch`. It replaces the batch on success. Write the batch to an isolated private archive for this chat. Never reuse another chat's history for a probe.
+
+Use a `BeamRun` with the target, arm, model id and optional per-category cap. Call `beam_prompts(run, probes, checkpoint)`, passing `{}` for the first run. A checkpoint includes `modelId` and previous `results`. Only successful answers with the same arm, target, question and position can be reused. Call `beam_judge_prompts(run, probes, id, answer)` after collecting the answer. Pass the `id`, `answer` and one raw judge string per criterion in `replies` to `grade_beam_answer(run, probes, trace)`. Record an agent or judge failure in `error` or `judgeError`. Use `agentLatencyMs` and `judgeLatencyMs` for separate timings. Call `summarize_beam(arm, rows)` with the graded results. Failures count in the denominator.
+
 ### Storage and boundaries
 
 All persistent paths are below `root/knowledge`. Treat this directory as private application data. JSON files are local plaintext.
@@ -393,6 +407,8 @@ The credential guard recognizes common key shapes, private keys, signed token sh
 | `core/src/control/loop/memory-scheduler.ts`, `core/src/intelligence/memory/observer.ts` and `prompts.ts` | `session_*.blood`, `memory_session.blood`, `observation_worker.blood`, `observer*.blood` and `reflection.blood` |
 | `host/scripts/memory-replay.ts`, `host/scripts/memory-reflect-replay.ts` | `recall_replay.blood` and `observer_replay.blood` |
 | `core/scripts/memory-classify-eval.ts`, `host/evals/skills/run.ts` and `cases.ts` | `classifier_eval.blood`, `skill_evaluation.blood` and the pinned fixtures in the corresponding test files |
+| `host/evals/skills/desktop.mjs` and `pack.mjs` | `skill_export_tests.blood` exercises cross-session exports and release checks through native skill and ledger APIs |
+| `host/evals/memory/run-sql-ab.ts` and `run-beam.ts` | `retrieval_trial.blood` and `beam_*.blood` prepare local histories, prompts, checkpoints and scoring from recorded replies |
 | `host/evals/memory/fixtures/core-experience.ts`, `cases/core-experience*.ts`, `run-retrieval.ts` | Synthetic conversations, deterministic generators and scoring in `retrieval_*_tests.blood` |
 | `core/src/intelligence/memory/discover.ts` and `host/src/issues/project-memory-discovery.ts` | `discovery.blood`, `project_review.blood` and `projects.blood` |
 | `protocol/src/skills.ts`, `core/src/skills`, `host/src/skills/skill-sources.ts` and `docs/cli-ci-contract.md` | `skills*.blood`, `frontmatter.blood`, `source*.blood` and `bundled.blood` |
@@ -406,7 +422,7 @@ Review, discovery and filing use local rules plus optional host-provided inferen
 
 The [knowledge parity table](../../parity/pairs/knowledge.tsv) pairs individual upstream declarations with native tests. The partial rows identify remaining differences in database execution, desktop session creation, workspace deletion and the script runtime. The generated one-shot outcome cases run together in the native session suite and have no static mapping.
 
-The three optional PostgreSQL tests require the [marked disposable Linux fixture](POSTGRES.md). With no fixture configured, they report a skip. The archive tests that exercise local persistence, queries and access controls run independently.
+The three optional PostgreSQL tests require the [marked disposable Linux fixture](POSTGRES.md). With no fixture configured, they report a skip. See the same guide for bound memory searches, proposal review, edits and history restoration. The archive tests that exercise local persistence, queries and access controls run independently.
 
 The native Core Experience baseline uses the pinned 24 labeled queries, 15 memories and 358 synthetic conversations. It checks expected memories, top-five thread recall, decision order, visibility, and the original messages at turns 187 and 164. The test generates the noisy tool output locally and never executes a command from the corpus. It exercises the local index with visibility filtering enabled.
 

@@ -1,0 +1,214 @@
+namespace knowledge
+
+// Keep the original question separate from the frozen labels. These two
+// prompts are used with the normal memory tools and the mem script catalog.
+priv fn trial_prompt(arm: str, question: str, beam: bool) -> str {
+    let lines: Vec<str> = []
+    if beam {
+        lines.push("Answer the user question below using ONLY the past conversation history stored in your memory/past-threads archive.")
+        lines.push(if arm == "fixed" {
+            "Always search past threads first using `memory(action: \"search\", query: ...)` (try multiple concise keyword queries if the first misses) and inspect relevant turns with `read_history(thread_id: ..., turn: ...)`."
+        } else {
+            "Use `run_script` with `mem.query({ sql })` and `mem.read_history({ thread_id, turn })` to run parallel lexical/SQL queries (e.g. `search_events(...)`, `memories`, `session_summary`), dedupe/sort by `occurred_at DESC, turn_num DESC`, and verify full turns in as few tool calls as possible."
+        })
+        lines.push("If the user made contradictory statements across sessions, explicitly point out both statements. If facts were updated later, use the latest value (check session numbers and dates). If there is no evidence in the past conversations, clearly state that there is no information about it.")
+        lines.push("Follow any user preferences or instructions found in the past conversations. Answer directly and concisely.")
+        lines.push("\nUser question: $question")
+    } else {
+        lines.push("Answer the engineering question below using ONLY the org memory and past conversations.")
+        lines.push(if arm == "fixed" {
+            "Use `memory(action: \"search\", query: ...)` (try multiple concise keyword queries if needed) and `read_history(thread_id: ..., turn: ...)` to verify exact final decisions."
+        } else {
+            "Use `run_script` with `mem.query({ sql })` and `mem.read_history({ thread_id, turn })` to run parallel lexical/SQL queries, dedupe/sort by `occurred_at DESC, turn_num DESC`, and verify full turns in as few tool calls as possible."
+        })
+        lines.push("If a decision was reversed or updated across threads or turns, report the LATEST/FINAL decision. If there is no evidence in memory or past threads, clearly say there is no record of it.")
+        lines.push("\nQuestion: $question")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv struct TrialUsage {
+    calls: u64 = 0
+    sql: u64 = 0
+    sql_errors: u64 = 0
+    memory: u64 = 0
+    history: u64 = 0
+    input: u64 = 0
+    output: u64 = 0
+    latency: f64 = 0.0
+}
+
+priv fn trial_counter(run: str, field: str) -> u64 fails { Problem } {
+    if !has(run, field) { return 0 }
+    let size = std.num.parse_u64(bw.raw(run, field)) ?? std.u64.MAX
+    require(size <= 9007199254740991, "Invalid $field.")?
+    size
+}
+
+priv fn trial_usage(run: str) -> TrialUsage fails { Problem } {
+    let usage = TrialUsage {
+        input: trial_counter(run, "inputTokens")?, output: trial_counter(run, "outputTokens")?,
+        latency: if has(run, "latencyMs") { std.num.parse_f64(bw.raw(run, "latencyMs")) ?? -1.0 } else { 0.0 }
+    }
+    require(usage.latency.is_finite() && usage.latency >= 0.0, "Invalid latencyMs.")?
+    if !has(run, "events") {
+        usage.calls = trial_counter(run, "toolCalls")?
+        usage.sql = trial_counter(run, "sqlCalls")?
+        usage.sql_errors = trial_counter(run, "sqlErrors")?
+        usage.memory = trial_counter(run, "memoryCalls")?
+        usage.history = trial_counter(run, "historyCalls")?
+        require(usage.sql_errors <= usage.sql && usage.sql + usage.memory + usage.history <= usage.calls, "Invalid tool counts.")?
+    }
+    for event in records(run, "events")? {
+        if bw.text(event, "type") != "tool.finished" { continue }
+        usage.calls += 1
+        let tool = bw.text(event, "tool")
+        if tool == "query_memory" {
+            usage.sql += 1
+            if !bw.flag(event, "ok") { usage.sql_errors += 1 }
+        }
+        if tool == "memory" { usage.memory += 1 }
+        if tool == "read_history" { usage.history += 1 }
+    }
+    usage
+}
+
+priv fn trial_counts(usage: TrialUsage) -> str {
+    let row = "{\"toolCalls\":${usage.calls},\"sqlCalls\":${usage.sql},\"sqlErrors\":${usage.sql_errors},\"latencyMs\":${usage.latency}}"
+    row = bw.put(bw.put(row, "inputTokens", "${usage.input}"), "outputTokens", "${usage.output}")
+    bw.put(row, "totalTokens", "${usage.input + usage.output}")
+}
+
+priv fn add_counts(mut sum: TrialUsage, usage: TrialUsage) fails { Problem } {
+    require(usage.input + usage.output <= 9007199254740991 - sum.input - sum.output &&
+        usage.latency <= 9007199254740991.0 - sum.latency && usage.calls <= 9007199254740991 - sum.calls, "Evaluation totals exceeded the supported range.")?
+    sum.input += usage.input
+    sum.output += usage.output
+    sum.latency += usage.latency
+    sum.calls += usage.calls
+    sum.sql += usage.sql
+    sum.sql_errors += usage.sql_errors
+    sum.memory += usage.memory
+    sum.history += usage.history
+}
+
+priv fn trial_index(items: Vec<str>) -> Map<str, str> fails { Problem } {
+    let rows: Map<str, str> = Map.new()
+    for row in items {
+        require(object(row) && bw.unique_json(row), "Expected a retrieval record.")?
+        let id = identifier(bw.raw(row, "id"))?
+        require(!rows.contains(id), "Duplicate retrieval id $id.")?
+        rows.insert(id, row.clone())
+    }
+    require(!rows.is_empty(), "Empty retrieval evaluation.")?
+    rows
+}
+
+priv fn trial_instructions(arm: str, questions: Vec<str>) -> str fails { Problem } {
+    require(one_of(arm, ["fixed", "script_sql"]), "Unknown retrieval arm.")?
+    let indexed = trial_index(questions)?
+    let prompts: Vec<str> = []
+    for item in indexed.values_view() {
+        let question = bw.text(item, "question")
+        let tags = decoded_strings(bw.raw(item, "callerAcls"))
+        require(question.trim() != "" && bw.raw(item, "callerAcls").trim().starts_with("[") &&
+            bw.items(bw.raw(item, "callerAcls")).len() == tags.len(), "Invalid retrieval question or visibility list.")?
+        for tag in tags { require(tag != "" && !tag.contains(","), "Invalid caller visibility.")? }
+        let prompt = trial_prompt(arm, question, false)
+        prompts.push("{\"id\":${bw.raw(item, "id")},\"callerAcls\":${string_array(tags)},\"prompt\":${bw.q(prompt)}}")
+    }
+    array(prompts)
+}
+
+/// Return label-free prompts for a host running an isolated evaluation. Apply
+/// each case's callerAcls to the authorized snapshot before loading tools.
+pub fn retrieval_prompts(arm: str, questions: Vec<str>) -> str {
+    let prompts = trial_instructions(arm, questions) catch { err => return bw.err(err.message) }
+    bw.ok(prompts)
+}
+
+priv fn answer_match(rule: str, answer: str) -> bool fails { Problem } {
+    require(object(rule) && bw.text(rule, "source") != "", "Invalid answer pattern.")?
+    let matcher = history_pattern(rule)?
+    let scratch = matcher.scratch()
+    matcher.is_match_bytes_at_scratch(answer, 0, mut scratch)
+}
+
+priv struct Verdict {
+    reason: str = ""
+    leaked: bool = false
+}
+
+priv fn answer_verdict(item: str, answer: str, error: str) -> Verdict fails { Problem } {
+    if error != "" { return Verdict { reason: error.clone() } }
+    if answer == "" { return Verdict { reason: "empty answer" } }
+    for rule in records(item, "mustNotMatch")? {
+        if answer_match(rule, answer)? {
+            return Verdict {
+                reason: "matched forbidden pattern /${bw.text(rule, "source")}/${bw.text(rule, "flags")}",
+                leaked: bw.text(item, "category") == "acl-isolation"
+            }
+        }
+    }
+    for group in elements(bw.raw(item, "mustMatchAll"), 1, 100)? {
+        let choices: Vec<str> = []
+        let matched = false
+        for rule in elements(group, 1, 100)? {
+            if answer_match(rule, answer)? { matched = true }
+            choices.push(bw.text(rule, "source"))
+        }
+        if !matched { return Verdict { reason: "missing required fact matching ${std.text.join(choices, " | ")}" } }
+    }
+    Verdict {}
+}
+
+priv fn score_trial(arm: str, questions: Vec<str>, traces: Vec<str>) -> str fails { Problem } {
+    require(one_of(arm, ["fixed", "script_sql"]), "Unknown retrieval arm.")?
+    let indexed = trial_index(questions)?
+    let results = trial_index(traces)?
+    require(results.len() == indexed.len(), "Missing or unexpected retrieval answers.")?
+    let totals = TrialUsage {}
+    let rows: Vec<str> = []
+    let categories: Map<str, Vec<u64>> = Map.new()
+    let passed: u64 = 0
+    let leaked: u64 = 0
+    for item in indexed.values_view() {
+        let id = bw.text(item, "id")
+        let .Some(trace) = results.get_view(id) else { fail problem("Missing retrieval answer for $id.") }
+        require(!has(trace, "arm") || bw.text(trace, "arm") == arm, "Mismatched retrieval arm.")?
+        let category = bw.text(item, "category")
+        let answer = bw.text(trace, "answer").trim()
+        let error = bw.text(trace, "error")
+        require(category != "" && (is_string(bw.raw(trace, "answer")) || error != ""), "Invalid retrieval answer for $id.")?
+        let outcome = answer_verdict(item, answer, error)?
+        let usage = trial_usage(trace)?
+        add_counts(mut totals, usage)?
+        let ok = outcome.reason == ""
+        let stats = categories.lookup(category) ?? [0u64, 0]
+        stats[0] += 1
+        if ok { passed += 1; stats[1] += 1 }
+        if outcome.leaked { leaked += 1 }
+        let row = "{\"id\":${bw.q(id)},\"category\":${bw.q(category)},\"arm\":${bw.q(arm)},\"answer\":${bw.q(answer)},\"passed\":$ok,\"aclLeaked\":${outcome.leaked}}"
+        categories.insert(category, stats)
+        row = merge(row, trial_counts(usage))
+        row = bw.put(bw.put(row, "memoryCalls", "${usage.memory}"), "historyCalls", "${usage.history}")
+        if error != "" { row = bw.put(row, "error", bw.q(error)) }
+        if !ok { row = bw.put(row, "failureReason", bw.q(outcome.reason)) }
+        rows.push(row)
+    }
+    let counts = "{}"
+    for name in categories.keys_view() {
+        let values = categories.lookup(name) ?? [0u64, 0]
+        counts = bw.put(counts, name, "{\"total\":${values[0]},\"passed\":${values[1]}}")
+    }
+    let n = rows.len().to_f64()
+    let averages = "{\"toolCalls\":${totals.calls.to_f64() / n},\"tokens\":${(totals.input + totals.output).to_f64() / n},\"latencyMs\":${totals.latency / n}}"
+    "{\"arm\":${bw.q(arm)},\"total\":${rows.len()},\"passed\":$passed,\"aclLeaks\":$leaked,\"byCategory\":$counts,\"totals\":${trial_counts(totals)},\"averages\":$averages,\"results\":${array(rows)}}"
+}
+
+/// Grade recorded answers by id, independent of completion order. Require a
+/// result for every question so an error or missing answer cannot inflate a run.
+pub fn evaluate_retrieval_answers(arm: str, questions: Vec<str>, traces: Vec<str>) -> str {
+    let report = score_trial(arm, questions, traces) catch { err => return bw.err(err.message) }
+    bw.ok(report)
+}
