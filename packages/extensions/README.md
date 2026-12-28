@@ -73,6 +73,7 @@ A declaration's `rpc` object maps method names to one of the following operation
 | --- | --- |
 | `{"op":"value","value":"pong"}` | Return static JSON |
 | `{"op":"value","file":"data/greeting.json"}` | Return a JSON value from a reviewed local data file. Use `"field":"version"` to return a single property. Up to 64 KiB per file and 256 KiB of imported declarations per mod. |
+| `{"op":"value","file":"helper.json","field":"val","follow":true}` | Follow a reference such as `{"fromFile":"leaf.json","field":"leaf","prefix":"helper:"}` in `val`. File names are relative to the mod root. A prefix requires a string value. The resolver accepts up to eight files and rejects cycles. |
 | `{"op":"payload","into":"echoed"}` | Wrap a caller's JSON as `echoed`. Use `"fields":["summary"]` in place of `into` to copy selected fields into an optional object template in `value`. |
 | `{"op":"payload","publish":"latest","fields":["summary"]}` | Return the summary and make the submitted JSON available within this workspace for the mod session. |
 | `{"op":"published","key":"latest"}` | Read `{"latest":...}`, with null for a missing publication. These documents are separate from storage and cleared when access changes or the mod restarts. |
@@ -144,7 +145,7 @@ For a formatted RPC reply, a `payload` declaration can use the same input schema
 
 A panel, rail page or artifact may declare `html` or a relative `htmlFile` in place of `view`. The parser accepts static headings, lists, text, buttons and `werk-icon` names. The desktop uses the generated native card. A button named `go` may call a reviewed method via `"controls":{"go":{"rpcMethod":"load","rpcPayload":{"name":"werk"}}}`. A document with `"param":"executionId","fallback":"none"` can display `Exec #{{executionId}}` as text. Parameter values never supply markup.
 
-The host also stages a sandboxed, scriptless preview. Files under the document's sibling `assets/` folder are public to anyone with that preview URL. Put only public CSS and JSON in this folder. The host captures up to 50 resources within 64 KiB of metadata, with a limit of 48 KiB per asset. It excludes hidden files, links, external requests, imports and CSS functions. The staged copy lasts until it leaves the existing 30-item preview queue or pending previews are cleared.
+The host also stages a sandboxed, scriptless preview. Files under the document's sibling `assets/` folder are public to anyone with that preview URL. Put only public CSS and JSON in this folder. The host captures up to 50 resources within 64 KiB of metadata, with a limit of 48 KiB per asset. It excludes hidden files, links, external requests, imports and CSS functions. Ordinary previews have a separate 30-item queue. Mod pages retain four renders per slot, workspace and thread, with a combined limit of 256 staged mod pages. Clearing pending previews removes both sets.
 
 ### Runtime health
 
