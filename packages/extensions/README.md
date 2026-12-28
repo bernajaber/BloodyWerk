@@ -25,7 +25,7 @@ The package uses these files relative to the two supplied directories. It never 
 | `root/themes/` and `root/icon-themes/` | Theme CSS and file-icon packs. |
 | `root/keymap.json` and `root/keymap.schema.json` | User keymap and completion schema. |
 
-This call boundary exposes one project. Its workspace ID is `project-` followed by the first 20 hex digits of SHA-256 over the normalized `cwd`. Use the returned `workspaces[0].id` in UI context and scoped calls. The store accepts other explicit workspace IDs for caller-managed projects. The caller must authorize the active project and the supplied ID. There is no project or bot registry in this package.
+The desktop host supplies a `WorkspaceIndex` built from project and bot records. The current project ID is used for the active checkout. Each bot appears as a workspace with its project ID and `isBot:true`. The standalone API falls back to `project-` followed by the first 20 hex digits of SHA-256 over the normalized `cwd`. The caller must authorize the active project and any supplied ID. The host calls `forget_workspace` after deleting a project to remove its overrides, stored values and grants.
 
 ## Call shapes
 
@@ -72,7 +72,10 @@ A declaration's `rpc` object maps method names to one of the following operation
 | Declaration | Behavior |
 | --- | --- |
 | `{"op":"value","value":"pong"}` | Return static JSON |
-| `{"op":"value","file":"data/greeting.json"}` | Return a JSON value from a reviewed local data file. Up to 64 KiB per file and 256 KiB of imported declarations per mod. |
+| `{"op":"value","file":"data/greeting.json"}` | Return a JSON value from a reviewed local data file. Use `"field":"version"` to return a single property. Up to 64 KiB per file and 256 KiB of imported declarations per mod. |
+| `{"op":"payload","into":"echoed"}` | Wrap a caller's JSON as `echoed`. Use `"fields":["summary"]` in place of `into` to copy selected fields into an optional object template in `value`. |
+| `{"op":"payload","publish":"latest","fields":["summary"]}` | Return the summary and make the submitted JSON available within this workspace for the mod session. |
+| `{"op":"published","key":"latest"}` | Read `{"latest":...}`, with null for a missing publication. These documents are separate from storage and cleared when access changes or the mod restarts. |
 | `{"op":"settings.get","key":"heading"}` | Resolve workspace override, global override, manifest default, then null |
 | `{"op":"settings.all"}` | Return all defined settings with the same fallback rules |
 | `{"op":"settings.changes"}` | Read this session's global and current workspace setting changes, including reset values |
@@ -99,7 +102,13 @@ For a web link, declare `{"op":"effect","effect":{"kind":"open-link","url":"http
 
 The desktop shows the highest-priority eligible composer banner and the most urgent thread badge. A banner action returns to the mod review screen and checks the latest contribution before asking for consent. The slot map lists each active mod once per contribution or declared permission.
 
-Register items in display order. An update replaces the matching id, or the matching thread and id for a badge. To remove a pill or banner use `{"id":"env","clear":true}`. For badges, include `threadId`, and omit the id to clear the entire thread. The desktop reloads the snapshot once per confirmed batch. Reloading a mod, changing its workspace scope, disabling it or pausing mods discards the live updates. Invalid display items are omitted with a warning in review. A malformed view, unsafe page type, unknown operation or missing capability still prevents activation. Panels default to the thread surface. Use `"surfaces":["thread","bot"]` to also show one for bot chats.
+Register items in display order. An update replaces the matching id, or the matching thread and id for a badge. To remove a pill or banner use `{"id":"env","clear":true}`. For badges, include `threadId`, and omit the id to clear the entire thread. The desktop reloads the snapshot once per confirmed batch. Reloading a mod, changing its workspace scope, disabling it or pausing mods discards the live updates. Invalid display items and malformed page views are omitted with a warning in review. Unsupported operations and missing capabilities prevent activation. Panels default to the thread surface. Use `"surfaces":["thread","bot"]` to also show one for bot chats. A panel with `"when":"thread"` requires a thread ID to render.
+
+### Host commands
+
+With Mods enabled, the local host offers `werk_mods` directly and through `call_tool` in the `werk` namespace. Bot calls are limited to `list` and `rpc`. Only declared `value`, `payload`, `published` and `session.info` operations are callable here. The host derives the workspace and thread from the active turn. A reply above 64,000 UTF-16 code units becomes a JSON preview with its original length. Never publish secrets in mod data or send them as tool inputs.
+
+Ordinary conversations can also read recent `logs`, `check` a declared view or `open` a view. A check uses an empty record and cannot read private state. An open request appears as a desktop offer for up to five minutes. Clicking it verifies the current registration before rendering. The read-only policy blocks `reload`, `enable`, `disable` and clearing logs. The ask policy binds approval to the exact requested action. Enabling an unreviewed workspace mod still requires user approval in Settings.
 
 For a draft, pass `{"prompt":"Review PR 1","threadId":"t1"}` as the RPC payload. Both `threadId` and `projectId` are optional. The trimmed prompt must contain 1 to 50,000 UTF-16 code units. The desktop resolves the named thread's worktree within the chosen project, or defaults to the most recently used non-bot workspace. A separate press opens an unsent draft in a local checkout. Existing drafts are preserved. Cloud destinations need a cloud client.
 
