@@ -1,0 +1,244 @@
+namespace desktop
+
+priv fn recall_key(mut s: State) -> str {
+    s.recall_panel.serial += 1
+    "${s.revision}/${s.recall_panel.serial}"
+}
+
+priv fn recall_forget_request(mut s: State, method: str) -> bool {
+    let .Some(ticket) = s.recall_panel.waiting.remove(method) else { return false }
+    for i in 0..s.queue.len() {
+        if s.queue[i].purpose == .RecallPanel && s.queue[i].context == ticket.key {
+            let _ = s.queue.remove(i) catch { std.NotFound {} => return false }
+            return true
+        }
+    }
+    false
+}
+
+/// A method has one live ticket. Replacing a search drops the queued request
+/// where possible and invalidates a worker that already started.
+priv fn recall_request(mut s: State, method: str, args: str, phase: RecallPhase = .Read, cwd: str = "") {
+    let _ = recall_forget_request(mut s, method)
+    let _ = s.recall_panel.failed.remove(method)
+    let key = recall_key(mut s)
+    let dir = fallback(cwd, s.cwd)
+    s.recall_panel.waiting.insert(method.clone(), RecallTicket { key: key.clone(), phase, args: args.clone(), cwd: dir.clone() })
+    s.queue.push(Request {
+        purpose: .RecallPanel, method: method.clone(), args: args.clone(), context: key
+        cwd: dir, revision: s.revision
+    })
+}
+
+priv fn recall_stop_discovery(mut s: State) {
+    let .Some(ticket) = s.recall_panel.waiting.lookup("discoverProjectMemory") else { return }
+    if recall_forget_request(mut s, "discoverProjectMemory") { return }
+    recall_request(mut s, "cancelProjectDiscovery", ticket.args, .Read, ticket.cwd)
+}
+
+/// The host uses a shared stop marker per group. Only send it while our
+/// matching scan is alive. If the child already finished, acknowledge the
+/// local cancellation without interrupting another window's newer scan.
+priv fn recall_job_index(jobs: Vec<Process>, mut queue: Vec<Request>, slots: u64, mut done: Vec<Reply>) -> u64 {
+    let i: u64 = 0
+    while i < queue.len() {
+        let stop = queue[i]
+        if stop.purpose != .RecallPanel || stop.method != "cancelProjectDiscovery" { i += 1; continue }
+        for j in 0..jobs.len() {
+            let req = jobs[j].request
+            if req.purpose == .RecallPanel && req.method == "discoverProjectMemory" &&
+                req.args == stop.args && req.cwd == stop.cwd && req.revision == stop.revision { return i }
+        }
+        let request = queue.remove(i) ?? break
+        done.push(Reply { request, body: bw.ok("null") })
+    }
+    account_job_index(jobs, queue, slots)
+}
+
+priv fn recall_leave(mut s: State) {
+    if s.page != .Recall && s.page != .Memory { return }
+    recall_stop_discovery(mut s)
+    s.queue.retain { r => r.purpose != .RecallPanel || r.method == "cancelProjectDiscovery" }
+    s.recall_panel = RecallPanel {}
+}
+
+priv fn recall_read_index(mut s: State) {
+    recall_request(mut s, "memoryScopes", "[]")
+    recall_request(mut s, "memoryProposals", "[]")
+}
+
+priv fn recall_query(mut s: State) {
+    if s.page != .Recall || s.recall_panel.write.is_some() { return }
+    recall_read_index(mut s)
+    if !s.waiting_settings && bw.raw(s.settings, "memoryAskFirst") == "null" {
+        recall_request(mut s, "getSettings", "[]")
+    }
+}
+
+/// The native host refreshes the workspace at the end of a turn. Pick up
+/// new learning there without replacing drafts, reviews or an unsubmitted
+/// search, and without masking an unrelated turn error.
+priv fn recall_workspace_changed(mut s: State) {
+    if s.page != .Memory && s.page != .Recall { return }
+    let a = s.recall_panel
+    if a.write.is_some() || a.waiting.contains("getWorkspace") { return }
+    let error = s.error.clone()
+    let notice = s.notice.clone()
+    if s.page == .Memory {
+        if !a.waiting.contains("memoryFind") { s.data = "null"; recall_preview(mut s) }
+    } else {
+        if a.review == .None && a.view == .Learning { recall_learning(mut s) }
+        else if a.review == .None && a.view == .Entries && !a.waiting.contains("memoryFind") {
+            recall_search(mut s, true)
+        }
+        recall_read_index(mut s)
+    }
+    if !error.is_empty() { s.error = error }
+    s.notice = notice
+}
+
+priv fn recall_search(mut s: State, repeat: bool = false) {
+    let a = s.recall_panel
+    if a.view != .Entries || !recall_live(s, a.place) { return }
+    let text = if repeat { a.searched.clone() } else { a.query.trim() }
+    if recall_units(text) > 500 { s.error = "Search using up to 500 characters."; return }
+    let args = "[{\"scopes\":[${a.place.scope}],\"text\":${bw.q(text)},\"all\":${a.archived},\"limit\":500}]"
+    let cwd = a.place.cwd.clone()
+    s.recall_panel.searched = text
+    s.recall_panel.entries.clear()
+    s.recall_panel.capped = false
+    if !repeat { s.recall_panel.entry_offset = 0 }
+    s.error = ""
+    recall_request(mut s, "memoryFind", args, .Read, cwd)
+}
+
+priv fn recall_refresh(mut s: State) {
+    if s.recall_panel.write.is_some() || recall_dirty(s.recall_panel) { return }
+    recall_stop_discovery(mut s)
+    recall_clear_review(mut s.recall_panel)
+    for method in ["memoryProposal","memoryHistory","memoryFind","memoryLearned","memoryThreadNotes","getSession"] {
+        let _ = recall_forget_request(mut s, method)
+    }
+    let a = s.recall_panel
+    let view = match a.view {
+        .Entry | .Editor | .Discovery => RecallView.Entries
+        .Proposal => if a.scoped { RecallView.Inbox } else { RecallView.Overview }
+        _ => a.view
+    }
+    recall_select(mut s, view)
+    recall_request(mut s, "getWorkspace", "[]", .Refresh)
+    recall_request(mut s, "getSettings", "[]")
+}
+
+priv fn recall_valid_workspace(raw: str) -> bool {
+    for key in ["projects","threads"] {
+        let items = bw.raw(raw, key)
+        if !items.starts_with("[") { return false }
+        let ids: Set<str> = []
+        for row in bw.items(items) {
+            let id = bw.text(row, "id")
+            if id.is_empty() || !ids.insert(id) || (key == "threads" && bw.text(row, "projectId").is_empty()) { return false }
+        }
+    }
+    true
+}
+
+priv fn recall_refreshed(mut s: State, raw: str) -> bool {
+    if !recall_valid_workspace(raw) { return false }
+    workspace_loaded(mut s, raw, "")
+    let a = s.recall_panel
+    if a.view == .Learning {
+        recall_learning(mut s)
+    } else if a.view == .Entries || a.view == .Inbox || a.view == .History {
+        if !recall_live(s, a.place) || (a.from_thread && !recall_same_thread(s)) {
+            recall_select(mut s, .Places)
+            s.error = RECALL_MOVED
+        } else if a.view == .Entries { recall_search(mut s) }
+        else if a.view == .History {
+            let id = a.history_id.clone()
+            recall_load_history(mut s, id)
+        }
+    }
+    recall_read_index(mut s)
+    true
+}
+
+priv fn recall_source_current(raw: str, place: RecallPlace, thread: str) -> bool {
+    if thread.is_empty() { return false }
+    let row = recall_row(bw.items(bw.raw(raw, "threads")), thread)
+    // A truncated sidebar omits older threads. Knowledge also checks the
+    // named project on its stored source before approving or saving.
+    if row == "null" { return bw.flag(raw, "threadsTruncated") }
+    let owner = recall_row(bw.items(bw.raw(raw, "projects")), place.project)
+    bw.text(row, "projectId") == place.project && projects_thread_group(owner, row) == place.group &&
+        bw.num(row, "archivedAt") == 0 && !bw.flag(row, "archived") && bw.text(row, "placement") != "cloud"
+}
+
+priv fn recall_verify_place(s: State, raw: str) -> bool {
+    let .Some(write) = s.recall_panel.write else { return false }
+    if !recall_valid_workspace(raw) { return false }
+    let places = recall_places(parse_projects(raw), s.recall_panel.systems)
+    let .Some(place) = recall_lookup(places, write.place.scope) else { return false }
+    if place != write.place || !recall_live(s, place) { return false }
+    if !write.thread.is_empty() {
+        let active = recall_lookup(places, s.recall_panel.thread_scope)
+        if active.is_none() || write.thread != s.thread_id || !recall_same_thread(s) { return false }
+        let t = recall_row(bw.items(bw.raw(raw, "threads")), write.thread)
+        if bw.text(t, "projectId") != s.project_id || bw.text(t, "placement") == "cloud" { return false }
+        let owner = recall_row(bw.items(bw.raw(raw, "projects")), s.project_id)
+        if projects_thread_group(owner, t) != recall_active_group(s) { return false }
+    }
+    if write.method == "memoryApprove" && !place.group.is_empty() {
+        if !recall_cards_ready(s.recall_panel) { return false }
+        let card = s.recall_panel.cards[s.recall_panel.accepted]
+        let source = bw.text(card.proposal, "source")
+        if source.starts_with("thread:") && !recall_source_current(raw, place, source[7..]) { return false }
+    }
+    if write.method == "saveDiscoveredMemory" || write.method == "dismissDiscoveredMemory" {
+        for row in bw.items(bw.at(write.args, 2)) {
+            if !recall_source_current(raw, place, bw.text(row, "threadId")) { return false }
+        }
+    }
+    true
+}
+
+priv fn recall_begin(mut s: State, move write: RecallWrite) {
+    if s.recall_panel.write.is_some() { return }
+    s.error = ""
+    s.notice = ""
+    recall_clear_review(mut s.recall_panel)
+    if !write.place.scope.is_empty() && !recall_live(s, write.place) { s.error = RECALL_MOVED; return }
+    let verify = !write.place.project.is_empty() || !write.thread.is_empty()
+    s.recall_panel.write = .Some(move write)
+    if verify { recall_request(mut s, "getWorkspace", "[]", .VerifyWorkspace) }
+    else { recall_check_card(mut s) }
+}
+
+priv fn recall_check_card(mut s: State) {
+    let .Some(write) = s.recall_panel.write else { return }
+    if write.method == "memoryApprove" || write.method == "memoryReject" {
+        let args = "[${bw.at(write.args, 0)}]"
+        recall_request(mut s, "memoryProposal", args, .VerifyCard)
+    } else { recall_check_version(mut s) }
+}
+
+priv fn recall_check_version(mut s: State) {
+    let .Some(write) = s.recall_panel.write else { return }
+    if write.version > 0 {
+        let args = "[${bw.q(write.entry_id)}]"
+        recall_request(mut s, "memoryHistory", args, .VerifyVersion)
+    } else { recall_commit(mut s) }
+}
+
+priv fn recall_commit(mut s: State) {
+    let .Some(write) = s.recall_panel.write else { return }
+    if (!write.place.scope.is_empty() && !recall_live(s, write.place)) ||
+        (!write.thread.is_empty() && (write.thread != s.thread_id || !recall_same_thread(s))) {
+        recall_failure(mut s, RECALL_MOVED)
+        return
+    }
+    let method = write.method.clone()
+    let args = write.args.clone()
+    let cwd = write.place.cwd.clone()
+    recall_request(mut s, method, args, .Commit, cwd)
+}
