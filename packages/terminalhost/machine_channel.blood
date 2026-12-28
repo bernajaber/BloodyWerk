@@ -1,0 +1,154 @@
+/// A trusted machine provider can drive a single account over private
+/// pipes. Only the provider supplies a mount grant or a helper decision.
+/// RPC arguments never supply either, and no operation starts a local job.
+namespace terminalhost
+
+priv struct MountGrant {
+    project: str = ""
+    tree: str = ""
+    folders: Vec<ShellMount> = []
+}
+
+priv fn mount_grant(frame: str) -> MountGrant fails { Problem } {
+    if !bw.keys(frame).contains("target") { return MountGrant {} }
+    let method = bw.text(frame, "method")
+    if method != "openTerminalTab" && method != "restartTab" { fail problem("Unexpected mount grant.") }
+    let target = bw.raw(frame, "target")
+    if target.len() > 262144 { fail problem("Machine target too large.") }
+    fields(target, ["place", "folders"])?
+    let scope = cloud_scope(bw.raw(target, "place"))?
+    let raw = bw.raw(target, "folders")
+    if !raw.starts_with("[") { fail problem("Expected machine folders.") }
+    let folders: Vec<ShellMount> = []
+    for entry in bw.items(raw) {
+        if folders.len() >= 256 { fail problem("Too many machine folders.") }
+        fields(entry, ["name", "path"])?
+        folders.push(ShellMount { name: id_value(bw.raw(entry, "name"), 255)?, path: id_value(bw.raw(entry, "path"), 4096)? })
+    }
+    MountGrant { project: scope.project.clone(), tree: scope.tree.clone(), folders }
+}
+
+priv layer MachineChannel(grant: MountGrant, available: bool, packets: std.sync.Mutex<Vec<str>>):
+    MachineShell, TerminalEvents, GitHelper {
+    fn mounts(project: str, worktree: str) -> Vec<ShellMount> {
+        if grant.project != project || grant.tree != worktree { return [] }
+        grant.folders.clone()
+    }
+    fn open_shell(spec: ShellOpen) -> bool {
+        packets.with { log => log.push("{\"op\":\"open\",\"spec\":${std.json.encode(spec)}}") }
+        true
+    }
+    fn resize_shell(id: str, cols: u64, rows: u64) -> bool {
+        packets.with { log => log.push("{\"op\":\"resize\",\"id\":${bw.q(id)},\"cols\":$cols,\"rows\":$rows}") }
+        true
+    }
+    fn write_shell(id: str, data: str) -> bool {
+        packets.with { log => log.push("{\"op\":\"write\",\"id\":${bw.q(id)},\"data\":${bw.q(data)}}") }
+        true
+    }
+    fn release_shell(id: str) {
+        packets.with { log => log.push("{\"op\":\"release\",\"id\":${bw.q(id)}}") }
+    }
+    fn push(name: str, body: str) {
+        packets.with { log => log.push("{\"op\":\"event\",\"name\":${bw.q(name)},\"body\":$body}") }
+    }
+    fn reply_to_github(id: str, nonce: str, username: str) -> bool {
+        // The provider verifies the pending request and answers it on
+        // the helper channel. A password never belongs in this frame.
+        let user = if available { bw.q(username) } else { "null" }
+        packets.with { log =>
+            log.push("{\"op\":\"gitReply\",\"id\":${bw.q(id)},\"nonce\":${bw.q(nonce)},\"username\":$user}")
+        }
+        available
+    }
+}
+
+priv fn machine_callback_id(frame: str) -> str fails { Problem } {
+    let id = id_value(bw.raw(frame, "id"), 200)?
+    if !id.starts_with("cloud:") || !uuid(id[6..]) { fail problem("Invalid machine terminal ID.") }
+    id
+}
+
+priv fn machine_command(mut tabs: HostTerminals, frame: str, packets: std.sync.Mutex<Vec<str>>)
+    -> str needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    if frame.len() > MAX_FRAME || !frame.starts_with("{") || !bw.unique_json(frame) {
+        fail problem("Expected a bounded machine frame with distinct fields.")
+    }
+    let op = bw.text(frame, "op")
+    let grant = if op == "call" { mount_grant(frame)? } else { MountGrant {} }
+    let available = op == "output" && bw.keys(frame).contains("gitAvailable") && parse<bool>(bw.raw(frame, "gitAvailable"))?
+    provide { MachineChannel(grant, available, packets) } {
+        match op {
+            "call" => {
+                fields(frame, ["op", "method", "args", "target"])?
+                return tabs.call(bw.text(frame, "method"), bw.raw(frame, "args"))
+            }
+            "connected" => {
+                fields(frame, ["op", "id"])?
+                tabs.connected(machine_callback_id(frame)?)
+            }
+            "output" => {
+                fields(frame, ["op", "id", "data", "gitAvailable"])?
+                let data = parse<str>(bw.raw(frame, "data"))?
+                if data.len() > 262144 { fail problem("Machine output chunk too large.") }
+                tabs.output(machine_callback_id(frame)?, data)
+            }
+            "exit" => {
+                fields(frame, ["op", "id", "code"])?
+                tabs.exited(machine_callback_id(frame)?, parse<i32>(bw.raw(frame, "code"))?)
+            }
+            "flush" => {
+                fields(frame, ["op"])?
+                tabs.flush_due()
+            }
+            "closePlace" => {
+                fields(frame, ["op", "place"])?
+                let scope = cloud_scope(bw.raw(frame, "place"))?
+                tabs.close_place(scope.project, scope.tree)
+            }
+            "closeProject" => {
+                fields(frame, ["op", "projectId"])?
+                tabs.close_project(id_value(bw.raw(frame, "projectId"), 200)?)
+            }
+            "shutdown" => {
+                fields(frame, ["op"])?
+                tabs.shutdown()
+            }
+            _ => fail problem("Unknown machine operation.")
+        }
+    }
+    bw.ok("null")
+}
+
+priv fn machine_frame(mut tabs: HostTerminals, line: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let packets = std.sync.Mutex.new<Vec<str>>([])
+    let reply = machine_command(mut tabs, line.trim(), packets) catch { Problem { message } => bw.err(message) }
+    let effects = std.sync.Mutex.into_inner(move packets)
+    "{\"reply\":$reply,\"effects\":[${std.text.join(effects, ",")}]}"
+}
+
+/// Each line gets one ordered batch. The provider consumes the whole
+/// batch privately and forwards only authorized event and reply data.
+priv fn connected_worker() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    if std.sys.Stdio.is_tty(0) || std.sys.Stdio.is_tty(1) { return 64 }
+    let tabs = HostTerminals.new()
+    let input = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(input.view_of(), offset, input.len(), '\n')
+        if end > MAX_FRAME { return 65 }
+        if end == input.len() {
+            offset = end
+            if std.sys.Stdio.read_in(mut input)? != 0 { continue }
+            let close = machine_frame(mut tabs, r#"{"op":"shutdown"}"#)
+            if bw.raw(close, "effects") != "[]" { std.sys.Stdio.write_out_no_sigpipe("$close\n")? }
+            return if input.len() == 0 { 0 } else { 65 }
+        }
+        let line = std.bytes.to_str(input.view_of()[0..end]) ?? return 65
+        input.consume(end + 1)
+        offset = 0
+        let response = machine_frame(mut tabs, line)
+        std.sys.Stdio.write_out_no_sigpipe("$response\n")?
+        if bw.text(line, "op") == "shutdown" && bw.flag(bw.raw(response, "reply"), "ok") { return 0 }
+    }
+}
