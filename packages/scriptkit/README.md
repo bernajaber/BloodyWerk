@@ -10,9 +10,9 @@ library's `std.os.Libc` service. Windows edits share the sandbox's
 
 ## Host interface
 
-- `definitions(policy, review) -> str` returns an OpenAI Chat Completions
-  tools array containing `run_script`. Core supplies the separate
-  `read_history` descriptor. An unknown policy yields `[]`.
+- `definitions(policy, review, commands = false) -> str` returns an OpenAI
+  Chat Completions tools array containing `run_script`. In script mode,
+  `history.*` supplies history access. An unknown policy yields `[]`.
 - `execute(input, root, cwd, thread, events, policy, review) -> str` needs
   `std.sys.Fs`, `std.os.Libc`, `std.sys.Clock`, `std.sys.Process`,
   `std.sys.Random` and `sandbox.FileSystem`. Pass a JSON object with `title` and `script`. Werk's
@@ -143,9 +143,8 @@ Use `await sh(['cat', 'file name'], {cwd: 'sub', timeoutMs: 5000})` or
 `run_command`. The result includes `ok`, `exitCode` and clean combined
 output. A nonzero exit returns a value with `ok: false`. The interpreter
 receives up to 1 MiB of captured bytes. Exceeding that cap stops the child
-and marks the result `truncated`. A shorter command deadline stops the
-process group and returns `timedOut` with a null exit code. The trace keeps
-the command subject, exit code and a bounded sample of the output.
+and marks the result `truncated`. The trace keeps the command subject, exit
+code and a bounded sample of the output.
 
 The host checks the live saved rules and exact command and folder before
 using the sandbox's fixed utility launcher. The ordinary interactive
@@ -156,6 +155,35 @@ syntax, interpreters, project tools and Git remain unavailable through
 `sh`. Review, read-only, child, bot, unattended, server, assigned and
 ephemeral turns have no scripted command access. Windows has no utility
 launcher. The one-shot and catalog-only interfaces also refuse `sh`.
+
+## Commands in a live turn
+
+A timed inspection or `sleep` can return `{ok:false,running:true,job,exitCode:null,output}`.
+It remains supervised in the same turn. Check `running` before using the
+output. The active IDs also appear in `backgroundJobs` on successful,
+oversized and timed-out script results, and in error text after a throw.
+
+- `bg.list()` lists active commands. `bg.status(id)` peeks at a bounded tail.
+- `await bg.wait(id, ms?)` waits up to the remaining script budget and
+  returns output since the previous read. A user message wakes the first
+  wait. Foreground `sh` continues until it finishes or reaches its deadline.
+- `bg.stop(id)` stops a job in this session. `stoppedBy` distinguishes an
+  agent stop from a user stop. Only the host can submit a user stop.
+
+The host supervises up to four detached commands and eight foreground
+commands. `Promise.all` can overlap independent inspections or sleeps in
+an array of direct calls or a simple `.map` expression. Results and traces
+keep input order. Other expressions execute in order. File-changing
+commands always finish in the foreground or stop at the deadline. When
+all four slots are occupied, a further timeout stops the child and returns
+`timedOut` and a recovery hint. No shell interpreter or project tool is
+started by these APIs.
+
+Every child ends on turn completion, cancellation, an approval pause or
+session closure. A settings or workspace change drops the live registry.
+There is no cross-turn job handle or durable background log. The host
+supports the literal delay `await new Promise(r => setTimeout(r, 100))`
+without evaluating an arbitrary callback.
 
 ## Catalog calls and approvals
 
@@ -228,14 +256,15 @@ returned path. Supplying an empty state root disables persistence for
 ephemeral use. Unavailable storage produces `spillError` alongside the
 preview. The caller manages retention.
 
-`await` and `Promise.all` evaluate in deterministic order. Deadlines are
+Outside the independent command groups above, expressions evaluate in
+deterministic order. Deadlines are
 cooperative between interpreter steps and sandbox operations. A blocking
 sandbox operation can finish after the script's deadline. Values have
 copy semantics, Unicode scalar indexing, finite numeric arithmetic and no
 prototype chain. This subset omits the host JavaScript VM, arbitrary
 functions, TypeScript annotations, dynamic imports, durable session state,
-unregistered namespaces, arbitrary shell commands, background
-jobs and cross-thread loading. Unsupported calls fail explicitly.
+unregistered namespaces, arbitrary shell commands, background scripts
+and cross-thread loading. Unsupported calls fail explicitly.
 
 ## Verification
 
