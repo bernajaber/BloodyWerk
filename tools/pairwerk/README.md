@@ -8,6 +8,12 @@ Each entry in `parity/reference.tsv` records the test path and reviewed blob. A 
 
 An excluded case stays in the report as pending, with its reason. It contributes no native selection or cached result, even when another test from that file passed. The exact remaining selection determines the file cache key. Remove an exception only after reviewing and testing the fixture in the target isolation environment.
 
+## Database fixtures
+
+The reviewed host database tests create their own PostgreSQL cluster from the pinned optional dependency. They connect on loopback and never use a developer database. On macOS the launcher disables the unused Unix socket in the disposable installation’s configuration sample before initdb runs. It replaces the file to avoid changing a hard-linked pnpm store entry. The shared system temporary directory stays read-only. Linux gives each file a private temporary directory and shared memory mount, plus synthetic user and group records for the unprivileged runner. The runtime digest includes the numeric IDs on Linux.
+
+The archive deletion fixture checks asynchronous cleanup after a fixed 100 ms. A late cleanup is a failed reference run. Keep that result out of the cache and investigate the timing separately.
+
 ## Runner interface
 
 These are internal commands for the trusted parity launcher. Use a new, private, canonical scratch directory (mode `0700`) for each run. Write the plan and runtime metadata before executing either test engine. Raw TAP, exit files and native verdicts that predate selection cannot establish a new measurement.

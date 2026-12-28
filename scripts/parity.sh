@@ -96,6 +96,7 @@ fi
 cp "$rg_bin" "$tmp/bin/rg"
 ln -s "$git_bin" "$tmp/bin/git"
 runtime_info() {
+        if [ "$platform" = linux ]; then printf '%s %s\n' "$(id -u)" "$(id -g)"; fi
         shasum -a 256 < "$node"
         shasum -a 256 < "$tmp/bin/git"
         shasum -a 256 < "$tmp/bin/rg"
@@ -140,6 +141,23 @@ if [ -s "$scheduled" ]; then (
     cd "$tmp/ref"
     install_reference "$tmp/pm/node_modules/.bin/pnpm" install --frozen-lockfile --ignore-scripts
 ); fi
+if [ "$platform" = linux ]; then
+    # initdb and Git resolve the unprivileged namespace user by ID. Do
+    # not expose host accounts or any other account database.
+    printf 'test:x:%s:%s:Fixture:/tmp/h:/bin/sh\n' "$(id -u)" "$(id -g)" > "$tmp/passwd"
+    printf 'test:x:%s:\n' "$(id -g)" > "$tmp/group"
+elif [ -s "$scheduled" ]; then
+    # Werk connects to its ephemeral database over loopback. Keep initdb
+    # from creating a second listener and lock file in the shared /tmp.
+    # Replace the sample in this disposable installation only. pnpm may
+    # hard-link package files to its content-addressed store.
+    for sample in "$tmp/ref"/node_modules/.pnpm/@embedded-postgres+darwin-*/node_modules/@embedded-postgres/darwin-*/native/share/postgresql/postgresql.conf.sample; do
+        [ -f "$sample" ] || continue
+        cat "$sample" > "$sample.bw"
+        printf "\nunix_socket_directories = ''\n" >> "$sample.bw"
+        mv "$sample.bw" "$sample"
+    done
+fi
 verify_reference
 
 # Keep the network limited to in-process fixtures and loopback. Stock Werk's
@@ -159,7 +177,8 @@ run_reference() {
         /usr/bin/bwrap --die-with-parent --new-session --unshare-all --unshare-user \
             --disable-userns --cap-drop ALL --clearenv --ro-bind /usr /usr \
             --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /bin /bin \
-            --dev /dev --proc /proc --ro-bind /etc/hosts /etc/hosts \
+            --dev /dev --tmpfs /dev/shm --proc /proc --ro-bind /etc/hosts /etc/hosts \
+            --ro-bind "$tmp/passwd" /etc/passwd --ro-bind "$tmp/group" /etc/group \
             --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
             --ro-bind "$tmp/bin" /runtime/bin --ro-bind "$node" /runtime/node --ro-bind "$tmp/ref" /ref --chdir /ref \
             --bind "$folder" /tmp --setenv HOME /tmp/h --setenv TMPDIR /tmp/t \
