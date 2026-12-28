@@ -1,0 +1,137 @@
+namespace desktop
+
+priv fn send_quick_query(mut s: State, term: str) needs { std.r#test.Asserts } {
+    s.now += 100
+    dispatch(mut s, .Input(.Query, term.clone()))
+    assert !quick_tick(mut s)
+    s.now += 35
+    assert quick_tick(mut s) && s.search.waiting
+}
+
+priv fn finish_quick_workers(mut jobs: Vec<Process>, mut s: State, remaining: u64)
+    needs { std.sys.Process, std.sys.Clock, std.r#test.Asserts } {
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    while jobs.len() > remaining && std.sys.Clock.now() < deadline {
+        if !poll_children(mut jobs, mut s) { std.sys.Clock.sleep(std.time.millis(4)) }
+    }
+    std.r#test.assert_msg(jobs.len() == remaining && s.error.is_empty(), s.error)
+}
+
+/// Keep the real index gate locked until the earlier result has crossed
+/// both worker pipes. A missing filename then waits for the new table.
+test "Quick Open reads a cached hit while its own CLI warmup waits and joins the scan on a miss" {
+    // Either reply may arrive first. A warmup never answers a query or
+    // replaces the visible rows, even if the optional worker failed.
+    let check = sample_state()
+    check.page = .Search
+    quick_start(mut check)
+    let warm = check.queue.remove(0)?
+    check.queue.clear()
+    send_quick_query(mut check, "needle")
+    let query = check.queue.remove(0)?
+    received(mut check, warm, "null")
+    assert check.search.waiting && check.data == "null"
+    let hits = r#"["demo/needle.txt"]"#
+    received(mut check, query, hits)
+    assert !check.search.waiting && check.data == hits
+    handle_reply(mut check, Reply { request: warm, body: bw.err("Optional warmup failed.") })
+    assert check.data == hits && check.error.is_empty()
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let .Some(bin) = std.sys.Env.var_non_empty("BLOODYWERK_TEST_BIN") else { return }
+        assert bw.local_path(bin)
+        let dir = std.r#test.TempDir.with_prefix("bw-quick-worker")?
+        defer dir.close_quiet()
+        let root = std.sys.Fs.resolve(dir.path())?
+        let folder = "$root/source"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/needle.txt", "earlier")?
+        let worker = Worker {
+            program: bin, env: .Some(["HOME=$root", "CFFIXED_USER_HOME=$root", "BLOODYWERK_HOME=$root/state",
+                "TMPDIR=$root", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+                "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=file", "LC_ALL=C"])
+        }
+        let jobs = Vec.new_linear<Process>()
+        defer shutdown(move jobs, worker)
+        let s = State { loading: false, home: root.clone(), cwd: folder.clone() }
+        project_request(mut s, folder)
+        let error = verify_idle(mut s, mut jobs, worker)
+        std.r#test.assert_msg(error.is_empty() && !s.project_id.is_empty() && s.cwd == folder, error)
+        s.page = .Search
+        quick_start(mut s)
+        assert s.queue.len() == 1 && s.queue[0].method == "warmFileSearch" && s.queue[0].cwd == folder
+        let initial = launch(worker, s.queue[0])?
+        assert reply_body(initial.close()?).trim() == bw.ok("null")
+        let index = "$root/state/files/index.json"
+        let old = std.sys.Fs.read_text(index)?
+        assert old.contains("needle.txt") && !old.contains("brand-new.txt")
+        std.sys.write_text("$folder/brand-new.txt", "later")?
+        {
+            let held = std.sys.Fs.lock_path_within("$root/state/files/index.lock", std.time.millis(1000))?
+            defer held.release()
+            assert start_jobs(mut jobs, mut s.queue, worker).is_empty()
+            assert jobs.len() == 1 && s.queue.is_empty()
+            send_quick_query(mut s, "needle")
+            let edit = Request { purpose: .SaveFile, method: "saveFile", args: "[]", cwd: folder.clone() }
+            let blocked: Vec<Request> = [edit, s.queue[0].clone()]
+            assert start_jobs(mut jobs, mut blocked, worker).is_empty()
+            assert jobs.len() == 1 && blocked.len() == 2 && blocked[0].method == "saveFile"
+            assert start_jobs(mut jobs, mut s.queue, worker).is_empty()
+            assert jobs.len() == 2 && jobs[1].request.method == "searchFiles" && s.queue.is_empty()
+            finish_quick_workers(mut jobs, mut s, 1)
+            assert jobs[0].request.method == "warmFileSearch" && !s.search.waiting
+            assert s.data == r#"["source/needle.txt"]"# && std.sys.Fs.read_text(index)? == old
+            send_quick_query(mut s, "brand-new")
+            assert start_jobs(mut jobs, mut s.queue, worker).is_empty()
+            assert jobs.len() == 2 && s.queue.is_empty()
+            queue(mut s, .Search, "searchFiles", r#"["","later"]"#)
+            assert start_jobs(mut jobs, mut s.queue, worker).is_empty()
+            assert jobs.len() == 2 && s.queue.len() == 1
+            s.queue.clear()
+            assert jobs[1].child.wait_within(250_000_000)?.is_none() && s.search.waiting
+        }
+        finish_quick_workers(mut jobs, mut s, 0)
+        assert s.data == r#"["source/brand-new.txt"]"# && !s.search.waiting
+        assert std.sys.Fs.read_text(index)?.contains("brand-new.txt")
+    }
+}
+
+test "A Quick Open query overlaps only its own checkout warmup at the head of the queue" {
+    let s = sample_state()
+    s.page = .Search
+    quick_start(mut s)
+    let warm = s.queue.remove(0)?
+    assert warm.method == "warmFileSearch" && warm.optional
+    let pending = s.queue.clone()
+    s.queue.clear()
+    send_quick_query(mut s, "needle")
+    assert s.queue.len() == 1 && quick_index_overlap(warm, s.queue)
+    let query = s.queue[0].clone()
+    let edit = Request { purpose: .SaveFile, method: "saveFile", args: "[]", cwd: s.cwd.clone() }
+    assert !quick_index_overlap(warm, []) && !quick_index_overlap(warm, [edit, query.clone()])
+    for prior in pending { assert !quick_index_overlap(warm, [prior.clone(), query.clone()]) }
+    for key in ["folder", "pane", "revision", "run", "scope", "empty", "code", "optional", "purpose"] {
+        let other = query.clone()
+        match key {
+            "folder" => other.cwd = "/tmp/other"
+            "pane" => other.pane += 1
+            "revision" => other.revision += 1
+            "run" => other.run += 1
+            "scope" => other.args = r#"["src","needle"]"#
+            "empty" => other.args = r#"["","  "]"#
+            "code" => other.method = "searchCode"
+            "optional" => other.optional = true
+            _ => other.purpose = .Fetch
+        }
+        std.r#test.assert_msg(!quick_index_overlap(warm, [other]), key)
+    }
+    let regular = warm.clone()
+    regular.optional = false
+    assert !quick_index_overlap(regular, s.queue) && !quick_index_overlap(query, s.queue)
+    regular = warm.clone()
+    regular.cwd = ""
+    assert !quick_index_overlap(regular, s.queue)
+    regular = warm.clone()
+    regular.args = r#"["src"]"#
+    assert !quick_index_overlap(regular, s.queue)
+}

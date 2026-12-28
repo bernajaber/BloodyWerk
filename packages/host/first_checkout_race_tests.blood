@@ -1,0 +1,120 @@
+namespace host
+
+/// Stop immediately before the first workspace lock taken after the new
+/// checkout is visible. The other client can still acquire its own lock.
+priv layer FirstCheckoutPause(index: str, file: std.sys.FileId, entered: std.sync.Latch, resume: std.sync.Latch):
+    std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is .Exclusive && !entered.try_wait() && std.sys.Fs.stat_fd(fd)?.file_id() == .Some(file) {
+            let project = bw.at(bw.raw(bw.load(index, ""), "projects"), 0)
+            if bw.items(bw.raw(project, "worktrees")).len() == 1 {
+                entered.count_down()
+                if !resume.wait_timeout(std.time.millis(10_000)) { fail std.sys.io(.TimedOut, "first checkout") }
+            }
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+priv fn race_first_send(h: Home, endpoint: bool, entered: std.sync.Latch, resume: std.sync.Latch)
+    -> str needs { Runtime } fails { Problem } {
+    let msg = r#"[{"text":"Add dark mode","attachments":[],"freshWorktree":true}]"#
+    validate("sendMessage", msg)?
+    let index = "${h.root}/workspace/index.json"
+    if endpoint {
+        // Settings use a separate lock. Pause while the new tree is being
+        // registered, before the host re-resolves the saved connection.
+        return provide { StarterCheckoutGate(index, "unused", false, entered, resume) } { send_message(h, "sendMessage", msg)? }
+    }
+    let meta = std.sys.Fs.stat("${h.root}/workspace/lock") catch { std.sys.IoError { .. } => fail problem("Missing lock.") }
+    let .Some(file) = meta.file_id() else { fail problem("Missing index lock.") }
+    provide { FirstCheckoutPause(index, file, entered, resume) } { send_message(h, "sendMessage", msg)? }
+}
+
+priv fn race_first_edit(h: Home, p: str, choice: str, credential: str, endpoint: str) -> str needs { Services } {
+    if choice == "endpoint" { return starter_edit_connection(h, credential, endpoint) }
+    if choice == "selection" { return select_local_draft("[$p,\"default\"]", h.root, h.cwd) }
+    let project = bw.at(bw.raw(bw.load("${h.root}/workspace/index.json", ""), "projects"), 0)
+    let id = bw.raw(bw.at(bw.raw(project, "worktrees"), 0), "id")
+    workspace.call("moveWorktreesToGroup", "[$p,\"g\",[$id]]", h.root, h.cwd)
+}
+
+priv fn first_checkout_race(dir: str, choice: str) needs { GitTest, Progress } fails { Problem, std.sys.IoError } {
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let alternate = fixture_listener()?
+    defer std.sys.Net.close_quiet(move alternate)
+    let (h, p, _) = sub_draft_fixture(dir, listener, true)?
+    select_launch(h, p)
+    let prefs = git_test_call(h, "getSettings", "[]")
+    let credential = bw.raw(bw.at(bw.raw(prefs, "credentials"), 0), "id")
+    let endpoint = "http://127.0.0.1:${std.sys.Net.local_port(alternate)?}/v1"
+    let list = bw.raw(git_test_call(h, "getWorkspace", "[]"), "threads")
+    let before = fixture_git(h.cwd, ["worktree", "list", "--porcelain"])?
+    let entered = std.sync.Latch.new(1)
+    let resume = std.sync.Latch.new(1)
+    let done = std.sync.Atomic.new<u32>(0)
+    let (attempt, changed, sent, redirected) = scope {
+        let server = fork { serve_steps(listener, [], done) }
+        let other = fork { serve_steps(alternate, [], done) }
+        let writer = fork {
+            defer resume.count_down()
+            if !entered.wait_timeout(std.time.millis(12_000)) { bw.err("The checkout was never registered.") }
+            else { race_first_edit(h, p, choice, credential, endpoint) }
+        }
+        let attempt = try race_first_send(h, choice == "endpoint", entered, resume)
+        done.store(1, std.sync.Ordering.Release)
+        (attempt, writer.join_ok(), server.join_ok(), other.join_ok())
+    }
+    std.r#test.assert_msg(bw.flag(changed, "ok"), changed)
+    let .Err(Problem { message }) = attempt else { fail problem("A changed checkout was used.") }
+    assert !message.contains("127.0.0.1") && sent.is_empty() && redirected.is_empty()
+    let ws = git_test_call(at_home(h.root, h.cwd), "getWorkspace", "[]")
+    assert bw.raw(ws, "activeThreadId") == "null" && bw.raw(ws, "threads") == list
+    let checkouts = starter_checkouts(h, bw.unquote(p))?
+    if choice == "claim" {
+        std.r#test.assert_msg(message.contains("new worktree changed") && message.contains("Could not confirm cleanup"), message)
+        assert checkouts.len() == 1 && bw.text(ws, "activeDraftGroupId") == "g"
+        let tree = bw.raw(checkouts[0], "id")
+        assert tree != "null" && launch_members(h, p) == "[$tree]"
+        let branch = fixture_git(h.cwd, ["branch", "--list", "werk/add-dark-mode"])?
+        assert branch.contains("werk/add-dark-mode") && fixture_git(h.cwd, ["worktree", "list", "--porcelain"])? != before
+    } else {
+        std.r#test.assert_msg(message.contains("Removed the unused worktree."), message)
+        assert checkouts.is_empty() && launch_members(h, p) == "[]"
+        assert fixture_git(h.cwd, ["worktree", "list", "--porcelain"])? == before
+        assert fixture_git(h.cwd, ["branch", "--list", "werk/*"])?.is_empty()
+        if choice == "selection" {
+            assert message.contains("selected draft changed") && bw.raw(ws, "activeDraftGroupId") == "null"
+        } else {
+            assert message.contains("model connection changed") && bw.text(ws, "activeDraftGroupId") == "g"
+            let updated = git_test_call(h, "getSettings", "[]")
+            assert bw.text(bw.at(bw.raw(updated, "credentials"), 0), "baseURL") == endpoint
+        }
+    }
+}
+
+test "A changed blank selection before first send aborts the new checkout without undoing the other window" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("bw-first-selected")?
+        defer dir.close_quiet()
+        first_checkout_race(dir.path(), "selection")?
+    }
+}
+
+test "A competing group claim preserves the newly assigned checkout and refuses the stale first send" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("bw-first-claimed")?
+        defer dir.close_quiet()
+        first_checkout_race(dir.path(), "claim")?
+    }
+}
+
+test "Changing the saved model endpoint during checkout prevents first delivery on both routes" {
+    provide { GitTestHost, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("bw-first-connection")?
+        defer dir.close_quiet()
+        first_checkout_race(dir.path(), "endpoint")?
+    }
+}

@@ -1,0 +1,93 @@
+namespace server
+
+/// A native workspace deletion can commit before the local account index
+/// rename. The second attempt sees no workspace diff. Keep the exact checked
+/// candidate in the private account directory until that rename is durable.
+/// The server owns the home lock and serializes all local account operations.
+priv const RECEIPT_LIMIT: u64 = MAX_INDEX_BYTES + 68 * MAX_OBJECTS + 1024
+
+@derive(std.Json)
+priv struct DeleteReceipt {
+    owner: str
+    base: str
+    obsolete: Vec<str>
+}
+
+priv fn has_delete_receipt(store: Store) -> bool needs { std.sys.Fs } fails { Problem } {
+    let info = std.sys.Fs.stat("${store.dir}/delete-pending") catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        std.sys.IoError { .. } => fail corrupt_store(),
+    }
+    if !(info.kind is .File) || info.nlink != 1 || info.len > RECEIPT_LIMIT { fail corrupt_store() }
+    true
+}
+
+priv fn clear_delete_receipt(store: Store) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.remove("${store.dir}/delete-pending") catch { _ => fail server_error() }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(store.dir)) catch { _ => fail server_error() }
+}
+
+priv fn publish_delete(store: Store, text: str, keep: Set<str>) -> bool needs { std.sys.Fs } fails { Problem } {
+    let index = "${store.dir}/index.json"
+    let original = std.sys.Fs.read_regular_bounded_nofollow(index, MAX_INDEX_BYTES) catch { _ => fail corrupt_store() }
+    if std.enc.hex_32(std.crypto.sha256(original)) != store.delete_base || has_delete_receipt(store)? {
+        fail corrupt_store()
+    }
+    let obsolete: Vec<str> = []
+    for hash in store.obsolete.items_view() {
+        if !keep.contains(hash) { obsolete.push(hash.clone()) }
+    }
+    let header = DeleteReceipt { owner: store.owner.clone(), base: store.delete_base.clone(), obsolete }
+    let body = "${std.json.encode(header)}\n$text"
+    let record = "${digest(body)}\n$body"
+    if record.len() > RECEIPT_LIMIT { fail quota_error() }
+    // A failure before the receipt rename can leave the account index
+    // writable. The workspace already committed, so still attempt the
+    // checked primary write. A failed flush after the rename leaves a
+    // visible receipt for recovery and must stop this attempt.
+    let staged = (try std.sys.Fs.write_durable("${store.dir}/delete-pending", record, .Stable)).is_ok()
+    if !staged && has_delete_receipt(store)? { fail server_error() }
+    std.sys.Fs.write_durable(index, text, .Stable) catch { _ => fail server_error() }
+    staged
+}
+
+/// Accept only the original file or the exact published candidate. In the
+/// latter case the process may have stopped during cleanup. Recheck object
+/// references before retiring any bytes and never replay over another edit.
+priv fn recover_delete(mut store: Store, current: str, prior: Set<str>) -> str needs { std.sys.Fs } fails { Problem } {
+    let file = "${store.dir}/delete-pending"
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, RECEIPT_LIMIT) catch { _ => fail corrupt_store() }
+    let raw = bytes.to_str() catch { _ => fail corrupt_store() }
+    if (raw.find("\n") ?? 0) != 64 { fail corrupt_store() }
+    let body = raw[65..].clone()
+    if digest(body) != raw[0..64] { fail corrupt_store() }
+    let at = body.find("\n") catch { std.NotFound {} => fail corrupt_store() }
+    let header = body[0..at].clone()
+    let text = body[at + 1..].clone()
+    if !bw.unique_json(header) || text.len() > MAX_INDEX_BYTES || !bw.unique_json(text) { fail corrupt_store() }
+    let receipt = std.json.decode<DeleteReceipt>(header) catch { _ => fail corrupt_store() }
+    if receipt.owner != store.owner || !object_key(receipt.base) || receipt.obsolete.len() > MAX_OBJECTS ||
+        std.json.encode(receipt) != header { fail corrupt_store() }
+    let replay = current != text
+    if replay && digest(current) != receipt.base { fail corrupt_store() }
+    let epoch = store.db.epoch
+    store.db = std.json.decode<SyncIndex>(text) catch { _ => fail corrupt_store() }
+    if store.db.pending_workspace || (replay && store.db.epoch <= epoch) { fail corrupt_store() }
+    let keep = check_index(store.db)?
+    verify_machines(store)?
+    for hash in receipt.obsolete {
+        if !object_key(hash) || keep.contains(hash) || (replay && !prior.contains(hash)) ||
+            !store.obsolete.insert(hash.clone()) { fail corrupt_store() }
+    }
+    if replay {
+        for hash in keep.items_view() { if !prior.contains(hash) { fail corrupt_store() } }
+        for hash in prior.items_view() {
+            if !keep.contains(hash) && !store.obsolete.contains(hash) { fail corrupt_store() }
+        }
+        std.sys.Fs.write_durable("${store.dir}/index.json", text, .Stable) catch { _ => fail server_error() }
+    }
+    forget_unreferenced(store, keep)
+    store.obsolete = Set.new()
+    clear_delete_receipt(store)?
+    text
+}
