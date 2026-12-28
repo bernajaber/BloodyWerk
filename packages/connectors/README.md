@@ -14,8 +14,8 @@ This package ports the host-facing parts of Werk's `packages/mcp` to Blood 0.0.2
 | `document_call(store, request, saved = [])` | Account settings with a host-supplied `McpDocument`. Pass a single request object and the names of available account variables. |
 | `invoke(root, cwd, config_path, ephemeral, policy, server, tool, input)` | The successful MCP call result, including its content blocks. Pass `input` as a JSON object string. |
 | `invoke_cancellable(root, cwd, config_path, ephemeral, policy, server, tool, input)` | The same checks with a live host cancellation signal. |
-| `tool_identity(root, cwd, policy, server, tool, input)` | Check a persistent grant locally. Returns only `client`, `access` and an opaque `binding`. Provider detection uses the resolved HTTPS origin, including aliases and explicit authorization headers. |
-| `invoke_bound(root, cwd, policy, server, tool, input, binding)` | For operations outside a conversation, require the original binding at entry and again after discovery before dispatch. |
+| `tool_identity(root, cwd, policy, server, tool, input, config_path = "", ephemeral = false)` | Check a grant locally. Returns only `client`, `access` and an opaque `binding`. Provider detection uses the resolved HTTPS origin, including aliases and explicit authorization headers. An ephemeral call requires the run manifest and bypasses persistent settings. |
+| `invoke_bound(root, cwd, policy, server, tool, input, binding, config_path = "", ephemeral = false)` | For operations outside a conversation, require the original binding at entry and again after discovery before dispatch. |
 | `content(root, cwd, server, request)` | One granted content operation. The JSON action object omits `name`. |
 | `remote_skills(root, cwd, only, excluded = [])` | Static skill summaries. `only` is JSON `null` for all or an array of server names encoded as JSON. An empty array selects none. `excluded` is a `Vec<str>` of denied servers. |
 | `skill_review(root, cwd, name, file, approvals, cache)` | A version-bound review card or null when already approved. |
