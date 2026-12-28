@@ -45,7 +45,11 @@ These are the argument arrays for the 43 local Git channels. A trailing `?` deno
 
 A thread's default diff compares HEAD with disk and can exclude other threads' edits. Outside Git the baseline is empty. A Place requires a stage or scope. Single-file stages are `staged`, `unstaged` and `branch`. A branch diff needs a base. Batch scope is `{"stage":"branch","base":"main","head":"<full commit SHA>"}`, with optional `head` to pin a review. Branch logs show the latest 50 commits. Base selection considers an explicit ref, a supplied remote target, the branch's creation reflog and the default branch. Branch files reflect committed changes while aggregate lines include local changes.
 
-Selective commits build a private index from HEAD and refresh only the selected paths in the real index. A subfolder's staged commit leaves other folders' staged changes intact. The shared-file choices are `own` (default), `skip` and `all`. As in Werk, `own` splits a file only when edit replay accounts for its full disk contents. An inseparable file is included whole. Choose `skip` to omit it. `stageForAgent` first reports other staged files without changing them. Pass `include` or `unstage` to decide what to do with those paths. Discard skips known shared files and non-Git files.
+The host ignores paths outside the project when grouping `stagePaths` and `unstagePaths` requests. Direct provider calls require every path to belong to the checkout. Both routes validate the complete selection before touching the index.
+
+Selective commits build a private index from HEAD and refresh only the selected paths in the real index. A subfolder's staged commit uses a private copy that excludes other folders. Final changes in that copy carry back to the real index only for files that still match the planned version. Independently staged changes stay intact. Repository hooks remain disabled.
+
+The shared-file choices are `own` (default), `skip` and `all`. As in Werk, `own` splits a file only when edit replay accounts for its full disk contents. An inseparable file is included whole. Choose `skip` to omit it. `stageForAgent` first reports other staged files without changing them. Pass `include` or `unstage` to decide what to do with those paths. Discard skips known shared files and non-Git files.
 
 | Project and worktree methods | Arguments | Value |
 | --- | --- | --- |
@@ -103,15 +107,16 @@ State lives under `<root>/gitops/`. The `projects`, `jobs`, `threads` and `fetch
 
 ## Verification and upstream mapping
 
-From the workspace root, run the package in its isolated compiler shard.
+From the workspace root with the pinned compiler on PATH, run the package and the matching host fixtures.
 
 ```sh
-.local/verify gitops test --show-output
-.local/verify gitops check
-.local/verify gitops lint
+export BLOOD_NO_VERDICT_CACHE=1
+scripts/build-queue.sh blood --frozen check packages/gitops packages/host
+scripts/build-queue.sh blood --frozen lint packages/gitops packages/host
+scripts/build-queue.sh scripts/test-native.sh packages/gitops packages/host/git_history_tests.blood packages/host/git_staging_tests.blood --timeout 150
 ```
 
-Run the same suite with `.local/verify gitops test --release` to exercise optimized code. The Blood tests use temporary repositories, fixture-only Git identities and an empty environment with Git restricted to file transport. A bare origin and second local clone exercise actual network-style branch, push, fetch and pull workflows offline. No test uses a developer checkout, account or live remote.
+Append `--release` to the test command to exercise optimized code. The Blood tests use temporary repositories, fixture-only Git identities and an empty environment with Git restricted to file transport. A bare origin and second local clone exercise branch, push, fetch and pull workflows offline. The [pairing table](../../parity/pairs/git.tsv) identifies the exact original and native tests and any differences in coverage.
 
 The protocol reference is Werk's `packages/protocol/src/host-api/{ipc-channels,ipc,inputs,types}.ts`. Test cases are adapted from these sources under `packages/host`.
 
