@@ -1,0 +1,87 @@
+/// Only the current persistent read path installs a retry budget. Discovery,
+/// writes, approved calls and run-scoped connectors use one attempt.
+namespace connectors
+
+priv service ReadBudget {
+    fn reserve() -> bool fails { Problem }
+}
+
+priv layer NoReadRetries: ReadBudget {
+    fn reserve() -> bool { false }
+}
+
+priv layer CurrentReadBudget(call: ReadCall): ReadBudget needs { std.sys.Fs } {
+    fn reserve() -> bool fails { Problem } {
+        if !call.shared { return true }
+        let path = receipt_path(call.root,call.cwd,"",false)
+        let lock = std.sys.Fs.lock_path(std.path.join(call.root,"mcp.lock")) catch { std.sys.IoError { .. } => fail settings_error() }
+        defer std.sys.Fs.Lock.release(move lock)
+        let receipt = read_receipt(path)?
+        let retries = receipt.retries ?? 0
+        if receipt.issued != call.issued || retries >= 3 { return false }
+        receipt.retries = .Some(retries + 1)
+        write_settings(path,std.json.encode(receipt))?
+        true
+    }
+}
+
+priv fn retry_date(value: str, now: u64) -> Option<u64> {
+    // IMF-fixdate. Reject partial and non-UTC values, including dates that
+    // would overflow the native timestamp.
+    let parts = value.split(" ")
+    let weekdays: Vec<str> = ["Mon,","Tue,","Wed,","Thu,","Fri,","Sat,","Sun,"]
+    if parts.len() != 6 || parts[5] != "GMT" || parts[1].len() != 2 || parts[3].len() != 4 ||
+        parts[4].len() != 8 || !weekdays.contains(parts[0]) { return .None }
+    let names = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+    let month = ""
+    for i in 0..names.len() {
+        if names[i] == parts[2] { month = if i < 9 { "0${i+1}" } else { "${i+1}" }; break }
+    }
+    if month.is_empty() { return .None }
+    let text = "${parts[3]}-$month-${parts[1]}T${parts[4]}Z"
+    let parsed = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => return .None }
+    if parsed.ns <= 0 { return .Some(0) }
+    let millis = (parsed.ns / 1_000_000).to_u64()
+    if millis <= now { return .Some(0) }
+    if millis - now > 1000 { return .None }
+    .Some(millis - now)
+}
+
+priv fn retry_delay(status: u64, header: str, retries: u64, now: u64) -> Option<u64> {
+    if retries >= 2 || (status != 408 && status != 429 && status != 502 && status != 503 && status != 504) {
+        return .None
+    }
+    let backoff: u64 = if retries == 0 { 200 } else { 400 }
+    if header.is_empty() {
+        if status == 429 { return .None }
+        return .Some(backoff)
+    }
+    if header.ends_with(" GMT") {
+        let .Some(delay) = retry_date(header,now) else { return .None }
+        return .Some(std.num.max(delay,backoff))
+    }
+    for i in 0..header.len() {
+        if header.byte(i) < '0' || header.byte(i) > '9' { return .None }
+    }
+    let seconds = std.num.parse_u64(header) ?? 2
+    if seconds > 1 { return .None }
+    .Some(std.num.max(backoff,seconds * 1000))
+}
+
+priv fn wait_retry(x: Exchange, reply: HttpResponse, attempts: u64) -> bool
+    needs { std.sys.Clock, Cancellation, ToolCheck, ReadBudget } fails { Problem } {
+    if x.phase != .Call || x.operation != .Tools || !x.readable.contains(x.target) { return false }
+    let .Some(delay) = retry_delay(reply.status,reply.retry_after,attempts,bw.now()) else { return false }
+    let until = deadline(delay)
+    if until >= x.limit { return false }
+    checkpoint()?
+    if !ReadBudget.reserve()? { return false }
+    ToolCheck.before_call()?
+    loop {
+        checkpoint()?
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until-now,10_000_000)))
+    }
+    true
+}

@@ -1,0 +1,116 @@
+namespace connectors
+
+priv struct RefreshFixture {
+    stop: std.sync.Atomic<u32>,
+    expired: std.sync.Atomic<u32>,
+    reached: std.sync.Atomic<u32>,
+    release: std.sync.Atomic<u32>,
+    mode: str
+}
+
+priv fn refresh_fixture(mode: str) -> RefreshFixture {
+    RefreshFixture { stop: std.sync.Atomic.new<u32>(0), expired: std.sync.Atomic.new<u32>(0),
+        reached: std.sync.Atomic.new<u32>(0), release: std.sync.Atomic.new<u32>(0), mode: mode.clone() }
+}
+
+priv fn renewal_setup(root: str, listener: std.os.Fd, kind: str = "auth") -> str
+    needs { std.sys.Net, std.sys.Fs } fails { Problem } {
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail bad_request() }
+    let url = "http://127.0.0.1:$port/$kind/mcp"
+    let entry = bw.put(local_login_config(url),"werkAccess",r#"{"events":["conveyor.run"]}"#)
+    if !bw.save(global_path(root),manifest(entry)) { fail settings_error() }
+    url
+}
+
+priv fn renewal_response(raw: str, port: u16, state: RefreshFixture, mut renewals: u64) -> str {
+    let head = "Content-Type: application/json\r\n"
+    if raw.starts_with("POST /token ") {
+        if !raw.contains("grant_type=refresh_token") {
+            return fixture_http("200 OK",head,r#"{"access_token":"access-one","refresh_token":"rotate-one","expires_in":3600}"#)
+        }
+        renewals += 1
+        if state.mode == "outage" { return fixture_http("503 Unavailable",head,r#"{"error":"temporarily_unavailable"}"#) }
+        if state.mode == "invalid" || !raw.contains("refresh_token=rotate-one") || (state.mode != "static" && renewals > 1) {
+            return fixture_http("400 Bad Request",head,r#"{"error":"invalid_grant"}"#)
+        }
+        if state.mode == "static" {
+            let next = if renewals == 1 { "access-two" } else { "access-three" }
+            return fixture_http("200 OK",head,"{\"access_token\":\"$next\",\"expires_in\":3600}")
+        }
+        return fixture_http("200 OK",head,r#"{"access_token":"access-two","refresh_token":"rotate-two","expires_in":3600}"#)
+    }
+    if !raw.starts_with("POST /auth/mcp ") && !raw.starts_with("POST /cimd/mcp ") { return oauth_fixture(raw,port) }
+    let number: u32 = if raw.contains("Authorization: Bearer access-one") { 1 }
+        else if raw.contains("Authorization: Bearer access-two") { 2 }
+        else if raw.contains("Authorization: Bearer access-three") { 3 }
+        else { 0 }
+    if number == 0 { return fixture_http("401 Unauthorized","","") }
+    let body = raw.split("\r\n\r\n")[1]
+    let method = bw.text(body,"method")
+    let id = bw.num(body,"id")
+    if method == "tools/list" {
+        let tools = r#"{"tools":[{"name":"lookup","inputSchema":{"type":"object","properties":{"n":{"type":"integer"}}},"annotations":{"readOnlyHint":true}}]}"#
+        return fixture_http("200 OK",head,reply(id,tools))
+    }
+    if method == "tools/call" {
+        let expired = state.expired.load(std.sync.Ordering.Acquire)
+        if number <= expired {
+            return fixture_http("401 Unauthorized",head,r#"{"error":"invalid_token"}"#)
+        }
+        let n = bw.num(bw.raw(bw.raw(body,"params"),"arguments"),"n")
+        let result = "{\"content\":[{\"type\":\"text\",\"text\":\"pong-$number-$n\"}]}"
+        return fixture_http("200 OK",head,reply(id,result))
+    }
+    fixture_answer(raw)
+}
+
+/// Hold one selected reply and continue accepting requests, allowing a later
+/// call to finish and rotate its token before the delayed 401 is delivered.
+priv fn serve_renewals(listener: std.os.Fd, state: RefreshFixture, paused: bool = false) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock } {
+    let seen: Vec<str> = []
+    let renewals: u64 = 0
+    let until = deadline(25_000)
+    while state.stop.load(std.sync.Ordering.Acquire) == 0 && std.sys.Clock.now() < until {
+        if paused && state.release.load(std.sync.Ordering.Acquire) > 0 { break }
+        let peer = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        let raw = fixture_read(peer)
+        seen.push(raw.clone())
+        let response = renewal_response(raw,std.sys.Net.local_port(listener) ?? 0,state,mut renewals)
+        let delay_denial = state.mode == "delayed" && response.starts_with("HTTP/1.1 401")
+        let delay_refresh = (state.mode == "parallel" || state.mode == "static") && raw.starts_with("POST /token ") &&
+            raw.contains("grant_type=refresh_token")
+        if !paused && (delay_denial || delay_refresh) && state.reached.load(std.sync.Ordering.Acquire) == 0 {
+            state.reached.store(1,std.sync.Ordering.Release)
+            let more = serve_renewals(listener,state,true)
+            for request in more { seen.push(request.clone()) }
+        }
+        std.sys.Net.send(peer,response) catch { std.sys.IoError { .. } => continue }
+    }
+    seen
+}
+
+priv fn ping_request(root: str, n: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Keyring } {
+    provide { std.sys.Env.Test } {
+        let result = call_granted(root,root,"",false,"read-only","api","lookup","{\"n\":$n}") catch {
+            Problem { message, .. } => return bw.err(message)
+        }
+        bw.ok(result)
+    }
+}
+
+priv fn ping_text(result: str) -> str {
+    bw.text(bw.at(bw.raw(bw.raw(result,"value"),"content"),0),"text")
+}
+
+priv fn tokens_seen(requests: Vec<str>) -> Vec<str> {
+    let values: Vec<str> = []
+    for request in requests {
+        if !request.starts_with("POST /token ") || !request.contains("grant_type=refresh_token") { continue }
+        values.push(query_field(request.split("\r\n\r\n")[1],"refresh_token"))
+    }
+    values
+}
