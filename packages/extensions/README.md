@@ -77,6 +77,7 @@ A declaration's `rpc` object maps method names to one of the following operation
 | `{"op":"storage.set","key":"body"}` | Store the argument payload. A declared `value` overrides the payload |
 | `{"op":"storage.delete","key":"body"}` or `{"op":"storage.all"}` | Delete a key or return the selected bucket |
 | `{"op":"effect","effect":{"kind":"open-panel","panelId":"note"}}` | Return a checked renderer request |
+| `{"op":"threads.draft"}` | Review a prompt for a new thread. Requires the `threads.draft` permission |
 | `{"op":"prompt","key":"body","scope":"workspace","prompt":{"kind":"prompt","title":"Edit"}}` | Return a one-shot request. A successful answer writes to the given key |
 
 Storage and prompt targets default to global scope. Workspace scope requires an explicit allowed ID. Keys are fixed by the declaration. Storage is bounded to 64 KiB per value, 256 keys and 512 KiB per bucket, 200 workspace buckets, and 16 MiB for the entire state document. Prompts expire after five minutes and are tied to the installation, content hash, active project and workspace. Switching projects leaves the prompt open. Respond from its original project. Plain prompt answers are ordinary data and must never be used for secrets.
@@ -90,6 +91,8 @@ Supported effect kinds are `notify`, `open-panel`, `close-panel`, `open-rail`, `
 For a web link, declare `{"op":"effect","effect":{"kind":"open-link","url":"https://example.com/"}}`. The desktop compares the returned address with the reviewed declaration, shows the normalized URL and waits for an explicit press. Users can choose the system browser, a tab or a side-by-side view for the window. A local tool uses `open-browser-tab`, requires `browser.open` and accepts only HTTP(S) on localhost, 127.0.0.1 or [::1]. The desktop asks for the current workspace grant on each press and passes `loopbackOnly` to the browser host. Neither effect accepts credentials in the URL.
 
 The desktop shows the highest-priority eligible composer banner and the most urgent thread badge. A banner action returns to the mod review screen and checks the latest contribution before asking for consent. The slot map lists each active mod once per contribution or declared permission.
+
+For a draft, pass `{"prompt":"Review PR 1","threadId":"t1"}` as the RPC payload. Both `threadId` and `projectId` are optional. The trimmed prompt must contain 1 to 50,000 UTF-16 code units. The desktop resolves the named thread's worktree within the chosen project, or defaults to the most recently used non-bot workspace. A separate press opens an unsent draft in a local checkout. Existing drafts are preserved. Cloud destinations need a cloud client.
 
 ## Review, storage and distribution
 
@@ -110,7 +113,7 @@ Keymaps support JSONC comments, trailing commas, strict fields, separate platfor
 
 The three appearance open calls and `modsOpenFolder` prepare paths even in headless mode and return an explicit error when desktop reveal is disabled. `BLOODYWERK_ALLOW_DESKTOP=1` enables Finder reveal on macOS or directory opening via `/usr/bin/xdg-open` on Linux, using fixed programs and structured arguments. Tests never invoke those programs. No native save or open picker is wired. Export returns its generated path. Import without base64 gives an error.
 
-Each RPC rescans current state. The call interface has no event sink, file watchers or telemetry. Refresh snapshots after changes. The host must present prompts and handle any approved UI interaction itself. The host supplies a read-only inventory of configured MCP servers and public authentication status for mod review. This inventory does not contact a server or include credentials. Thread and bot APIs, agent tool registration, MCP calls, direct network calls, executable host lifecycles, script evaluation and sandboxed HTML are unavailable. Unknown operations fail.
+Each RPC rescans current state. The call interface has no event sink, file watchers or telemetry. Refresh snapshots after changes. The host supplies a read-only inventory of configured MCP servers and public authentication status for mod review. This inventory does not contact a server or include credentials. Automatic thread creation, bot execution, agent tool registration, MCP calls, direct network calls, executable host lifecycles, script evaluation and sandboxed HTML are unavailable. Unknown operations fail.
 
 ## Source mapping and verification
 
