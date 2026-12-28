@@ -25,7 +25,7 @@ Keep the protected baseline outside the generated files. A single-platform candi
 
 ## Inputs
 
-The reference files are `upstream/werk.rev`, `upstream/files.tsv`, `parity/scenarios.tsv` and `upstream/contracts.tsv`. The reporter checks paths, areas and blobs against the test-file manifest. Use the reviewed inventory from `caseindex`, which verifies the scenario index against the source snapshot. The reporter cannot reconstruct a deleted declaration from its file's blob ID alone.
+The reference files are `upstream/werk.rev`, `upstream/files.tsv`, `parity/scenarios.tsv` and `upstream/contracts.tsv`. The reporter also reads [reviewed conditions](../caseguard/reviewed.tsv) and [platform exclusions](../../parity/exclusions.tsv). It checks paths, areas and blobs against the manifest. Manual exclusions apply even when importing evidence or checking a platform outside the selected scope. A newly excluded baseline pair stays pending and triggers a regression. Use the reviewed inventory from `caseindex`, which verifies the scenario index against the source snapshot. The reporter cannot reconstruct a deleted declaration from its file's blob ID alone.
 
 The evidence input is one UTF-8 TSV with this exact header. Each row has eight tab-separated fields, including the empty fields. Do not quote or escape the fields as CSV. Use a single line for the detail.
 
@@ -50,11 +50,11 @@ The runner determines whether the compared behaviors match. The report validates
 
 ## Denominators
 
-- **Behavioral pairs** equal the number of `test`, `skip` and `dynamic` declarations times the number of selected platforms. Each pair has exactly one status. Only `equivalent` enters the numerator. A skipped or unresolved dynamic declaration contributes one pending pair per platform, regardless of possible runtime expansion. The report makes no estimate of undiscovered behavior.
+- **Behavioral pairs** equal the number of `test`, `skip` and `dynamic` declarations times the number of selected platforms. Each pair has exactly one status. Only `equivalent` enters the numerator. Skip markers and dynamic declarations each contribute one pair per platform, regardless of possible runtime expansion. A skip row can accept measured evidence only on hosts allowed by a [reviewed literal condition](../caseindex/README.md#review-a-literal-platform-condition). Dynamic declarations and unreviewed skips stay pending. The report makes no estimate of undiscovered behavior.
 - **File coverage** counts each upstream test file once, including fixtures. Indexed files have at least one scenario or fixture row. Files with results have at least one non-pending behavioral pair. A fully equivalent file has behavioral cases and every one matches on every selected platform. Fixture rows appear in the evidence view and never enter behavioral totals.
 - **Public contracts** use separate operation, push-event and CLI-option denominators. Each contract also has one result per selected platform. Matching names alone receive no credit.
 
-The JSON schema is `1`. The top-level `pin` and `revision` apply to every valid row. `inventory` counts declarations once. `totals` aggregates the selected scope, `platforms` splits it, and `areas[].platforms` provides the feature breakdown. `files[].scenarios[].results` and `contracts[].results` hold individual outcomes. `unreported` is a subset of pending pairs without a valid record. These results have `reported: false`. An explicit pending row has `reported: true`. Empty optional reference and detail fields are omitted.
+The JSON schema is `1`. The top-level `pin` and `revision` apply to every valid row. `inventory` counts declarations once. `totals` aggregates the selected scope, `platforms` splits it, and `areas[].platforms` provides the feature breakdown. `files[].scenarios[].results` and `contracts[].results` hold individual outcomes. `unreported` is a subset of pending pairs without a valid record. These results have `reported: false`. An explicit pending row has `reported: true`. An approved skip expression appears in the optional `condition` field on the original scenario. Empty optional reference and detail fields are omitted.
 
 ## Regression gate
 
@@ -64,7 +64,7 @@ The optional baseline is a UTF-8 TSV of previously equivalent pairs, one pair pe
 platform	key
 ```
 
-Every selected baseline pair must still be equivalent. A missing measurement, downgrade, newly skipped case or removed key fails the gate even if new matches make the total increase. A platform run checks baseline losses only for that platform. All submitted evidence rows are validated, including rows outside the selected scope. Duplicate pairs invalidate every copy. Unknown keys, stale SHAs, invalid paths and non-pending claims for skipped, dynamic or fixture rows fail validation. Missing or rejected records remain pending for inventory keys. An unindexed test file remains visible and fails the gate.
+Every selected baseline pair must still be equivalent. A missing measurement, downgrade, newly skipped case or removed key fails the gate even if new matches make the total increase. A platform run checks baseline losses only for that platform. All submitted evidence rows are validated, including rows outside the selected scope. Duplicate pairs invalidate every copy. Unknown keys, stale SHAs, invalid paths and non-pending claims for ineligible hosts, unreviewed skips, dynamic or fixture rows fail validation. Missing or rejected records remain pending for inventory keys. An unindexed test file remains visible and fails the gate.
 
 | Exit | Meaning |
 | --- | --- |

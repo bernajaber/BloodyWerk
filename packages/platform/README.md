@@ -115,11 +115,10 @@ The package provider and shutdown hooks in the updater tests are offline simulat
 
 The upstream references are Werk’s desktop `electron-env.ts`, `cli-install.ts`, `full-disk-access.ts`, `keep-awake.ts`, `dev-data.ts`, `factory-reset.ts`, `browser.ts`, `updater.ts` and `voice.ts`, the host’s project handlers, `wsl.ts`, browser scripts, link-preview resolvers and voice handlers, and the protocol’s IPC and link-preview definitions. Fixture tests adapt examples from the desktop and host suites. They never start a native dialog, OS opener, WSL process, power inhibitor or live network request, inspect personal permissions, record audio or use real keys.
 
-Pairwerk accepts literal declarations. The following upstream lines have separate offline coverage and do not count toward the pair map. The three `update-label.test.ts` declarations use [desktop badge tests](../../apps/desktop/system_update_label_tests.blood).
+The [reviewed platform conditions](../../tools/caseguard/reviewed.tsv) allow four additional [CLI installation tests](cli_install_parity_tests.blood) on macOS and Linux. The two protected-location tests exercise simulated authorization and provide partial coverage. The following lines have separate offline coverage and stay outside the pair map. The three `update-label.test.ts` declarations use [desktop badge tests](../../apps/desktop/system_update_label_tests.blood).
 
 | File under `apps/desktop/test` | Guarded lines | Generated lines | Native coverage |
 | --- | --- | --- | --- |
-| `cli-install.test.ts` | 109, 152, 171, 233 | | [Approval, old links and PATH](cli_install_parity_tests.blood) |
 | `keep-awake.test.ts` | 248, 341, 361 | | [macOS and Linux inhibitors](power_hold_tests.blood) |
 | `updater.test.ts` | 275, 309, 385, 404 | 429, 690 | [macOS policy and shutdown](updater_parity_tests.blood), [AppImage rollback](update_image_tests.blood), [late replies](update_restart_tests.blood) |
 

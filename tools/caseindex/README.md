@@ -17,7 +17,7 @@ The pin contains 3,608 `test` calls, 500 `it` calls and 15 context subtests. The
 
 ## Check a checkout
 
-Run from the repository root with the pinned Blood toolchain and its dependencies already present. The tool needs no additional packages.
+Run from the repository root with the pinned Blood toolchain and its dependencies already present. The tool uses the local [caseguard](../caseguard) package and needs no external dependencies.
 
 ```sh
 mkdir -p build/bin
@@ -37,6 +37,20 @@ cmp parity/scenarios.tsv build/scenarios.tsv
 ```
 
 Each manifest test file must match its Git blob ID. The tool hashes `blob `, the decimal byte count, a NUL and the original bytes with Git's SHA-1 format before decoding. A line-ending conversion, omitted helper or stale fixture invalidates generation. Files outside the manifest's test entries are ignored. All commands are read-only and write results to stdout only after checking the entire input. Errors go to stderr and return a nonzero status.
+
+## Review a literal platform condition
+
+A test marked [skip](../../parity/scenarios.tsv) keeps its original ID, declaration, kind and place in the totals. To list candidates for a platform-specific run, use the same clean, pinned source extraction.
+
+~~~sh
+build/bin/caseindex guards .local/werk > build/platform-guards.tsv
+~~~
+
+Each candidate line contains the seven original fields and a normalized skip expression. The parser accepts only direct, top-level Node tests with a literal name, a single inline skip option and a simple block callback. The option must compare process.platform with a literal darwin, linux or win32 using strict equality or inequality. Shared option objects, wrappers, additional conditions, nested tests, context skips and files with other uses of process stay pending. The command reads verified source as data and runs no JavaScript.
+
+Review the whole test file, including the setup, imports, cleanup, possible changes to process.platform and the needs of its platform fixtures. For an approved test, copy only its data line into [the reviewed list](../caseguard/reviewed.tsv). Preserve the exact tabs and final newline. Add a reviewed pair and any necessary [platform exclusions](../../parity/exclusions.tsv). Keep the original declaration table and snapshot unchanged when only adding an opt-in.
+
+The ordinary verify command checks every opt-in against the scenario table. Supplying the source directory also checks the expression against the pinned bytes. Rerun that check after changing the list. A changed title, line or blob requires review. During an upstream refresh, regenerate the scenario table first, list the new candidates, then remove or replace stale approvals before running the stamp command. A measured match still requires the exact reference and native tests to pass.
 
 ## Review a candidate before accepting it
 
