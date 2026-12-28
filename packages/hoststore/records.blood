@@ -1,0 +1,201 @@
+/// The records image is the transaction boundary for related collections.
+/// Bindings, path validation and repair policy are owned by workspace.
+namespace hoststore
+
+@derive(Eq)
+pub struct StoredRecord {
+    pub kind: str,
+    pub id: str,
+    pub rev: u64,
+    pub data: str,
+    pub removed: bool = false,
+}
+
+pub struct RecordChange {
+    pub kind: str,
+    pub upsert: Vec<str> = [],
+    pub remove: Vec<str> = [],
+    pub order: Vec<str> = [],
+}
+
+pub struct Records {
+    priv store: Storage,
+    priv head: Head,
+    priv entries: Vec<StoredRecord>,
+    priv epoch_id: u64,
+}
+
+priv const CATALOG: str = "records"
+priv const RECORD_KEY: str = "workspace"
+
+priv fn record_id(kind: str, id: str) -> str fails { Failure } {
+    if !simple_id(kind) || id.is_empty() || id.len() > 2048 || id.contains("\0") { fail problem("Invalid workspace record key.") }
+    "$kind/$id"
+}
+
+priv fn packed_record(row: StoredRecord) -> str {
+    let fields = "\"kind\":${bw.q(row.kind)},\"id\":${bw.q(row.id)},\"rev\":${row.rev},\"removed\":${row.removed}"
+    "{$fields,\"data\":${row.data}}"
+}
+
+priv fn unpacked_records(image: Image) -> Vec<StoredRecord> fails { Failure } {
+    let records: Vec<StoredRecord> = []
+    let seen = Set.new<str>()
+    for row in image_rows(image, CATALOG) {
+        let item = StoredRecord {
+            kind: bw.text(row,"kind"), id: bw.text(row,"id"), rev: bw.num(row,"rev"),
+            data: bw.raw(row,"data"), removed: bw.flag(row,"removed")
+        }
+        if item.rev == 0 || !seen.insert(record_id(item.kind,item.id)?) { fail corruption() }
+        if item.removed {
+            if item.data != "null" { fail corruption() }
+        } else if bw.text(item.data,"id") != item.id || bw.num(item.data,"rev") != item.rev { fail corruption() }
+        records.push(item)
+    }
+    records
+}
+
+priv fn read_records(mut store: Storage, stamp: u64) -> Image needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    load_image(mut store, RECORD_KEY, Read { columns: [CATALOG.clone()], cached_stamp: stamp })?
+}
+
+pub fn open_records(store: Storage) -> Records needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let active = store.clone()
+    let epoch = active.epoch()?
+    let image = read_records(mut active, 0)?
+    let entries = unpacked_records(image)?
+    Records { store: active, head: image.head.clone(), entries, epoch_id: epoch }
+}
+
+pub fn Records.epoch(records: Records) -> u64 { records.epoch_id }
+
+pub fn Records.rows(records: Records, kind: str) -> Vec<str> {
+    let visible: Vec<str> = []
+    for entry in records.entries {
+        if !entry.removed && entry.kind == kind { visible.push(entry.data.clone()) }
+    }
+    visible
+}
+
+pub fn Records.tombstones(records: Records, kind: str) -> Vec<str> {
+    let gone: Vec<str> = []
+    for entry in records.entries { if entry.kind == kind && entry.removed { gone.push(entry.id.clone()) } }
+    gone
+}
+
+priv fn versions(rows: Vec<StoredRecord>) -> Map<str,u64> {
+    let revs = Map.new<str,u64>()
+    for row in rows { revs.insert("${row.kind}/${row.id}", row.rev) }
+    revs
+}
+
+pub fn Records.ensure_fresh(mut records: Records) -> Vec<StoredRecord> needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let latest = read_records(mut records.store, records.head.stamp)?
+    if latest.head.stamp == records.head.stamp { return [] }
+    let rows = unpacked_records(latest)?
+    let known = versions(records.entries)
+    let changed: Vec<StoredRecord> = []
+    for entry in rows {
+        if (known.lookup("${entry.kind}/${entry.id}") ?? 0) != entry.rev { changed.push(entry.clone()) }
+    }
+    records.head = latest.head.clone()
+    records.entries = move rows
+    changed
+}
+
+/// An order is a preference among the explicitly listed IDs. In
+/// particular it conveys no deletion of a concurrent writer's additions.
+priv fn reorder(rows: Vec<StoredRecord>, change: RecordChange) -> Vec<StoredRecord> fails { Failure } {
+    if change.order.is_empty() { return rows.clone() }
+    let current = Map.new<str,StoredRecord>()
+    for row in rows { if row.kind == change.kind && !row.removed { current.insert(row.id.clone(),row.clone()) } }
+    let result: Vec<StoredRecord> = []
+    let seen = Set.new<str>()
+    for id in change.order {
+        if !seen.insert(id.clone()) { fail problem("A workspace order lists the same record twice.") }
+        if current.lookup(id) is .Some(row) { result.push(row) }
+    }
+    for row in rows {
+        if row.kind != change.kind || row.removed || !seen.contains(row.id) { result.push(row.clone()) }
+    }
+    result
+}
+
+priv fn apply_changes(rows: Vec<StoredRecord>, base: Map<str,u64>, batch: Vec<RecordChange>) -> Vec<StoredRecord> fails { Failure } {
+    let merged = rows.clone()
+    let touched = Set.new<str>()
+    for change in batch {
+        let index = Map.new<str,u64>()
+        for i in 0..merged.len() {
+            if merged[i].kind == change.kind { index.insert(merged[i].id.clone(),i) }
+        }
+        for i in 0..change.upsert.len() + change.remove.len() {
+            let removing = i >= change.upsert.len()
+            let raw = if removing { "null" } else { sanitize_json(change.upsert[i])? }
+            let id = if removing { change.remove[i-change.upsert.len()].clone() } else { bw.text(raw,"id") }
+            let key = record_id(change.kind,id)?
+            if !touched.insert(key.clone()) { fail problem("More than one edit for a workspace record.") }
+            let at = index.lookup(id) ?? merged.len()
+            let current = if at == merged.len() { 0u64 } else { merged[at].rev }
+            if current != (base.lookup(key) ?? 0) || current == std.u64.MAX { fail conflict() }
+            if removing && (current == 0 || merged[at].removed) { continue }
+            let rev = current + 1
+            let body = if removing { "null" } else { bw.put(raw,"rev","$rev") }
+            let record = StoredRecord { kind: change.kind.clone(), id, rev, data: body, removed: removing }
+            if at == merged.len() { merged.push(record) } else { merged[at] = record }
+        }
+        merged = reorder(merged, change)?
+    }
+    merged
+}
+
+/// Repair batches use guard_snapshot so both halves either apply to the
+/// observed snapshot together or remain available to retry on next load.
+pub fn Records.commit(mut records: Records, batch: Vec<RecordChange>, guard_snapshot: bool = false)
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let expected = versions(records.entries)
+    let stamp = records.head.stamp
+    for _ in 0..8 {
+        let _ = records.ensure_fresh()?
+        if guard_snapshot && records.head.stamp != stamp { fail conflict() }
+        let merged = apply_changes(records.entries, expected, batch)?
+        if merged == records.entries { return }
+        let saved: Vec<str> = []
+        let incoming: Vec<str> = []
+        for row in records.entries { saved.push(packed_record(row)) }
+        for row in merged { incoming.push(packed_record(row)) }
+        let desired = records.head.clone()
+        desired.version = desired.stamp + 1
+        let head = publish(mut records.store, desired, [changed_tail(CATALOG,saved,incoming)]) catch {
+            error => {
+                if error.code == "RevConflict" { continue }
+                fail error
+            }
+        }
+        records.head = move head
+        records.entries = move merged
+        return
+    }
+    let _ = records.ensure_fresh()?
+    fail conflict()
+}
+
+pub fn Storage.write_document(mut store: Storage, name: str, json: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let clean = sanitize_json(json)?
+    if name.is_empty() { fail problem("Missing document name.") }
+    let head = load_image(mut store, "d/$name", Read {})?.head
+    head.version = head.stamp + 1
+    let _ = publish(mut store, head, [Tail { column: "documents", rows: [clean.clone()] }])?
+    if name == "settings.json" && !store.mirror.is_empty() {
+        save_file(store.mirror, clean, 64 * 1024 * 1024)?
+    }
+}
+
+pub fn Storage.document(mut store: Storage, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    if name.is_empty() { fail problem("Missing document name.") }
+    let image = load_image(mut store, "d/$name", Read { columns: ["documents"] })?
+    let rows = image_rows(image, "documents")
+    if rows.len() > 1 { fail corruption() }
+    if rows.is_empty() { .None } else { .Some(rows[0].clone()) }
+}

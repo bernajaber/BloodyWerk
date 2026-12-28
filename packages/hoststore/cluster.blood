@@ -1,0 +1,210 @@
+/// Local PostgreSQL installation and ownership checks. Process inspection is
+/// supplied by the owner of the cluster. A stale PID alone never grants
+/// permission to stop a process.
+namespace hoststore
+
+@derive(Show)
+pub struct Failure {
+    pub code: str,
+    pub message: str,
+}
+
+priv fn problem(message: str) -> Failure {
+    Failure { code: "storage", message: message.clone() }
+}
+
+pub fn embedded_package(platform: str, arch: str) -> str fails { Failure } {
+    let linux: Vec<str> = ["x64", "arm64", "arm", "ia32", "ppc64"]
+    if platform == "win32" && arch == "x64" { return "@embedded-postgres/windows-x64" }
+    if (platform == "darwin" && (arch == "arm64" || arch == "x64")) ||
+       (platform == "linux" && linux.contains(arch)) {
+        return "@embedded-postgres/$platform-$arch"
+    }
+    fail problem("Unsupported platform/arch for embedded Postgres: $platform/$arch")
+}
+
+/// Only a missing marker means a new cluster. An inaccessible marker,
+/// symlink or unreadable version must not trigger initialization.
+pub fn check_cluster(dir: str) needs { std.sys.Fs } fails { Failure } {
+    let file = std.path.join(dir, "PG_VERSION")
+    let data = std.sys.Fs.read_regular_bounded_nofollow(file, 64) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        std.sys.IoError { .. } => fail problem("Could not read the local PostgreSQL version.")
+    }
+    let v = data.to_str() catch { std.Malformed { .. } => fail problem("Invalid local PostgreSQL version.") }
+    if v.trim() != "17" {
+        fail problem("This cluster needs a database upgrade. Open it once in n8n Werk 0.1.56 to 0.1.78, then update again.")
+    }
+}
+
+/// Refuse to change a hard-linked or shared binary. The installer
+/// may have left it readable but without the owner execute bit.
+pub fn ensure_executable(file: str, platform: str) needs { std.sys.Fs, std.os.Libc } fails { Failure } {
+    if platform == "win32" { return }
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => fail problem("Cannot open the bundled executable.")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => fail problem("Cannot inspect the bundled executable.")
+    }
+    if info.kind != .File { fail problem("A regular executable is required.") }
+    if (info.mode & 0o100) != 0 { return }
+    if info.nlink != 1 || (info.mode & 0o7022) != 0 {
+        fail problem("Cannot update permissions on a shared executable.")
+    }
+    std.os.fchmod(fd.borrow().raw_fd(), (info.mode.to_u32() & 0o777) | 0o555) catch {
+        std.os.Errno { .. } => fail problem("Cannot enable the bundled executable.")
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Ownership { Match, Other, Unknown }
+
+pub struct ProcessIdentity {
+    pub command: str,
+    pub directory: str = "",
+}
+
+pub enum ProcessState { Gone, Live(ProcessIdentity), Unknown }
+
+priv fn drive_path(value: str) -> bool {
+    value.starts_with("\\\\") || (value.len() >= 3 && std.text.is_ascii_alpha(value.byte(0)) &&
+        value.byte(1) == ':' && (value.byte(2) == '\\' || value.byte(2) == '/'))
+}
+
+priv fn normal_dir(value: str) -> str {
+    let path = if drive_path(value) { std.text.ascii_lower_str(value).replace("\\", "/") }
+               else { value.replace("\\", "/") }
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+/// Keep entire UTF-8 spans while removing paired quotes. A truncated
+/// command line gives no evidence about the data directory.
+priv fn command_args(command: str) -> Vec<str> {
+    if command.contains("\0") { return command.split("\0") }
+    let args: Vec<str> = []
+    let quote: u8 = 0
+    let token = ""
+    let start: u64 = 0
+    for i in 0..command.len() {
+        let ch = command.byte(i)
+        if quote != 0 {
+            if ch != quote { continue }
+            token.push(command[start..i])
+            quote = 0
+            start = i + 1
+        } else if ch == '"' || ch == 39 {
+            token.push(command[start..i])
+            quote = ch
+            start = i + 1
+        } else if std.text.is_ascii_space(ch) {
+            token.push(command[start..i])
+            if !token.is_empty() { args.push(token.clone()); token = "" }
+            start = i + 1
+        }
+    }
+    if quote != 0 { return [] }
+    token.push(command[start..command.len()])
+    if !token.is_empty() { args.push(token) }
+    args
+}
+
+pub fn postgres_command(command: str) -> bool {
+    let args = command_args(command)
+    if args.is_empty() { return false }
+    let exe = std.text.ascii_lower_str(args[0].replace("\\", "/"))
+    exe == "postgres" || exe == "postgres.exe" || exe.ends_with("/postgres") || exe.ends_with("/postgres.exe")
+}
+
+priv fn data_arg(args: Vec<str>) -> str {
+    if args.len() < 2 { return "" }
+    let value = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-D" || arg == "--pgdata" {
+            i += 1
+            if i == args.len() || !value.is_empty() { return "" }
+            value = args[i].clone()
+        } else if arg.starts_with("--pgdata=") || arg.starts_with("-D") {
+            if !value.is_empty() { return "" }
+            let n = if arg.starts_with("-D") { 2u64 } else { 9u64 }
+            value = arg[n..arg.len()].clone()
+        }
+        i += 1
+    }
+    value
+}
+
+/// Flat POSIX process listings lose argument boundaries around spaces.
+pub fn classify_directory(process: ProcessIdentity, dir: str, resolved: str) -> Ownership {
+    let cmd = process.command.trim()
+    let exact = cmd.contains("\0") || cmd.contains("\"") || cmd.contains("'") || drive_path(cmd)
+    let raw = if exact { data_arg(command_args(cmd)) } else { process.directory.clone() }
+    if raw.is_empty() { return .Unknown }
+    let found = normal_dir(raw)
+    if found == normal_dir(dir) || found == normal_dir(resolved) { .Match } else { .Other }
+}
+
+@derive(Copy, Eq)
+pub enum LockState { Clear, Removed, Owned(u64), Uncertain }
+
+priv fn lock_text(path: str) -> Option<str> needs { std.sys.Fs } fails { Failure } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 4096) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { .. } => fail problem("Unable to inspect the PostgreSQL lock.")
+    }
+    .Some(data.to_str() catch { std.Malformed { .. } => fail problem("Invalid PostgreSQL lock.") })
+}
+
+priv fn pid_state(content: str, dir: str, resolved: str, probe: (u64) -> ProcessState) -> LockState {
+    let lines = content.split("\n")
+    if lines.len() < 2 || lines[1].trim().is_empty() { return .Uncertain }
+    let pid = std.num.parse_u64(lines[0].trim()) ?? 0
+    if pid == 0 || pid > 2_147_483_647 { return .Uncertain }
+    // A copied live lock names the original directory. It never
+    // authorizes a shutdown in either directory.
+    let recorded = normal_dir(lines[1].trim())
+    if recorded != normal_dir(dir) && recorded != normal_dir(resolved) &&
+       (std.path.is_abs(lines[1].trim()) || drive_path(lines[1].trim())) { return .Removed }
+    match probe(pid) {
+        .Gone => .Removed
+        .Unknown => .Uncertain
+        .Live(process) => {
+            let name = process.command
+            if name.trim().is_empty() { return .Uncertain }
+            if !postgres_command(name) {
+                // Unquoted process listings may truncate an installation
+                // path containing spaces. Only trust an exact executable.
+                if name.contains("\0") || (!name.contains(" ") && !name.contains("\"")) { return .Removed }
+                return .Uncertain
+            }
+            match classify_directory(process, dir, resolved) {
+                .Match => .Owned(pid)
+                .Other => .Removed
+                .Unknown => .Uncertain
+            }
+        }
+    }
+}
+
+/// Serialize local launchers and recheck the file after the liveness
+/// probe. A replacement lock always belongs to the next startup attempt.
+pub fn clear_stale_pid(dir: str, probe: (u64) -> ProcessState) -> LockState needs { std.sys.Fs } fails { Failure } {
+    let resolved = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => fail problem("Missing database folder.") }
+    let file = std.path.join(resolved, "postmaster.pid")
+    let guard = std.sys.Fs.lock_path("${resolved}.startup-lock") catch {
+        std.sys.IoError { .. } => fail problem("Cannot lock the PostgreSQL data folder.")
+    }
+    defer guard.release()
+    let .Some(before) = lock_text(file)? else { return .Clear }
+    let state = pid_state(before, dir, resolved, probe)
+    if lock_text(file)? != .Some(before) { return .Uncertain }
+    if state == .Removed {
+        std.sys.Fs.remove(file) catch { std.sys.IoError { .. } => fail problem("Cannot retire a stale PostgreSQL lock.") }
+    }
+    state
+}
