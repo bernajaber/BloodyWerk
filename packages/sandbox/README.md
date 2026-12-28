@@ -178,7 +178,7 @@ discovery skips links. Reads check identity and metadata before and after I/O.
 For concurrent calls provide `sandbox.FileSession` once and use
 `execute_in_session` with a `FileContext` containing the same host-supplied
 `cwd`, `policy`, `approved` and `review` fields. The last two default to
-false. The single-call `execute` creates its own session.
+false. The six-argument `execute` shares the same queue within the supplied `FileSystem` scope.
 `file_key` returns the normalized absolute lexical key for a valid file
 tool input, folding case on macOS and Windows. A missing key means the
 host cannot assume independence. Keys neither access nor authorize files.
