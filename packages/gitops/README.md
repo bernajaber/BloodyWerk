@@ -87,7 +87,7 @@ Six additional RPCs connect the synchronous package to its host. The [host integ
 | `setGitThreads([[{id,title,events,busy?}, …]])` | Replace the active checkout's thread snapshot, using its resolved folder as `cwd`. Supply successful CoreEvent tool edits and refresh busy flags as turns change. Use `[[]]` to clear it. |
 | `listGitJobs([project])` | Read waiting and running Git jobs from the project's main folder. |
 | `listGitJobOutcomes([project])` | Read recent host-recorded outcomes in completion order. |
-| `pollCheckout([])` | Use the same `cwd` as `watchCheckout` and emit `checkoutChanged` when this returns true. There is one replaceable watch per profile. |
+| `pollCheckout([])` | Direct provider callers supply the original `cwd` and emit `checkoutChanged` on a true result. The host resolves the saved checkout ID through the workspace on each poll, so a client may poll from another folder. Each profile has one replaceable watch. |
 
 The host owns thread creation, movement, archival, cancellation and notifications. Refresh thread snapshots in both the main and linked project folders before a merge or swap, and in the affected folder before a sync or removal. Without a thread snapshot, Git sees no shared ownership or busy turns. Queued operations are persisted until the host calls `gitJob` with `run` after affected turns stop, or `remove` to cancel. Jobs sharing a checkout run in request order. A worktree merge also holds Local. A queued pull is reused for repeated requests. Running is synchronous. A claimed job is removed before execution so a failed mutation is never automatically replayed. The host must refresh the checkout after a queued run or failure.
 

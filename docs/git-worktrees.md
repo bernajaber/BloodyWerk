@@ -21,6 +21,10 @@ Creation also accepts an existing local or remote branch, an empty input for an 
 
 **Check the entire result before retrying.** A `blocked` result describes a required commit or Local branch switch. Reissue the operation with `commit` or `switchMain` enabled only after confirming that choice. `commit:true` permits a work-in-progress commit of outstanding changes. `conflicts` identifies unresolved paths. Use `getConflicts`, `resolveConflict`, `finishConflicts` or `abortConflicts` in the affected Place. Check `warnings` for retained stashes, unmerged branches, or a merged source that could not be closed.
 
+## Watching a checkout
+
+Call `watchCheckout([threadId])` or `watchCheckout([place])`, then call `pollCheckout([])` from any host working directory. A true result means the checkout or its contents changed since the last successful poll. A thread watch follows its current workspace assignment, including a move back to Local. A watch on an explicit Place fails if that worktree closes. Use `unwatchCheckout([])` to stop watching, or start a new watch to replace the current one. Each local profile holds one watch.
+
 ## Carrying edits with a thread
 
 Switching a thread normally leaves its edits in the original checkout. The worktree approval card can request that the reviewed files come along. This option is available only through explicit approval of a local switch or creation. The host checks the running thread, both checkout identities, branch tips, staged entries and working file contents again before moving anything. Other active turns or Git jobs on either checkout block the move.
