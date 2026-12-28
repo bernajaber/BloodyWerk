@@ -228,8 +228,11 @@ run_module() {
                 apps/desktop/test/account-manager.test.ts|apps/desktop/test/window-bounds.test.ts)
                     # The CommonJS desktop imports host canvas assets. Let
                     # Node install Werk's raw hooks in the test process.
+                    # The child's namedExports deprecation would become a
+                    # diagnostic TAP record on stdout. Preserve strict TAP
+                    # parsing and all test names, results, plans and exits.
                     test_isolation=process
-                    set -- --experimental-test-module-mocks
+                    set -- --experimental-test-module-mocks --disable-warning=DeprecationWarning
                     ;;
                 apps/desktop/test/preview.test.ts|apps/desktop/test/browser-navigation.test.ts|\
                 apps/desktop/test/cli-install.test.ts|apps/desktop/test/keep-awake.test.ts|apps/desktop/test/updater.test.ts)
