@@ -90,7 +90,46 @@ priv fn apply_warm_metadata(store: Store, root: str) -> bool
     (batch.projects.is_empty() && batch.threads.is_empty()) || apply_warm_batch(root, batch)
 }
 
-priv fn publish_warm_change(config: Config, account: str, now: u64, mut reply: Response)
+/// On an already current host a thread-only POST does not have to open
+/// untouched objects. Only the server-generated writtenIds can enter this
+/// path. An earlier unacknowledged change still requires a full restore.
+priv fn apply_written_histories(store: Store, root: str, written: Vec<str>) -> bool
+    needs { DataIO, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let .Some(metadata) = store.db.collections.get_view("threads") else { return true }
+    let native = workspace.cloud_index(root) ?? return false
+    let positions = Map.new<str, u64>()
+    for i in 0..native.threads.len() { positions.insert(native.threads[i].id.clone(), i) }
+    let busy = Set.new<str>()
+    for id in native.busy { let _ = busy.insert(id.clone()) }
+    let batch = workspace.CloudBatch {}
+    let size: u64 = 0
+    for id in written {
+        // A first upload can arrive before its metadata. The metadata
+        // commit will install the new thread when its project is known.
+        let .Some(row) = metadata.get_view(id) else { continue }
+        if busy.contains(id) { return false }
+        let .Some(entry) = store.db.threads.get_view(id) else { return false }
+        let events = bw.raw(thread_data(store, id)?, "events")
+        let data = "{\"version\":1,\"messages\":[],\"events\":$events}"
+        let write = workspace.CloudWrite { id: id.clone(), row: row.to_owned(), data }
+        if positions.lookup(id) is .Some(i) {
+            write.revision = native.threads[i].revision.clone()
+            write.expected = native.threads[i].row.clone()
+            write.rewrite = !entry.native_base.is_empty()
+            write.prior_events = entry.native_base.clone()
+        }
+        size += write.data.len()
+        batch.logs.push(write)
+        if batch.logs.len() == 25 || size >= 16 * MIB {
+            if !apply_warm_batch(root, batch) { return false }
+            batch = workspace.CloudBatch {}
+            size = 0
+        }
+    }
+    batch.logs.is_empty() || apply_warm_batch(root, batch)
+}
+
+priv fn publish_warm_change(config: Config, account: str, mut store: Store, current: bool, mut reply: Response)
     needs { DataIO, std.sys.Clock, std.sys.Random, Dispatch } fails { Problem } {
     if !valid_id(account) { fail server_error() }
     let root = account_root(config, account)
@@ -100,11 +139,19 @@ priv fn publish_warm_change(config: Config, account: str, now: u64, mut reply: R
     }
     if !(info.kind is .File) || info.nlink != 1 { fail server_error() }
     let (_, cwd) = host_paths(config, account)?
-    let store = open_store(config, account, now)?
     if !store.db.pending_workspace { return }
-    if !restore_workspace(mut store, root)? {
+    let ready = if current {
+        let ids = strings(bw.raw(body_text(reply.body)?, "writtenIds"))?
+        apply_written_histories(store, root, ids)?
+    } else { restore_workspace(mut store, root)? }
+    if !ready {
         reply.headers.push("X-Bloodywerk-Workspace: conflict\r\n")
         return
+    }
+    if store.db.pending_workspace {
+        clear_warm_bases(mut store)
+        store.db.pending_workspace = false
+        store.dirty = true
     }
     commit_store(store)?
     workspace_push(mut reply, account, root, cwd)
@@ -116,14 +163,16 @@ priv fn account_sync_route(config: Config, who: Principal, req: Request, body: [
     if who.operator || config.sign_in == "pairing" || !valid_id(who.account) {
         fail problem(403, "An account session is required.")
     }
-    let reply = sync_route(config, who, req, body, now)?
+    let store = open_store(config, who.account, now)?
+    let current = req.path == "/api/sync/threads" && !store.db.pending_workspace && !store.workspace_stale
+    let reply = commit_sync_request(mut store, who, req, body)?
     if req.method == "POST" && !reply.pushes.is_empty() &&
         (req.path == "/api/sync/threads" ||
             (req.path == "/api/sync/meta" && bw.num(body_text(reply.body)?, "records") > 0)) {
         // The transport is already committed. A local cache or subscriber
         // failure must not encourage a replay. Its durable pending bit makes
         // the next native request retry the refresh.
-        publish_warm_change(config, who.account, now, mut reply) catch {
+        publish_warm_change(config, who.account, mut store, current, mut reply) catch {
             Problem { .. } => reply.headers.push("X-Bloodywerk-Workspace: pending\r\n")
         }
     }
