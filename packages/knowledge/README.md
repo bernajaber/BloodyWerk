@@ -37,6 +37,7 @@ All public functions have no `fails` clause. Except for the raw helpers in the l
 | `memory_calls(root)` | Recent model calls in completion order | Fs |
 | `classify_candidates(root, input)` | Ordered labels and token usage | Fs, Clock, host-provided `MemoryModel` |
 | `review_project_threads(root, input)` | Suggested facts and reversals for one batch | Fs, Clock, host-provided `MemoryModel` |
+| `project_discovery(root, name, args)` | Discovery IPC against the host's current workspace and UI event streams | Fs, Clock, Random, `ProjectHistory` and `ProjectReviewer` |
 | `watch_submit(root, settings, input)` | One decision per candidate, in caller order | Fs, Clock, Random, host-provided `MemoryModel` |
 | `watch_agent(root, settings, input)` | A single write decision or `null` when the tool retains control | Fs, Clock, Random, host-provided `MemoryModel` |
 | `watch_event(mut watch, root, settings, thread, event)` | Next review deadline and decisions for one live thread | Fs, Clock, Random, host-provided `MemoryModel` |
@@ -78,6 +79,10 @@ The optional `MemoryModel` service lets the host supply `generate(request)`, `ca
 `memory_model` takes descriptors with `id`, `providerId` and `modelId`. Settings can supply `observerModel`, `smallModel`, `providerSmall`, `catalog` and enabled `models`. The host marks connected choices with `connected` and failed resolutions with `unavailable`. Keep credentials in the host.
 
 Classification takes `items` with scope, text and optional source in `from`, plus optional `project`, `topics` and `memory` rows with id and text. Calls run serially in batches of twelve. A malformed batch gets one retry in two halves. A failed half fails the whole operation. Review takes pre-screened `threads` with id, title and text in chronological order, `known` strings, `noted` rows with id and text, and a `max` fact count. Neither method can modify the memory store.
+
+The optional `project_discovery` dispatcher accepts the same four discovery names and argument arrays as `call`. Provide `ProjectHistory` with a current membership snapshot from `workspace()`, UI events from `thread_events(id)`, extra protected values from `secret_values()`, model readiness from `review_available(project)`, and handlers for `abort_review(token)` and `push(name, data)`. Use `DiscoveryModel` as the `ProjectReviewer` layer with a `MemoryModel` service. The host should stop the generation matching the request's `runId` when asked to abort.
+
+Discovery considers at most 90 visible threads to find up to 30 answered conversations. It sends at most 6,000 characters per thread and 24,000 per call, using aliases in chronological order. It returns up to 20 candidates newest first. A later batch can mark a reversal even after reaching the limit. Neither review nor closing a review saves a candidate. Confirming selections checks current membership again. Route all four methods through the same dispatcher for consistent cancellation and access checks.
 
 ### Model-assisted watch
 
