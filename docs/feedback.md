@@ -2,6 +2,14 @@
 
 Native host delivery is **off by default**. Opening a diagnostic preview never sends a request. The host only posts in response to a validated `submitFeedback` or `requestInterview` invocation with delivery explicitly enabled. The local telemetry preference has no effect on these requests.
 
+## Signing up for an interview
+
+When the host has enabled feedback, open **Settings → System → Diagnostics** to review the interview invitation. Each window offers one invitation in Diagnostics. Closing it or choosing **No thanks** leaves a separate sign-up button available. Smoke runs and snapshots never show a form.
+
+Only **Send name and email** queues a request. The host receives the trimmed name, email address and a new submission UUID. Retrying the same details keeps the UUID, and editing either field changes it. Closing the form clears the draft. A request already in progress can still finish. A late reply leaves any newer draft alone.
+
+The last 16 anonymous form transitions stay in window memory. Their flow IDs are separate from the submitted UUID. These transitions contain no names, email addresses or diagnostics and are never saved or reported.
+
 ## Reviewing diagnostics
 
 `previewFeedbackReport` accepts an empty argument list. The response contains the report and a local `reportId`. A feedback request needs a category of `bug`, `idea`, or `other` and a trimmed comment of 1–10,000 UTF-16 code units. A caller can supply a UUID as `submissionId` to correlate the receipt.
