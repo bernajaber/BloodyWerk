@@ -2,6 +2,8 @@
 
 Run this check with the Blood desktop and its sibling worker built from the same revision. It creates a temporary project, operates a native offscreen window, launches the real desktop twice and saves reviewable evidence. It uses a private loopback model and requires no provider credentials, accessibility permission or display capture.
 
+For matching runs against the pinned hidden Werk renderer on Apple Silicon, use the [paired desktop check](../tools/uipair/README.md).
+
 ## Run on macOS or Linux
 
 From the repository root, after the normal desktop build and platform setup, use the pinned compiler on your path. On Linux keep the regular build environment, including `BLOOD_CC` from the repository's wgpu setup. Use Mesa lavapipe as in the existing Linux smoke test.
