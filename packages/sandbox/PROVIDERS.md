@@ -114,3 +114,21 @@ the combined output, with complete UTF-8 characters at both cuts.
 Timeout reports an absent exit code. Cancellation of a direct program
 reports `ABORT_ERR`. A failed open has no handle to release. After a
 provider accepts a command, a stream failure never replays that command.
+
+### Terminals
+
+Install `BoxTerminals` only for a backend that supports terminal handles.
+The host owns a `PtyRegistry` and supplies its trusted owner ID on every
+operation. A successful open consumes a slot. Call `exited` on natural
+completion, `kill` to retire one live handle or `close` to retire all of
+an owner's handles. Closing the entire registry is safe to repeat. The
+default is 16 terminals per owner with a total limit of 256 per registry.
+
+Use `LocalTerminalOutput` to remove the initial terminal marker even
+when it spans reads. It discards the terminal name. For remote streams,
+feed byte chunks into `PtyStream` and call `finish` at EOF. Each record
+is limited to 1 MiB. Keepalives produce no data. Losing the stream after
+opening without an exit record reports exit code 1. For a socket backend,
+call `connected` only on acknowledgement, then `socket_closed` at close.
+Opening failures never emit a process exit. Tests use an in-memory
+terminal and a disposable loopback peer. No host shell is installed.
