@@ -88,6 +88,10 @@ An owning host can expose `forge.session_methods()` through `forge.session_call(
 
 ### Host workflow events
 
+The host's shared approval helper checks the verified connector identity for ordinary and nested tool calls. A write to the configured `github` server or an aliased GitHub client requires a matching interactive review. The connector's normal write grant and policy still apply. A saved rule that names only the tool and server cannot approve a different account. The host validates bot ownership and the bot's own grant before honoring its automatic write policy. Ephemeral turns cannot approve a GitHub write.
+
+For a follow reply, the review keeps the resolved input, item key and preview. The host adds a connection binding for the original arguments, including any opaque item handle. The connector rechecks the item and connection immediately before dispatch. The binding never becomes a tool argument.
+
 For a GitHub MCP action, call `forge.github_write_gate` with the evaluated policy decision and `McpOrigin` before applying saved approval rules. Bind `SessionGithub` to the host's trusted GitHub server names and bot ownership, or supply `GithubConnections` from the live session. The gate checks the active client even when the server is named differently. Otherwise permitted writes require a prompt under both `auto` and `yolo`. Read-only actions, existing denials and actions owned by the bot policy are unchanged. This middleware is separate from the GitHub CLI repository write setting.
 
 The owning host can opt into `forge.advance_linear_issue(id, step)` using the separate `LinearWorkflow` service. `VerifiedLinear(LinearAccess { root, cwd, policy, catalog })` accepts a persistent preflight's verified descriptor array and matching host policy. The connector requires an already authorized `yolo` policy, read grants for `get_issue` and `list_issue_statuses`, and an explicit write grant for `save_issue`. Each invocation revalidates the receipt. Direct API keys disable this adapter. The host remains responsible for checking caller ownership and write permissions. Do not elevate a turn's policy to enable this workflow.
