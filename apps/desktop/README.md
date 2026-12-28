@@ -103,6 +103,10 @@ On macOS and Linux, a connected window can receive `werk_panes` requests from a 
 - A temporary pane normally closes at the end of the turn. Choose **Keep this tab open** to retain it. Editing the file, changing the dock or dragging the divider also retains it.
 - A request can address an existing pane, move an owned terminal tab or split a group. The renderer protects Chat, terminal termination and unsaved file edits. Windows uses manual panes without the model-driven renderer.
 
+## Move files and folders
+
+In **Files**, choose **Manage files and attachments**. On macOS and Linux, drag an entry onto a folder or **Parent folder** to review a move. Check both paths and confirm. Refreshing the listing or changing the filter cancels a pending drop. Save open edits and clear draft references before moving a file or its parent folder.
+
 ## Edit Markdown
 
 Choose **Edit** in a Markdown preview to work one block at a time. Use the arrows to move through the document. The toolbar changes headings, lists, quotes and code blocks. You can also move or duplicate a block, insert a paragraph and check off tasks. Edit the selected lines directly above the live preview. HTML and scripts stay inert.
