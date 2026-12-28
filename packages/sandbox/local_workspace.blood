@@ -1,0 +1,238 @@
+/// Host-owned named roots. Resolving a location does not authorize a tool:
+/// the host still passes the selected root and policy to execute_in_session.
+namespace sandbox
+
+pub struct WorkspaceMount {
+    pub name: str
+    pub path: str
+}
+
+pub struct LocalLocation {
+    pub mount: WorkspaceMount
+    pub relative_path: str
+    pub path: str
+}
+
+pub struct LocalError {
+    pub message: str
+}
+
+priv fn local_error(message: str) -> LocalError { LocalError { message: message.clone() } }
+
+priv struct BoundMount {
+    mount: WorkspaceMount
+    identity: std.sys.FileId
+}
+
+priv struct FormerMount {
+    from: str
+    to: str
+}
+
+pub struct LocalWorkspace {
+    priv current: Vec<BoundMount>
+    priv former: Vec<FormerMount> = []
+    priv isolation: LocalIsolation
+}
+
+/// FilesOnly represents an upstream request for no OS sandbox. It has no
+/// command backend. Auto always requires a supported OS sandbox for commands.
+@derive(Copy)
+pub enum LocalIsolation { Auto, FilesOnly, Seatbelt, Bubblewrap }
+
+@derive(Copy)
+pub struct LocalOptions {
+    pub factory: LocalIsolation = .Auto
+    pub request: LocalIsolation = .Auto
+}
+
+pub fn local_isolation(boxed: LocalWorkspace) -> LocalIsolation { boxed.isolation }
+
+pub fn local_description(boxed: LocalWorkspace) -> str {
+    match boxed.isolation {
+        .Seatbelt => "macOS Seatbelt required, network blocked",
+        .Bubblewrap => "Linux Bubblewrap required, network blocked",
+        .FilesOnly => "no OS isolation requested, file tools only",
+        .Auto => "OS sandbox required",
+    }
+}
+
+priv fn select_isolation(options: LocalOptions) -> LocalIsolation {
+    if options.factory is .FilesOnly || options.request is .FilesOnly { return .FilesOnly }
+    if !(options.request is .Auto) { return options.request }
+    if !(options.factory is .Auto) { return options.factory }
+    if std.os.macos() { .Seatbelt } else if std.os.linux() { .Bubblewrap } else { .FilesOnly }
+}
+
+priv fn missing_folder(path: str) -> LocalError {
+    local_error("Sandbox folder missing or changed: $path. Restore the folder on the host or remove the stale folder approval before retrying.")
+}
+
+priv fn folder_identity(dir: std.os.DirFd, path: str) -> std.sys.FileId
+    needs { std.os.Libc } fails { LocalError } {
+    let st = dir.borrow().fstat() ?? fail missing_folder(path)
+    let .Some(id) = std.sys.stat_meta(st).file_id() else { fail missing_folder(path) }
+    id
+}
+
+priv fn bind_mounts(mounts: Vec<WorkspaceMount>) -> Vec<BoundMount>
+    needs { std.os.Libc } fails { LocalError } {
+    if mounts.len() > MAX_FOLDERS { fail local_error("Select at most $MAX_FOLDERS workspace folders") }
+    let names: Vec<str> = []
+    for mount in mounts { names.push(mount.name.clone()) }
+    validate_folders(names) catch { Refusal { message } => fail local_error(message) }
+    let bound: Vec<BoundMount> = []
+    for mount in mounts {
+        let path = workspace(mount.path) catch { Refusal { message } => fail local_error(message) }
+        let root = open_workspace(path) ?? fail missing_folder(path)
+        defer std.os.DirFd.close_quiet(move root)
+        let identity = folder_identity(root, path)?
+        bound.push(BoundMount { mount: WorkspaceMount { name: mount.name.clone(), path: move path }, identity })
+    }
+    bound
+}
+
+pub fn local_workspace(mounts: Vec<WorkspaceMount>, options: LocalOptions = LocalOptions {}) -> LocalWorkspace
+    needs { std.os.Libc } fails { LocalError } {
+    LocalWorkspace { current: bind_mounts(mounts)?, isolation: select_isolation(options) }
+}
+
+pub fn local_mounts(boxed: LocalWorkspace) -> Vec<WorkspaceMount> {
+    let out: Vec<WorkspaceMount> = []
+    for bound in boxed.current { out.push(bound.mount.clone()) }
+    out
+}
+
+/// A failed replacement preserves both the live roots and their history.
+/// History is only for diagnostics. Dropped entries are still outside.
+pub fn retarget_local(mut boxed: LocalWorkspace, mounts: Vec<WorkspaceMount>)
+    needs { std.os.Libc } fails { LocalError } {
+    let next = bind_mounts(mounts)?
+    let moved: Vec<FormerMount> = []
+    for past in boxed.former {
+        let restored = for item in next { if item.mount.path == past.from { break true } } else { false }
+        if !restored { moved.push(past.clone()) }
+    }
+    for old in boxed.current {
+        for item in next {
+            if old.mount.name == item.mount.name && old.mount.path != item.mount.path {
+                moved.push(FormerMount { from: old.mount.path.clone(), to: item.mount.path.clone() })
+            }
+        }
+    }
+    if moved.len() > 128 { moved = moved.slice(moved.len() - 128, moved.len()) }
+    boxed.current = move next
+    boxed.former = move moved
+}
+
+priv fn is_inside(root: str, path: str) -> bool { path == root || path.starts_with("$root/") }
+
+priv fn outside_local() -> LocalError { local_error("Path is outside the workspace") }
+
+/// Check each existing ancestor without following links. A missing suffix
+/// is normal for a new file. A later read or save repeats the descriptor walk.
+priv fn verify_suffix(root: std.os.DirFd, path: str)
+    needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    if path == "." { return }
+    let dir = directory(root, ".", false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let leaves = path.split("/")
+    for i in 0..leaves.len() {
+        let leaf = leaves[i]
+        let .Some(st) = entry(dir, leaf)? else { return }
+        if !(st.kind is .Dir) {
+            regular(dir, st)?
+            if i + 1 != leaves.len() { fail refused("A file is not a directory") }
+            return
+        }
+        let next = directory(dir, leaf, false)?
+        std.os.DirFd.close_quiet(move dir)
+        dir = move next
+    }
+}
+
+priv fn local_location(bound: BoundMount, path: str) -> LocalLocation
+    needs { std.os.Libc } fails { LocalError } {
+    let base = bound.mount.path
+    let rel = relative(base, path) ?? fail outside_local()
+    let root = open_workspace(base) ?? fail missing_folder(base)
+    defer std.os.DirFd.close_quiet(move root)
+    if folder_identity(root, base)? != bound.identity { fail missing_folder(base) }
+    verify_suffix(root, rel) ?? fail outside_local()
+    let absolute = if rel == "." { base.clone() } else { "$base/$rel" }
+    if absolute.len() > MAX_PATH { fail outside_local() }
+    LocalLocation { mount: bound.mount.clone(), relative_path: move rel, path: move absolute }
+}
+
+priv fn mount_names(boxed: LocalWorkspace) -> str {
+    let names: Vec<str> = []
+    for item in boxed.current { names.push("${item.mount.name}/") }
+    std.text.join(names, ", ")
+}
+
+pub fn resolve_local(boxed: LocalWorkspace, requested: str) -> LocalLocation
+    needs { std.os.Libc } fails { LocalError } {
+    if requested.len() > MAX_PATH { fail outside_local() }
+    if requested.starts_with("/") {
+        let absolute = system_path(requested)
+        for item in boxed.current {
+            if is_inside(item.mount.path, absolute) { return local_location(item, absolute)? }
+        }
+        for past in boxed.former {
+            if is_inside(past.from, absolute) {
+                let suffix = absolute[past.from.len()..]
+                fail local_error("This thread moved out of ${past.from}. Use ${past.to}$suffix instead.")
+            }
+        }
+        fail outside_local()
+    }
+    let path = components(requested, true) ?? fail outside_local()
+    if boxed.current.len() == 1 {
+        return local_location(boxed.current[0], if path == "" { "." } else { path.clone() })?
+    }
+    if path == "" { fail local_error("The workspace root only holds folders. Start the path with one of: ${mount_names(boxed)}") }
+    let head = top_folder(path)
+    for item in boxed.current {
+        if head == item.mount.name {
+            let rel = if path == head { "." } else { path[head.len() + 1..].clone() }
+            return local_location(item, rel)?
+        }
+    }
+    fail local_error("Path must start with a workspace folder (${mount_names(boxed)}): ${clip(requested, 256)}")
+}
+
+pub fn locate_local(boxed: LocalWorkspace, requested: str) -> Vec<LocalLocation>
+    needs { std.os.Libc } fails { LocalError } {
+    if requested.len() > MAX_PATH { fail outside_local() }
+    if !requested.starts_with("/") && (components(requested, true) ?? fail outside_local()) == "" {
+        let result: Vec<LocalLocation> = []
+        for item in boxed.current { result.push(local_location(item, ".")?) }
+        return result
+    }
+    [resolve_local(boxed, requested)?]
+}
+
+/// Preflight for a host with an already selected OS launcher. A missing
+/// backend or a stale mount is a failure before any process is requested.
+/// The launcher must still validate the command and reopen its directory.
+pub fn local_command_folder(boxed: LocalWorkspace, requested: str, available: LocalIsolation) -> LocalLocation
+    needs { std.os.Libc } fails { LocalError } {
+    match boxed.isolation {
+        .Bubblewrap => {
+            if !(available is .Bubblewrap) {
+                fail local_error("Linux sandbox could not start. The command was not retried outside the sandbox.")
+            }
+        }
+        .Seatbelt => {
+            if !(available is .Seatbelt) {
+                fail local_error("Seatbelt isolation requested but sandbox-exec is not available")
+            }
+        }
+        _ => fail local_error("This workspace has no OS command backend"),
+    }
+    let _ = locate_local(boxed, ".")?
+    let location = resolve_local(boxed, requested)?
+    let root = open_workspace(location.path) ?? fail missing_folder(location.path)
+    std.os.DirFd.close_quiet(move root)
+    location
+}
