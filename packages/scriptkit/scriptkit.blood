@@ -12,11 +12,13 @@ pub fn definitions(policy: str, review: bool) -> str {
     let description = "Run a bounded script to inspect workspace files and this thread. Use const/let, await, return, if, for-of, arrays, map/filter/reduce with inline arrows, JSON, Math and log(...). "
     description.push("await fs.list(dir?, glob?) returns workspace-relative paths. await fs.read(path, {offset?, limit?, lineNumbers?}?) reads UTF-8 with 1-based lines. ")
     description.push("await fs.search(pattern, dir?, {glob?, literal?, ignoreCase?, maxResults?, filesOnly?}?) returns {path,line,text}[] or paths. Promise.all runs in order. ")
+    description.push("Use fs.readImage(path) for images. For tools offered in this conversation use await call(namespace, tool, arguments) or namespace.tool(arguments). Each invocation has its own permission check. ")
     description.push("Use await history.list({turn?, tail?, offset?, limit?}), history.search(pattern, {tool?, role?, limit?}) or history.read({turn?, steps?, toolCallId?}). ")
     if policy == "yolo" && !review {
         description.push("Host-enabled edits: fs.write(path, text), fs.edit(path, old, replacement, {replaceAll?}?), fs.multiEdit(path, edits), fs.batchEdit(entries). ")
     } else { description.push("File operations are read-only. ") }
     if review { description.push("Review limits are 200 lines per read and 30 matches per search. ") }
+    description.push("Reuse bounded JSON fields on state across successful scripts in one running turn. The state resets after a pause. ")
     description.push("No shell, arbitrary JavaScript, network or background jobs. Return only a compact result.")
     let properties = r#"{"title":{"type":"string","minLength":1,"maxLength":120},"script":{"type":"string","minLength":1,"maxLength":65536,"description":"Bounded script body with an explicit return."},"timeout_ms":{"type":"integer","minimum":1000,"maximum":300000}}"#
     let schema = "{\"type\":\"object\",\"properties\":$properties,\"required\":[\"title\",\"script\"],\"additionalProperties\":false}"
@@ -49,10 +51,40 @@ priv fn request(input: str) -> Request fails { Fault } {
 /// Invalid input, policy denials, and unhandled exceptions use the bw.err shape.
 pub fn execute(input: str, root: str, cwd: str, thread: str, events: str, policy: str, review: bool) -> str
     needs { std.sys.Fs, SandboxServices } {
+    let session = session_state()
+    defer session.close()
+    execute_in_session(session,input,root,cwd,thread,events,policy,review)
+}
+
+pub fn execute_in_session(session: SessionState, input: str, root: str, cwd: str, thread: str,
+    events: str, policy: str, review: bool) -> str needs { std.sys.Fs, SandboxServices } {
+    evaluate_script(session,input,root,cwd,thread,events,policy,review,false,false,no_catalog)
+}
+
+/// This callback is scoped to the current invocation. The host validates the
+/// offered tools, policy, account and individual review for every request.
+pub fn execute_with_catalog(input: str, root: str, cwd: str, thread: str, events: str,
+    policy: str, review: bool, catalog: CatalogCall -> CatalogReply) -> str
+    needs { std.sys.Fs, SandboxServices } {
+    let session = session_state()
+    defer session.close()
+    execute_in_session_with_catalog(session,input,root,cwd,thread,events,policy,review,false,catalog)
+}
+
+/// During approval replay a changed read must never cause an intervening edit.
+/// Only the host can release the guard, after checking the original request.
+pub fn execute_in_session_with_catalog(session: SessionState, input: str, root: str, cwd: str, thread: str, events: str,
+    policy: str, review: bool, resuming: bool, catalog: CatalogCall -> CatalogReply) -> str
+    needs { std.sys.Fs, SandboxServices } {
+    evaluate_script(session,input,root,cwd,thread,events,policy,review,true,resuming,catalog)
+}
+
+priv fn evaluate_script(session: SessionState, input: str, root: str, cwd: str, thread: str, events: str, policy: str, review: bool,
+    catalog_enabled: bool, awaiting_review: bool, catalog: CatalogCall -> CatalogReply) -> str needs { std.sys.Fs, SandboxServices } {
     if !known_policy(policy) { return bw.err("Unknown approval policy") }
     if input.len() > 524288 { return bw.err("Script arguments exceed 512 KiB") }
     let req = request(input.trim()) catch { Fault { message, .. } => return bw.err(message) }
-    let r = Runtime { started: std.sys.Clock.now(), timeout_ms: req.timeout }
+    let r = Runtime { started: std.sys.Clock.now(), timeout_ms: req.timeout, awaiting_review }
     let nodes = parse(req.source) catch {
         Fault { message, at, .. } => return failed(req.title, message, location(req.source, at), r),
     }
@@ -60,20 +92,29 @@ pub fn execute(input: str, root: str, cwd: str, thread: str, events: str, policy
         if node.kind is .Name && node.word == "history" { break true }
     } else { false }
     let program = Program {
-        nodes: move nodes, cwd: cwd.clone(), policy: policy.clone(), review,
+        nodes: move nodes, cwd: cwd.clone(), policy: policy.clone(), review, catalog_enabled,
         events: if reads_history && events.len() <= MAX_EVENTS_BYTES { events.clone() } else { "[]" },
         history_oversized: events.len() > MAX_EVENTS_BYTES,
         spill_dir: output_directory(root, cwd, thread),
     }
+    let .Some(seed) = begin_state(session,root,cwd,thread,policy,review) else {
+        return bw.err("Another script is using this session.")
+    }
+    r.state = seed.clone()
+    let committed = ""
+    defer { end_state(session,committed) }
     let result = try {
-        let value = returned(execute_node(program, mut r, program.nodes.len() - 1)?)?
+        let value = returned(execute_node(program, mut r, catalog, program.nodes.len() - 1)?)?
         check_time(mut r)?
         value
     } catch {
         Fault { message, .. } => {
+            if !r.terminal_value.is_empty() { return finish(req.title, r, r.terminal_value, "") }
             if !r.timed_out { return failed(req.title, message, location(req.source, r.at), r) }
             ""
         },
     }
-    finish(req.title, r, result, program.spill_dir)
+    let response = finish(req.title, r, result, program.spill_dir)
+    if !r.timed_out && !r.awaiting_review && bw.flag(response,"ok") { committed = r.state.clone() }
+    response
 }
