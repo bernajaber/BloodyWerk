@@ -70,8 +70,25 @@ else
     isolation=bwrap
     ldd "$node" | awk '/libnode[.]/ && $2 == "=>" { print $3 }' > "$tmp/libnode"
 fi
+# Give fixtures only the two non-Node commands they request outside the
+# stock system PATH. On macOS use the selected Git directly so an Xcode
+# launcher cannot present a developer-tools installation dialog.
+mkdir "$tmp/bin"
+rg_bin=$(command -v rg) || { echo 'Install ripgrep for file-search reference tests.' >&2; exit 1; }
+git_bin=/usr/bin/git
+if [ "$platform" = macos ]; then
+    if [ -x /opt/homebrew/opt/git/bin/git ]; then git_bin=/opt/homebrew/opt/git/bin/git
+    elif [ -x /Library/Developer/CommandLineTools/usr/bin/git ]; then git_bin=/Library/Developer/CommandLineTools/usr/bin/git
+    fi
+fi
+cp "$rg_bin" "$tmp/bin/rg"
+ln -s "$git_bin" "$tmp/bin/git"
 runtime_info() {
         shasum -a 256 < "$node"
+        shasum -a 256 < "$tmp/bin/git"
+        shasum -a 256 < "$tmp/bin/rg"
+        "$tmp/bin/git" --version
+        "$tmp/bin/rg" --version
         env -i PATH="$PATH" HOME="$tmp/home" "$node" -p 'JSON.stringify(process.versions)'
         while IFS= read -r library; do
             case "$library" in
@@ -118,9 +135,9 @@ run_reference() {
     local folder=$1
     shift
     if [ "$platform" = macos ]; then
-        env -i HOME="$folder/h" TMPDIR="$folder/t" USER=test LC_ALL=C TZ=UTC PATH=/usr/bin:/bin \
+        env -i HOME="$folder/h" TMPDIR="$folder/t" USER=test LC_ALL=C TZ=UTC PATH="$tmp/bin:/usr/bin:/bin" \
             GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 \
-            /usr/bin/sandbox-exec -D BASE="$tmp" -D REF="$tmp/ref" -D RUN="$folder" -D NODE="$node" \
+            /usr/bin/sandbox-exec -D BIN="$tmp/bin" -D BASE="$tmp" -D REF="$tmp/ref" -D RUN="$folder" -D NODE="$node" \
             -f "$root/scripts/reference-macos.sb" "$node" "$@"
     else
         # Bubblewrap brings up only loopback in this network namespace.
@@ -131,9 +148,9 @@ run_reference() {
             --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /bin /bin \
             --dev /dev --proc /proc --ro-bind /etc/hosts /etc/hosts \
             --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
-            --ro-bind "$node" /runtime/node --ro-bind "$tmp/ref" /ref --chdir /ref \
+            --ro-bind "$tmp/bin" /runtime/bin --ro-bind "$node" /runtime/node --ro-bind "$tmp/ref" /ref --chdir /ref \
             --bind "$folder" /tmp --setenv HOME /tmp/h --setenv TMPDIR /tmp/t \
-            --setenv PATH /usr/bin:/bin --setenv USER test --setenv TZ UTC --setenv LC_ALL C \
+            --setenv PATH /runtime/bin:/usr/bin:/bin --setenv USER test --setenv TZ UTC --setenv LC_ALL C \
             --setenv GIT_CONFIG_NOSYSTEM 1 --setenv GIT_ALLOW_PROTOCOL file --setenv GIT_TERMINAL_PROMPT 0 \
             -- /runtime/node "$@"
     fi
@@ -147,7 +164,10 @@ run_module() {
         (
             cd "$tmp/ref"
             result=0
-            run_reference "$profile" --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
+            # Only the preview harness replaces Electron imports with test doubles.
+            set --
+            if [ "$source" = apps/desktop/test/preview.test.ts ]; then set -- --experimental-test-module-mocks; fi
+            run_reference "$profile" "$@" --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
                 --import tsx --import ./packages/host/raw-loader.mjs --test --test-timeout=30000 \
                 --test-isolation=none --test-reporter=tap "--test-name-pattern=$pattern" "$source" \
                 < /dev/null > "$profile/result.tap" 2> "$profile/diagnostics" || result=$?
