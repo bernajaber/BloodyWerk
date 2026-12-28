@@ -1,0 +1,287 @@
+/// Opt-in integration only. See POSTGRES.md for the marked, disposable loopback service.
+namespace knowledge
+
+priv fn pg_fixture_command() -> std.sys.Command needs { std.sys.Env, std.r#test.Asserts } {
+    let bin = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_PSQL") ?? ""
+    if bin == "" { std.r#test.skip("Requires the disposable cloudstore PostgreSQL fixture.") }
+    let raw_port = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_PORT") ?? ""
+    let port = std.num.parse_u64(raw_port) ?? 0
+    let ca = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_CA") ?? ""
+    let password = std.sys.Env.var_non_empty("BLOODYWERK_CLOUDSTORE_TEST_PASSWORD") ?? ""
+    assert bin.starts_with("/") && bin.ends_with("/psql")
+    assert port > 0 && port <= 65535 && "$port" == raw_port
+    assert ca.starts_with("/") && ca.ends_with("/ca.crt")
+    assert password.len() == 64 && std.enc.is_lower_hex(password)
+    let cmd = std.sys.command(bin)
+    cmd.cwd = "/"
+    cmd.env = .Some([
+        "PGHOST=127.0.0.1", "PGPORT=$port", "PGDATABASE=werk_cloudstore_fixture", "PGUSER=werk_fixture",
+        "PGPASSWORD=$password", "PGPASSFILE=/dev/null", "PGCLIENTENCODING=UTF8", "PGCONNECT_TIMEOUT=5",
+        "PGGSSENCMODE=disable", "PGSSLMODE=verify-full", "PGSSLROOTCERT=$ca", "PGSSLMINPROTOCOLVERSION=TLSv1.2",
+        "PGOPTIONS=-c search_path=pg_catalog -c statement_timeout=15000 -c lock_timeout=5000 -c idle_in_transaction_session_timeout=20000"
+    ])
+    cmd.timeout_ns = 45_000_000_000
+    cmd
+}
+
+priv const VERIFY_PG_FIXTURE: str = """
+BEGIN;
+SET LOCAL row_security = on;
+DO 'BEGIN
+  IF current_user <> ''werk_fixture'' OR current_database() <> ''werk_cloudstore_fixture''
+     OR current_setting(''server_encoding'') <> ''UTF8''
+     OR NOT EXISTS (SELECT 1 FROM public.bloodywerk_fixture WHERE id = 17)
+     OR NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND NOT rolsuper AND NOT rolbypassrls)
+     OR NOT EXISTS (SELECT 1 FROM pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl)
+  THEN RAISE EXCEPTION ''Expected the marked disposable PostgreSQL fixture''; END IF;
+END';
+SET LOCAL search_path = bloodywerk_store_v1, pg_catalog;
+"""
+
+priv fn pg_fixture_run(sql: str) -> str needs { std.sys.Host, std.r#test.Asserts } fails { std.sys.IoError } {
+    let cmd = pg_fixture_command()
+    let dir = std.r#test.TempDir.with_prefix("knowledge-pg")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = std.path.join(std.r#test.TempDir.path(dir), "test.sql")
+    assert bw.save(path, "$VERIFY_PG_FIXTURE\n$sql\nROLLBACK;\nSELECT 'rolled-back';\n")
+    cmd.args = ["-X", "-qAt", "-w", "--set=ON_ERROR_STOP=1", "--pset=pager=off", "--file=$path"]
+    let output = std.sys.Process.run_status(cmd)?
+    let ok = match output.status { .Code { code } => code == 0, _ => false }
+    assert ok && !output.timed_out
+    assert output.stdout.ends_with("rolled-back\n")
+    output.stdout
+}
+
+priv fn pg_rls(table: str) -> str {
+    """
+ALTER TABLE $table ENABLE ROW LEVEL SECURITY;
+ALTER TABLE $table FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON $table
+    USING (account_id = current_setting('app.account_id', true));
+"""
+}
+
+test "Marked PostgreSQL backfills event counts per tenant with forced row policies intact" {
+    provide { std.sys.Host } {
+        let count = postgres_thread_count_backfill()
+        let script = """
+CREATE TABLE thread_logs (
+    account_id text NOT NULL, thread_id text NOT NULL, version bigint NOT NULL,
+    event_count integer, event_count_version bigint, PRIMARY KEY (account_id,thread_id)
+);
+CREATE TABLE thread_events (
+    account_id text NOT NULL, thread_id text NOT NULL, idx integer NOT NULL, body json NOT NULL,
+    PRIMARY KEY (account_id,thread_id,idx)
+);
+${pg_rls("thread_logs")}
+${pg_rls("thread_events")}
+SET LOCAL app.account_id = 'acct-a';
+INSERT INTO thread_logs VALUES ('acct-a','t-a',10,NULL,NULL);
+INSERT INTO thread_events SELECT 'acct-a','t-a',n,'{}'::json FROM generate_series(0,2) n;
+SET LOCAL app.account_id = 'acct-b';
+INSERT INTO thread_logs VALUES ('acct-b','t-b',10,NULL,NULL);
+INSERT INTO thread_events SELECT 'acct-b','t-b',n,'{}'::json FROM generate_series(0,4) n;
+SET LOCAL app.account_id = '';
+SELECT count(*) FROM thread_events;
+SET LOCAL app.account_id = 'acct-a';
+$count;
+WITH again AS ($count) SELECT count(*) FROM again;
+SET LOCAL app.account_id = 'acct-b';
+SELECT count(*) FROM thread_logs WHERE event_count IS NULL;
+$count;
+SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class
+ WHERE relnamespace = 'bloodywerk_store_v1'::regnamespace
+   AND relname IN ('thread_logs','thread_events') ORDER BY relname;
+"""
+        let output = pg_fixture_run(script)?
+        assert output == "0\nt-a|3|10\n0\n1\nt-b|5|10\nthread_events|t|t\nthread_logs|t|t\nrolled-back\n"
+    }
+}
+
+priv fn pg_event_fixture() -> str {
+    let search = postgres_event_search()
+    """
+CREATE TABLE knowledge_event_rows (
+    account_id text NOT NULL, id text NOT NULL, source_type text NOT NULL, container_id text NOT NULL,
+    turn_num integer, seq integer NOT NULL, role text, title text, body text NOT NULL, visibility text NOT NULL,
+    occurred_at bigint, thread_updated_at bigint NOT NULL,
+    search_tsv tsvector GENERATED ALWAYS AS (
+      setweight(to_tsvector('english',coalesce(title,'')),'A') ||
+      setweight(to_tsvector('english',body),'B')
+    ) STORED, PRIMARY KEY(account_id,id)
+);
+${pg_rls("knowledge_event_rows")}
+CREATE INDEX knowledge_events_fts ON knowledge_event_rows USING gin(search_tsv);
+CREATE VIEW events WITH (security_barrier = true, security_invoker = true) AS
+SELECT id, source_type, container_id, turn_num, seq, role, title, body,
+       NULL::text AS author_id, NULL::text AS project_id, NULL::text AS team, visibility, NULL::text AS source_url,
+       coalesce(occurred_at,thread_updated_at) AS occurred_at,
+       to_char(to_timestamp(coalesce(occurred_at,thread_updated_at)/1000.0) AT TIME ZONE 'UTC','YYYY-MM-DD') AS occurred_iso,
+       search_tsv
+  FROM knowledge_event_rows
+ WHERE visibility = ANY(string_to_array(current_setting('app.visibilities',true),','));
+PREPARE lookup(text,text,bigint,bigint,integer) AS
+    SELECT coalesce(jsonb_agg(matches),'[]'::jsonb)::text FROM ($search) matches;
+"""
+}
+
+test "Marked PostgreSQL full text event search enforces visibility and dates and finds broad historical matches" {
+    provide { std.sys.Host } {
+        let jan = date_bound("2026-01-01T10:00:00Z", false)?
+        let mar = date_bound("2026-03-01T10:00:00Z", false)?
+        let jun = date_bound("2026-06-01T10:00:00Z", false)?
+        let jul = date_bound("2026-07-01T10:00:00Z", false)?
+        let base = date_bound("2026-01-01", false)?
+        let until = base + 50 * 86400000
+        let sql = """
+${pg_event_fixture()}
+SET LOCAL app.account_id = 'acct-b';
+INSERT INTO knowledge_event_rows VALUES
+  ('acct-b','external','linear','other-tenant',NULL,0,NULL,'Other','privateotherneedle','org',$jan,$jan);
+SET LOCAL app.account_id = 'acct-a';
+SET LOCAL app.visibilities = 'org';
+INSERT INTO knowledge_event_rows VALUES
+  ('acct-a','private','notion','secret',NULL,0,NULL,'Confidential','privatestaffneedle','team:staff',$jun,$jun),
+  ('acct-a','legacy','thread','t-legacy',1,0,'user','','legacyfallbacktoken alpha beta','org',NULL,$mar),
+  ('acct-a','jan:0','thread','t-multiday',1,0,'user','','januaryneedle alpha beta','org',$jan,$jul),
+  ('acct-a','jan:1','thread','t-multiday',1,1,'assistant','','Noted januaryneedle.','org',$jan,$jul),
+  ('acct-a','jun:0','thread','t-multiday',2,2,'user','','juneneedle update','org',$jun,$jul),
+  ('acct-a','jun:1','thread','t-multiday',2,3,'assistant','','Noted juneneedle.','org',$jun,$jul);
+INSERT INTO knowledge_event_rows
+  SELECT 'acct-a','old-'||n,'thread','t-old-broad',1,n,'user','','oldbroadneedle message '||n,'org',1000,1000
+  FROM generate_series(0,509) n;
+INSERT INTO knowledge_event_rows
+  SELECT 'acct-a','fresh-'||n,'thread','t-newer-'||n,1,0,'user','','Unrelated','org',1000000+n,1000000+n
+  FROM generate_series(1,260) n;
+EXECUTE lookup('oldbroadneedle','thread',NULL,NULL,20);
+EXECUTE lookup('januaryneedle','thread',NULL,$mar,10);
+EXECUTE lookup('legacyfallbacktoken','thread',NULL,$mar,10);
+EXECUTE lookup('alpha -beta','thread',NULL,NULL,10);
+EXECUTE lookup('privateotherneedle',NULL,NULL,NULL,10);
+EXECUTE lookup('privatestaffneedle',NULL,NULL,NULL,10);
+SET LOCAL app.visibilities = 'org,team:staff';
+EXECUTE lookup('privatestaffneedle',NULL,NULL,NULL,10);
+SET LOCAL app.visibilities = 'private';
+INSERT INTO knowledge_event_rows
+  SELECT 'acct-a','sum-'||d,'session_summary','t-bound-'||lpad(d::text,2,'0'),NULL,0,NULL,
+         'Summary Day '||d,'Milestones for Day '||d,'private',$base+d*86400000::bigint,$base+d*86400000::bigint
+  FROM generate_series(1,45) d;
+INSERT INTO knowledge_event_rows
+  SELECT 'acct-a','day-'||d||'-'||n,'thread','t-bound-'||lpad(d::text,2,'0'),1+n/2,n,
+         CASE WHEN n%2=0 THEN 'user' ELSE 'assistant' END,'','gateway retry policy update','private',
+         $base+d*86400000::bigint+n*1000,$base+d*86400000::bigint
+  FROM generate_series(1,45) d CROSS JOIN generate_series(0,13) n;
+INSERT INTO knowledge_event_rows VALUES
+  ('acct-a','ancient','thread','t-ancient-or-hit',1,0,'user','','orfallbacksolo orfallbackpair','private',100,100);
+INSERT INTO knowledge_event_rows
+  SELECT 'acct-a','noise-'||n,'thread','t-newer-or-'||n,1,0,'user','',
+         CASE WHEN n<=510 THEN 'orfallbacksolo unrelated noise' ELSE 'Unrelated' END,
+         'private',$base+5184000000+n*1000,$base+5184000000+n*1000
+  FROM generate_series(1,1005) n;
+SELECT jsonb_agg(title ORDER BY occurred_at)::text FROM (
+    SELECT title,occurred_at FROM events WHERE source_type = 'session_summary' ORDER BY occurred_at DESC LIMIT 30
+) recent;
+EXECUTE lookup('gateway retry nonexistent_token_zzz','thread',NULL,$until,10);
+EXECUTE lookup('orfallbacksolo orfallbackpair nonexistent_token_zzz','thread',NULL,NULL,10);
+EXECUTE lookup('retry retrying nonexistent_token_zzz','thread',NULL,NULL,10);
+"""
+        let lines = pg_fixture_run(sql)?.trim().split("\n")
+        assert lines.len() == 12
+        let old = bw.items(lines[0])
+        assert old.len() == 20
+        for hit in old { assert bw.text(hit, "container_id") == "t-old-broad" }
+        let january = bw.items(lines[1])
+        assert january.len() == 2
+        for hit in january { assert bw.num(hit, "occurred_at") == jan && bw.num(hit, "turn_num") == 1 }
+        assert bw.num(bw.at(lines[2], 0), "occurred_at") == mar
+        assert lines[3] == "[]" && lines[4] == "[]" && lines[5] == "[]"
+        assert bw.text(bw.at(lines[6], 0), "container_id") == "secret"
+        let summaries = bw.items(lines[7])
+        assert summaries.len() == 30 && bw.unquote(summaries[0]) == "Summary Day 16" && bw.unquote(summaries[29]) == "Summary Day 45"
+        let recent = bw.items(lines[8])
+        assert recent.len() == 10 && recent.any { hit => bw.text(hit, "container_id") == "t-bound-45" }
+        assert bw.items(lines[9]).len() == 1 && bw.text(bw.at(lines[9], 0), "container_id") == "t-ancient-or-hit"
+        assert lines[10] == "[]"
+    }
+}
+
+
+priv fn postgres_json_fixture(json: str) -> str {
+    let encoded = std.enc.base64_str(json, .Standard)
+    "convert_from(decode('$encoded','base64'),'UTF8')::json"
+}
+
+test "Marked PostgreSQL indexes repaired JSON and keeps named projects and private records out of shared memory" {
+    provide { std.sys.Host } {
+        let raw = r#"{"type":"tool.finished","seq":2,"output":"a\u0000b"}"#
+        let literal = r#"{"type":"tool.finished","seq":3,"note":"literal \\u0000 stays intact"}"#
+        let event = succeeded(normalized_archive_record(raw))
+        let hash = bw.text(event, "hash")
+        let saved = bw.raw(event, "body")
+        let listing = chat_parts("tool", [chat_result("bash", "call-1", "webhook-ingestor.ts${std.text.from_scalar(0)}billing-footer.ts${std.text.from_scalar(0)}")])
+        let cleaned = normalized_history_json(listing)
+        let infrastructure = r#"{"text":"webhook-ingestor runs on europe-west4 with VPC connector 10.8.0.0/28"}"#
+        let sql = """
+CREATE TABLE knowledge_json_log (
+    account_id text NOT NULL, idx integer NOT NULL, body json NOT NULL, hash text,
+    PRIMARY KEY(account_id,idx)
+);
+${pg_rls("knowledge_json_log")}
+SET LOCAL app.account_id = 'acct-a';
+INSERT INTO knowledge_json_log VALUES
+  ('acct-a',1,'{"type":"turn.started","seq":1}',NULL),
+  ('acct-a',2,${postgres_json_fixture(raw)},NULL),
+  ('acct-a',3,${postgres_json_fixture(literal)},NULL),
+  ('acct-a',4,${postgres_json_fixture(cleaned)},NULL),
+  ('acct-a',5,'{"type":"turn.finished","seq":5}',NULL);
+UPDATE knowledge_json_log SET body = ${postgres_json_fixture(saved)}, hash = '$hash' WHERE idx=2;
+CREATE INDEX knowledge_turn_starts ON knowledge_json_log(idx) WHERE body->>'type' = 'turn.started';
+CREATE INDEX knowledge_turn_ends ON knowledge_json_log(idx) WHERE body->>'type' = 'turn.finished';
+SELECT body::text FROM knowledge_json_log WHERE idx=2;
+SELECT hash FROM knowledge_json_log WHERE idx=2;
+SELECT body::text FROM knowledge_json_log WHERE idx=3;
+SELECT body->>'role', body#>>'{content,0,output,value}' FROM knowledge_json_log WHERE idx=4;
+SELECT count(*) FROM knowledge_json_log WHERE body->>'type' IN ('turn.started','turn.finished');
+CREATE TABLE memories (
+    account_id text NOT NULL, id text NOT NULL, scope_key text NOT NULL,
+    topic text DEFAULT 'general', status text DEFAULT 'active', visibility text DEFAULT 'private',
+    author_id text, source_url text, occurred_at bigint, updated_at bigint DEFAULT 1000, superseded_by text,
+    data json NOT NULL, search_text text NOT NULL,
+    search_tsv tsvector GENERATED ALWAYS AS (to_tsvector('english',search_text)) STORED,
+    PRIMARY KEY(account_id,id)
+);
+${pg_rls("memories")}
+CREATE VIEW visible_memories WITH (security_barrier=true,security_invoker=true) AS
+${postgres_memory_projection()};
+INSERT INTO memories(account_id,id,scope_key,data,search_text) VALUES
+  ('acct-a','g-a','group:p:a','{"text":"Launch A ships in March"}','Launch A ships in March'),
+  ('acct-a','g-ab','group:p:ab','{"text":"Launch AB ships in June"}','Launch AB ships in June'),
+  ('acct-a','u','user','{"text":"Prefers short launch notes"}','Prefers short launch notes');
+SELECT scope_key FROM visible_memories;
+INSERT INTO memories(account_id,id,scope_key,data,search_text,visibility) VALUES
+  ('acct-a','infra','repo:github.com/acme/webhook-ingestor',${postgres_json_fixture(infrastructure)},
+   ${postgres_json_fixture(infrastructure)}->>'text','org'),
+  ('acct-a','staff','team:staff','{"text":"Meridian"}','Meridian','team:staff');
+SET LOCAL app.account_id = 'acct-b';
+INSERT INTO memories(account_id,id,scope_key,data,search_text,visibility) VALUES
+  ('acct-b','other','user','{"text":"Other tenant"}','Other tenant','org');
+SET LOCAL app.account_id = 'acct-a';
+SET LOCAL app.visibilities = 'org';
+SELECT id FROM visible_memories;
+SELECT id FROM visible_memories WHERE search_tsv @@ websearch_to_tsquery('english','webhook-ingestor europe-west4');
+SELECT id FROM visible_memories
+ WHERE search_tsv @@ (plainto_tsquery('english','nonexistentterm') || plainto_tsquery('english','europe-west4'));
+SET LOCAL app.visibilities = 'org,team:staff';
+SELECT string_agg(id,',' ORDER BY id) FROM visible_memories;
+DELETE FROM memories WHERE scope_key='group:p:a';
+SELECT id FROM memories WHERE scope_key LIKE 'group:%';
+"""
+        let lines = pg_fixture_run(sql)?.trim().split("\n")
+        assert lines.len() == 12 && lines[0] == saved
+        assert lines[1] == std.enc.base64_str(std.crypto.sha1(lines[0]), .Standard)
+        assert lines[2] == literal
+        assert lines[3] == "tool|webhook-ingestor.ts�billing-footer.ts�" && lines[4] == "2"
+        assert lines[5] == "user" && lines[6] == "infra" && lines[7] == "infra" && lines[8] == "infra"
+        assert lines[9] == "infra,staff" && lines[10] == "g-ab"
+    }
+}

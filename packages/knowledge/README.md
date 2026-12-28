@@ -347,6 +347,8 @@ Review, discovery and filing use local rules plus optional host-provided inferen
 
 ## Verification
 
+The three optional PostgreSQL tests require the [marked disposable Linux fixture](POSTGRES.md). With no fixture configured, they report a skip. The archive tests that exercise local persistence, queries and access controls run independently.
+
 Use the shared isolated verifier from the repository root.
 
 ```sh
