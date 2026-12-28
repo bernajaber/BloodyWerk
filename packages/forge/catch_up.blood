@@ -1,6 +1,12 @@
-/// Summaries use the upstream deterministic fallback, computed locally. No
-/// prompt, reply, reasoning, attachment, command or tool output is copied.
+/// The standard RPC uses a local count-based fallback. A host can also
+/// request a bounded outcome using the separate ThreadSummaries service.
 namespace forge
+
+/// A session host can enqueue work and return the overview immediately.
+/// It calls request_thread_outcome on the worker after publishing idle.
+pub service ProjectBackfill {
+    fn request(thread: str)
+}
 
 priv fn last_turn(events: Vec<str>) -> Vec<str> {
     let index = events.len()
@@ -11,13 +17,14 @@ priv fn last_turn(events: Vec<str>) -> Vec<str> {
     []
 }
 
-priv fn direct_question(events: Vec<str>) -> str {
+priv fn pending_question(events: Vec<str>) -> str {
+    let active = last_turn(events)
     let resolved: Set<str> = Set.new()
-    for event in events {
+    for event in active {
         if bw.text(event, "type") == "approval.resolved" { let _ = resolved.insert(bw.text(event, "requestId")) }
     }
     let pending: Vec<str> = []
-    for event in last_turn(events) {
+    for event in active {
         let kind = bw.text(event, "type")
         if kind == "turn.finished" { return "null" }
         if kind == "approval.request" && !resolved.contains(bw.text(event, "requestId")) { pending.push(event.clone()) }
@@ -30,6 +37,15 @@ priv fn direct_question(events: Vec<str>) -> str {
     let q = questions[0]
     let prompt = bw.text(q, "prompt")
     if prompt.is_empty() || !one_of(["text", "choice"], bw.text(q, "type")) { return "null" }
+    "{\"requestId\":${bw.q(request)},\"question\":$q}"
+}
+
+priv fn direct_question(events: Vec<str>) -> str {
+    let pending = pending_question(events)
+    if pending == "null" { return "null" }
+    let request = bw.text(pending, "requestId")
+    let q = bw.raw(pending, "question")
+    let prompt = bw.text(q, "prompt")
     let details = bw.text(q, "details")
     let lines: Vec<str> = []
     for opt in bw.items(bw.raw(q, "options")) {
@@ -54,11 +70,19 @@ priv fn waiting_row(id: str, events: Vec<str>) -> str {
     "{\"threadId\":${bw.q(id)},\"question\":$question}"
 }
 
-priv fn outcome_for(events: Vec<str>, expected: str) -> str {
-    let turn = last_turn(events)
-    if turn.is_empty() || (expected != "null" && bw.raw(turn[0], "seq") != expected) { return "null" }
+priv struct TurnFacts {
+    seq: str,
+    status: str,
+    calls: u64,
+    failures: u64,
+    edits: u64,
+    fallback: str,
+}
+
+priv fn turn_facts(turn: Vec<str>, expected: str) -> Option<TurnFacts> {
+    if turn.is_empty() || (expected != "null" && bw.raw(turn[0], "seq") != expected) { return .None }
     let intent = bw.raw(turn[0], "intent")
-    if intent != "null" && !one_of(["resume", "commit", "resolve"], bw.text(intent, "kind")) { return "null" }
+    if intent != "null" && !one_of(["resume", "commit", "resolve"], bw.text(intent, "kind")) { return .None }
     let calls: u64 = 0
     let failures: u64 = 0
     let edits: u64 = 0
@@ -70,19 +94,30 @@ priv fn outcome_for(events: Vec<str>, expected: str) -> str {
             edits += bw.items(bw.raw(event, "fileEdits")).len()
         }
         if name != "turn.finished" { continue }
-        if bw.flag(event, "withdrawn") || bw.text(event, "errorSource") == "safety" { return "null" }
+        if bw.flag(event, "withdrawn") || bw.text(event, "errorSource") == "safety" { return .None }
         let title = match bw.text(event, "status") {
             "completed" => "Turn completed", "failed" => "Turn failed",
             "cancelled" => "Stopped by request", "interrupted" => "Turn interrupted",
             "step-limit" => "Step limit reached", "context-full" => "Context window full",
-            _ => return "null",
+            _ => return .None,
         }
         let detail = if calls > 0 { "Tool calls: $calls. Failed: $failures. Recorded edits: $edits." }
             else { "No tool calls were recorded for this turn." }
         let kind = if edits > 0 { "change" } else { "other" }
-        return "{\"title\":${bw.q(title)},\"detail\":${bw.q(detail)},\"kind\":${bw.q(kind)}}"
+        let fallback = "{\"title\":${bw.q(title)},\"detail\":${bw.q(detail)},\"kind\":${bw.q(kind)}}"
+        return .Some(TurnFacts { seq: bw.raw(turn[0], "seq"), status: bw.text(event, "status"),
+            calls, failures, edits, fallback })
     }
-    "null"
+    .None
+}
+
+priv fn outcome_for(events: Vec<str>, expected: str) -> str {
+    let .Some(facts) = turn_facts(last_turn(events), expected) else { return "null" }
+    facts.fallback.clone()
+}
+
+priv fn activity_file(root: str, pid: str, tid: str) -> str {
+    std.path.join(root, "forge/activity/${digest("$pid\0$tid")}.json")
 }
 
 priv fn outcome_key(thread: str) -> str {
@@ -97,8 +132,13 @@ priv fn activity_member(project: str, gid: str, thread: str) -> bool {
     tree != "null" && bw.text(tree, "placement") != "cloud" && !bw.flag(tree, "cloudHidden")
 }
 
-priv fn eligible_outcome(project: str, thread: str) -> bool {
-    for key in ["startedBy", "unattended", "imported", "owner"] {
+priv fn eligible_outcome(project: str, thread: str, host: str = "") -> bool {
+    let owner = bw.raw(thread, "owner")
+    if owner != "null" && (host.is_empty() || bw.text(owner, "hostId") != host) { return false }
+    if !visible(thread, bw.text(project, "id"), "local") || bw.flag(project, "bot") || !bw.text(project, "botId").is_empty() {
+        return false
+    }
+    for key in ["startedBy", "unattended", "imported"] {
         let v = bw.raw(thread, key)
         if v != "null" && v != "false" && v != "\"\"" { return false }
     }
@@ -110,17 +150,18 @@ priv fn checked_outcome(raw: str) -> str {
     pick(raw, ["title", "detail", "next", "kind"])
 }
 
-priv fn catch_up(ctx: Context, pid: str, gid: str, resume: str) -> str
+priv fn expected_turn(cached: str, saved: str) -> str {
+    if has(saved, "previous") { return bw.raw(saved, "turn") }
+    bw.raw(cached, "turn")
+}
+
+priv fn overview(ctx: Context, pid: str, gid: str, resume: str, deferred: bool, mut pending: Vec<str>) -> str
     needs { Local, std.sys.Clock, std.sys.Fs } fails { Problem } {
-    let ws = workspace_view(ctx)?
-    let project = find_project(ws, pid)?
-    let _ = project_group(project, gid)?
-    let members = all_threads(ctx, ws, pid)?.filter { t => activity_member(project, gid, t) }
-    members.sort_by { a, b => bw.num(b, "updatedAt").cmp(bw.num(a, "updatedAt")) }
+    let scope_view = project_scope(ctx, pid, gid)?
     let now = bw.now()
     let recent: u64 = 0
     let rows: Vec<str> = []
-    for t in members {
+    for t in scope_view.threads {
         let id = bw.text(t, "id")
         let status = bw.text(t, "status")
         if status == "waiting" {
@@ -134,21 +175,59 @@ priv fn catch_up(ctx: Context, pid: str, gid: str, resume: str) -> str
         if unread { recent += 1 }
         let cached = bw.raw(t, "catchUp")
         let outcome = checked_outcome(bw.raw(cached, "outcome"))
-        let file = std.path.join(ctx.root, "forge/activity/${digest("$pid\0$id")}.json")
+        let file = activity_file(ctx.root, pid, id)
         let key = outcome_key(t)
-        if outcome == "null" && eligible_outcome(project, t) {
+        if outcome == "null" && eligible_outcome(scope_view.project, t, scope_view.host) {
             let saved = bw.load(file, "null")
             if at > 0 && bw.valid(saved) && bw.text(saved, "key") == key {
                 outcome = checked_outcome(bw.raw(saved, "outcome"))
             }
             if outcome == "null" && (backfill || id == resume) {
-                outcome = outcome_for(events_for(ctx, id) ?? [], bw.raw(cached, "turn"))
-                if outcome != "null" && at > 0 {
-                    let _ = bw.save(file, "{\"key\":${bw.q(key)},\"outcome\":$outcome}")
+                if deferred {
+                    pending.push(id.clone())
+                    continue
+                }
+                let turn = last_turn(events_for(ctx, id) ?? [])
+                if turn_facts(turn, expected_turn(cached, saved)) is .Some(facts) {
+                    outcome = facts.fallback.clone()
+                    if at > 0 { save_fallback(file, key, facts, saved) }
                 }
             }
         }
         if outcome != "null" { rows.push("{\"threadId\":${bw.q(id)},\"outcome\":$outcome}") }
     }
     array(rows)
+}
+
+priv fn catch_up(ctx: Context, pid: str, gid: str, resume: str) -> str
+    needs { Local, std.sys.Clock, std.sys.Fs } fails { Problem } {
+    let pending: Vec<str> = []
+    overview(ctx, pid, gid, resume, false, mut pending)?
+}
+
+priv fn queued_overview(ctx: Context, raw: str) -> str
+    needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Env, ProjectBackfill } fails { Problem } {
+    let _ = require_projects(ctx)?
+    if !bw.unique_json(raw) || includes_key(raw) { fail problem("Invalid project catch-up request.") }
+    let args = list(raw, 3)?
+    require_arity(args, 2, 3)?
+    let pid = id_arg(args[0])?
+    let gid = group_arg(args[1])?
+    let resume = if args.len() == 3 { id_arg(args[2])? } else { "" }
+    let pending: Vec<str> = []
+    let result = overview(ctx, pid, gid, resume, true, mut pending)?
+    if includes_key(result) { fail problem("Sensitive response withheld.") }
+    for thread in pending { ProjectBackfill.request(thread) }
+    result
+}
+
+/// Equivalent to projectCatchUp for hosts with an outcome scheduler.
+pub fn project_catch_up(args: str, root: str, cwd: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, ProjectBackfill } {
+    if !absolute(root) || !absolute(cwd) { return bw.err("Forge requires absolute state and checkout directories.") }
+    provide { LiveLocal } {
+        let ctx = Context { root: root.clone(), cwd: cwd.clone() }
+        let result = queued_overview(ctx, args) catch { Problem { message } => return bw.err(message) }
+        bw.ok(result)
+    }
 }
