@@ -18,6 +18,12 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `list_session_skills(session, project)` | Skills, sources and problems from explicit session roots | Fs, Env |
 | `skills_for_session(session)` | Active tool descriptions and skill context, refreshed from the catalog | Fs, Env, RemoteSkills |
 | `run_load_skill(mut session, input, approval_scope)` | Raw tool response containing `ok`, `output` and `summary` | Fs, Env, RemoteSkills |
+| `run_skill(mut session, input, policy, approved)` | Raw learned-skill tool result, including the resolved name in its summary | Fs, Env, Clock, Random |
+| `learned_skills(session, tracked)`, `learned_version(session, name)` | Sorted names or the live document version, zero for missing documents | Fs |
+| `restore_learned(session, name, version)` | User-selected version restore with user attribution | Fs, Env, Clock, Random |
+| `skill_event(mut watch, session, event)` | Records skill activity from a trusted thread event and returns `null` | Fs, Clock |
+| `skill_runs(session, name)`, `skill_evals(session, name)` | Ordered usage records or evaluation cases | Fs |
+| `log_skill_run(session, name, run)`, `add_skill_eval(session, name, item)` | Saves an individual usage record or evaluation case | Fs |
 | `observe(root, cwd, thread, events)` | `{observed, saved, proposed}` | Fs, Env, Clock, Random |
 | `recall(root, cwd, thread, request_json)` | `{text, entries, last}` | Fs, Clock |
 | `memory(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Clock, Random |
@@ -240,6 +246,10 @@ Learned skills are local to a mapped project. A repository skill can shadow a le
 
 Successful `load_skill` calls are counted once per skill and turn. A completed turn counts as `used`. Steering or a cancellation without withdrawal counts as `corrected`. Failed or withdrawn turns supply no positive signal. A recorded correction can mark the skill as changed. Redacted task or steering text cannot become an evaluation case. This history supports later review.
 
+Set `SkillSession.learned_scope` to the trusted project or repository scope and `thread` to the active thread ID. Supply protected values in `secrets`. An ephemeral session has no learned store. A second checkout can share a repository scope. Requests through `run_skill` use the same approval policy as `skill`. Only an explicit user choice should call `restore_learned`.
+
+Feed live events to a `SkillWatch` with `skill_event`, or use the existing batch observer for the same turns. Choose one recorder per turn to avoid counting a use twice. The live watch keeps at most 30 unfinished threads and captures the version at the first successful load in each turn. It discards a pending turn if its store disappears or changes. The host should send the current session on every event. Usage and cases contain thread IDs and may include excerpts of the request and steering. Keep this data private.
+
 `skill_pass` is an explicit host integration, separate from the agent's skill tool.
 
 - `{"action":"preview"}` reads the active catalog, lists retirement candidates after 60 days of inactivity, and offers up to five annotated learned skills for review. Each review includes a content key and up to eight recent safe examples. With at least five eligible project facts, the preview also lists current facts with id and version.
@@ -260,7 +270,7 @@ All persistent paths are below `root/knowledge`. Treat this directory as private
 | `dreaming.json` | Last daily pass timestamp and any legacy usage records |
 | `discovery-<digest>` | Per-group discovery generation and cancellation state |
 | `skills/<project-key>/<name>/` | Learned `SKILL.md` and supporting files |
-| `skills/<project-key>/.meta/<key>/` | Version history, uses, cases and separate notes |
+| `skills/<project-key>/.meta/<key>/` | Version history, uses and separate notes, with independent cases in `evals.jsonl` after the first case write |
 | `skill-sources.json` | Configured sources, dismissed detections and staged inspection references |
 | `skill-sources/fetch-<uuid>/contents/` | Managed repository checkout |
 | `builtins/<name>/SKILL.md` | Default document materialized on explicit open or reveal |
