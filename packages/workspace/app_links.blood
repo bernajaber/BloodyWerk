@@ -1,0 +1,358 @@
+/// Host-only operations for an already-running, locally owned turn. These are
+/// deliberately absent from routes(). A client cannot supply an event index
+/// and use the normal RPC surface to redirect a thread or create an approver.
+namespace workspace
+
+pub struct AppOrigin {
+    pub id: str
+    pub project: str
+    pub tree: str
+    pub group: str
+    pub cwd: str
+    pub policy: str
+    pub sequence: u64
+    pub model: str = ""
+    pub memory_off: bool = false
+}
+
+pub struct AppPlace {
+    pub project: str
+    pub tree: str
+    pub group: str
+    pub cwd: str
+    pub created: bool = false
+}
+
+pub struct AppStart {
+    pub id: str
+    pub title: str
+    pub prompt: str
+    pub model: str
+    pub effort: str
+    pub limit: u64
+    pub network: str
+}
+
+pub struct AppTarget {
+    pub id: str
+    pub project: str
+    pub tree: str
+    pub title: str
+    pub archived: bool
+    pub related: Vec<str> = []
+}
+
+pub enum AppChange {
+    Move { target: AppPlace }
+    Start { target: AppPlace, child: AppStart }
+    Message { target: AppTarget, text: str }
+    Update { target: AppTarget, title: str, archive: Option<bool> }
+    EndArchive { target: AppTarget, title: str, events: str }
+    Membership { target: AppPlace, previous: str }
+    Project { id: str, previous: str, input: str, relocate: bool }
+}
+
+priv fn app_membership(project: Project, tree: Option<str>, fallback: Option<str>) -> str fails { Error } {
+    let .Some(id) = tree else { return fallback.clone() ?? "default" }
+    let found = "default"
+    for group in project.groups {
+        if group.id == "default" || !group.worktree_ids.contains(id) { continue }
+        if found != "default" { fail problem("Ambiguous project membership.") }
+        found = group.id.clone()
+    }
+    found
+}
+
+priv fn app_check_origin(db: Store, root: str, origin: AppOrigin) -> u64 needs { Access } fails { Error } {
+    let ti = thread_index(db, origin.id)?
+    let t = db.threads[ti]
+    let p = db.projects[project_index(db, origin.project)?]
+    let settings = t.meta.settings
+    if t.next_seq != origin.sequence || t.meta.project_id != origin.project ||
+        (t.meta.worktree_id.clone() ?? "") != origin.tree || t.meta.placement != "local" ||
+        t.meta.archived_at.is_some() || t.meta.status != "running" || !t.approvals.is_empty() ||
+        (origin.policy != "ask" && origin.policy != "auto" && origin.policy != "yolo") ||
+        (settings.policy.clone() ?? origin.policy.clone()) != origin.policy ||
+        (origin.model != "" && (settings.model_id.clone() ?? "") != origin.model) ||
+        (p.memory_off == .Some(true)) != origin.memory_off ||
+        app_membership(p,t.meta.worktree_id,t.meta.workspace_group_id)? != origin.group ||
+        checkout(root,p,t.meta.worktree_id)? != origin.cwd {
+        fail problem("The active conversation, access or checkout changed. Review the action again.")
+    }
+    ti
+}
+
+priv fn app_busy(db: Store, root: str, owner: str, location: Summary) needs { Access } fails { Error } {
+    for t in db.threads {
+        if t.meta.id != owner && same_place(location,t.meta) && t.meta.status != "idle" {
+            fail problem("Another turn is using this checkout. Wait for it to finish.")
+        }
+    }
+    if !std.os.windows() && git_holds(db,root,location)? {
+        fail problem("A Git job is using this checkout. Wait for it to finish.")
+    }
+}
+
+/// Verify both endpoints inside the same lock as the metadata change. Newly
+/// made trees can be assigned to a group here without exposing a half-move.
+priv fn app_destination(mut db: Store, root: str, origin: AppOrigin, target: AppPlace, moving: bool)
+    -> Summary needs { Access } fails { Error } {
+    let ti = thread_index(db,origin.id)?
+    let current = db.threads[ti].meta.clone()
+    let pi = project_index(db,target.project)?
+    let tree: Option<str> = if target.tree.is_empty() { .None } else { .Some(target.tree.clone()) }
+    if target.created && tree.is_none() { fail problem("Missing new worktree.") }
+    if tree is .Some(id) {
+        refresh_trees(mut db.projects[pi],root)?
+        let item = db.projects[pi].worktrees[tree_index(db.projects[pi],id)?]
+        if item.placement != "local" || item.problem.is_some() { fail problem("That worktree is unavailable.") }
+        let held = app_membership(db.projects[pi],tree,.None)?
+        if target.created {
+            if held != "default" { fail problem("The new worktree already belongs to another project.") }
+            if target.group != "default" { move_group_trees(mut db.projects[pi],target.group,[id.clone()])? }
+        } else if held != target.group { fail problem("That worktree changed projects.") }
+    }
+    let project = db.projects[pi]
+    let group = check_group(project,target.group)?
+    if checkout(root,project,tree)? != target.cwd { fail problem("The destination changed. Review the move again.") }
+    let next = current.clone()
+    next.project_id = target.project.clone()
+    next.worktree_id = tree.clone()
+    next.workspace_group_id = if tree.is_some() { .None } else { group }
+    if moving {
+        if same_place(current,next) { fail problem("This thread already works there.") }
+        app_busy(db,root,origin.id,current)?
+        app_busy(db,root,origin.id,next)?
+    } else if !std.os.windows() && git_holds(db,root,next)? {
+        fail problem("A Git job is using the destination checkout.")
+    }
+    next
+}
+
+priv fn app_rebind(mut db: Store, root: str, origin: AppOrigin, target: AppPlace) -> str
+    needs { Access } fails { Error } {
+    let ti = thread_index(db,origin.id)?
+    let next = app_destination(mut db,root,origin,target,true)?
+    next.started_by = .None
+    db.threads[ti].meta = next
+    db.threads[ti].layout = .None
+    if db.active_thread == .Some(origin.id.clone()) { db.active_project = .Some(target.project.clone()) }
+    thread_result(db.threads[ti].meta)
+}
+
+priv fn app_envelope(sender: Summary, id: str, text: str) -> str fails { Error } {
+    if text.trim().is_empty() || text.contains("\0") { fail problem("A thread message cannot be empty.") }
+    check_length(text,1,21000,"thread message")?
+    let intent = "{\"kind\":\"thread\",\"threadId\":${bw.q(sender.id)},\"title\":${bw.q(sender.title)}}"
+    "{\"threadId\":${bw.q(id)},\"text\":${bw.q(text)},\"intent\":$intent,\"attachments\":[]}"
+}
+
+priv fn app_start(mut db: Store, mut journal: Journal, root: str, origin: AppOrigin, target: AppPlace, child: AppStart)
+    -> str needs { Access } fails { Error } {
+    if !valid_uuid(child.id) || (try thread_index(db,child.id)).is_ok() {
+        fail problem("Invalid or already used thread identifier.")
+    }
+    check_length(child.title.trim(),1,200,"thread title")?
+    check_length(child.prompt,1,20000,"thread prompt")?
+    let source = db.threads[thread_index(db,origin.id)?].meta.clone()
+    let next = app_destination(mut db,root,origin,target,false)?
+    let linked = same_place(source,next)
+    let settings = source.settings.clone()
+    settings.model_id = .Some(child.model.clone())
+    settings.policy = .Some(origin.policy.clone())
+    settings.network = .Some(child.network.clone())
+    settings.context_limit = .Some(child.limit)
+    settings.effort = if child.effort.is_empty() { .None } else { .Some(child.effort.clone()) }
+    if settings.model_id != source.settings.model_id { settings.fast = .None }
+    check_settings(settings)?
+    let at = new_time(db)
+    let meta = Summary { id: child.id.clone(), project_id: target.project.clone(),
+        worktree_id: next.worktree_id.clone(), workspace_group_id: next.workspace_group_id.clone(),
+        started_by: if linked { .Some(origin.id.clone()) } else { .None },
+        title: child.title.trim(), settings, created_at: at, updated_at: at, unread: true }
+    db.threads.push(Thread { meta })
+    let request = app_envelope(source,child.id,child.prompt)?
+    let message = enqueue(mut db,mut journal,root,request)?
+    "{\"threadId\":${bw.q(child.id)},\"messageId\":${bw.raw(message,"id")},\"linked\":$linked}"
+}
+
+priv fn app_target_index(db: Store, target: AppTarget) -> u64 fails { Error } {
+    let index = thread_index(db,target.id)?
+    let m = db.threads[index].meta
+    if m.title != target.title || m.project_id != target.project || (m.worktree_id.clone() ?? "") != target.tree ||
+        m.archived_at.is_some() != target.archived || m.placement != "local" {
+        fail problem("The target thread changed. Review the action again.")
+    }
+    index
+}
+
+priv fn app_change_thread(mut db: Store, mut journal: Journal, root: str, _origin: AppOrigin, target: AppTarget,
+    title: str, archive: Option<bool>) -> str needs { Access } fails { Error, std.sys.IoError } {
+    let index = app_target_index(db,target)?
+    if title.trim().is_empty() { fail problem("Enter a title for the thread.") }
+    let receipt = "[]"
+    if archive is .Some(on) {
+        let selected = archive_targets(db,[target.id.clone()],on)
+        if selected.len() != target.related.len()+1 { fail problem("The linked conversations changed. Review the archive again.") }
+        let verified = Set.new<str>()
+        for id in target.related {
+            if !selected.contains(id) || id == target.id || !verified.insert(id.clone()) {
+                fail problem("An affected conversation changed.")
+            }
+        }
+        for t in db.threads {
+            if !selected.contains(t.meta.id) { continue }
+            if t.meta.status != "idle" || !t.queue.items.is_empty() ||
+                (!std.os.windows() && git_holds(db,root,t.meta)?) {
+                fail problem("Finish pending messages, turns and Git jobs before archiving this conversation.")
+            }
+            if t.meta.project_id != target.project { fail problem("An affected thread moved workspaces.") }
+        }
+        receipt = archive_threads(mut db,mut journal,[array([bw.q(target.id)]),std.json.encode(on)])?
+    }
+    let _ = change_thread(mut db,"renameThread",[bw.q(target.id),bw.q(title)])?
+    bw.put(thread_result(db.threads[index].meta),"archived",receipt)
+}
+
+priv fn app_change_project(mut db: Store, root: str, origin: AppOrigin, id: str, previous: str, input: str, relocate: bool)
+    -> str needs { Access } fails { Error } {
+    if !bw.unique_json(input) { fail problem("Invalid project input.") }
+    if id != "" {
+        let pi = project_index(db,id)?
+        if previous != std.json.encode(db.projects[pi]) { fail problem("The workspace changed. Review your update again.") }
+        let binding = first_folder(db.projects[pi]) ?? ""
+        let result = write_project(mut db,input,.Some(pi))?
+        let next = first_folder(db.projects[pi]) ?? ""
+        if next != binding {
+            if !db.projects[pi].worktrees.is_empty() { fail problem("Keep the folder that owns this workspace's worktrees.") }
+            for t in db.threads {
+                if t.meta.project_id != id { continue }
+                if next == "" { fail problem("Keep a local folder for this workspace's conversations.") }
+                if t.meta.status != "idle" || !t.queue.items.is_empty() {
+                    fail problem("Finish active turns and queued messages before replacing the checkout.")
+                }
+            }
+            // The jobs to protect belong to the previous checkout. Looking
+            // them up through the changed project would inspect the new one.
+            if !std.os.windows() && is_dir(binding) {
+                let jobs = git_value("listGitJobs",bw.q(id),GitScope { root: root.clone(), folder: binding })?
+                if !bw.items(jobs).is_empty() { fail problem("Finish Git jobs before replacing the checkout.") }
+            }
+        }
+        return result
+    }
+    let active = db.active_project.clone()
+    let opened = db.active_thread.clone()
+    let tree = db.draft_tree.clone()
+    let overview = db.overview
+    let board = db.board
+    let result = write_project(mut db,input,.None)?
+    db.active_project = active
+    db.active_thread = opened
+    db.draft_tree = tree
+    db.overview = overview
+    db.board = board
+    if relocate {
+        let created = db.projects[db.projects.len()-1]
+        let target = AppPlace { project: created.id.clone(), tree: "", group: "default", cwd: first_folder(created)? }
+        let _ = app_rebind(mut db,root,origin,target)?
+    }
+    result
+}
+
+priv fn app_link_transaction(root: str, origin: AppOrigin, change: AppChange) -> str
+    needs { Access } fails { Error, std.sys.IoError } {
+    let dir = store_dir(root)?
+    let lock = lock_store(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = load_store(dir)?
+    let owner = app_check_origin(db,root,origin)?
+    let journal = Journal { dir }
+    let before = workspace_view(db)
+    let previous = file_keys(db)
+    let result = match change {
+        .Move { target } => app_rebind(mut db,root,origin,target)?
+        .Start { target, child } => app_start(mut db,mut journal,root,origin,target,child)?
+        .Message { target, text } => {
+            let i = app_target_index(db,target)?
+            if i == owner || target.archived { fail problem("Choose another active thread.") }
+            let request = app_envelope(db.threads[owner].meta,target.id,text)?
+            let queued = enqueue(mut db,mut journal,root,request)?
+            db.threads[i].meta.unread = true
+            "{\"threadId\":${bw.q(target.id)},\"messageId\":${bw.raw(queued,"id")}}"
+        }
+        .Update { target, title, archive } => app_change_thread(mut db,mut journal,root,origin,target,title,archive)?
+        .EndArchive { target, title, events } => {
+            if target.id != origin.id || target.archived || !bw.unique_json(events) { fail problem("Invalid self archive.") }
+            let items = bw.items(events)
+            if items.len() < 2 || items.len() > 1024 || bw.text(items[0],"type") != "tool.finished" ||
+                bw.text(items[items.len()-1],"type") != "turn.finished" || bw.text(items[items.len()-1],"status") != "completed" {
+                fail problem("Finish this conversation before archiving it.")
+            }
+            for i in 0..items.len()-1 {
+                let kind = bw.text(items[i],"type")
+                if kind != "tool.started" && kind != "tool.finished" && kind != "assistant.delta" {
+                    fail problem("Unexpected event while archiving this conversation.")
+                }
+            }
+            let _ = append_events(mut db,mut journal,[bw.q(origin.id),events.clone()])?
+            app_change_thread(mut db,mut journal,root,origin,target,title,.Some(true))?
+        }
+        .Membership { target, previous: held } => {
+            if target.project != origin.project || target.tree.is_empty() { fail problem("Choose a worktree in this workspace.") }
+            let pi = project_index(db,origin.project)?
+            refresh_trees(mut db.projects[pi],root)?
+            let tree: Option<str> = .Some(target.tree.clone())
+            if app_membership(db.projects[pi],tree,.None)? != held || checkout(root,db.projects[pi],tree)? != target.cwd {
+                fail problem("The worktree or its membership changed.")
+            }
+            let location = db.threads[owner].meta.clone()
+            location.worktree_id = tree
+            app_busy(db,root,origin.id,location)?
+            move_group_trees(mut db.projects[pi],target.group,[target.tree.clone()])?
+            "null"
+        }
+        .Project { id, previous: project, input, relocate } => app_change_project(mut db,root,origin,id,project,input,relocate)?
+    }
+    advance(mut db,before)?
+    commit(db,journal,previous)?
+    result
+}
+
+/// The host obtains consent and checks protocol schemas. This transaction
+/// makes the resulting place change, thread handoff or message indivisible.
+pub fn apply_app_link(root: str, origin: AppOrigin, change: AppChange) -> str needs { Access } {
+    let result = app_link_transaction(root,origin,change) catch {
+        Error { message } => return bw.err(message)
+        std.sys.IoError { .. } => return bw.err("Could not save the workspace change.")
+    }
+    bw.ok(result)
+}
+
+/// Git owns worktree creation and its own repository lock. Before asking it
+/// to create anything, veto a busy source or main checkout under the store
+/// lock. The subsequent metadata transaction checks both endpoints again.
+priv fn app_preflight(root: str, origin: AppOrigin, project: str, main: str) -> str
+    needs { Access } fails { Error, std.sys.IoError } {
+    let dir = store_dir(root)?
+    let lock = lock_store(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = load_store(dir)?
+    let ti = app_check_origin(db,root,origin)?
+    let location = db.threads[ti].meta.clone()
+    app_busy(db,root,origin.id,location)?
+    let p = db.projects[project_index(db,project)?]
+    if checkout(root,p,.None)? != main { fail problem("The main checkout changed.") }
+    location.project_id = project.clone()
+    location.worktree_id = .None
+    app_busy(db,root,origin.id,location)?
+    "null"
+}
+
+pub fn check_app_checkout(root: str, origin: AppOrigin, project: str, main: str) -> str needs { Access } {
+    let value = app_preflight(root,origin,project,main) catch {
+        Error { message } => return bw.err(message)
+        std.sys.IoError { .. } => return bw.err("Could not verify the workspace checkout.")
+    }
+    bw.ok(value)
+}
