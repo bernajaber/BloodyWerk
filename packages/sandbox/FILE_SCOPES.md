@@ -234,3 +234,15 @@ may supply `scriptkit.ReviewPages` to start with a smaller number of text
 lines or matches. Explicit page sizes still stop at 200 lines or 30
 matches. A zero or oversized default fails selection. The default host
 behavior and write restrictions are unchanged.
+
+## Local drive queue names
+
+On Windows, `local_overlap_key` compares a registered drive by components.
+It checks the remaining relative path under the original directory
+descriptor. Drive and directory case differences share the same queue
+name. A missing suffix stays absent. This operation neither opens a UNC
+share nor treats a reparse point as permission to follow it.
+
+The drive and suffix parser has portable tests. Native drive lookups and
+directory replacement checks run only on Windows. The existing POSIX
+link test does not establish Windows junction behavior.
