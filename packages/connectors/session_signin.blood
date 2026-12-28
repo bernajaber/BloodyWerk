@@ -1,0 +1,214 @@
+/// The host confirms a foreground sign-in only after the user accepts the
+/// displayed action and a fresh discovery has completed. The callback must
+/// observe Cancellation while it waits. No receipt or credential is in a card.
+namespace connectors
+
+pub service ReadSignIn {
+    fn confirm(scope: str, gate: str) -> bool
+}
+
+priv enum SignInDecision {
+    Pending,
+    Cancelled,
+    Declined,
+    Approved(str)
+}
+
+priv struct SignInPrompt {
+    key: str,
+    number: u64,
+    participants: u64 = 1,
+    decision: SignInDecision = .Pending
+}
+
+priv struct ReadRecovery {
+    issued: str = "",
+    scopes: Vec<str> = [],
+    next: u64 = 1,
+    prompts: Vec<SignInPrompt> = []
+}
+
+/// A subagent may report an expired sign-in but cannot request a prompt.
+pub fn subagent_read(session: ToolSession, tool: str, input: str) -> ToolResult needs { ContentServices } {
+    provide { SystemKeyring } {
+        run_session_call(session,tool,input,"") catch {
+            problem => {
+                if problem.message == auth_needed().message || session_state(session) == "needs-auth" {
+                    return failed_tool("Subagents can't trigger sign-in. Stop and report this to the parent thread so it can ask the user to sign in.")
+                }
+                failed_tool(problem.message)
+            }
+        }
+    }
+}
+
+priv fn sign_in_card(server: str, scope: str, project: str, worktree: str) -> str fails { Problem } {
+    if scope.trim().is_empty() { fail denied() }
+    for id in [scope.clone(),project.clone(),worktree.clone()] {
+        if controls(id) || id.len() > 512 || id != id.trim() { fail denied() }
+    }
+    let request = checkout_request("{\"type\":\"mcp.signIn\",\"name\":${bw.q(server)}}",project,worktree)?
+    "{\"decision\":\"ask\",\"action\":{\"kind\":\"app\",\"proposal\":{\"domain\":\"mcp\",\"request\":$request}}}"
+}
+
+priv fn recovery_target(session: ToolSession, tool: str, previous: str) -> str needs { BoundServices } fails { Problem } {
+    let receipt = read_receipt(receipt_path(session.root,session.cwd,"",false))?
+    if receipt.assigned.is_some() || receipt.issued != previous { fail denied() }
+    let target = sign_in_target(session.root,folders(session.cwd)?,session.server,true)?
+    let source = persistent(session.root,session.cwd,session.policy == "yolo")?
+    // A public list followed by a 401 leaves its grants in place. Verify the
+    // original tool was actually discovered before showing any sign-in UI.
+    for launch in source.launches {
+        if launch.server.name != session.server || access_for(launch.server,tool) != "read" { continue }
+        let id = server_id(source,session.policy,launch)
+        let grant = grant_id(id,tool,"read")
+        for entry in receipt.entries {
+            if entry.server == id && entry.grant == grant && journal_hash(entry.definition) { return target.binding.clone() }
+        }
+    }
+    fail denied()
+}
+
+priv fn adopt_sign_in(session: ToolSession, tool: str, key: str, previous: str, binding: str) -> str
+    needs { BoundServices } fails { Problem } {
+    checkpoint()?
+    let target = sign_in_target(session.root,folders(session.cwd)?,session.server,true)?
+    if target.binding != binding { fail changed_account() }
+    let receipt = read_receipt(receipt_path(session.root,session.cwd,"",false))?
+    if receipt.assigned.is_some() || receipt.issued == previous { fail changed_account() }
+    let current = active_tool(session.root,session.cwd,"",false,session.policy,session.server,tool)?
+    if current.issued != receipt.issued || current.access != "read" { fail changed_account() }
+    session.view.with { mut view =>
+        if view.closed { fail session_gone() }
+        if view.recovery.issued != current.issued {
+            let prior = if view.recovery.issued.is_empty() { session.issued.clone() } else { view.recovery.issued.clone() }
+            if prior != previous || !view.needs_auth { fail session_gone() }
+            view.recovery.issued = current.issued.clone()
+            view.recovery.scopes = []
+            view.peer = ToolPeer { generation: view.peer.generation+1 }
+            view.tools = []
+            view.description = ""
+            view.instructions = ""
+            view.shown = false
+            view.dirty = true
+            view.needs_auth = false
+        }
+        if !view.recovery.scopes.contains(key) { view.recovery.scopes.push(key.clone()) }
+        current.issued.clone()
+    }
+}
+
+/// Wait only for the matching thread and checkout. Each participant keeps
+/// the result alive until it has copied it or cancelled its own operation.
+priv fn join_sign_in(session: ToolSession, key: str, previous: str, tool: str) -> (u64,bool)
+    fails { Problem } {
+    session.view.with { mut view =>
+        if view.closed { fail session_gone() }
+        for i in 0..view.recovery.prompts.len() {
+            if view.recovery.prompts[i].key == key && view.recovery.prompts[i].decision is .Pending {
+                view.recovery.prompts[i].participants += 1
+                return (view.recovery.prompts[i].number,false)
+            }
+        }
+        if !view.recovery.issued.is_empty() && view.recovery.issued != previous && view.recovery.scopes.contains(key) {
+            return (0,false)
+        }
+        if !view.needs_auth || view.recovery.next == std.u64.MAX { fail session_gone() }
+        let _ = read_operation(view.tools,tool)?
+        let number = view.recovery.next
+        view.recovery.next += 1
+        view.recovery.prompts.push(SignInPrompt { key: key.clone(),number })
+        (number,true)
+    }
+}
+
+priv fn leave_sign_in(session: ToolSession, number: u64) {
+    session.view.with { mut view =>
+        for i in 0..view.recovery.prompts.len() {
+            if view.recovery.prompts[i].number != number { continue }
+            view.recovery.prompts[i].participants -= 1
+            if view.recovery.prompts[i].participants == 0 {
+                let _ = view.recovery.prompts.remove(i) catch { std.NotFound { .. } => return }
+            }
+            return
+        }
+    }
+}
+
+priv fn settle_sign_in(session: ToolSession, number: u64, decision: SignInDecision) {
+    session.view.with { mut view =>
+        for i in 0..view.recovery.prompts.len() {
+            if view.recovery.prompts[i].number == number { view.recovery.prompts[i].decision = decision.clone() }
+        }
+    }
+}
+
+priv fn prompt_sign_in(session: ToolSession, scope: str, gate: str, key: str, previous: str, tool: str) -> SignInDecision
+    needs { BoundServices, ReadSignIn } fails { Problem } {
+    checkpoint()?
+    let (number,leader) = join_sign_in(session,key,previous,tool)?
+    if number == 0 { return session.view.with { view => SignInDecision.Approved(view.recovery.issued.clone()) } }
+    defer leave_sign_in(session,number)
+    if leader {
+        let decision: SignInDecision = .Declined
+        defer { settle_sign_in(session,number,if Cancellation.cancelled() { .Cancelled } else { decision.clone() }) }
+        let binding = recovery_target(session,tool,previous)?
+        checkpoint()?
+        if ReadSignIn.confirm(scope,gate) {
+            decision = .Approved(adopt_sign_in(session,tool,key,previous,binding)?)
+        }
+        checkpoint()?
+        return decision.clone()
+    }
+    loop {
+        checkpoint()?
+        let decision = session.view.with { view =>
+            if view.closed { fail session_gone() }
+            for row in view.recovery.prompts {
+                if row.number == number { return row.decision.clone() }
+            }
+            fail session_gone()
+        }
+        if !(decision is .Pending) { return decision }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn interactive_read(session: ToolSession, scope: str, tool: str, input: str, project: str, worktree: str) -> ToolResult
+    needs { BoundServices, ReadSignIn } fails { Problem } {
+    let gate = sign_in_card(session.server,scope,project,worktree)?
+    let key = digest("mcp/read-sign-in/1\0$scope\0$gate")
+    let (previous,pending) = session.view.with { view =>
+        if view.closed || session.issued.is_empty() { fail session_gone() }
+        let issued = if view.recovery.issued.is_empty() { session.issued.clone() } else { view.recovery.issued.clone() }
+        for row in view.recovery.prompts {
+            if row.key == key && row.decision is .Pending { return (issued,true) }
+        }
+        if !view.recovery.issued.is_empty() && !view.recovery.scopes.contains(key) { fail session_gone() }
+        (issued,false)
+    }
+    if !pending {
+        let attempted = try run_session_call(session,tool,input,"",previous)
+        if attempted is .Ok(result) { return result.clone() }
+        if attempted is .Err(error) {
+            if error.message != auth_needed().message && error.message != session_gone().message { fail error }
+        }
+    }
+    loop {
+        let decision = prompt_sign_in(session,scope,gate,key,previous,tool)?
+        match decision {
+            .Approved(issued) => return run_session_call(session,tool,input,"",issued)?,
+            .Cancelled => continue,
+            .Declined | .Pending => fail Problem { message: "MCP sign-in was not approved." }
+        }
+    }
+}
+
+/// This foreground-only read may follow an explicitly approved replacement.
+/// A binding, a write and an ordinary unprompted read never take this path.
+pub fn call_interactive_read(session: ToolSession, scope: str, tool: str, input: str,
+    project: str = "", worktree: str = "") -> ToolResult needs { ContentServices, ReadSignIn } {
+    provide { SystemKeyring } {
+        interactive_read(session,scope,tool,input,project,worktree) catch { Problem { message, .. } => failed_tool(message) }
+    }
+}
