@@ -1,0 +1,124 @@
+namespace host
+
+// Mark the stop during the private registry check, after the caller has
+// published tool.started. Leave the real file and active marker intact.
+priv layer StartSearchStop(state: std.sync.Atomic<u32>): Progress {
+    fn event(json: str) {
+        if bw.text(json, "type") == "tool.started" && state.load(std.sync.Ordering.Acquire) == 0 {
+            state.store(1, std.sync.Ordering.Release)
+        }
+    }
+    fn cancelled() -> bool { state.load(std.sync.Ordering.Acquire) == 2 }
+}
+
+priv layer StopAtSearchRead(marker: str, state: std.sync.Atomic<u32>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let info = std.sys.Fs.stat(path)?
+        if state.load(std.sync.Ordering.Acquire) == 1 && path == marker {
+            state.store(2, std.sync.Ordering.Release)
+        }
+        info
+    }
+    ..
+}
+
+priv fn stop_while_reading(h: Home, mut run: Run, outputs: TurnOutputs, stop: std.sync.Atomic<u32>,
+    marker: str, parallel: bool) needs { Runtime } fails { Problem } {
+    provide { StartSearchStop(stop), StopAtSearchRead(marker, stop) } {
+        if parallel {
+            if !independent_step(h, mut run, outputs)? { fail problem("Expected a parallel group.") }
+        } else {
+            let .Some(call) = core.current(run.turn) else { fail problem("Expected a search.") }
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            tool_step_with_state(h, mut run, call, scripts, outputs)?
+            let _ = check_cancel(h, mut run)
+        }
+    }
+}
+
+test "A stop during a private search suppresses saved and fresh matches on both serial and joined paths" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("stop-saved-search")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            for saved in [false, true] {
+                for parallel in [false, true] {
+                    let run = app_live(h, "read-only")?
+                    let marker = turn_path(h.root, run.turn.id, "active")
+                    assert bw.save(marker, run.token)
+                    defer discard_file(marker)
+                    let outputs = turn_outputs(output_binding(h, run, true))
+                    defer close_turn_outputs(move outputs)
+                    assert current_outputs(outputs, h, run)
+                    let text = "hit only in private fixture $saved $parallel\n"
+                    let path = if saved {
+                        output_path(save_turn_output(outputs, h, run, text, sandbox.OutputOptions { force: true }))
+                    } else {
+                        std.sys.write_text("${h.cwd}/sample", text)?
+                        "sample"
+                    }
+                    let input = search_text(path, 1)
+                    let first = search_step("one", input)
+                    let second = search_step("two", input)
+                    let calls = if parallel { "[$first,$second]" } else { "[$first]" }
+                    core.receive(mut run.turn, "{\"toolCalls\":$calls}", bw.now())
+                    let stop = std.sync.Atomic.new<u32>(0)
+                    stop_while_reading(h, mut run, outputs, stop, marker, parallel)?
+                    let stage = stop.load(std.sync.Ordering.Acquire)
+                    std.r#test.assert_msg(stage == 2 && run.turn.status == "cancelled",
+                        "saved=$saved, parallel=$parallel, stage=$stage, status=${run.turn.status}")
+                    for name in ["one", "two"] {
+                        if name == "two" && !parallel { continue }
+                        let row = run.turn.events[output_event(run.turn, "tool.finished", name)]
+                        std.r#test.assert_msg(!bw.flag(row, "ok") && !row.contains("hit only in private fixture"), row)
+                        assert bw.text(row, "output") == "Search cancelled" && !bw.flag(row, "denied")
+                    }
+                    assert !core.array(run.turn.messages).contains("hit only in private fixture")
+                    assert outputs.storage.with { active =>
+                        if saved { active.len() == 1 && sandbox.registered_outputs(active[0].files) == [path.clone()] }
+                        else { active.is_empty() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Revoking the private registry is independent of stopping the turn.
+// In this case both results are denied and the conversation may continue.
+priv fn revoke_search_scope(h: Home, mut run: Run, outputs: TurnOutputs) -> bool needs { Runtime } fails { Problem } {
+    provide { StopCapturedSearch(outputs.revoked) } { independent_step(h, mut run, outputs)? }
+}
+
+test "A revoked output registry denies both joined searches without reporting a user cancellation" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("search-registry-ended")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let run = app_live(h, "read-only")?
+            let marker = turn_path(h.root, run.turn.id, "active")
+            assert bw.save(marker, run.token)
+            defer discard_file(marker)
+            let outputs = turn_outputs(output_binding(h, run, true))
+            defer close_turn_outputs(move outputs)
+            assert current_outputs(outputs, h, run)
+            let _ = wide_report(h.cwd, "long", 40_001)?
+            std.sys.write_text("${h.cwd}/short", "hit private")?
+            let a = search_step("first", search_text("long", 400))
+            let b = search_step("second", search_text("short", 1))
+            core.receive(mut run.turn, "{\"toolCalls\":[$a,$b]}", bw.now())
+            assert revoke_search_scope(h, mut run, outputs)?
+            assert run.turn.status == "running" && !current_outputs(outputs, h, run)
+            assert outputs.storage.with { active => active.is_empty() }
+            for id in ["first", "second"] {
+                let row = run.turn.events[output_event(run.turn, "tool.finished", id)]
+                assert !bw.flag(row, "ok") && bw.flag(row, "denied")
+                assert bw.text(row, "output") == bw.text(refused_output(), "error")
+                assert !row.contains("hit") && !row.contains("cancelled") && !row.contains("saved at ")
+            }
+        }
+    }
+}
