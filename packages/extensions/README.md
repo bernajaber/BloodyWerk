@@ -87,6 +87,7 @@ A declaration's `rpc` object maps method names to one of the following operation
 | `{"op":"storage.set","key":"body"}` | Store the argument payload. A declared `value` overrides the payload |
 | `{"op":"storage.delete","key":"body"}` or `{"op":"storage.all"}` | Delete a key or return the selected bucket |
 | `{"op":"effect","effect":{"kind":"open-panel","panelId":"note"}}` | Return a checked renderer request |
+| `{"op":"openExternal"}` | Review the HTTP(S) address in the incoming `url` field. The desktop verifies the address again before offering to open it. |
 | `{"op":"navigate","effects":[{"kind":"open-thread","threadId":"t1"},{"kind":"open-file","path":"src/index.ts","line":42}],"value":"ready"}` | Offer up to 12 destinations for the user to choose from and return the declared value with the offers. |
 | `{"op":"threads.draft"}` | Review a prompt for a new thread. Requires the `threads.draft` permission |
 | `{"op":"ui.context"}` | Return the invoking control's context, normalizing both workspace and project ids. A declared `value` returns `[value, context]`. |
@@ -119,6 +120,10 @@ The desktop shows the highest-priority eligible composer banner and the most urg
 Register items in display order. An update replaces the matching id, or the matching thread and id for a badge. To remove a pill or banner use `{"id":"env","clear":true}`. For badges, include `threadId`, and omit the id to clear the entire thread. The desktop reloads the snapshot once per confirmed batch. Reloading a mod, changing its workspace scope, disabling it or pausing mods discards the live updates. Invalid display items and malformed page views are omitted with a warning in review. Unsupported operations and missing capabilities prevent activation. Panels default to the thread surface. Use `"surfaces":["thread","bot"]` to also show one for bot chats. A panel with `"when":"thread"` requires a thread ID to render.
 
 ### Static mod documents
+
+The `werk_mods` check accepts `"theme":"dark"`, `"light"` or `"both"`, with up to 20 steps such as `{"click":"#go"}`. Each selector must name an actual button in the document's `controls`. Each theme gets an independent local endpoint. Checks can run only pure `value` and `payload` operations. They return a per-theme text preview and step results. There is no embedded script, HTTP listener or screenshot capture.
+
+For a formatted RPC reply, a `payload` declaration can use the same input schema and result templates as a mod tool. For example, `{"op":"payload","inputSchema":{"properties":{"name":{"type":"string","default":"world"}}},"result":{"greeting":"hello {{input.name}}"}}` returns a greeting using the supplied name or the default.
 
 A panel, rail page or artifact may declare `html` or a relative `htmlFile` in place of `view`. The parser accepts static headings, lists, text, buttons and `werk-icon` names. The desktop uses the generated native card. A button named `go` may call a reviewed method via `"controls":{"go":{"rpcMethod":"load","rpcPayload":{"name":"werk"}}}`. A document with `"param":"executionId","fallback":"none"` can display `Exec #{{executionId}}` as text. Parameter values never supply markup.
 
