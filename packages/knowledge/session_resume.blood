@@ -1,0 +1,188 @@
+namespace knowledge
+
+priv fn remove_thinking(messages: Vec<str>, from: u64) -> Vec<str> {
+    let out = messages.clone()
+    for i in from..messages.len() {
+        if bw.text(messages[i], "role") != "assistant" || is_string(bw.raw(messages[i], "content")) { continue }
+        let parts = message_parts(messages[i])
+        let kept = parts.filter { part => !one_of(bw.text(part, "type"), ["reasoning", "custom"]) }
+        if kept.len() != parts.len() { out[i] = bw.put(messages[i], "content", array(kept)) }
+    }
+    out
+}
+
+priv struct ResumePoint {
+    carrier: u64
+    from: u64
+    source: u64
+    observation: str
+    tokens_before: u64
+    idle_ms: u64 = 0
+    limit: bool = false
+    middle: bool = false
+}
+
+priv fn install_resume(mut session: MemorySession, point: ResumePoint)
+    needs { SessionDriver, ObservationFiles } {
+    let changed = string_array(changed_files(bw.raw(point.observation, "files")))
+    let mark = "{\"from\":${point.from},\"observation\":${point.source},\"changed\":$changed}"
+    session.messages = remove_thinking(session.messages, point.from)
+    session.messages[point.carrier] = with_resume(session.messages[point.carrier], mark)
+    save_session(session, point.carrier)
+    session.measured = ContextMeasurement {}
+    if !session.settings.observer.compaction_only {
+        let event = bw.put(bw.put(mark, "type", bw.q("memory.resumed")), "idleMs", "${point.idle_ms}")
+        SessionDriver.memory(event)
+    }
+    let after = if point.middle { next_request_tokens(session) } else { bw.num(point.observation, "tokens") }
+    let event = "{\"type\":\"memory.updated\",\"phase\":\"resumed\",\"tokensBefore\":${point.tokens_before},\"tokensAfter\":$after}"
+    if point.limit { event = bw.put(event, "reason", bw.q("limit")) }
+    if point.middle { event = bw.put(event, "midTurn", "true") }
+    SessionDriver.event(event)
+}
+
+priv fn resume_session(mut session: MemorySession, turn_start: u64, over: bool, crowded: bool) -> bool
+    needs { SessionDriver, SessionObserver, ObservationFiles } {
+    let settings = session.settings
+    if !settings.enabled || turn_start == 0 || turn_start >= session.messages.len() { return false }
+    let found = latest_observation(session.messages.slice(0, turn_start))
+    if found == "null" { return false }
+    let previous = bw.raw(found, "observation")
+    let initial = resume_from(session.messages, bw.num(previous, "covers")) ?? 0
+    let full = over || (crowded && resumed_through(session) < initial)
+    let idle_ms = std.u64.saturating_sub(SessionDriver.now_ms(), std.num.max(session.last_call_at, bw.num(previous, "at")))
+    let model = bw.text(previous, "cacheModel")
+    let switched = session.last_call_at == 0 && model != "" && model != settings.model_id
+    if settings.cache_ttl_ms >= 0 && idle_ms <= settings.cache_ttl_ms.to_u64() && !full && !switched { return false }
+    let sent = sent_tokens(session, turn_start)
+    let tokens_before = if session.measured.tokens > 0 { session.measured.tokens } else { sent }
+    if !over && settings.window != 0 && !reached_share(std.num.max(tokens_before, sent), settings.window, settings.observe_at) { return false }
+    if session.pending is .Some(_) && (over || !full) {
+        drain_observation(mut session, true, true)
+        if SessionDriver.cancelled() { return false }
+        let latest = latest_observation(session.messages.slice(0, turn_start))
+        if latest != "null" { found = latest.clone() }
+    }
+    let observation = bw.raw(found, "observation")
+    let from = resume_from(session.messages, bw.num(observation, "covers")) ?? 0
+    if from <= resumed_through(session) { return false }
+    install_resume(mut session, ResumePoint {
+        carrier: turn_start, from, source: bw.num(found, "index"), observation, tokens_before, idle_ms, limit: full
+    })
+    true
+}
+
+priv fn continue_mid_turn(mut session: MemorySession, turn_start: u64) -> bool
+    needs { SessionDriver, ObservationFiles } {
+    let found = latest_observation(session.messages)
+    let observation = bw.raw(found, "observation")
+    let from = bw.num(observation, "covers")
+    if from <= turn_start || from > session.messages.len() || from <= resumed_through(session) { return false }
+    if bw.text(session.messages[from - 1], "role") != "tool" || bw.num(found, "index") != from - 1 { return false }
+    let tokens_before = next_request_tokens(session)
+    install_resume(mut session, ResumePoint {
+        carrier: from - 1, from, source: from - 1, observation, tokens_before, limit: true, middle: true
+    })
+    true
+}
+
+priv fn window_near(session: MemorySession, share: f64) -> bool {
+    session.settings.window != 0 && reached_share(next_request_tokens(session), session.settings.window, share)
+}
+
+priv fn too_full(session: MemorySession) -> bool {
+    let tokens = next_request_tokens(session)
+    let window = session.settings.window
+    window > 0 && (tokens > window || reached_share(tokens, window, session.settings.wait_at))
+}
+
+/// Prefer a verbatim tail when it fits and the earlier completed steps free meaningful space.
+priv fn mid_turn_covers(session: MemorySession, turn_start: u64) -> u64 {
+    let total = session.messages.len()
+    let window = session.settings.window
+    if window == 0 || context_over(session) > 0 { return total }
+    let previous = current_log(session.messages)
+    let floor = std.num.max(turn_start + 1, std.num.max(bw.num(previous, "covers"), resumed_through(session)))
+    let keep = window_part(window, 0.15)
+    let chosen = total
+    let tail: u64 = 0
+    let chosen_tail: u64 = 0
+    let i = total
+    while i > floor + 1 {
+        i -= 1
+        tail += range_tokens(session.messages, i, i + 1)
+        if tail > keep { break }
+        if bw.text(session.messages[i - 1], "role") == "tool" {
+            chosen = i
+            chosen_tail = tail
+        }
+    }
+    if chosen == total { return total }
+    let fixed = sent_tokens(session, 0) + bw.num(previous, "tokens") + chosen_tail
+    if reached_share(fixed, window, session.settings.observe_mid_turn_at) { return total }
+    if reached_share(range_tokens(session.messages, floor, chosen), window, 0.2) { chosen } else { total }
+}
+
+priv fn worth_blocking(session: MemorySession, turn_start: u64) -> bool needs { SessionDriver } {
+    let from = resumed_through(session)
+    let window = memory_window(session.settings)
+    if from <= turn_start || window == 0 { return true }
+    let added = range_tokens(session.messages, from, session.messages.len())
+    let over = context_over(session)
+    if over == 0 { return reached_share(added, window, session.settings.observe_new) }
+    if added > over { return true }
+    let log = current_log(session.messages)
+    log != "null" && SessionDriver.now_ms() >= session.ceiling_paused_until &&
+        grounded_tokens(bw.text(log, "observations"), bw.num(log, "tokens")) > reflection_ceiling(session.settings)
+}
+
+/// Between tool steps, precompute a summary in the background and wait only when the request gets too large.
+pub fn keep_fitting(mut session: MemorySession, turn_start: u64)
+    needs { SessionDriver, SessionObserver, ObservationFiles } {
+    if !session.settings.enabled || session.settings.window == 0 || SessionDriver.cancelled() { return }
+    drain_observation(mut session, false, true)
+    if too_full(session) { let _ = continue_mid_turn(mut session, turn_start) }
+    if too_full(session) && session.pending is .Some(_) {
+        drain_observation(mut session, true, true)
+        if SessionDriver.cancelled() { return }
+        let _ = continue_mid_turn(mut session, turn_start)
+    }
+    if session.failures >= 2 { return }
+    if too_full(session) {
+        if worth_blocking(session, turn_start) {
+            let covers = mid_turn_covers(session, turn_start)
+            let _ = start_observation(mut session, covers, true, false, true)
+            drain_observation(mut session, true, true)
+            if !SessionDriver.cancelled() { let _ = continue_mid_turn(mut session, turn_start) }
+        }
+    } else if session.pending is .None && window_near(session, session.settings.observe_mid_turn_at) {
+        let covers = mid_turn_covers(session, turn_start)
+        let since = std.num.max(bw.num(current_log(session.messages), "covers"), resumed_through(session))
+        let window = memory_window(session.settings)
+        if since <= turn_start || window == 0 || reached_share(range_tokens(session.messages, since, covers), window, session.settings.observe_new) {
+            let _ = start_observation(mut session, covers, true, false, true)
+        }
+    }
+}
+
+priv fn recover_overflow(mut session: MemorySession, turn_start: u64) -> bool
+    needs { SessionDriver, SessionObserver, ObservationFiles } {
+    if !session.settings.enabled { return false }
+    if session.pending is .Some(_) {
+        drain_observation(mut session, true, true)
+        if SessionDriver.cancelled() { return false }
+        if continue_mid_turn(mut session, turn_start) { return true }
+    }
+    let end = session.messages.len()
+    if end > turn_start + 1 && bw.text(session.messages[end - 1], "role") == "tool" {
+        let from = resumed_through(session)
+        let window = memory_window(session.settings)
+        if from > turn_start && window > 0 && !reached_share(range_tokens(session.messages, from, end), window, 0.05) { return false }
+        let _ = start_observation(mut session, end, true, false, true)
+        drain_observation(mut session, true, true)
+        return !SessionDriver.cancelled() && continue_mid_turn(mut session, turn_start)
+    }
+    if turn_start == 0 { return false }
+    let _ = condense_session(mut session, turn_start)
+    !SessionDriver.cancelled() && resume_session(mut session, turn_start, true, false)
+}

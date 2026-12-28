@@ -1,0 +1,219 @@
+namespace knowledge
+
+/// State retained by the session while its worker runs. Files are sampled before submitting the job.
+pub struct PendingObservation {
+    ticket: u64
+    revision: u64
+    start: u64
+    end: u64
+    started_at: u64
+    call_at: u64
+    files: str
+    before_tokens: u64
+    previous_model: str
+    model: str
+    private_run: bool
+}
+
+priv fn schedule_input(session: MemorySession, previous: str, blocking: bool, now: u64) -> ObserverInput {
+    let settings = session.settings
+    let options = settings.observer.clone()
+    options.previous = previous.clone()
+    options.prior_turns = turn_starts(session.messages.slice(0, bw.num(previous, "covers"))).len()
+    options.max_batches = if session.failures == 0 { 5 } else { 1 }
+    options.skip_durable = blocking || options.skip_durable
+    if options.skip_durable || options.compaction_only { options.long_term = "" }
+    let window = memory_window(settings)
+    if window > 0 {
+        let shrunk = window / 2
+        if !blocking {
+            for _ in 0..std.num.min(session.failures, 3) { shrunk /= 2 }
+        }
+        options.batch_tokens = std.num.max(std.num.min(8000, window / 2), shrunk)
+        let deferred = blocking || session.failures > 0 || now < session.reflect_paused_until
+        options.reflect_above = if now < session.ceiling_paused_until { std.u64.MAX }
+            else if deferred { reflection_ceiling(settings) } else { window_part(window, settings.reflect_at) }
+        options.reflect_to = window_part(window, settings.reflect_to)
+        options.working_set_tokens = window_part(window, settings.working_set)
+        options.continue_reflecting = !deferred
+    }
+    options
+}
+
+priv fn start_observation(mut session: MemorySession, covers: u64, force: bool, retry: bool, blocking: bool) -> bool
+    needs { SessionDriver, SessionObserver, ObservationFiles } {
+    let settings = session.settings
+    if !settings.enabled || session.pending is .Some(_) || covers > session.messages.len() { return false }
+    let private_run = settings.observer.compaction_only
+    if private_run && (!blocking || !session.running || SessionDriver.cancelled()) { return false }
+    session.retry_at = 0
+    if !force && !reached_share(sent_tokens(session, covers), settings.window, settings.observe_at) { return false }
+    let before = session.messages.slice(0, covers)
+    let previous = current_log(before)
+    let start = bw.num(previous, "covers")
+    if start >= covers { return false }
+    let window = memory_window(settings)
+    if !force && !retry && start > 0 && window > 0 && !reached_share(range_tokens(before, start, covers), window, settings.observe_new) {
+        return false
+    }
+    let now = SessionDriver.now_ms()
+    let update = "{\"type\":\"memory.updated\",\"phase\":\"observing\",\"messages\":${covers - start}}"
+    if force { update = bw.put(update, "forced", "true") }
+    SessionDriver.event(update)
+    session.next_ticket += 1
+    let ticket = session.next_ticket
+    let options = schedule_input(session, previous, blocking, now)
+    let files = hash_files(touched_files(before))
+    session.pending = .Some(PendingObservation {
+        ticket, revision: session.revision, start, end: covers, started_at: now, files,
+        call_at: if session.last_call_at == 0 { now } else { session.last_call_at },
+        before_tokens: bw.num(previous, "tokens"), previous_model: settings.model_id.clone(),
+        model: settings.observer_id.clone(), private_run
+    })
+    SessionObserver.submit(ObservationJob { ticket, messages: before.slice(start, covers), options })
+    true
+}
+
+priv fn observation_failed(mut session: MemorySession, pending: PendingObservation, outcome: ObservationOutcome, taken_back: bool)
+    needs { SessionDriver } {
+    if pending.private_run && SessionDriver.cancelled() { return }
+    let now = SessionDriver.now_ms()
+    if !taken_back { session.failures += 1 }
+    let permanent = match outcome.status { 400 | 401 | 403 | 404 | 422 => true, _ => false }
+    let retrying = !taken_back && !permanent && !pending.private_run && session.failures <= 3
+    let duration = std.u64.saturating_sub(now, pending.started_at)
+    let details = "{\"messages\":${pending.end - pending.start},\"durationMs\":$duration,\"failures\":${session.failures}}"
+    if !pending.private_run { details = bw.put(details, "error", bw.q(outcome.error)) }
+    let event = bw.put(bw.put(details, "type", bw.q("memory.updated")), "phase", bw.q("failed"))
+    if retrying {
+        session.retry_at = std.u64.saturating_add(now, session.settings.retry_ms)
+        event = bw.put(event, "retrying", "true")
+    }
+    SessionDriver.event(event)
+    if !pending.private_run { SessionDriver.memory(bw.put(details, "type", bw.q("memory.failed"))) }
+}
+
+priv fn covered_files(messages: Vec<str>, pending: PendingObservation, covers: u64) -> str needs { ObservationFiles } {
+    if covers == pending.end { return pending.files.clone() }
+    let files = "{}"
+    let missing: Vec<str> = []
+    for path in touched_files(messages.slice(0, covers)) {
+        if has(pending.files, path) { files = bw.put(files, path, bw.raw(pending.files, path)) }
+        else { missing.push(path.clone()) }
+    }
+    let extra = hash_files(missing)
+    for path in missing { files = bw.put(files, path, bw.raw(extra, path)) }
+    files
+}
+
+priv fn record_observation(mut session: MemorySession, pending: PendingObservation, result: str)
+    needs { SessionDriver, ObservationFiles } {
+    let now = SessionDriver.now_ms()
+    let covers = pending.start + bw.num(result, "count")
+    let tokens = bw.num(result, "tokens")
+    let reflected = bw.flag(result, "reflected")
+    let ceiling = memory_window(session.settings) > 0 && tokens > reflection_ceiling(session.settings)
+    if has(result, "reflectError") || (now >= session.ceiling_paused_until && !reflected && ceiling) {
+        session.reflect_paused_until = std.u64.saturating_add(now, 300000)
+        if ceiling { session.ceiling_paused_until = session.reflect_paused_until }
+    } else if reflected { session.reflect_paused_until = 0 }
+    let files = covered_files(session.messages, pending, covers)
+    let observation = without_field(without_field(without_field(result, "count"), "reflectError"), "durable")
+    observation = bw.put(bw.put(observation, "covers", "$covers"), "at", "${pending.call_at}")
+    observation = bw.put(observation, "files", files)
+    if pending.model != "" { observation = bw.put(observation, "model", bw.q(pending.model)) }
+    if pending.previous_model != "" { observation = bw.put(observation, "cacheModel", bw.q(pending.previous_model)) }
+    if pending.private_run { observation = bw.put(observation, "compactionOnly", "true") }
+    session.messages[covers - 1] = with_observation(session.messages[covers - 1], observation)
+    session.failures = 0
+    if !session.running { save_session(session, covers - 1) }
+    let ms = std.u64.saturating_sub(now, pending.started_at)
+    let event = "{\"type\":\"memory.updated\",\"phase\":\"observed\",\"durationMs\":$ms,\"reflected\":$reflected,\"tokensBefore\":${pending.before_tokens},\"tokensAfter\":$tokens,\"step\":${bw.raw(result, "usage")},\"messages\":${bw.num(result, "count")}}"
+    if pending.model != "" { event = bw.put(event, "model", bw.q(pending.model)) }
+    SessionDriver.event(event)
+    if !pending.private_run {
+        let notice = "{\"type\":\"memory.observed\",\"durationMs\":$ms,\"covers\":$covers}"
+        for key in ["tokens", "reflected", "reflectError", "usage", "durable", "observations"] {
+            if has(result, key) { notice = bw.put(notice, key, bw.raw(result, key)) }
+        }
+        SessionDriver.memory(notice)
+    }
+}
+
+priv fn finish_observation(mut session: MemorySession, pending: PendingObservation, outcome: ObservationOutcome)
+    needs { SessionDriver, ObservationFiles } {
+    session.pending = .None
+    if pending.private_run && SessionDriver.cancelled() { return }
+    if outcome.error != "" { observation_failed(mut session, pending, outcome, false); return }
+    let count = bw.num(outcome.log, "count")
+    if count == 0 || count > pending.end - pending.start || !is_string(bw.raw(outcome.log, "observations")) {
+        let invalid = ObservationOutcome { ticket: pending.ticket, error: "Invalid observation from worker." }
+        observation_failed(mut session, pending, invalid, false)
+        return
+    }
+    if pending.revision != session.revision || pending.start + count > session.messages.len() {
+        let stale = ObservationOutcome { ticket: pending.ticket, error: "The turn it covered was taken back meanwhile" }
+        observation_failed(mut session, pending, stale, true)
+        return
+    }
+    record_observation(mut session, pending, outcome.log)
+}
+
+priv fn drain_observation(mut session: MemorySession, wait: bool, interruptible: bool)
+    needs { SessionDriver, SessionObserver, ObservationFiles } {
+    let .Some(pending) = session.pending.clone() else { return }
+    while true {
+        if interruptible && SessionDriver.cancelled() { return }
+        if SessionObserver.take(pending.ticket, if wait { 20 } else { 0 }) is .Some(result) {
+            if result.ticket == pending.ticket {
+                finish_observation(mut session, pending, result)
+                return
+            }
+        }
+        if std.u64.saturating_sub(SessionDriver.now_ms(), pending.started_at) >= 300000 {
+            SessionObserver.discard(pending.ticket)
+            let failed = ObservationOutcome { ticket: pending.ticket, error: "The memory model didn't finish within 5 minutes" }
+            finish_observation(mut session, pending, failed)
+            return
+        }
+        if !wait { return }
+    }
+}
+
+/// Poll this on host timer ticks and after worker notifications, or wait for the current job with wait=true.
+pub fn poll_observations(mut session: MemorySession, wait: bool)
+    needs { SessionDriver, SessionObserver, ObservationFiles } {
+    if session.retry_at > 0 && SessionDriver.now_ms() >= session.retry_at {
+        session.retry_at = 0
+        if !session.running {
+            let end = session.messages.len()
+            let _ = start_observation(mut session, end, false, true, false)
+        }
+    }
+    drain_observation(mut session, wait, false)
+}
+
+/// The memory.retry command can re-arm retries after permanent errors or exhaustion.
+pub fn retry_observation(mut session: MemorySession) -> bool
+    needs { SessionDriver, SessionObserver, ObservationFiles } {
+    if session.running || session.pending is .Some(_) { return false }
+    session.failures = 0
+    let end = session.messages.len()
+    start_observation(mut session, end, false, true, false)
+}
+
+/// Catch up to a turn boundary in checkpointed chunks, stopping on cancellation or lack of progress.
+pub fn condense_session(mut session: MemorySession, turn_start: u64) -> bool
+    needs { SessionDriver, SessionObserver, ObservationFiles } {
+    if turn_start > session.messages.len() || SessionDriver.cancelled() { return false }
+    drain_observation(mut session, true, true)
+    let before = bw.num(current_log(session.messages.slice(0, turn_start)), "covers")
+    while before < turn_start {
+        if SessionDriver.cancelled() || !start_observation(mut session, turn_start, true, false, true) { return false }
+        drain_observation(mut session, true, true)
+        let after = bw.num(current_log(session.messages.slice(0, turn_start)), "covers")
+        if after <= before { return false }
+        before = after
+    }
+    !SessionDriver.cancelled()
+}
