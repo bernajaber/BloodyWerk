@@ -14,8 +14,11 @@ Blood 0.0.25 port of `@n8n-werk/protocol` at `81ba23b4a2e256d3b30e9b628ad0676ee7
 | `schema_names() -> Vec<str>` | All 289 named Zod exports. |
 | `validate_schema(name: str, raw: str) -> str` | Check a single JSON value. Unknown schemas and invalid values return a diagnostic. |
 | `validate_file_diff(args: str) -> str` | Same checks and diagnostics as `validate("getFileDiff", args)`, with only the relevant rules linked. |
+| `validate_interview_request(args: str) -> str` | Same checks and diagnostics as `validate("requestInterview", args)`, with only the relevant rules linked. |
 | `validate_project_icon_input(raw: str) -> str` | Same checks and diagnostics as `validate_schema("ProjectIconInput", raw)`, with only the relevant rules linked. |
 | `parse_schema(name: str, raw: str) -> Result<str, str>` | The normalized JSON value or an error. |
+
+The desktop uses the named validation functions above. Generic lookups can pull entire protocol catalogs into the launcher. To add another desktop input, share its rule and every referenced schema in `desktop_inputs.blood` and compare its diagnostics with the public lookup.
 
 ```blood
 assert protocol.channel("newThread") == "thread:new"
