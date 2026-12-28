@@ -151,6 +151,14 @@ The store accepts user, project, named group, repo, system, team and org scopes.
 
 Search combines field-weighted BM25-style ranking with final-word prefixes, plurals and a bounded typo match. Search results can include linked entries and matching recent thread excerpts. Opening a topic includes saved artifacts. The context index shows artifact names only. Proposal decisions are single use. An unanswered proposal expires after seven days, and the latest 200 decisions are retained. Metadata-only edits preserve original authorship. Version restoration is itself recorded.
 
+### Approval cards and corrections
+
+Build a trusted `MemoryEditor` with the state root, working directory, thread id and optional watch settings. Set `read_only` to block writes or `ask_first` to require approval for changes outside named projects. Provide `EditorRecall(editor)` for searches and reminders. Additional repositories in `alsoRead` are labelled read-only. An update must target the exact id in a writable scope.
+
+`memory_approval(editor, input)` previews the request and returns a decision and app action. When it asks, obtain user approval before passing the action to `run_memory_write(editor, input, action)`. Keep actions and editor settings out of model-provided input. The tool checks the target, scope and previous text again. Named-project edits use the project inbox and leave the turn free to continue. For other unprompted writes supply `WatchedWrites` with a trusted `MemoryModel`, or implement `MemoryWriteGate`. A decision owns the write. Only a successful null decision delegates it to the local store. A user-approved card bypasses that gate.
+
+Use `watch_recall()` to start a subscription to the readable scopes. On a host file-change event, call `poll_recall(mut subscription, mut provider)` to invalidate cached context when the visible records changed. Stop with `stop_recall(mut subscription)`. Ordinary reminder checks see fresh data even without a subscription.
+
 ### Archived conversations and topic search
 
 `search_archive(input)` combines a trusted `RecallSource` and a `ThreadArchive`. The `search` action retrieves matching entries, up to ten readable linked entries, and up to twelve past threads when a query, project or date filter is present. An unavailable thread index leaves the explicit matches intact. The `open` action loads an entire topic with full artifacts. Both this tool and `read_history(current, input)` return tool records with `ok`, `output` and `summary`.
