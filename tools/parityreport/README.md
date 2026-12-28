@@ -80,11 +80,17 @@ Run `blood --frozen test tools/parityreport` for the isolated fixtures. They inc
 
 ### Reviewed baseline for Werk `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`
 
-The regression gate protects 2,918 platform and scenario combinations. Of those, 1,418 run on Linux, 1,421 on macOS and 79 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
+The regression gate protects 5,805 platform and scenario combinations. Of those, 2,861 run on Linux, 2,865 on macOS and 79 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
 
 | Evidence run | BloodyWerk revision | SHA-256 of the downloaded BloodyWerk-parity archive |
 | --- | --- | --- |
 | [52222522161](https://github.com/bernajaber/BloodyWerk/actions/runs/52222522161) | `26c40839b6d5e762c5d1a84bdc352e5d5fe3bbe9` | `903f47fb087952a386baa144deff187153668461ab36de129e5572025055d821` |
 | [52232063789](https://github.com/bernajaber/BloodyWerk/actions/runs/52232063789) | `66a1e77b27360307654597df2b87d9137d06d64f` | `bba77f7f45e54f1e3564a1d3792502bed1570a89f1edd50d9cffc8a7f530ec58` |
+| [52251316715](https://github.com/bernajaber/BloodyWerk/actions/runs/52251316715) | `6e69f80c0cc2f4b3c95d6f649ed5715d881e1640` | `a63be436d368ac591b231ba92328ef43f3b3d146b63d073afd98a8efb13a91aa` |
+| [52262681870](https://github.com/bernajaber/BloodyWerk/actions/runs/52262681870) | `72be58b9ad3233b190be097a74040ed5cf360648` | `01d57c4cfeea69233eccd03e88aed72aedc5e4da2a209463f584caf5cfd29565` |
 
-Both aggregate reports validated the same pin and retained all 361 earlier protections with zero evidence errors. Other jobs in these workflows had failures. For this review, 2,914 pairs were equivalent in both reports with unchanged native file and line, comparison detail, test name and full scope. The union with the previous baseline added 2,557 protections. Four earlier protections stayed in place despite line changes. Every retained pair appears in both reports. CI never promotes a candidate on its own.
+The first two aggregate reports validated the same pin and retained all 361 earlier protections with zero evidence errors. Other jobs in these workflows had failures. For this review, 2,914 pairs were equivalent in both reports with unchanged native file and line, comparison detail, test name and full scope. The union with the previous baseline added 2,557 protections. Four earlier protections stayed in place despite line changes. Every retained pair appears in both reports. CI never promotes a candidate on its own.
+
+The second review added 2,887 protections on Linux and macOS. The two latest platform reports passed their individual gates. The earlier aggregate lacked Windows results and failed its gate, so this review kept the existing Windows protections unchanged. Both workflows also had failures outside parity.
+
+The two Linux and macOS runs shared 5,710 full, uncached matches with the same original identity, native name, file, line, file digest, assertions, contract links and comparison detail. The review retained the 5,656 whose native files still matched the combined checkout and preserved every previous protection. Replaying the last aggregate with the reporter and sources from `72be58b` checked all 5,805 protected pairs with no losses or validation errors.
