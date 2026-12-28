@@ -4,6 +4,11 @@ namespace scriptkit
 
 priv const MAX_BACKGROUND: u64 = 4
 priv const MAX_FOREGROUND: u64 = 8
+priv const STREAM_BYTES: u64 = 32_000
+priv const STREAM_EVENTS: u64 = 32
+
+@derive(Copy, Eq)
+pub enum JobClient { Host, Script, User }
 
 priv struct JobRecord {
     id: str
@@ -21,6 +26,12 @@ priv struct JobRecord {
     response: str = ""
     truncated: bool = false
     noted: bool = false
+    direct_program: str = ""
+    capture_command: bool = false
+    reported_bytes: u64 = 0
+    streamed_bytes: u64 = 0
+    streamed_events: u64 = 0
+    captured_bytes: u64 = 0
 }
 
 priv struct LiveJob {
@@ -94,10 +105,42 @@ priv fn job_view(mut job: JobRecord, consume: bool, note: str) -> str needs { st
     raw
 }
 
+// Live progress has its own budget and cursor. A script can still read
+// every captured byte even when progress is clipped or not displayed.
+priv fn report_output(mut events: Vec<str>, mut job: JobRecord, end: u64) {
+    if job.reported_bytes >= end || job.streamed_bytes >= STREAM_BYTES || job.streamed_events >= STREAM_EVENTS { return }
+    let start = job.output.floor_char_boundary(job.reported_bytes)
+    let stop = job.output.floor_char_boundary(std.num.min(end,start+STREAM_BYTES-job.streamed_bytes))
+    if stop <= start { return }
+    let chunk = job.output[start..stop].clone()
+    job.reported_bytes = stop
+    job.streamed_bytes += chunk.len()
+    job.streamed_events += 1
+    events.push("{\"callId\":${bw.q(job.call_id)},\"chunk\":${bw.q(chunk)}}")
+}
+
+priv fn live_output(mut events: Vec<str>, mut job: LiveJob) {
+    if !job.info.detached || job.info.streamed_bytes >= STREAM_BYTES ||
+        job.info.streamed_events >= STREAM_EVENTS - 1 { return }
+    let available = job.child.captured()
+    if available == job.info.captured_bytes { return }
+    job.info.captured_bytes = available
+    let (text,clipped) = job.child.output()
+    // A partial UTF-8 scalar, escape sequence or redraw can change at the
+    // next read. Publish complete sanitized lines and defer the last line.
+    if text.contains("\u{1b}") { return }
+    let last = text.rfind("\n") catch { std.NotFound {} => return }
+    job.info.output = text
+    job.info.truncated = clipped
+    report_output(mut events,mut job.info,last+1)
+}
+
 // The active set and completed history are bounded independently. Keep
 // every uncollected foreground value until its caller has observed it.
 priv fn retain_end(mut queue: JobQueue, move job: JobRecord) {
     if job.detached {
+        let end = job.output.len()
+        report_output(mut queue.updates,mut job,end)
         queue.updates.push(job_update(job))
         let count: u64 = 1
         let bytes = job.output.len()
@@ -107,7 +150,9 @@ priv fn retain_end(mut queue: JobQueue, move job: JobRecord) {
             if !queue.ended[i].detached { continue }
             count += 1
             bytes += queue.ended[i].output.len()
-            if count > 32 || bytes > 4_194_304 { let _ = try queue.ended.remove(i) }
+            if count > 32 || bytes > 4_194_304 {
+                let _ = queue.ended.remove(i) catch { std.NotFound {} => continue }
+            }
         }
     }
     queue.ended.push(move job)
@@ -140,19 +185,24 @@ priv fn advance_jobs(mut queue: JobQueue) needs { std.sys.Process, std.sys.Clock
     let i = queue.live.len()
     while i > 0 {
         i -= 1
-        if queue.live[i].child.advance() is .Some(report) { settle_job(mut queue,i,report,"") }
+        let program = if queue.live[i].info.detached { "" } else { queue.live[i].info.direct_program.clone() }
+        let elapsed = if program.is_empty() { 0 } else { job_age(queue.live[i].info) }
+        let capture = queue.live[i].info.capture_command
+        if queue.live[i].child.advance(0,program,elapsed,capture) is .Some(report) {
+            settle_job(mut queue,i,report,"")
+        } else { live_output(mut queue.updates,mut queue.live[i]) }
     }
 }
 
 priv fn add_job(mut queue: JobQueue, item: CatalogCall, ctx: sandbox.FileContext, call_id: str,
-    handoff_ns: u64, background: bool) -> str needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    handoff_ns: u64, background: bool, direct_program: str) -> str needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } {
     advance_jobs(mut queue)
     let limit = if background { MAX_BACKGROUND } else { MAX_FOREGROUND }
     if active_count(queue,background) >= limit {
         return bw.err(if background { "4 commands are already running in the background. Use bg.stop(id) first." }
             else { "At most 8 commands may run in parallel." })
     }
-    let id = bw.id()
+    let id = bw.id().replace("-","")
     if id.is_empty() { return bw.err("Could not allocate a command identifier.") }
     let now = std.sys.Clock.now()
     if !background && now >= handoff_ns { return bw.err("The script deadline has already passed.") }
@@ -161,7 +211,8 @@ priv fn add_job(mut queue: JobQueue, item: CatalogCall, ctx: sandbox.FileContext
     }
     let info = JobRecord {
         id: "job_$id", call_id: call_id.clone(), command: clip(bw.text(item.arguments,"command"),256),
-        started: bw.now(), began_ns: now, detached: background
+        started: bw.now(), began_ns: now, detached: background, direct_program:direct_program.clone(),
+        capture_command:ctx.capture_command
     }
     if background { queue.updates.push(job_update(info)) }
     queue.live.push_linear(LiveJob { info, child: move child, handoff_ns })
@@ -169,9 +220,20 @@ priv fn add_job(mut queue: JobQueue, item: CatalogCall, ctx: sandbox.FileContext
 }
 
 pub fn start_command(session: SessionState, item: CatalogCall, ctx: sandbox.FileContext, call_id: str,
-    handoff_ns: u64, background: bool = false) -> str
+    handoff_ns: u64, background: bool = false, direct_program: str = "") -> str
     needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    session.jobs.with { q => add_job(mut q,item,ctx,call_id,handoff_ns,background) }
+    session.jobs.with { q => add_job(mut q,item,ctx,call_id,handoff_ns,background,direct_program) }
+}
+
+pub fn background_available(session: SessionState) -> bool needs { std.sys.Clock, std.sys.Process } {
+    session.jobs.with { q => advance_jobs(mut q); active_count(q,true) < MAX_BACKGROUND }
+}
+
+pub fn bind_commands(session: SessionState, root: str, cwd: str, thread: str, policy: str) -> bool
+    needs { std.sys.Clock, std.sys.Process } {
+    if begin_state(session,root,cwd,thread,policy,false).is_none() { return false }
+    end_state(session,"")
+    true
 }
 
 priv fn command_response(mut queue: JobQueue, id: str) -> str needs { std.sys.Process, std.sys.Clock } {
@@ -196,7 +258,11 @@ priv fn command_response(mut queue: JobQueue, id: str) -> str needs { std.sys.Pr
         let (output,clipped) = queue.live[i].child.output()
         let extra = if clipped { ",\"truncated\":true" } else { "" }
         queue.live[i].info.detached = true
+        if !queue.live[i].info.direct_program.is_empty() && output.len() > 32000 {
+            output = output[0..output.floor_char_boundary(32000)].clone()
+        }
         queue.live[i].info.read = output.len()
+        queue.live[i].info.reported_bytes = output.len()
         queue.updates.push(job_update(queue.live[i].info))
         return bw.ok("{\"ok\":false,\"running\":true,\"job\":${bw.q(id)},\"exitCode\":null,\"output\":${bw.q(output)}$extra}")
     }
@@ -228,7 +294,7 @@ pub fn release_commands(session: SessionState, id: str = "") needs { std.sys.Pro
         q.ended.retain { job => job.detached || (!id.is_empty() && job.id != id) }
     }
 }
-priv fn query_job(mut queue: JobQueue, method: str, id: str, stopped_by: str, note: str, report: bool) -> str
+priv fn query_job(mut queue: JobQueue, method: str, id: str, note: str, client: JobClient) -> str
     needs { std.sys.Process, std.sys.Clock } {
     advance_jobs(mut queue)
     if method == "list" {
@@ -244,7 +310,7 @@ priv fn query_job(mut queue: JobQueue, method: str, id: str, stopped_by: str, no
     for i in 0..queue.live.len() {
         if queue.live[i].info.id != id || !queue.live[i].info.detached { continue }
         if method == "stop" {
-            settle_job(mut queue,i,"",stopped_by)
+            settle_job(mut queue,i,"",if client is .User { "user" } else { "agent" })
             break
         }
         if method == "wait" && note.is_empty() { return "" }
@@ -257,7 +323,7 @@ priv fn query_job(mut queue: JobQueue, method: str, id: str, stopped_by: str, no
         if queue.ended[i].id != id || !queue.ended[i].detached { continue }
         // A script that receives the final status already knows how this
         // job ended. Host cleanup and user stops still need a model notice.
-        if report { queue.ended[i].noted = true }
+        if client is .Script { queue.ended[i].noted = true }
         return bw.ok(job_view(mut queue.ended[i],method != "status",""))
     }
     bw.err("Unknown job. Commands from a previous turn or an app restart are no longer available.")
@@ -265,19 +331,15 @@ priv fn query_job(mut queue: JobQueue, method: str, id: str, stopped_by: str, no
 
 /// The trusted host supplies the stop source. Script arguments never select
 /// whether a user or a model stopped the command.
-pub fn command_job(session: SessionState, method: str, id: str, note: str = "", user_stop: bool = false,
-    report: bool = false) -> str
+pub fn command_job(session: SessionState, method: str, id: str, note: str = "", client: JobClient = .Host) -> str
     needs { std.sys.Process, std.sys.Clock } {
-    let source = if user_stop { "user" } else { "agent" }
-    session.jobs.with { q => query_job(mut q,method,id,source,note,report) }
+    session.jobs.with { q => query_job(mut q,method,id,note,client) }
 }
 
 pub fn command_updates(session: SessionState) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
     session.jobs.with { q =>
         advance_jobs(mut q)
-        let updates = q.updates.clone()
-        q.updates.clear()
-        updates
+        std.mem.take(mut q.updates)
     }
 }
 /// Event delivery and the next model request are independent consumers.

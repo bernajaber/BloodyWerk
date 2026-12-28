@@ -163,12 +163,26 @@ It remains supervised in the same turn. Check `running` before using the
 output. The active IDs also appear in `backgroundJobs` on successful,
 oversized and timed-out script results, and in error text after a throw.
 
+A direct `run_command` inspection or sleep can also continue as a job in
+an eligible local turn. It uses the same approval and sandbox rules. A
+message waiting before launch gives a slow utility up to 1.5 seconds in
+the foreground if a slot is free. A message arriving after launch leaves
+the foreground deadline in effect. A completed utility keeps its normal
+status footer and output capture. A handoff gives the job ID and up to
+32,000 bytes of initial output. Use the following operations inside
+`run_script` during that turn.
+
 - `bg.list()` lists active commands. `bg.status(id)` peeks at a bounded tail.
 - `await bg.wait(id, ms?)` waits up to the remaining script budget and
   returns output since the previous read. A user message wakes the first
   wait. Foreground `sh` continues until it finishes or reaches its deadline.
 - `bg.stop(id)` stops a job in this session. `stoppedBy` distinguishes an
   agent stop from a user stop. Only the host can submit a user stop.
+
+Detached commands publish complete lines of progress and a final chunk
+up to a total of 32,000 bytes and 32 events per job. Publishing leaves
+the script's read position unchanged. The normal capture limit still
+applies to the complete result.
 
 The host supervises up to four detached commands and eight foreground
 commands. `Promise.all` can overlap independent inspections or sleeps in
