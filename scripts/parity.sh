@@ -126,7 +126,8 @@ if [ "$mode" != --from-build ]; then
         ./scripts/linux/setup.sh
         export BLOOD_CC="$root/.local/linux-wgpu/bin/clang"
     fi
-    ./scripts/build.sh cli
+    # Keep the CLI and its small helper builds on one machine ticket.
+    ./scripts/build-queue.sh ./scripts/build.sh cli
 fi
 test -x build/bin/werk
 # Do not propagate the local npm config, a CI token or the user's profile.

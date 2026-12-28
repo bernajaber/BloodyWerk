@@ -72,9 +72,25 @@ if [ -f workspace.blood ]; then
     esac
 fi
 # File-descriptor lockf can spin at high CPU on macOS when blocking.
+# Record no arguments, filenames, environment variables or child output.
+kind=command
+for arg in "$@"; do
+    case "${arg##*/}" in
+        blood) kind=blood ;;
+        build|check|lint|test|run) kind=${arg##*/}; break ;;
+        test-native.sh) kind=test; break ;;
+        ci.sh|build.sh|parity.sh) kind=${arg##*/}; break ;;
+    esac
+done
+# Give short checks a bounded head start over new builds. The oldest
+# build precedes every check submitted more than two minutes later.
+# Preserve the real submission time for reporting. An existing job is
+# never preempted and the slot cap still applies to all commands.
+order=$start
+case "$kind" in check|lint) order=$((start-120000)) ;; esac
 # Queue tickets order waiting launchers. Only the oldest probes a free slot.
 # A signal or a failed command releases the descriptor lock in the kernel.
-ticket="$q/wait-$start-$$"
+ticket="$q/wait-$order-$$"
 : > "$ticket"
 trap 'rm -f "$ticket"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -103,16 +119,6 @@ rm -f "$ticket"
 trap - EXIT HUP INT TERM
 active=$(build_clock_ms)
 pressure=$(build_pressure)
-# Record no arguments, filenames, environment variables or child output.
-kind=command
-for arg in "$@"; do
-    case "${arg##*/}" in
-        blood) kind=blood ;;
-        build|check|lint|test|run) kind=$arg; break ;;
-        test-native.sh) kind=test; break ;;
-        ci.sh|build.sh|parity.sh) kind=${arg##*/}; break ;;
-    esac
-done
 # Limit compiler fan-out separately from the number of active invocations.
 # Blood's jobserver is per machine. Do not change the task pool of the
 # application under test or override an explicit compiler setting.
