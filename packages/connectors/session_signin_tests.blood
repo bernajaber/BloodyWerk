@@ -1,0 +1,351 @@
+namespace connectors
+
+priv struct ReadPrompts {
+    asked_a: std.sync.Atomic<u32>,
+    asked_b: std.sync.Atomic<u32>,
+    release_a: std.sync.Atomic<u32>,
+    release_b: std.sync.Atomic<u32>,
+    wrong: std.sync.Atomic<u32>
+}
+
+priv fn read_prompts() -> ReadPrompts {
+    ReadPrompts { asked_a: std.sync.Atomic.new<u32>(0),asked_b: std.sync.Atomic.new<u32>(0),
+        release_a: std.sync.Atomic.new<u32>(0),release_b: std.sync.Atomic.new<u32>(0),wrong: std.sync.Atomic.new<u32>(0) }
+}
+
+priv fn wait_for_card(counter: std.sync.Atomic<u32>, count: u32) -> bool needs { std.sys.Clock } {
+    let until = deadline(6000)
+    while std.sys.Clock.now() < until {
+        if recorded(counter) == count { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+priv fn waiting_for_sign_in(session: ToolSession, count: u64) -> bool needs { std.sys.Clock } {
+    let until = deadline(6000)
+    while std.sys.Clock.now() < until {
+        let found = session.view.with { view =>
+            for row in view.recovery.prompts {
+                if row.participants == count && row.decision is .Pending { return true }
+            }
+            false
+        }
+        if found { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+priv layer MockReadSignIn(prompts: ReadPrompts): ReadSignIn needs { std.sys.Clock, Cancellation } {
+    fn confirm(scope: str, gate: str) -> bool {
+        let expected = r#"{"decision":"ask","action":{"kind":"app","proposal":{"domain":"mcp","request":{"type":"mcp.signIn","name":"records"}}}}"#
+        if stable(gate) != stable(expected) || (scope != "thread-a" && scope != "thread-b") {
+            change(prompts.wrong,1)
+            return false
+        }
+        if scope == "thread-a" { let _ = bump(prompts.asked_a) } else { let _ = bump(prompts.asked_b) }
+        let until = deadline(6000)
+        while std.sys.Clock.now() < until && !Cancellation.cancelled() {
+            let choice = if scope == "thread-a" { recorded(prompts.release_a) } else { recorded(prompts.release_b) }
+            if choice != 0 { return choice == 1 }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        false
+    }
+}
+
+priv fn ask_ping(session: ToolSession, prompts: ReadPrompts, thread: str, n: u64, stop: std.sync.Atomic<u32>) -> ToolResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    provide { std.sys.Env.Empty, CancelAfterFailure(stop) } {
+        provide { MockReadSignIn(prompts) } {
+            call_interactive_read(session,thread,"ping","{\"n\":$n}")
+        }
+    }
+}
+
+test "MCP expired authorization tells a subagent to report to its parent on both calls" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, Uninterrupted } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-subagent-signin")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let state = live_fixture("ping")
+        scope {
+            let server = fork { serve_live(listener,state) }
+            defer { change(state.stop,1); let _ = std.tasks.Task.join_ok(move server) }
+            assert prepare_live(root,listener,state,"read")
+            provide { std.sys.Env.Empty } {
+                let session = tool_session(root,root,"yolo","records","ping")
+                defer close_tool_session(move session)
+                assert bw.flag(refresh_tools(session),"ok")
+                change(state.invalid,3)
+                for _ in 0..2 {
+                    let failed = subagent_read(session,"ping","{}")
+                    assert !failed.ok && failed.output.contains("Subagents can't trigger sign-in")
+                    assert failed.output.contains("parent thread") && !failed.output.contains("werk_mcp")
+                }
+                assert session_state(session) == "needs-auth" && recorded(state.calls) == 1
+                assert recorded(state.closes) == 2
+            }
+        }
+    }
+}
+
+test "MCP parallel reads share the exact sign-in card and reuse the approved connection" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, Uninterrupted } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-read-signin")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let state = live_fixture("ping")
+        scope {
+            let server = fork { serve_live(listener,state) }
+            defer { change(state.stop,1); let _ = std.tasks.Task.join_ok(move server) }
+            assert prepare_live(root,listener,state,"read")
+            provide { std.sys.Env.Empty } {
+                let session = tool_session(root,root,"yolo","records","ping")
+                defer close_tool_session(move session)
+                assert bw.flag(refresh_tools(session),"ok")
+                change(state.invalid,3)
+                let prompts = read_prompts()
+                let stop = std.sync.Atomic.new<u32>(0)
+                let one = fork { ask_ping(session,prompts,"thread-a",1,stop) }
+                let two = fork { ask_ping(session,prompts,"thread-a",2,stop) }
+                let shown = await_request(prompts.asked_a)
+                let joined = waiting_for_sign_in(session,2)
+                let denied = recorded(state.calls)
+                change(state.invalid,0)
+                let fresh = prepare(root,root,"",false,"yolo")
+                change(prompts.release_a,1)
+                let a = std.tasks.Task.join_ok(move one)
+                let b = std.tasks.Task.join_ok(move two)
+                assert shown && joined && bw.flag(fresh,"ok") && recorded(prompts.wrong) == 0
+                assert a.ok && a.output == "ok-1" && b.ok && b.output == "ok-2"
+                assert recorded(prompts.asked_a) == 1 && session_state(session) == "connected"
+                let c = ask_ping(session,prompts,"thread-a",3,stop)
+                assert c.ok && c.output == "ok-3" && recorded(prompts.asked_a) == 1
+                assert recorded(state.starts) == 4 && recorded(state.calls) == denied+3
+                assert !call_session_tool(session,"ping","{}").ok
+                assert !ask_ping(session,prompts,"thread-b",4,stop).ok
+                assert recorded(prompts.asked_b) == 0 && recorded(state.calls) == denied+3
+                assert (session.view.with { view => view.recovery.prompts.is_empty() })
+            }
+        }
+    }
+}
+
+test "MCP sign-in waiters cancel independently and replace an aborted leader within their thread" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, Uninterrupted } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-read-signin-wait")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let state = live_fixture("ping")
+        scope {
+            let server = fork { serve_live(listener,state) }
+            defer { change(state.stop,1); let _ = std.tasks.Task.join_ok(move server) }
+            assert prepare_live(root,listener,state,"read")
+            provide { std.sys.Env.Empty } {
+                let session = tool_session(root,root,"yolo","records","ping")
+                defer close_tool_session(move session)
+                assert bw.flag(refresh_tools(session),"ok")
+                change(state.invalid,3)
+                let prompts = read_prompts()
+                let first = std.sync.Atomic.new<u32>(0)
+                let second = std.sync.Atomic.new<u32>(0)
+                let stop = std.sync.Atomic.new<u32>(0)
+                let one = fork { ask_ping(session,prompts,"thread-a",1,first) }
+                let shown = await_request(prompts.asked_a)
+                let two = fork { ask_ping(session,prompts,"thread-a",2,second) }
+                let three = fork { ask_ping(session,prompts,"thread-a",3,stop) }
+                let other = fork { ask_ping(session,prompts,"thread-b",4,stop) }
+                let isolated = await_request(prompts.asked_b)
+                let joined = waiting_for_sign_in(session,3)
+                let before = recorded(prompts.asked_a)
+                let until = deadline(200)
+                change(second,1)
+                let b = std.tasks.Task.join_ok(move two)
+                let immediate = std.sys.Clock.now() < until
+                change(first,1)
+                let a = std.tasks.Task.join_ok(move one)
+                let asked_again = wait_for_card(prompts.asked_a,2)
+                change(state.invalid,0)
+                let fresh = prepare(root,root,"",false,"yolo")
+                change(prompts.release_a,1)
+                let c = std.tasks.Task.join_ok(move three)
+                change(prompts.release_b,1)
+                let d = std.tasks.Task.join_ok(move other)
+                assert shown && joined && isolated && before == 1 && recorded(prompts.wrong) == 0
+                assert immediate && !b.ok && b.output.contains("cancelled") && !a.ok
+                assert asked_again && bw.flag(fresh,"ok") && c.ok && c.output == "ok-3"
+                assert d.ok && d.output == "ok-4"
+                assert recorded(prompts.asked_a) == 2 && recorded(prompts.asked_b) == 1
+                assert recorded(state.calls) == 3 && recorded(state.starts) == 4
+                assert (session.view.with { view => view.recovery.prompts.is_empty() })
+            }
+        }
+    }
+}
+
+test "MCP sign-in decline and confirmation without fresh discovery never replay a read" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, Uninterrupted } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-read-signin-decline")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let state = live_fixture("ping")
+        scope {
+            let server = fork { serve_live(listener,state) }
+            defer { change(state.stop,1); let _ = std.tasks.Task.join_ok(move server) }
+            assert prepare_live(root,listener,state,"read")
+            provide { std.sys.Env.Empty } {
+                let session = tool_session(root,root,"yolo","records","ping")
+                defer close_tool_session(move session)
+                assert bw.flag(refresh_tools(session),"ok")
+                change(state.invalid,3)
+                let prompts = read_prompts()
+                let stop = std.sync.Atomic.new<u32>(0)
+                change(prompts.release_a,2)
+                let denied = ask_ping(session,prompts,"thread-a",1,stop)
+                assert !denied.ok && denied.output.contains("not approved") && recorded(prompts.asked_a) == 1
+                change(prompts.release_a,1)
+                change(state.invalid,0)
+                let stale = ask_ping(session,prompts,"thread-a",2,stop)
+                assert !stale.ok && recorded(prompts.asked_a) == 2 && recorded(state.calls) == 1
+                assert session_state(session) == "needs-auth"
+                let bad = ask_ping(session,prompts,"",3,stop)
+                assert !bad.ok && recorded(prompts.wrong) == 0
+                assert (session.view.with { view => view.recovery.prompts.is_empty() })
+            }
+        }
+    }
+}
+
+test "MCP a changed server behind a sign-in card never receives the pending call" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, Uninterrupted } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-read-signin-change")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let state = live_fixture("ping")
+        scope {
+            let server = fork { serve_live(listener,state) }
+            defer { change(state.stop,1); let _ = std.tasks.Task.join_ok(move server) }
+            assert prepare_live(root,listener,state,"read")
+            provide { std.sys.Env.Empty } {
+                let session = tool_session(root,root,"yolo","records","ping")
+                defer close_tool_session(move session)
+                assert bw.flag(refresh_tools(session),"ok")
+                change(state.invalid,3)
+                let prompts = read_prompts()
+                let stop = std.sync.Atomic.new<u32>(0)
+                let one = fork { ask_ping(session,prompts,"thread-a",1,stop) }
+                let shown = await_request(prompts.asked_a)
+                change(state.invalid,0)
+                let config = document(global_path(root),MAX_CONFIG,false) ?? ""
+                let saved = bw.save(global_path(root),config.replace("/live","/replacement"))
+                let fresh = prepare(root,root,"",false,"yolo")
+                change(prompts.release_a,1)
+                let result = std.tasks.Task.join_ok(move one)
+                assert shown && saved && bw.flag(fresh,"ok") && !result.ok
+                assert recorded(state.calls) == 1 && recorded(prompts.asked_a) == 1
+                assert !ask_ping(session,prompts,"thread-a",2,stop).ok
+                assert recorded(state.calls) == 1 && recorded(prompts.asked_a) == 1
+            }
+        }
+    }
+}
+
+test "MCP assigned servers and revoked read hints cannot gain access by prompting for sign-in" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, Uninterrupted } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-read-signin-assigned")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let state = live_fixture("ping")
+        scope {
+            let server = fork { serve_live(listener,state) }
+            defer { change(state.stop,1); let _ = std.tasks.Task.join_ok(move server) }
+            assert prepare_live(root,listener,state,"read")
+            provide { std.sys.Env.Empty } {
+                let session = tool_session(root,root,"yolo","records","ping")
+                defer close_tool_session(move session)
+                assert bw.flag(refresh_tools(session),"ok")
+                change(state.invalid,3)
+                let prompts = read_prompts()
+                let stop = std.sync.Atomic.new<u32>(0)
+                let one = fork { ask_ping(session,prompts,"thread-a",1,stop) }
+                let shown = await_request(prompts.asked_a)
+                change(state.invalid,0)
+                change(state.field,1)
+                let fresh = prepare(root,root,"",false,"yolo")
+                change(prompts.release_a,1)
+                let result = std.tasks.Task.join_ok(move one)
+                assert shown && bw.flag(fresh,"ok") && !result.ok
+                assert result.output.contains("not marked read-only") && recorded(state.calls) == 1
+                change(state.field,0)
+                assert bw.flag(prepare_assigned(root,root,"yolo",["records"]),"ok")
+                let assigned = tool_session(root,root,"yolo","records","ping")
+                defer close_tool_session(move assigned)
+                change(state.invalid,3)
+                assert !ask_ping(assigned,prompts,"thread-a",2,stop).ok
+                assert recorded(prompts.asked_a) == 1 && recorded(state.calls) == 2
+            }
+        }
+    }
+}
+
+test "MCP a second authorization failure after approval stops without another card" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, Uninterrupted } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-signin-once")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let state = live_fixture("ping")
+        scope {
+            let server = fork { serve_live(listener,state) }
+            defer { change(state.stop,1); let _ = std.tasks.Task.join_ok(move server) }
+            assert prepare_live(root,listener,state,"read")
+            provide { std.sys.Env.Empty } {
+                let session = tool_session(root,root,"yolo","records","ping")
+                defer close_tool_session(move session)
+                assert bw.flag(refresh_tools(session),"ok")
+                change(state.invalid,3)
+                let prompts = read_prompts()
+                let stop = std.sync.Atomic.new<u32>(0)
+                let one = fork { ask_ping(session,prompts,"thread-a",1,stop) }
+                let shown = await_request(prompts.asked_a)
+                let fresh = prepare(root,root,"",false,"yolo")
+                change(prompts.release_a,1)
+                let result = std.tasks.Task.join_ok(move one)
+                assert shown && bw.flag(fresh,"ok") && !result.ok && session_state(session) == "needs-auth"
+                assert recorded(prompts.asked_a) == 1 && recorded(state.calls) == 2
+                assert recorded(state.closes) == 4
+            }
+        }
+    }
+}
+
+test "MCP sign-in cards carry only the resolved project and worktree when supplied" {
+    let gate = sign_in_card("records","thread-a","project","checkout")?
+    let request = bw.raw(bw.raw(bw.raw(gate,"action"),"proposal"),"request")
+    assert stable(request) == stable(r#"{"type":"mcp.signIn","name":"records","projectId":"project","worktreeId":"checkout"}"#)
+    assert !gate.contains("thread-a")
+    assert (try sign_in_card("records","thread-a","","checkout")).is_err()
+    assert (try sign_in_card("records","thread-a\n","project","")).is_err()
+}
