@@ -1,0 +1,290 @@
+namespace tasks
+
+priv const BOT_QUESTION: str = r#"{"runId":1,"jobId":1,"askId":42,"question":"What next?"}"#
+
+test "Bot events use typed item keys with equivalent numeric forms and reject malformed snapshots" {
+    assert event_key("42") == event_key("42.0") && event_key("42") == event_key("4.2e1")
+    assert event_key("42") != event_key("\"42\"") && event_key("0") == event_key("-0")
+    assert event_key("null").is_empty() && event_key("\"\"").is_empty()
+    let when = stream_fixture_proof(stream_fixture_input(0,true)).condition
+    let bot = r#"{"id":"shelf","threadId":"thread"}"#
+    let mixed = r#"[{"askId":42,"question":"First"},{"askId":42,"question":"Second"},{"askId":"42"},{"askId":23,"originBotId":"shelf"}]"#
+    let current = event_snapshot(bot,when,mixed)?
+    assert current.available && current.keys.len() == 2 && (current.values.get(event_key("42")) ?? "").contains("Second")
+    assert (try event_snapshot(bot,when,"[{}]")).is_err()
+}
+
+priv fn stream_fixture_amend(mut db: State, key: str, value: str) {
+    let row = stream_fixture_saved(db)
+    save_subscriptions(mut db,[bw.put(row,key,value)])
+}
+
+priv fn stream_fixture_ack(mut db: State, root: str, status: str = "completed") -> str
+    needs { std.sys.Random } fails { Error } {
+    let job = bw.at(claim_jobs(mut db,root,BOT_EVENT_AT),0)
+    if job == "null" { fail bad("No app turn to acknowledge.") }
+    let _ = process_finished(mut db,bw.text(job,"id"),"{\"status\":${bw.q(status)}}",BOT_EVENT_AT)?
+    job
+}
+
+priv fn stream_fixture_questions(amount: u64) -> str {
+    let items: Vec<str> = []
+    for i in 1..amount+1 { items.push(bw.put(BOT_QUESTION,"askId","$i")) }
+    array(items)
+}
+
+test "Bot events preserve gathered items across restart and deny all actions without an approved recovery read" {
+    provide { std.sys.Host, BotStreamFixture } {
+        let dir = std.r#test.TempDir.with_prefix("bw-bot-gather")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let input = stream_fixture_input(1,true).replace("\"askId\"","\"title\"")
+        input = bw.put(input,"access",r#"{"example":"auto"}"#)
+        input = bw.put(input,"rules",r#"[{"decision":"deny","match":{"kind":"mcp","server":"example","tool":"list_questions"}}]"#)
+        let db = initial()
+        let _ = save_bot(mut db,"null",input,BOT_EVENT_AT,[stream_fixture_proof(input,false)])?
+        let token = stream_fixture_token(db)
+        apply_bot_event(mut db,root,token,stream_fixture_open(),BOT_EVENT_AT)?
+        apply_bot_event(mut db,root,token,stream_fixture_push("a"),BOT_EVENT_AT)?
+        apply_bot_event(mut db,root,token,stream_fixture_push("b",bw.put(BOOK,"title",bw.q("Hamlet"))),BOT_EVENT_AT)?
+        assert db.queue.is_empty() && bw.items(bw.raw(stream_fixture_saved(db),"pending")).len() == 2
+        assert bw.save(dir.join("tasks.json")?,encode_state(db))
+        let loaded = bot_subscriptions(root)[0].clone()
+        assert loaded.pending && loaded.drain_at == BOT_EVENT_AT + 60_000
+        db = read_subscription_state(root)?
+        // A synthetic frame cannot supply a trusted snapshot when reads were denied.
+        apply_bot_event(mut db,root,loaded,stream_fixture_open("two","gap",true,"[]"),BOT_EVENT_AT+86400000)?
+        let row = stream_fixture_saved(db)
+        assert bw.text(row,"coverage").contains("Incomplete") && !stream_fixture_token(db).pending
+        assert stream_fixture_count(db) == 1 && db.queue.len() == 1
+        let prompt = bw.text(db.queue[0],"prompt")
+        assert prompt.contains("The Tempest") && prompt.contains("Hamlet") && prompt.contains("report only")
+        let record = bw.at(bw.raw(row,"deliveries"),0)
+        assert bw.flag(record,"reportOnly") && !bot_event_relevant(loaded,record,"[$BOOK]")
+        let claim = bw.at(claim_jobs(mut db,root,BOT_EVENT_AT+86400000),0)
+        assert bw.save(dir.join("tasks.json")?,encode_state(db))
+        assert !consume_bot_write(root,loaded,bw.text(record,"id"),bw.text(claim,"id"),event_digest("write"))
+    }
+}
+
+test "Bot events keep two identical subscriptions separate and drain the original gather without aging it" {
+    provide { std.sys.Host, BotStreamFixture } {
+        let dir = std.r#test.TempDir.with_prefix("bw-bot-identical")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let db = stream_fixture_db(1440)?
+        let token = stream_fixture_token(db)
+        apply_bot_event(mut db,root,token,stream_fixture_open(),BOT_EVENT_AT)?
+        apply_bot_event(mut db,root,token,stream_fixture_push("first"),BOT_EVENT_AT)?
+        assert db.queue.is_empty() && stream_fixture_token(db).pending
+        let other = bw.put(stream_fixture_input(1440),"name",bw.q("Second"))
+        let _ = save_bot(mut db,"null",other,BOT_EVENT_AT,[stream_fixture_proof(other)])?
+        let second = bot_subscription(subscriptions(db)[1])
+        assert token.trigger != second.trigger && token.thread != second.thread
+        apply_bot_event(mut db,root,second,stream_fixture_open("second","other"),BOT_EVENT_AT)?
+        stream_fixture_edit(mut db,"gather","null")?
+        apply_bot_event(mut db,root,token,BotEventFrame { phase: "idle", stream: "one" },BOT_EVENT_AT+1)?
+        assert db.queue.len() == 1 && stream_fixture_count(db) == 1
+        let prompt = bw.text(db.queue[0],"prompt")
+        assert prompt.contains("The Tempest") && !prompt.contains("Unverified catch-up")
+        let rows = subscriptions(db)
+        assert rows.len() == 2 && bw.text(by_id(rows,token.trigger),"cursor") == "after-first"
+        assert bw.text(by_id(rows,second.trigger),"cursor") == "other" && !bot_subscription(by_id(rows,second.trigger)).pending
+    }
+}
+
+test "Bot events age only the work gathered before a transparent reconnect" {
+    provide { std.sys.Host, BotStreamFixture } {
+        let dir = std.r#test.TempDir.with_prefix("bw-bot-age")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let db = stream_fixture_db(1440)?
+        let token = stream_fixture_token(db)
+        apply_bot_event(mut db,root,token,stream_fixture_open(),BOT_EVENT_AT)?
+        apply_bot_event(mut db,root,token,stream_fixture_push("first"),BOT_EVENT_AT)?
+        apply_bot_event(mut db,root,token,BotEventFrame { phase: "disconnected", stream: "one" },BOT_EVENT_AT)?
+        let next = stream_fixture_open("two","second")
+        next.since = BOT_EVENT_AT+1000
+        apply_bot_event(mut db,root,token,next,BOT_EVENT_AT+1000)?
+        let hamlet = stream_fixture_push("next",bw.put(BOOK,"title",bw.q("Hamlet")),"two",BOT_EVENT_AT+1000)
+        apply_bot_event(mut db,root,token,hamlet,BOT_EVENT_AT+1000)?
+        assert bw.items(bw.raw(stream_fixture_saved(db),"pending")).len() == 2
+        stream_fixture_edit(mut db,"gather","null")?
+        let idle = BotEventFrame { phase: "idle", stream: "two" }
+        apply_bot_event(mut db,root,token,idle,BOT_EVENT_AT+1001)?
+        let first = stream_fixture_ack(mut db,root)?
+        assert bw.text(first,"prompt").contains("Unverified catch-up") && bw.text(first,"prompt").contains("The Tempest")
+        apply_bot_event(mut db,root,token,idle,BOT_EVENT_AT+1002)?
+        assert stream_fixture_count(db) == 2 && !stream_fixture_token(db).pending
+        assert bw.text(db.queue[0],"prompt").contains("Hamlet") && !bw.text(db.queue[0],"prompt").contains("Unverified")
+    }
+}
+
+test "Bot events stop at 500 pending items and replay overflow from the last durable cursor after space returns" {
+    provide { std.sys.Host, BotStreamFixture } {
+        let dir = std.r#test.TempDir.with_prefix("bw-bot-overflow")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let db = stream_fixture_db(1440)?
+        let token = stream_fixture_token(db)
+        apply_bot_event(mut db,root,token,stream_fixture_open(),BOT_EVENT_AT)?
+        apply_bot_event(mut db,root,token,stream_fixture_push("first"),BOT_EVENT_AT)?
+        let item = bw.at(bw.raw(stream_fixture_saved(db),"pending"),0)
+        let pending: Vec<str> = []
+        for i in 0..499 { pending.push(bw.put(item,"id",bw.q("${token.revision}/$i"))) }
+        stream_fixture_amend(mut db,"pending",array(pending))
+        let path = dir.join("tasks.json")?
+        assert bw.save(path,encode_state(db))
+        assert bw.flag(deliver_bot_event(root,token,stream_fixture_push("last-slot")),"ok")
+        let saved = bw.load(path,"")
+        let cursor = bot_subscriptions(root)[0].cursor
+        let overflow = stream_fixture_push("overflow",bw.put(BOOK,"title",bw.q("Overflow")))
+        assert !bw.flag(deliver_bot_event(root,token,overflow),"ok")
+        assert bw.load(path,"") == saved && cursor == .Some("after-last-slot")
+        db = read_subscription_state(root)?
+        assert bot_view(db,BOT_EVENT_AT).contains("Inbox full")
+        let held = bw.items(bw.raw(stream_fixture_saved(db),"pending"))
+        assert held.len() == 500
+        stream_fixture_amend(mut db,"pending",array(held.slice(1,held.len())))
+        assert bw.save(path,encode_state(db))
+        let resumed = bot_subscriptions(root)[0].clone()
+        assert resumed.cursor == cursor && bw.flag(deliver_bot_event(root,resumed,overflow),"ok")
+        let row = stream_fixture_saved(read_subscription_state(root)?)
+        assert bw.text(row,"cursor") == "after-overflow"
+        let final_items = bw.items(bw.raw(row,"pending"))
+        assert final_items.len() == 500 && bw.text(final_items[499],"data").contains("Overflow")
+    }
+}
+
+test "Bot events preserve early snapshot markers and pending keys across gaps while filling only free slots" {
+    provide { std.sys.Host, BotStreamFixture } {
+        let dir = std.r#test.TempDir.with_prefix("bw-bot-markers")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let db = stream_fixture_db(1440,true)?
+        let token = stream_fixture_token(db)
+        apply_bot_event(mut db,root,token,stream_fixture_open(),BOT_EVENT_AT)?
+        let first = stream_fixture_questions(300)
+        apply_bot_event(mut db,root,token,stream_fixture_open("two","gap",true,first),BOT_EVENT_AT)?
+        let push = stream_fixture_push("buffered",bw.at(first,0),"two",BOT_EVENT_AT-86400000)
+        apply_bot_event(mut db,root,token,push,BOT_EVENT_AT)?
+        let row = stream_fixture_saved(db)
+        assert bw.items(bw.raw(row,"seen")).len() == 1 && bw.items(bw.raw(row,"pending")).len() == 300
+        let history = bw.items(bw.raw(row,"itemHistory"))
+        assert history.len() == 300
+        stream_fixture_amend(mut db,"itemHistory",array(history.slice(1,history.len())))
+        db = decode_state(encode_state(db))?
+        let all = stream_fixture_questions(501)
+        apply_bot_event(mut db,root,token,stream_fixture_open("three","again",true,all),BOT_EVENT_AT+1)?
+        let saved = stream_fixture_saved(db)
+        assert bw.text(saved,"cursor") != bw.text(row,"cursor") && bw.text(saved,"coverage").contains("Incomplete coverage")
+        let pending = bw.items(bw.raw(saved,"pending"))
+        assert pending.len() == 500 && bw.items(bw.raw(saved,"itemHistory")).len() == 499
+        assert bw.items(bw.raw(saved,"seen")).len() == 1 && bw.num(bw.text(pending[499],"data"),"askId") == 500
+    }
+}
+
+test "Bot events bound independent histories and consume one matching skewed push after snapshot recovery" {
+    provide { std.sys.Host, BotStreamFixture } {
+        let dir = std.r#test.TempDir.with_prefix("bw-bot-skew")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let db = stream_fixture_db(0,true)?
+        let token = stream_fixture_token(db)
+        apply_bot_event(mut db,root,token,stream_fixture_open(),BOT_EVENT_AT)?
+        let seen: Vec<str> = []
+        let history: Vec<str> = []
+        for i in 0..500 {
+            seen.push(bw.q("$i"))
+            history.push("{\"key\":\"$i\"}")
+        }
+        stream_fixture_amend(mut db,"seen",array(seen))
+        stream_fixture_amend(mut db,"itemHistory",array(history))
+        let snapshot = "[$BOT_QUESTION]"
+        apply_bot_event(mut db,root,token,stream_fixture_open("two","gap",true,snapshot),BOT_EVENT_AT)?
+        let row = stream_fixture_saved(db)
+        assert stream_fixture_count(db) == 1 && bw.raw(row,"seen") == array(seen)
+        let markers = bw.items(bw.raw(row,"itemHistory"))
+        assert markers.len() == 500 && bw.num(markers[499],"snapshotAt") == BOT_EVENT_AT
+        let _ = stream_fixture_ack(mut db,root)?
+        let push = stream_fixture_push("buffered",BOT_QUESTION,"two",BOT_EVENT_AT+1000,snapshot)
+        apply_bot_event(mut db,root,token,push,BOT_EVENT_AT+1000)?
+        let after = stream_fixture_saved(db)
+        assert bw.text(row,"cursor") != bw.text(after,"cursor") && !stream_fixture_token(db).pending
+        assert stream_fixture_count(db) == 1 && bw.items(bw.raw(after,"seen")).len() == 500
+        let distinct = stream_fixture_push("distinct",BOT_QUESTION,"two",BOT_EVENT_AT+1001,snapshot)
+        apply_bot_event(mut db,root,token,distinct,BOT_EVENT_AT+1001)?
+        assert stream_fixture_count(db) == 2 && bw.items(bw.raw(stream_fixture_saved(db),"seen")).len() == 500
+    }
+}
+
+test "Bot events retain a later update when a snapshot push never arrived" {
+    provide { std.sys.Host, BotStreamFixture } {
+        let dir = std.r#test.TempDir.with_prefix("bw-bot-later")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let db = stream_fixture_db(0,true)?
+        let token = stream_fixture_token(db)
+        let snapshot = "[$BOT_QUESTION]"
+        apply_bot_event(mut db,root,token,stream_fixture_open(),BOT_EVENT_AT)?
+        apply_bot_event(mut db,root,token,stream_fixture_open("two","gap",true,snapshot),BOT_EVENT_AT)?
+        assert stream_fixture_count(db) == 1
+        let _ = stream_fixture_ack(mut db,root)?
+        db = decode_state(encode_state(db))?
+        apply_bot_event(mut db,root,token,stream_fixture_open("three","after"),BOT_EVENT_AT+10000)?
+        let updated = stream_fixture_push("updated",BOT_QUESTION,"three",BOT_EVENT_AT+3600000,snapshot)
+        apply_bot_event(mut db,root,token,updated,BOT_EVENT_AT+3600000)?
+        let keys = bw.items(bw.raw(stream_fixture_saved(db),"itemHistory"))
+        assert stream_fixture_count(db) == 2 && keys.len() == 1 && !has(keys[0],"snapshotAt")
+    }
+}
+
+test "Bot events report expired coverage and resume live until disabled with a fresh ID required to reenable" {
+    provide { std.sys.Host, BotStreamFixture } {
+        let dir = std.r#test.TempDir.with_prefix("bw-bot-gap")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let db = stream_fixture_db()?
+        let token = stream_fixture_token(db)
+        apply_bot_event(mut db,root,token,stream_fixture_open(),BOT_EVENT_AT)?
+        assert !has(stream_fixture_saved(db),"coverage")
+        apply_bot_event(mut db,root,token,stream_fixture_open("two","gap",true),BOT_EVENT_AT)?
+        assert bot_view(db,BOT_EVENT_AT).contains("Incomplete coverage")
+        assert bw.text(stream_fixture_saved(db),"coverage").contains("Incomplete coverage")
+        apply_bot_event(mut db,root,token,stream_fixture_push("live",BOOK,"two"),BOT_EVENT_AT)?
+        assert stream_fixture_count(db) == 1
+        let _ = stream_fixture_ack(mut db,root)?
+        stream_fixture_edit(mut db,"enabled","false")?
+        let edited = bw.put(db.bots[0],"job",bw.q("Updated"))
+        let _ = save_bot(mut db,bw.raw(edited,"id"),edited,BOT_EVENT_AT)?
+        assert bw.text(bw.at(bw.raw(db.bots[0],"triggers"),0),"id") == token.trigger
+        assert subscriptions(db).is_empty() && bot_view(db,BOT_EVENT_AT).contains("\"health\":\"Off\"")
+        assert (try apply_bot_event(mut db,root,token,stream_fixture_push("disabled",BOOK,"two"),BOT_EVENT_AT)).is_err()
+        assert db.history.len() == 1 && db.queue.is_empty()
+        stream_fixture_edit(mut db,"enabled","true")?
+        assert stream_fixture_token(db).trigger != token.trigger && stream_fixture_count(db) == 0
+    }
+}
+
+test "Bot events acknowledge a persisted delivery even when context-full blocks the next turn" {
+    provide { std.sys.Host, BotStreamFixture } {
+        let dir = std.r#test.TempDir.with_prefix("bw-bot-context")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let db = stream_fixture_db(1)?
+        let token = stream_fixture_token(db)
+        apply_bot_event(mut db,root,token,stream_fixture_open(),BOT_EVENT_AT)?
+        apply_bot_event(mut db,root,token,stream_fixture_push("held"),BOT_EVENT_AT)?
+        let pending = bw.raw(stream_fixture_saved(db),"pending")
+        let idle = BotEventFrame { phase: "idle", stream: "one" }
+        apply_bot_event(mut db,root,token,idle,BOT_EVENT_AT+60_000)?
+        let job = stream_fixture_ack(mut db,root,"context-full")?
+        assert bw.text(bw.raw(job,"intent"),"deliveryId") == bw.text(bw.at(pending,0),"id")
+        assert held(db,token.thread)
+        stream_fixture_amend(mut db,"pending",pending)
+        db = decode_state(encode_state(db))?
+        apply_bot_event(mut db,root,token,idle,BOT_EVENT_AT+60_001)?
+        assert !stream_fixture_token(db).pending && stream_fixture_count(db) == 1 && db.queue.is_empty()
+        assert db.history.len() == 1 && bw.text(db.history[0],"status") == "context-full"
+    }
+}

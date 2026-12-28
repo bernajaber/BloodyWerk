@@ -1,0 +1,138 @@
+namespace connectors
+
+priv fn bot_push_frame(config: BotStream, descriptor: str, mut stream: Stream, raw: str)
+    -> Option<BotFrame> needs { std.sys.Clock } fails { Problem } {
+    let message = checked(raw,false)?
+    if bw.text(message,"jsonrpc") != "2.0" { fail malformed() }
+    if has(message,"id") {
+        if bw.raw(message,"id") != "${stream.id}" || has(message,"method") { fail malformed() }
+        if has(message,"error") { fail stream_failure(bw.raw(message,"error")) }
+        fail transport_error()
+    }
+    let method = bw.text(message,"method")
+    if !method.starts_with("notifications/events/") { return .None }
+    let params = bw.raw(message,"params")
+    if bw.raw(bw.raw(params,"_meta"),SUBSCRIPTION_KEY) != "${stream.id}" { fail malformed() }
+    let cursor = stream_cursor(params,stream.secrets)?
+    let frame = match method {
+        "notifications/events/active" => {
+            let period = bw.num(params,"heartbeatMs")
+            if stream.heartbeat != 0 || period == 0 || period > 86_400_000 ||
+                (has(params,"truncated") && !is_bool(bw.raw(params,"truncated"))) { fail malformed() }
+            stream.heartbeat = period
+            BotFrame { phase: "active", cursor, gap: bw.flag(params,"truncated") }
+        }
+        "notifications/events/heartbeat" => {
+            if stream.heartbeat == 0 { fail malformed() }
+            BotFrame { phase: "heartbeat", cursor }
+        }
+        "notifications/events/event" => {
+            if stream.heartbeat == 0 || bw.text(params,"name") != bw.text(config.condition,"event") { fail malformed() }
+            let id = text_field(params,"eventId",8192)?
+            let at = text_field(params,"timestamp",256)?
+            if id != scrub(id,stream.secrets) || at != scrub(at,stream.secrets) { fail malformed() }
+            let data = bw.raw(params,"data")
+            if !is_object(data) { fail malformed() }
+            validate_input(bw.raw(descriptor,"payloadSchema"),data)?
+            let event = transform(params,stream.secrets,false,0)?
+            BotFrame { phase: "event", cursor, event }
+        }
+        "notifications/events/terminated" => fail stream_failure(bw.raw(params,"error"))
+        "notifications/events/error" => {
+            let failure = stream_failure(bw.raw(params,"error"))
+            if stream.heartbeat == 0 || failure.stop_stream { fail failure }
+            return .None
+        }
+        _ => return .None
+    }
+    stream.expires = deadline(stream.heartbeat * 3)
+    .Some(frame)
+}
+
+priv fn forward_bot_frame(root: str, config: BotStream, pin: Binding, incoming: BotFrame)
+    needs { BotStreamServices } fails { Problem } {
+    let frame = incoming.clone()
+    verify_bound(root,"",pin)?
+    if !BotSink.current() { fail stopped() }
+    if !config.snapshot.is_empty() && (frame.gap || frame.phase == "event" || BotSink.pending() ||
+        (frame.phase == "active" && config.missing_cursor)) {
+        frame.snapshot = read_bot_snapshot(root,config) ?? "null"
+        verify_bound(root,"",pin)?
+    }
+    if !BotSink.current() { fail stopped() }
+    if !BotSink.receive(frame) { fail transport_error() }
+}
+
+/// Streamable HTTP with a single correlated subscription. The worker
+/// reconnects only from a cursor committed by the task transaction.
+priv fn listen_bot_events(root: str, config: BotStream, pin: Binding, x: Exchange, event: str, session: str)
+    needs { BotStreamServices } fails { Problem } {
+    let name = bw.raw(config.condition,"event")
+    let args = bw.raw(config.condition,"arguments")
+    let params = "{\"name\":$name,\"arguments\":$args,\"cursor\":${std.json.encode(config.cursor)}}"
+    let headers = pin.launch.headers.clone()
+    for header in parameter_headers(bw.raw(event,"inputSchema"),args)? { headers.push(header.clone()) }
+    let request = HttpRequest { url: pin.launch.url.clone(), headers, verb: "POST", body: packet(x,"events/stream",params),
+        session: session.clone(), version: x.version.clone(), expect_reply: true }
+    let settings = curl_config(request)?
+    let child = curl_child(0)?
+    defer child.abort()
+    let limit = deadline(pin.launch.server.timeout_ms)
+    send(mut child,settings,limit)?
+    child.close_stdin()
+    let pending = std.bytes.Bytes.new()
+    let response = read_head(mut child,mut pending,limit)?
+    if response.status == 401 || response.status == 403 { fail follow_problem("MCP event authorization required.") }
+    if !response.session.is_empty() && response.session != session { fail malformed() }
+    let stream = Stream { id: x.id, expires: limit, secrets: pin.launch.secrets.clone() }
+    if response.media == "application/json" || response.media == "application/json-rpc" {
+        let message = json_response(mut child,mut pending,limit)?
+        if !has(message,"id") { fail malformed() }
+        let _ = bot_push_frame(config,event,mut stream,message)?
+        fail transport_error()
+    }
+    if response.status < 200 || response.status >= 300 || response.media != "text/event-stream" { fail transport_error() }
+    let tick = deadline(1000)
+    let data = ""
+    loop {
+        checkpoint()?
+        if std.sys.Clock.now() >= tick {
+            verify_bound(root,"",pin)?
+            if !BotSink.current() { fail stopped() }
+            if stream.heartbeat > 0 && BotSink.pending() { forward_bot_frame(root,config,pin,BotFrame { phase: "idle" })? }
+            tick = deadline(1000)
+        }
+        let end = std.num.min(tick,stream.expires)
+        let raw = sse_frame(mut child,mut pending,mut data,end,true) catch {
+            error => {
+                if error.timed_out && std.sys.Clock.now() < stream.expires { continue }
+                fail error
+            }
+        }
+        if bot_push_frame(config,event,mut stream,raw)? is .Some(frame) {
+            forward_bot_frame(root,config,pin,frame)?
+        }
+    }
+}
+
+priv fn open_bot_events(root: str, config: BotStream) needs { BotStreamServices } fails { Problem } {
+    let pin = bot_live_pin(root,config)?
+    let x = begin_content(pin,.Events,"","{}")?
+    let session = ""
+    defer close_http(pin.launch,session,x.version)
+    let entries = http_exchange(pin.launch,mut x,pin.launch.secrets,mut session)?
+    let event = find_event(entries,config.condition)?
+    if digest(stable(event)) != config.descriptor { fail follow_problem("Review the changed app event again.") }
+    verify_bound(root,"",pin)?
+    if !BotSink.current() { fail stopped() }
+    listen_bot_events(root,config,pin,x,event,session)?
+}
+
+pub fn run_bot_events(root: str, config: BotStream) -> bool needs { ContentServices, BotSink } {
+    provide { SystemKeyring } {
+        open_bot_events(root,config) catch {
+            Problem { stop_stream, .. } => return !stop_stream
+        }
+        true
+    }
+}

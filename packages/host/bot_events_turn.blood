@@ -1,0 +1,211 @@
+namespace host
+
+priv struct BotTurn {
+    token: tasks.BotSubscription
+    delivery: str
+    dispatch: str
+    record: str
+}
+
+priv fn bot_started_intent(events: str) -> str {
+    let last = "null"
+    for event in bw.items(events) {
+        if bw.text(event,"type") != "turn.started" { continue }
+        let intent = bw.raw(event,"intent")
+        if bw.text(intent,"kind") != "resume" { last = intent.clone() }
+    }
+    last
+}
+
+priv fn bot_event_intent(options: str, prior: str) -> str {
+    let intent = bw.raw(options,"intent")
+    if bw.text(intent,"kind") == "resume" { intent = bot_started_intent(prior) }
+    if bw.text(intent,"kind") == "trigger" && !bw.text(intent,"deliveryId").is_empty() { intent } else { "null" }
+}
+
+/// Read the committed start before allowing the first model step. A host
+/// restart must be able to distinguish a handed-off event from a pending one.
+priv fn confirm_bot_handoff(home: Home, r: Run) needs { Services } fails { Problem } {
+    let intent = bot_event_intent(r.options,r.prior_events)
+    if intent == "null" { return }
+    let info = selected_session(home,r.turn.id)?
+    if !app_same(bot_started_intent(session_events(home,r.turn.id,info)?),intent,0) {
+        fail problem("Could not confirm app event handoff.")
+    }
+}
+
+/// A delivery ID in the conversation is a receipt, never an authorization.
+/// It must belong to this active dispatch, saved trigger and live stream.
+priv fn bot_turn_target(home: Home, options: str, thread: str, intent: str) -> BotTurn needs { Services } fails { Problem } {
+    let delivery = bw.text(intent,"deliveryId")
+    let dispatch = bw.text(options,"dispatchId")
+    if !identifier(dispatch) || thread != bw.text(options,"threadId") || !identifier(thread) {
+        fail problem("This app event has no active dispatch.")
+    }
+    for token in tasks.bot_subscriptions(home.root) {
+        if token.thread != thread || token.bot != bw.text(options,"botId") || token.trigger != bw.text(intent,"triggerId") ||
+            bw.text(token.proof.condition,"event") != bw.text(intent,"event") { continue }
+        let record = provide { BotEventAccess(home,false) } { tasks.bot_delivery(home.root,token,delivery,dispatch) }
+        if record != "null" { return BotTurn { token: token.clone(), delivery, dispatch, record } }
+    }
+    fail problem("This app subscription or delivery is no longer current.")
+}
+
+priv fn bot_write_permitted(bot: str, prefs: str, when: str, tool: str) -> bool {
+    let server = bw.text(when,"name")
+    bot_event_permissions(bot,prefs,when) && !tool.is_empty() &&
+        one_of(["ask","auto","yolo"],bw.text(bot,"policy")) &&
+        one_of(["ask","auto"],protocol.access_in(bw.raw(bot,"access"),server)) &&
+        mcp_rule(bot,server,tool) != "deny" && mcp_rule(prefs,server,tool) != "deny"
+}
+
+priv fn bot_read_policy(options: str) -> str {
+    if bw.text(options,"policy") == "read-only" { "read-only" } else { "ask" }
+}
+
+/// Ordinary MCP discovery stays read-only even on a yolo bot. The stream's
+/// server can propose writes, each requiring its own one-use approval.
+priv fn bot_turn_grants(home: Home, options: str, info: str, prior: str) -> str needs { Services } fails { Problem } {
+    let intent = bot_event_intent(options,prior)
+    if intent == "null" { return bot_grants(home,options,info)? }
+    let target = bot_turn_target(home,options,bw.text(info,"threadId"),intent)?
+    if bw.flag(target.record,"reportOnly") { return "[]" }
+    let policy = bot_read_policy(options)
+    let read = bot_grants(home,bw.put(options,"policy",bw.q(policy)),info)?
+    let rows = bw.items(read)
+    rows.retain { entry => bw.text(entry,"access") == "read" }
+    let bot = bw.raw(options,"bot")
+    let prefs = app_prefs(home)?
+    let token = target.token
+    let when = token.proof.condition
+    if policy != "read-only" && bot_write_permitted(bot,prefs,when,"*") {
+        let cards = provide { connectors.Uninterrupted, BotStreamSink(home,token,"",0) } {
+            connectors.bot_write_cards(home.root,bot_stream_config(token))
+        }
+        for grant in bw.items(cards) {
+            if bw.text(grant,"access") == "event-review" && bw.text(grant,"namespace") == bw.text(when,"name") &&
+                bot_write_permitted(bot,prefs,when,bw.text(grant,"tool")) { rows.push(grant.clone()) }
+        }
+    }
+    core.array(rows)
+}
+
+priv fn invoke_bot_event_read(home: Home, r: Run, entry: str, args: str) -> str needs { Runtime } {
+    let server = bw.text(entry,"namespace")
+    let tool = bw.text(entry,"tool")
+    if bw.text(entry,"access") != "read" || !mcp_permitted_tool(home,r,server,tool) {
+        return bw.err("This connection does not grant read access.")
+    }
+    provide { McpSignal(home.root,r.owner,r.token) } {
+        connectors.send_bot_read(home.root,home.cwd,bot_read_policy(r.options),r.owner,entry,args)
+    }
+}
+
+priv fn bot_turn_current(home: Home, r: Run, intent: str) -> BotTurn needs { Runtime } fails { Problem } {
+    if !persistent(r) { fail problem("The subscribed bot must handle this app event in its own thread.") }
+    let info = selected_session(home,r.turn.id)?
+    let receipt = bot_started_intent(session_events(home,r.turn.id,info)?)
+    if !app_same(receipt,intent,0) { fail problem("Could not confirm app event handoff.") }
+    let target = bot_turn_target(home,r.options,r.turn.id,intent)?
+    if bw.flag(target.record,"reportOnly") { fail problem("Unverified catch-up. Report only.") }
+    let token = target.token
+    if bw.raw(token.proof.condition,"recovery") != "null" {
+        let snapshot = provide { McpSignal(home.root,r.owner,r.token), BotStreamSink(home,token,"",0) } {
+            connectors.bot_event_snapshot(home.root,bot_stream_config(token))
+        }
+        if !tasks.bot_event_relevant(token,target.record,snapshot) {
+            fail problem("Could not confirm this work is still current. Report only.")
+        }
+        let again = bot_turn_target(home,r.options,r.turn.id,intent)?
+        if again.record != target.record { fail problem("App event access changed.") }
+    }
+    target
+}
+
+priv fn bot_write_grant(grants: str, call: core.Call) -> str {
+    if call.name != "call_tool" || app_call(call) || mcp_app_call(call).is_some() { return "null" }
+    for grant in bw.items(grants) {
+        if bw.text(grant,"access") == "event-review" && bw.text(grant,"namespace") == bw.text(call.input,"namespace") &&
+            bw.text(grant,"tool") == bw.text(call.input,"tool") { return grant.clone() }
+    }
+    "null"
+}
+
+priv fn bot_write_card(target: BotTurn, bot: str, grant: str, call: core.Call) -> str {
+    let token = target.token
+    let args = core.mcp_arguments(call.input)
+    if call.id.is_empty() || bw.keys(call.input).len() != 3 || !bw.unique_json(call.input) ||
+        bw.text(grant,"namespace") != bw.text(token.proof.condition,"name") || bot_write_grant("[$grant]",call) == "null" ||
+        !connectors.bot_write_valid(grant,args) { return "null" }
+    let fields: Vec<str> = ["bot-event-v1",token.bot.clone(),token.thread.clone(),token.trigger.clone(),token.revision.clone(),
+        target.dispatch.clone(),target.delivery.clone(),bw.text(target.record,"stream"),bw.raw(target.record,"keys"),
+        token.proof.condition.clone(),token.proof.source.clone(),token.proof.descriptor.clone(),token.proof.snapshot.clone(),
+        bot_authority(bot),grant.clone(),call.id.clone(),call.input.clone(),args]
+    let key = std.enc.hex_str(std.crypto.sha256(std.json.encode(fields)))
+    let card = bw.put(core.action_for(call),"approvalKey",bw.q(key))
+    if card.len() > 524_288 || !protocol.validate_schema("PendingAction",card).is_empty() { return "null" }
+    card
+}
+
+priv layer BotWriteAccess(home: Home, authority: str, tool: str): tasks.BotConnections needs { Services } {
+    fn supported() -> bool { bot_stream_support() }
+    fn current(root: str, bot: str, proof: tasks.BotEventProof) -> bool {
+        let prefs = app_prefs(home) catch { Problem { .. } => return false }
+        root == home.root && bot_authority(bot) == authority && bot_connection_current(home,bot,proof,false) &&
+            bot_write_permitted(bot,prefs,proof.condition,tool)
+    }
+}
+
+priv layer BotEventApproval(home: Home, target: BotTurn, authority: str, grant: str, arguments: str, key: str):
+    connectors.BotWriteApproval needs { Services } {
+    fn consume(account: str, server: str, tool: str, args: str, descriptor: str) -> bool {
+        let token = target.token
+        if bw.text(token.proof.condition,"account") != account || bw.text(token.proof.condition,"name") != server ||
+            bw.text(grant,"namespace") != server || bw.text(grant,"tool") != tool || grant != descriptor || arguments != args {
+            return false
+        }
+        provide { BotWriteAccess(home,authority,tool) } {
+            tasks.consume_bot_write(home.root,token,target.delivery,target.dispatch,key)
+        }
+    }
+}
+
+priv fn bot_event_step(home: Home, mut r: Run, call: core.Call) -> bool needs { Runtime } {
+    let intent = bot_event_intent(r.options,r.prior_events)
+    if intent == "null" { return false }
+    let target = bot_turn_current(home,r,intent) catch {
+        Problem { message } => {
+            core.tool_denied(mut r.turn,"App event unavailable",message,bw.now())
+            return true
+        }
+    }
+    let grant = bot_write_grant(r.grants,call)
+    if grant == "null" {
+        if r.turn.approved && bw.text(r.turn.action,"kind") == "mcp" {
+            core.tool_denied(mut r.turn,"App write unavailable","The approved tool is no longer available.",bw.now())
+            return true
+        }
+        return false
+    }
+    let bot = stored_bot(home,target.token.bot) ?? "null"
+    let prefs = app_prefs(home) ?? "null"
+    let card = bot_write_card(target,bot,grant,call)
+    if card == "null" || prefs == "null" || !bw.flag(r.options,"interactive") || bw.flag(r.options,"unattended") ||
+        r.turn.policy != bw.text(bot,"policy") || bot_authority(bot) != bot_authority(bw.raw(r.options,"bot")) ||
+        !bot_write_permitted(bot,prefs,target.token.proof.condition,bw.text(grant,"tool")) ||
+        (r.turn.approved && r.turn.action != card) {
+        core.tool_denied(mut r.turn,"App write unavailable","Review this exact action against the current app permissions.",bw.now())
+        return true
+    }
+    if check_cancel(home,mut r) { return true }
+    if !r.turn.approved { core.pause(mut r.turn,bw.id(),card); return true }
+    let token = target.token
+    let arguments = core.mcp_arguments(call.input)
+    r.turn.execution_started = std.num.max(bw.now(),1)
+    let result = provide { McpSignal(home.root,r.owner,r.token), BotStreamSink(home,token,"",0),
+        BotEventApproval(home,target,bot_authority(bot),grant,arguments,bw.text(card,"approvalKey")) } {
+        connectors.send_bot_write(home.root,bot_stream_config(token),grant,arguments)
+    }
+    apply_output(mut r,call,result,bw.now())
+    true
+}
