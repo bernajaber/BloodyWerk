@@ -58,6 +58,8 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `watch_cleanup(root, settings)` | Counts of checked, proposed and skipped changes | Fs, Clock, Random, host-provided `MemoryModel` |
 | `watch_cleanup_parallel(root, settings)` | Cleanup counts with concurrent label batches | Fs, Clock, Random, Tasks, `MemoryModel` |
 | `watch_state(root)` | Private audit records, pending evidence, usage and per-entry tallies | Fs, Clock, Random |
+| `memory_reads(root)` | Local read counts and last-read timestamps by entry id | Fs |
+| `note_memory_reads(root, ids)` | Record a `Vec<str>` of entry ids read through the host archive | Fs, Clock |
 | `memory_stats(root, scopes, since)` | Revision and entry counts for scope objects since a timestamp in milliseconds (`u64`) | Fs, Clock |
 | `memory_snapshot(root)` | Numeric totals by status, scope kind and creator | Fs, Clock |
 | `methods()` | Raw `Vec<str>` of registered RPC names | None |
@@ -69,6 +71,10 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 The two scanned variants take a final `Vec<str>` of protected values for this request. The host supplies these separately from the user's input. The values are excluded from snapshots. They are checked when writing memory fields, approving pending proposals and restoring revisions. Use the regular calls when no additional values need screening.
 
 `memory_with_usage` and `call_with_usage` take the same parameters as their scanned counterparts and require the host service `MemoryTelemetry.track(record)`. The tool reports the operation, scope kind and search counts. The IPC wrapper reports success for manual changes, decisions and cleanup. No host telemetry service is used by the default calls.
+
+Local `memory` calls record reads for a topic open or a search with a query, including linked entries. Browsing unfiltered memory leaves counts unchanged. Only ids, counts and timestamps are stored in `memory-reads.json`. A damaged count file is left in place and never blocks a search or review. `dream` uses the local counts when choosing what to verify and labels entries with their read frequency. Counts supplied in `DreamRequest.reads` override matching ids for that run.
+
+`memory_stats` includes the first 500 entries across the first ten requested scopes, with up to 500 matching revisions and all pending proposals in the requested scopes. `memory_snapshot` pages over every scope with active, unexpired memory, counting up to 500 entries per group of ten scopes. Both keep pinned entries first.
 
 ### Named projects
 
@@ -221,11 +227,11 @@ Use `watch_recall()` to start a subscription to the readable scopes. On a host f
 
 ### Archived conversations and topic search
 
-`search_archive(input)` combines a trusted `RecallSource` and a `ThreadArchive`. The `search` action retrieves matching entries, up to ten readable linked entries, and up to twelve past threads when a query, project or date filter is present. An unavailable thread index leaves the explicit matches intact. The `open` action loads an entire topic with full artifacts. Both this tool and `read_history(current, input)` return tool records with `ok`, `output` and `summary`.
+`search_archive(input)` combines a trusted `RecallSource` and a `ThreadArchive`. The `search` action retrieves matching entries, up to ten readable linked entries, and up to twelve past threads when a query, project or date filter is present. An unavailable thread index leaves the explicit matches intact. The `open` action returns full artifacts for the matching topic after applying the 500-entry cap per group of ten scopes. Both this tool and `read_history(current, input)` return tool records with `ok`, `output` and `summary`.
 
 Supply current messages as a vector of model-message JSON strings. With `thread_id`, the reader first requests a window when listing turns or reading one turn. A host without window support returns JSON `null` and implements the full reader. The host must authorize every read and search. Turn and tool-call reads page at 30,000 UTF-16 units. The regex engine searches one line at a time and rejects unsupported expressions. `history_api(current, action, input, exclude)` returns structured list, read and search results in the usual envelope. Pass the active tool-call id as `exclude` to avoid matching that call in the current thread.
 
-For a local in-memory implementation, initialize `ThreadIndex` with the calling thread id and its visibility tags, then use `index_thread(mut index, metadata, messages)` for each authorized thread. Include `id`, `title`, `updatedAt` in milliseconds, `projectId`, `projectName` and `visibility` in metadata. Provide the resulting `IndexedThreads(index)` layer. Visibility defaults to `org`. The index retains full authorized messages in memory, supports paged reads and strips context and reminders from search text. The host owns persistence and must refresh snapshots or revoke records when access changes.
+For a local in-memory implementation, initialize `ThreadIndex` with the calling thread id and its visibility tags, then use `index_thread(mut index, metadata, messages)` for each authorized thread. Include `id`, `title`, `updatedAt` in milliseconds, `projectId`, `projectName` and `visibility` in metadata. Provide the resulting `IndexedThreads(index)` layer. When that layer shares its backing memory with the local store, drain `ArchiveReads.read_ids()` after a query and pass those ids to `note_memory_reads(root, ids)`. Visibility defaults to `org`. The index retains full authorized messages in memory, supports paged reads and strips context and reminders from search text. The host owns persistence and must refresh snapshots or revoke records when access changes.
 
 The stored log numbers every user message, including steering messages, and includes any leading messages in turn one. Search, event rows and windowed reads use the same numbering. The Observer separately groups steering messages with the ongoing turn. Archive search supports quoted phrases, exclusions and `OR`. When no visible messages match strictly, the index can fall back to two distinct normalized terms. Title matches remain available in either case.
 
