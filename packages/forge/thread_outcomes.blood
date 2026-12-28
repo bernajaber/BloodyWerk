@@ -1,0 +1,187 @@
+/// A summary is optional. The host chooses a permitted thread model and
+/// supplies secret detection. Only a current, validated result is persisted.
+namespace forge
+
+pub struct ThreadTarget {
+    root: str,
+    cwd: str,
+    thread: str,
+}
+
+pub service ThreadSummaries {
+    fn allowed(thread: str) -> bool
+    fn generate(thread: str, prompt: str) -> str from {}
+    fn push(name: str, payload: str)
+}
+
+priv fn try_outcome_lock(file: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    let dir = std.path.parent(file) ?? ""
+    if !absolute(dir) { return .None }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return .None }
+    std.sys.Fs.try_lock_path("$file.pending") ?? .None
+}
+
+priv fn save_fallback(file: str, key: str, facts: TurnFacts, prior: str) needs { std.sys.Fs } {
+    let .Some(working) = try_outcome_lock(file) else { return }
+    defer std.sys.Fs.Lock.release(move working)
+    let lock = lock_file(file) catch { Problem { .. } => return }
+    defer std.sys.Fs.Lock.release(move lock)
+    if bw.load(file, "null") != prior { return }
+    let _ = bw.save(file, "{\"key\":${bw.q(key)},\"turn\":${facts.seq},\"outcome\":${facts.fallback}}")
+}
+
+priv fn outcome_text(raw: str, limit: u64) -> str needs { ProjectPrivacy, std.sys.Env } {
+    if units(raw) > 8192 || private_text(raw) { return "" }
+    let pieces = raw.split("```")
+    let words: Vec<str> = []
+    for i in 0..pieces.len() {
+        if i % 2 == 1 { continue }
+        let line = pieces[i].replace("\n", " ").replace("\r", " ").replace("\t", " ")
+        for word in line.split(" ") {
+            if word.is_empty() || lower(word).contains("http://") || lower(word).contains("https://") { continue }
+            words.push(word.clone())
+        }
+    }
+    clip(std.text.join(words, " "), limit)
+}
+
+priv fn outcome_prompt(turn: Vec<str>, facts: TurnFacts) -> str needs { ProjectPrivacy, std.sys.Env } {
+    let ask = bw.text(turn[0], "text")
+    let reply = ""
+    for event in turn {
+        let kind = bw.text(event, "type")
+        if kind == "turn.finished" { break }
+        if kind == "turn.steered" && bw.raw(event, "intent") == "null" { ask = bw.text(event, "text") }
+        if kind == "tool.finished" { reply = "" }
+        if kind == "assistant.delta" && reply.len() <= 32768 { reply.push(clip(bw.text(event, "text"), 8193)) }
+    }
+    ask = outcome_text(ask, 400)
+    reply = outcome_text(reply, 1400)
+    if ask.is_empty() && reply.is_empty() { return "" }
+    let counts = "\"calls\":${facts.calls},\"failures\":${facts.failures},\"edits\":${facts.edits}"
+    let prompt = "{\"ask\":${bw.q(ask)},\"reply\":${bw.q(reply)},\"status\":${bw.q(facts.status)},$counts}"
+    if units(prompt) < 2000 && !private_text(prompt) { prompt } else { "" }
+}
+
+priv fn safe_summary(raw: str, prompt: str) -> str needs { ProjectPrivacy, std.sys.Env } {
+    if !bw.unique_json(raw) || private_text(raw) || !one_of(["test","change","decision","other"], bw.text(raw, "kind")) {
+        return "null"
+    }
+    let out = pick(raw, ["kind"])
+    for (key, limit) in [("title",72u64), ("detail",220), ("next",160)] {
+        if key == "next" && !has(raw, key) { continue }
+        let value = bw.text(raw, key).trim()
+        if value.is_empty() || units(value) > limit || value.contains("\r") || value.contains("\n") ||
+            value.contains("<") || value.contains(">") || private_text(value) { return "null" }
+        if key != "title" && bw.text(prompt, "reply").contains(value) { return "null" }
+        out = bw.put(out, key, bw.q(value))
+    }
+    checked_outcome(out)
+}
+
+priv struct Activity {
+    key: str,
+    file: str,
+    turn: str,
+    settings: str,
+}
+
+priv fn current_activity(ctx: Context, tid: str) -> Activity needs { Local, std.sys.Fs } fails { Problem } {
+    let settings = require_projects(ctx)?
+    let ws = workspace_view(ctx)?
+    let pid = thread_project(ctx, ws, tid)?
+    let project = find_project(ws, pid)?
+    let thread = by_id(all_threads(ctx, ws, pid)?, tid)
+    if thread == "null" || bw.flag(ws, "ephemeral") || bw.flag(ws, "cloudOnly") ||
+        bw.text(thread, "status") != "idle" || !eligible_outcome(project, thread, bw.text(ws, "hostId")) {
+        fail problem("This thread is not eligible for a project outcome.")
+    }
+    let cached = bw.raw(thread, "catchUp")
+    let file = activity_file(ctx.root, pid, tid)
+    let key = outcome_key(thread)
+    let saved = bw.load(file, "null")
+    if checked_outcome(bw.raw(cached, "outcome")) != "null" ||
+        (bw.text(saved, "key") == key && checked_outcome(bw.raw(saved, "outcome")) != "null") {
+        fail problem("This thread already has an outcome.")
+    }
+    let turn = expected_turn(cached, saved)
+    Activity { key, file, turn, settings }
+}
+
+priv fn same_activity(ctx: Context, tid: str, expected: Activity) -> bool needs { Local, std.sys.Fs } {
+    let now = current_activity(ctx, tid) catch { Problem { .. } => return false }
+    now.key == expected.key && now.file == expected.file && now.turn == expected.turn
+}
+
+priv fn save_outcome(ctx: Context, tid: str, live: str) -> bool
+    needs { Local, std.sys.Fs, std.sys.Env, ProjectPrivacy, ThreadSummaries } fails { Problem } {
+    let current = current_activity(ctx, tid)?
+    let .Some(working) = try_outcome_lock(current.file) else { return false }
+    defer std.sys.Fs.Lock.release(move working)
+    let events = if live == "null" { events_for(ctx, tid)? } else {
+        if !bw.unique_json(live) { return false }
+        list(live, 1000000)?
+    }
+    let turn = last_turn(events)
+    let .Some(facts) = turn_facts(turn, current.turn) else { return false }
+    if !same_activity(ctx, tid, current) { return false }
+    let outcome = facts.fallback.clone()
+    if bw.flag(current.settings, "promptSuggestions") && ThreadSummaries.allowed(tid) {
+        let prompt = outcome_prompt(turn, facts)
+        if !prompt.is_empty() {
+            let result = safe_summary(ThreadSummaries.generate(tid, prompt), prompt)
+            if result != "null" { outcome = result }
+        }
+    }
+    let lock = lock_file(current.file)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if !same_activity(ctx, tid, current) { return false }
+    let entry = "{\"key\":${bw.q(current.key)},\"turn\":${facts.seq},\"outcome\":$outcome}"
+    bw.save(current.file, entry)
+}
+
+priv fn record_outcome(ctx: Context, tid: str, live: str = "null") -> bool
+    needs { Local, std.sys.Fs, std.sys.Env, ProjectPrivacy, ThreadSummaries } fails { Problem } {
+    if !save_outcome(ctx, tid, live)? { return false }
+    ThreadSummaries.push("projectCatchUpChanged", bw.put("{}", "threadId", bw.q(tid)))
+    true
+}
+
+// Observe starts and withdrawals separately from generation. The previous
+// summary is held until the replacement turn commits or is withdrawn.
+priv fn track_outcome_turn(ctx: Context, tid: str, event: str) -> bool needs { Local, std.sys.Fs } fails { Problem } {
+    let _ = require_projects(ctx)?
+    if !bw.unique_json(event) { return false }
+    let thread = find_thread(ctx, tid)?
+    let file = activity_file(ctx.root, bw.text(thread, "projectId"), tid)
+    let lock = lock_file(file)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let saved = bw.load(file, "null")
+    let key = outcome_key(thread)
+    if bw.text(event, "type") == "turn.started" {
+        let seq = bw.raw(event, "seq")
+        if !digits(seq) || (has(saved, "turn") && bw.num(saved, "turn") >= bw.num(event, "seq")) { return false }
+        let history = if saved == "null" { bw.raw(thread, "catchUp") } else { saved.clone() }
+        if has(history, "previous") { history = bw.raw(history, "previous") }
+        let previous = pick(history, ["turn","outcome"])
+        return bw.save(file, "{\"key\":${bw.q(key)},\"turn\":$seq,\"previous\":$previous}")
+    }
+    if bw.text(event, "type") != "turn.finished" || !bw.flag(event, "withdrawn") || !has(saved, "previous") ||
+        bw.num(event, "seq") <= bw.num(saved, "turn") { return false }
+    let previous = pick(bw.raw(saved, "previous"), ["turn","outcome"])
+    bw.save(file, bw.put(previous, "key", bw.q(key)))
+}
+
+pub fn observe_outcome_turn(target: ThreadTarget, event: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } {
+    if !absolute(target.root) || !absolute(target.cwd) { return false }
+    let ctx = Context { root: target.root.clone(), cwd: target.cwd.clone() }
+    provide { LiveLocal } { track_outcome_turn(ctx, target.thread, event) ?? false }
+}
+
+pub fn request_thread_outcome(target: ThreadTarget, live: str = "null") -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, ProjectPrivacy, ThreadSummaries } {
+    if !absolute(target.root) || !absolute(target.cwd) { return false }
+    let ctx = Context { root: target.root.clone(), cwd: target.cwd.clone() }
+    provide { LiveLocal } { record_outcome(ctx, target.thread, live) ?? false }
+}

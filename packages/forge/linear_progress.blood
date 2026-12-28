@@ -1,0 +1,122 @@
+/// A host may opt into progress updates after granting all three tools to
+/// the active Linear account. This capability is separate from Forge RPCs.
+namespace forge
+
+@derive(Copy)
+pub enum LinearStep { Started, Review }
+
+pub service LinearWorkflow {
+    fn connected(server: str) -> bool
+    fn invoke(server: str, tool: str, args: str) -> str from {}
+}
+
+/// Supply the policy and verified descriptors returned by the owning host's
+/// persistent MCP preflight. Each invocation rechecks the connector receipt.
+pub struct LinearAccess {
+    root: str,
+    cwd: str,
+    policy: str,
+    catalog: str,
+}
+
+priv fn approved_workflow(access: LinearAccess, server: str) -> bool {
+    if access.policy != "yolo" || !absolute(access.root) || !absolute(access.cwd) ||
+        !bw.unique_json(access.catalog) || !access.catalog.starts_with("[") { return false }
+    let needed: Set<str> = Set.new()
+    for grant in bw.items(access.catalog) {
+        if bw.text(grant, "namespace") != server { continue }
+        let tool = bw.text(grant, "tool")
+        if !one_of(["get_issue","list_issue_statuses","save_issue"], tool) { continue }
+        let mode = if tool == "save_issue" { "write" } else { "read" }
+        if bw.text(grant, "access") != mode || !needed.insert(tool.clone()) { return false }
+    }
+    needed.len() == 3
+}
+
+pub layer VerifiedLinear(access: LinearAccess): LinearWorkflow
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    fn connected(server: str) -> bool {
+        linear_key().is_empty() && server == linear_server() && approved_workflow(access, server)
+    }
+    fn invoke(server: str, tool: str, args: str) -> str {
+        if !linear_key().is_empty() || server != linear_server() || !approved_workflow(access, server) ||
+            !one_of(["get_issue","list_issue_statuses","save_issue"], tool) { return bw.err("Linear workflow is unavailable.") }
+        connectors.invoke(access.root, access.cwd, "", false, access.policy, server, tool, args)
+    }
+}
+
+priv fn workflow_call(server: str, tool: str, args: str) -> str needs { LinearWorkflow, std.sys.Env } fails { Problem } {
+    let reply = LinearWorkflow.invoke(server, tool, args)
+    let value = bw.raw(reply, "value")
+    if !bw.unique_json(reply) || !bw.flag(reply, "ok") || bw.flag(reply, "needsAuth") ||
+        !value.starts_with("{") || bw.flag(value, "needsAuth") || bw.flag(value, "isError") || includes_key(value) {
+        fail problem("Could not complete the Linear workflow.")
+    }
+    value
+}
+
+priv struct LinearPosition {
+    name: str,
+    kind: str,
+    blockers: Vec<str>,
+    fingerprint: str,
+}
+
+priv fn current_position(server: str, id: str, target: LinearStep) -> LinearPosition
+    needs { LinearWorkflow, std.sys.Env } fails { Problem } {
+    let input = "{\"id\":${bw.q(id)},\"includeRelations\":true}"
+    let raw = mcp_data(workflow_call(server, "get_issue", input)?)?
+    let issue = parse_issue(raw, "", true)?
+    let d = detail(issue, raw)?
+    let name = lower(bw.text(bw.raw(issue, "status"), "name").trim())
+    let kind = status_of(issue)
+    if bw.text(issue, "id") != id || bw.text(bw.raw(issue, "team"), "key") != id.split("-")[0] ||
+        (has(raw, "statusType") && bw.raw(raw, "statusType") != "null" && bw.text(raw, "statusType") != kind) ||
+        (bw.raw(raw, "status").starts_with("\"") && lower(bw.text(raw, "status").trim()) != name) ||
+        d.archived || d.completed || d.canceled || recorded_date(raw, "archived") || recorded_date(raw, "blocked") ||
+        name.is_empty() || one_of(["blocked","unknown"], name) { fail problem("Linear status is not eligible.") }
+    let .Some(blockers) = d.blockers else { fail problem("Linear dependencies are unavailable.") }
+    if blockers.len() > 25 { fail problem("Too many dependencies to verify.") }
+    if target is .Started {
+        if d.started || !one_of(["unstarted","backlog"], kind) { fail problem("Linear ticket has already started.") }
+    } else if kind != "started" || name != "in progress" { fail problem("Linear ticket is not in progress.") }
+    LinearPosition { name, kind, blockers, fingerprint: d.fingerprint.clone() }
+}
+
+priv fn workflow_stage(rows: Vec<str>, name: str, kind: str) -> str {
+    let matches = rows.filter { row => lower(bw.text(row, "name").trim()) == name }
+    if matches.len() != 1 || bw.text(matches[0], "type") != kind { return "" }
+    bw.text(matches[0], "name")
+}
+
+priv fn move_linear(server: str, id: str, target: LinearStep) -> bool
+    needs { LinearWorkflow, std.sys.Env } fails { Problem } {
+    let before = current_position(server, id, target)?
+    let team = bw.put("{}", "team", bw.q(id.split("-")[0]))
+    let statuses = mcp_data(workflow_call(server, "list_issue_statuses", team)?)?
+    let rows = bw.items(parse_statuses(statuses)?)
+    let desired = if target is .Started { "in progress" } else { "in review" }
+    let state = workflow_stage(rows, desired, "started")
+    if state.is_empty() || workflow_stage(rows, before.name, before.kind).is_empty() { return false }
+    for blocker in before.blockers {
+        let args = bw.put("{}", "id", bw.q(blocker))
+        let raw = mcp_data(workflow_call(server, "get_issue", args)?)?
+        let issue = parse_issue(raw, "", true)?
+        if bw.text(issue, "id") != blocker || !closed(status_of(issue)) { return false }
+    }
+    // save_issue has no compare-and-set. Recheck after all other reads and
+    // never retry a rejected or ambiguous write.
+    let latest = current_position(server, id, target)?
+    if latest.name != before.name || latest.kind != before.kind || latest.fingerprint != before.fingerprint { return false }
+    let args = "{\"id\":${bw.q(id)},\"state\":${bw.q(state)}}"
+    let _ = workflow_call(server, "save_issue", args)?
+    true
+}
+
+/// Best-effort only. The caller is responsible for selecting an authorized
+/// owner and an explicitly linked ticket before asking for this transition.
+pub fn advance_linear_issue(id: str, target: LinearStep) -> bool needs { LinearWorkflow, std.sys.Env } {
+    let server = linear_server()
+    if id.is_empty() || bare_issue(id) != id || !LinearWorkflow.connected(server) { return false }
+    move_linear(server, id, target) ?? false
+}
