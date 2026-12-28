@@ -20,8 +20,32 @@ priv fn queue_texts(items: str, kind: str) -> Vec<str> {
     texts
 }
 
+/// A cancelled empty local turn can be withdrawn. Its sequence numbers
+/// remain reserved, so count deliveries from the running turn's cursor.
+priv fn starts_after_snapshot(snapshot: str, session: str) -> Vec<str> {
+    let next = bw.num(snapshot,"nextSeq")
+    let result: Vec<str> = []
+    for event in bw.items(bw.raw(session,"events")) {
+        if bw.text(event,"type") == "turn.started" && bw.num(event,"seq") >= next {
+            result.push(bw.text(event,"text"))
+        }
+    }
+    result
+}
+
 priv fn queue_command(h: Home, thread: str, entry: str, action: str) -> str needs { Services } fails { Problem } {
     let args = "[${bw.q(thread)},${bw.raw(entry,"id")},${bw.q(action)}]"
+    if action == "send" {
+        let calls = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move calls)
+        let marker = turn_path(h.root,thread,"cancel")
+        let result = provide { QueueTurnWrites(marker, false, calls), Quiet } {
+            queue_rpc(h,"queuedMessage",args)?
+        }
+        let published = queue_writes(calls)
+        if published != 1 { fail problem("Expected one cancellation token, got $published.") }
+        return result
+    }
     unwrap(call("queuedMessage",args,h.root,h.cwd))?
 }
 
@@ -68,9 +92,37 @@ priv struct QueueProbe {
     signal: str = ""
 }
 
+/// The controller must see the cancellation and queue state before the
+/// model can finish. Otherwise a fast worker can consume both files while
+/// the loopback server is still collecting its first snapshot.
+priv layer QueueSnapshotGate(marker: str, recorded: std.sync.Latch): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let data = std.sys.Fs.read_text(path)?
+        if path == marker && !data.is_empty() { let _ = recorded.wait_timeout(std.time.millis(8000)) }
+        data
+    }
+    ..
+}
+
+priv fn queue_turn(h: Home, thread: str, args: str, recorded: std.sync.Latch) -> str needs { Services } {
+    let cancel = turn_path(h.root,thread,"cancel")
+    provide { QueueSnapshotGate(cancel,recorded), Quiet } { stream_turn(args,h.root,h.cwd) }
+}
+
+priv fn queue_idle_send(h: Home, thread: str, args: str, recorded: std.sync.Latch) -> str
+    needs { Services } fails { Problem } {
+    let cancel = turn_path(h.root,thread,"cancel")
+    provide { QueueSnapshotGate(cancel,recorded), Quiet } { queue_rpc(h,"queueMessage",args)? }
+}
+
+priv fn queue_server(h: Home, listener: std.os.Fd, thread: str, scenario: str, count: u64) -> QueueProbe needs { Services } {
+    observed_queue_server(h,listener,thread,scenario,count,std.sync.Latch.new(1))
+}
+
 /// Submit real host calls after the request was transmitted and before
 /// releasing the response. Capture each subsequent turn while it is running.
-priv fn queue_server(h: Home, listener: std.os.Fd, thread: str, scenario: str, count: u64) -> QueueProbe needs { Services } {
+priv fn observed_queue_server(h: Home, listener: std.os.Fd, thread: str, scenario: str, count: u64, recorded: std.sync.Latch)
+    -> QueueProbe needs { Services } {
     let result = QueueProbe {}
     let deadline = std.sys.Clock.now() + 12_000_000_000
     while result.requests.len() < count && std.sys.Clock.now() < deadline {
@@ -84,6 +136,7 @@ priv fn queue_server(h: Home, listener: std.os.Fd, thread: str, scenario: str, c
             result.signal = queue_arrivals(h,thread,scenario) catch { Problem { message } => message }
         }
         result.sessions.push(selected_session(h,thread) ?? "null")
+        if result.requests.is_empty() { recorded.count_down() }
         result.requests.push(request_body(request))
         let _ = try std.sys.Net.set_nonblocking(fd,false)
         let _ = try std.sys.Net.send(fd,text_reply("Answer ${result.requests.len()}"))
@@ -95,8 +148,9 @@ priv fn live_queue_fixture(h: Home, listener: std.os.Fd, thread: str, scenario: 
     -> (str,QueueProbe,str) needs { Services, std.r#test.Asserts } fails { Problem } {
     let args = "[{\"threadId\":${bw.q(thread)},\"prompt\":\"active\",\"interactive\":true}]"
     scope {
-        let fixture = fork { queue_server(h,listener,thread,scenario,count) }
-        let response = call("runTurn",args,h.root,h.cwd)
+        let recorded = std.sync.Latch.new(1)
+        let fixture = fork { observed_queue_server(h,listener,thread,scenario,count,recorded) }
+        let response = queue_turn(h,thread,args,recorded)
         let probe = fixture.join_ok()
         let result = verified(response)
         std.r#test.assert_msg(probe.sessions.len() == count,"${probe.signal} - $result")
@@ -136,12 +190,39 @@ test "Cancelling a live turn leaves the next regular message waiting" {
             defer std.sys.Net.close_quiet(move listener)
             let id = queue_thread(h,listener)?
             let (result,probe,after) = live_queue_fixture(h,listener,id,"cancel",1)?
-            assert probe.signal == "cancelled" && bw.text(result,"status") == "cancelled"
-            assert queue_texts(bw.raw(after,"events"),"turn.started") == ["active"]
+            std.r#test.assert_msg(probe.signal == "cancelled", "Cancellation token was ${probe.signal}")
+            std.r#test.assert_msg(bw.text(result,"status") == "cancelled", "Turn finished as ${bw.text(result,"status")}")
+            assert queue_texts(bw.raw(probe.sessions[0],"events"),"turn.started") == ["active"]
+            assert starts_after_snapshot(probe.sessions[0],after).is_empty()
             assert queue_texts(bw.raw(after,"queued"),"") == ["one"]
             assert workspace_value(h,"nextQueuedMessage","[${bw.q(id)}]")? == "null"
         }
     }
+}
+
+/// A turn start and a cancellation each publish one token by atomic rename.
+/// Count attempts, including repeat writes of an identical token. A failing
+/// start still reaches the real turn path before its publication is refused.
+priv layer QueueTurnWrites(marker: str, reject: bool, calls: std.sync.Shared<std.sync.Mutex<u64>>):
+    std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to == marker { queue_publication(calls, reject)? }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if (to.to_str() ?? "") == marker { queue_publication(calls, reject)? }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+priv fn queue_publication(calls: std.sync.Shared<std.sync.Mutex<u64>>, reject: bool) fails { std.sys.IoError } {
+    let _ = std.sync.Shared.with_mutex<u64, u64>(calls, |mut n: u64| { n += 1; n })
+    if reject { fail std.sys.io(.Denied, "boom") }
+}
+
+priv fn queue_writes(calls: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(calls, |mut n: u64| { n })
 }
 
 test "Send now interrupts the active turn and delivers the selected message first" {
@@ -154,11 +235,13 @@ test "Send now interrupts the active turn and delivers the selected message firs
             defer std.sys.Net.close_quiet(move listener)
             let id = queue_thread(h,listener)?
             let (result,probe,after) = live_queue_fixture(h,listener,id,"interrupt",3)?
-            assert probe.signal == "cancelled" && bw.text(result,"status") == "cancelled"
+            std.r#test.assert_msg(probe.signal == "cancelled", "Cancellation token was ${probe.signal}")
+            std.r#test.assert_msg(bw.text(result,"status") == "cancelled", "Turn finished as ${bw.text(result,"status")}")
             assert bw.flag(bw.at(bw.raw(probe.sessions[0],"queued"),1),"interrupting")
-            assert queue_texts(bw.raw(probe.sessions[1],"events"),"turn.started") == ["active","two"]
+            assert queue_texts(bw.raw(probe.sessions[0],"events"),"turn.started") == ["active"]
+            assert starts_after_snapshot(probe.sessions[0],probe.sessions[1]) == ["two"]
             assert queue_texts(bw.raw(probe.sessions[1],"queued"),"") == ["one"]
-            assert queue_texts(bw.raw(after,"events"),"turn.started") == ["active","two","one"]
+            assert starts_after_snapshot(probe.sessions[0],after) == ["two","one"]
             assert bw.raw(after,"queued") == "[]"
         }
     }
@@ -199,7 +282,8 @@ test "A cancelled turn returns an untaken steer to waiting without delivering it
             defer std.sys.Net.close_quiet(move listener)
             let id = queue_thread(h,listener)?
             let (result,probe,after) = live_queue_fixture(h,listener,id,"cancel-steer",1)?
-            assert probe.signal == "cancelled" && bw.text(result,"status") == "cancelled"
+            std.r#test.assert_msg(probe.signal == "cancelled", "Cancellation token was ${probe.signal}")
+            std.r#test.assert_msg(bw.text(result,"status") == "cancelled", "Turn finished as ${bw.text(result,"status")}")
             assert bw.flag(bw.at(bw.raw(probe.sessions[0],"queued"),0),"steering")
             let queued = bw.items(bw.raw(after,"queued"))
             assert queued.len() == 1 && !bw.flag(queued[0],"steering") && bw.text(queued[0],"text") == "use tabs"
@@ -213,10 +297,12 @@ priv fn idle_steer(h: Home, listener: std.os.Fd, cancel: bool)
     let id = queue_thread(h,listener)?
     let scenario = if cancel { "again-cancel" } else { "again" }
     scope {
-        let fixture = fork { queue_server(h,listener,id,scenario,1) }
+        let recorded = std.sync.Latch.new(1)
+        let fixture = fork { observed_queue_server(h,listener,id,scenario,1,recorded) }
         let input = queue_input(id,"hi","")
         if cancel {
-            let _ = verified(call("queueMessage",input,h.root,h.cwd))
+            let sent = try queue_idle_send(h,id,input,recorded)
+            if sent is .Err(error) { std.r#test.assert_msg(false,error.message) }
         } else {
             // Observe the idle boundary between two deliveries. A complete
             // drain would start the second turn before the steer arrives.
