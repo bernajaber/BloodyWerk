@@ -1,0 +1,209 @@
+namespace knowledge
+
+priv struct LabelBatch {
+    labels: Vec<str>
+    calls: u64 = 0
+    input: u64 = 0
+    output: u64 = 0
+}
+
+priv fn watch_order(session: WatchSession, candidates: Vec<Candidate>) -> Vec<u64> {
+    let ranked: Vec<Ranked> = []
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        let score: f64 = if c.source == "agent" { 8.0 } else { 0.0 }
+        if c.from == "user" { score += 4.0 }
+        if one_of(c.source, ["redirection", "fail-pass"]) { score += 2.0 }
+        if c.source != "agent" && session.config.mode == "on" {
+            let earlier = signal_for(session, c)
+            score += std.num.min(3, bw.items(bw.raw(earlier, "threads")).len()).to_f64()
+        }
+        ranked.push(Ranked { index: i, score })
+    }
+    ranked.sort_by { a, b => best(a, b) }
+    ranked.map { rank => rank.index }
+}
+
+priv fn label_item(c: Candidate) -> str {
+    let item = "{\"text\":${bw.q(compact(c.text))},\"scope\":${bw.q(c.scope)}}"
+    if c.from != "" { item = bw.put(item, "from", bw.q(c.from)) }
+    item
+}
+
+priv fn classify_body(config: WatchConfig, entries: Vec<str>, items: Vec<str>) -> str {
+    let project = if bw.text(config.project, "kind") == "repo" { bw.text(config.project, "remote") }
+        else { "project ${bw.text(config.project, "projectId")}" }
+    let topics: Vec<str> = []
+    let rows: Vec<str> = []
+    for entry in entries {
+        if bw.text(entry, "topic") != "" { topics.push(bw.text(entry, "topic")) }
+        rows.push("{\"id\":${bw.raw(entry, "id")},\"text\":${bw.raw(entry, "text")}}")
+    }
+    "{\"project\":${bw.q(project)},\"memory\":${array(rows)},\"topics\":${string_array(unique(topics))},\"items\":${array(items)}}"
+}
+
+priv fn nearest_for_watch(session: WatchSession, items: Vec<str>, own: Set<str>) -> Vec<str> {
+    let scopes = session.config.also_read.clone()
+    scopes.push(session.config.project.clone())
+    scopes.push(USER_SCOPE.clone())
+    let entries = session.store.entries.filter { e => scopes.contains(bw.raw(e, "scope")) && active(e, session.now) }
+    entries.sort_by { a, b => entry_order(a, b) }
+    if entries.len() > 200 { entries = entries.slice(0, 200) }
+    if entries.len() > 12 {
+        let keep: Set<str> = []
+        for i in 0..10 { let _ = keep.insert(bw.text(entries[i], "id")) }
+        for item in items {
+            let terms = search_words(cut(bw.text(item, "text"), 500))
+            for hit in search_rank(entries, terms, 12) { let _ = keep.insert(bw.text(hit, "id")) }
+        }
+        entries = entries.filter { e => keep.contains(bw.text(e, "id")) }
+    }
+    if session.config.mode == "on" {
+        let count: u64 = 0
+        let signals = session.ledger.signals
+        for index in 0..signals.len() {
+            let row = signals[signals.len() - 1 - index]
+            if !scopes.contains(bw.raw(row, "scope")) || has(row, "dead") || has(row, "proposalId") || own.contains(bw.text(row, "id")) { continue }
+            entries.push(row.clone())
+            count += 1
+            if count == 40 { break }
+        }
+    }
+    entries.filter { entry => !contains_protected(bw.text(entry, "text"), session.config.secrets) && !personal(bw.text(entry, "text")) }
+}
+
+priv fn watch_labels(root: str, session: WatchSession, candidates: Vec<Candidate>, order: Vec<u64>) -> LabelBatch
+    needs { MemoryModel, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let own: Set<str> = []
+    let survivors: Vec<u64> = []
+    let keys: Vec<str> = []
+    let batch = LabelBatch { labels: Vec.filled(candidates.len(), "null") }
+    for i in order {
+        let c = candidates[i]
+        let gate = watch_context(session, c, "null")
+        let (guard, _) = guard_failure(gate, pre_checks())
+        if guard != "" || cached_judgment(session, c) != "" { continue }
+        let key = string_array([c.project.clone(), c.thread.clone()])
+        if !keys.contains(key) { keys.push(key) }
+        let _ = own.insert(bw.text(signal_for(session, c), "id"))
+        survivors.push(i)
+    }
+    for key in keys {
+        require(!MemoryModel.cancelled(), "Memory request cancelled.")?
+        let items: Vec<str> = []
+        let indices: Vec<u64> = []
+        for i in survivors {
+            let c = candidates[i]
+            if string_array([c.project.clone(), c.thread.clone()]) != key { continue }
+            items.push(label_item(c))
+            indices.push(i)
+        }
+        let entries = nearest_for_watch(session, items, own)
+        let input = classify_body(session.config, entries, items)
+        let result = classify_items(root, input) catch {
+            err => {
+                if MemoryModel.cancelled() { fail err }
+                // Unlabelled survivors may only become cards.
+                continue
+            }
+        }
+        batch.calls += 1
+        batch.input += result.input
+        batch.output += result.output
+        for n in 0..indices.len() { batch.labels[indices[n]] = result.labels[n].clone() }
+    }
+    batch
+}
+
+priv fn watch_snapshot(root: str, config: WatchConfig, now: u64) -> WatchSession
+    needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let _ = prepare(root)?
+    let lock = std.sys.Fs.lock_path(memory_path(root)) catch { std.sys.IoError { .. } => fail problem("Could not lock memory.") }
+    defer std.sys.Fs.Lock.release(move lock)
+    open_watch(root, config, now)?
+}
+
+/// Release the memory lock while obtaining labels. On reacquisition rebuild every
+/// guard context in priority order, retaining the caller's order in the result.
+priv fn submit_watch(root: str, config: WatchConfig, candidates: Vec<Candidate>, now: u64) -> Vec<str>
+    needs { MemoryModel, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let project = bw.text(config.project, "projectId")
+    for candidate in candidates {
+        require(candidate.project == "" || project == "" || candidate.project == project, "Candidate belongs to another project.")?
+    }
+    let snapshot = watch_snapshot(root, config, now)?
+    let order = watch_order(snapshot, candidates)
+    let answers = watch_labels(root, snapshot, candidates, order)?
+    require(!MemoryModel.cancelled(), "Memory request cancelled.")?
+    let lock = std.sys.Fs.lock_path(memory_path(root)) catch { std.sys.IoError { .. } => fail problem("Could not lock memory.") }
+    defer std.sys.Fs.Lock.release(move lock)
+    let session = open_watch(root, config, now)?
+    let rows: Vec<str> = Vec.filled(candidates.len(), "null")
+    for index in order {
+        let decision = watch_commit(mut session, candidates[index], answers.labels[index])?
+        session.ledger.decisions.push(decision.clone())
+        rows[index] = decision
+    }
+    if session.ledger.decisions.len() > 1000 { session.ledger.decisions = last_records(session.ledger.decisions, 500) }
+    let usage = session.ledger.usage
+    session.ledger.usage = "{\"inputTokens\":${bw.num(usage, "inputTokens") + answers.input},\"outputTokens\":${bw.num(usage, "outputTokens") + answers.output},\"calls\":${bw.num(usage, "calls") + answers.calls}}"
+    require(!MemoryModel.cancelled(), "Memory request cancelled.")?
+    save_watch(root, session)?
+    rows
+}
+
+priv fn submit_raw(root: str, settings: str, input: str, agent: bool) -> str
+    needs { MemoryModel, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let config = watch_config(settings)?
+    if agent && config.mode == "off" { return "null" }
+    require(bw.unique_json(input), "Invalid memory watch request.")?
+    let candidates: Vec<Candidate> = []
+    if agent {
+        require(object(input), "Expected one agent write.")?
+        candidates.push(watch_input(bw.put(input, "source", "\"agent\""))?)
+    } else {
+        for row in elements(input, 0, 500)? { candidates.push(watch_input(row)?) }
+    }
+    let decisions = submit_watch(root, config, candidates, bw.now())?
+    if agent {
+        if config.mode == "shadow" { return "null" }
+        return decisions[0].clone()
+    }
+    array(decisions)
+}
+
+/// Trusted host interface. Policy and classifier labels cannot be supplied by a candidate.
+pub fn watch_submit(root: str, settings: str, input: str) -> str
+    needs { MemoryModel, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let result = submit_raw(root, settings, input, false) catch { err => return bw.err(err.message) }
+    bw.ok(result)
+}
+
+pub fn watch_agent(root: str, settings: str, input: str) -> str
+    needs { MemoryModel, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let result = submit_raw(root, settings, input, true) catch { err => return bw.err(err.message) }
+    bw.ok(result)
+}
+
+priv fn watch_state_at(root: str, now: u64) -> str needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let _ = prepare(root)?
+    let lock = std.sys.Fs.lock_path(memory_path(root)) catch { std.sys.IoError { .. } => fail problem("Could not lock memory.") }
+    defer std.sys.Fs.Lock.release(move lock)
+    let session = open_watch(root, WatchConfig { project: "null" }, now)?
+    save_watch(root, session)?
+    let state = ledger_json(session.ledger)
+    let seen = "{}"
+    let strengths = "{}"
+    for id in bw.keys(session.store.feedback) {
+        let tally = bw.raw(session.store.feedback, id)
+        seen = bw.put(seen, id, "${bw.items(bw.raw(tally, "threads")).len()}")
+        strengths = bw.put(strengths, id, "${tally_strength(tally, now)}")
+    }
+    state = bw.put(bw.put(state, "seen", seen), "strengths", strengths)
+    bw.put(state, "tallies", session.store.feedback)
+}
+
+pub fn watch_state(root: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let result = watch_state_at(root, bw.now()) catch { err => return bw.err(err.message) }
+    bw.ok(result)
+}
