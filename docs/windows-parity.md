@@ -16,16 +16,16 @@ Setup needs access to the official Blood distribution and locked packages, the p
 
 ## What runs
 
-The current selection has **142 scenarios in 25 Werk files**. These counts describe the plan. Measurements require a Windows verdict and fresh reference observations.
+The current selection has **261 scenarios in 43 Werk files**. These counts describe the plan. Measurements require a Windows verdict and fresh reference observations.
 
 | Upstream area | Cases | Checks |
 | --- | ---: | --- |
 | Protocol | 79 | Schemas, wire messages, in-memory ports and mock HTTP responses |
-| Desktop | 37 | Git error text, source control actions, stale branches, diff tabs and worktree completion |
-| Host | 20 | Git parsing, thread placement, attention and in-memory event projection |
+| Desktop | 142 | Git controls, diff scheduling, guide ordering, navigation, pane layout, tab marks, drafts, quick open, approvals, transcript state and model lists |
+| Host | 34 | Git parsing, thread placement, attention, event projection, simulated prompt suggestions, project membership and GitHub write policy |
 | Telemetry | 6 | Scrubbing synthetic strings and properties |
 
-The additional modules import only Node built-ins at runtime. The selection leaves out the persistent workspace case at `event-compaction.test.ts` line 137 and the timing benchmark at `scrub.test.ts` line 24. It never runs Git commands, providers or the desktop application as part of these cases. Four partial mappings retain their original scope.
+The additional modules import only Node built-ins at runtime. The diff scheduler uses fake time and geometry. Prompt suggestions use manually completed promises. The selection leaves out the persistent workspace case at `event-compaction.test.ts` line 137, the timing benchmark at `scrub.test.ts` line 24 and the real timeout at `prompt-suggestions.test.ts` line 110. It never runs Git commands, providers or the desktop application as part of these cases. Four partial mappings retain their original scope.
 
 * `pairwerk.windows.main` exposes `archive-windows SCRATCH`, `plan-windows SCRATCH` and `compare-windows REVISION SCRATCH`. Each starts with the mappings in [parity/pairs](../parity/pairs/) and reviewed blobs in [reference.tsv](../parity/reference.tsv). It accepts the reviewed `packages/protocol/test/` subset and additional exact file, line and native file registrations at this pin. The [exclusion registry](../parity/exclusions.tsv) removes individual Windows or all-platform cases from both test selectors. An excluded case stays pending even when its siblings pass.
 * Setup, native tests and each reference file use separate temporary homes and temporary directories. The launcher supplies explicit environment entries and argument arrays. No inherited provider settings, credentials, proxies or Node options reach the tests. Blood runs the exact files and names with `--frozen --json test --engine native --exact` and `BLOOD_NO_VERDICT_CACHE=1`. The native verdict must cover exactly those names on Windows x64. PairWerk rejects oversized invocations before launching tests.
@@ -34,6 +34,8 @@ The additional modules import only Node built-ins at runtime. The selection leav
 * The [reporter](../tools/parityreport/README.md) uses `--platform windows` and the shared [baseline](../parity/baseline.tsv). An observed native failure against a passing reference is divergent and fails CI. An inconsistent process exit or incomplete native selection invalidates the run. All unmeasured scenarios remain pending. A mapped invocation can give a contract partial coverage only.
 
 Before widening the selection, review the entire reference file, its runtime imports and the exact native test bodies. Node loads the file even when a name pattern filters out some tests. Keep cases that rely on other loaders, native add-ons, real services, subprocesses or platform-specific early returns out of this run. A new upstream commit requires a fresh review of the Windows pin.
+
+The native selection currently uses 23,543 of the 24,000 bytes reserved for file names, selectors, quoting and separators. The remainder of the Windows command line is reserved for the executable and fixed flags. Split and validate separate native verdicts before going over the limit. Removing selectors or using a whole directory can silently execute unrelated siblings.
 
 ## Collect the result
 
