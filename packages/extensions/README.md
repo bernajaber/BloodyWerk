@@ -106,6 +106,12 @@ The desktop shows the highest-priority eligible composer banner and the most urg
 
 Register items in display order. An update replaces the matching id, or the matching thread and id for a badge. To remove a pill or banner use `{"id":"env","clear":true}`. For badges, include `threadId`, and omit the id to clear the entire thread. The desktop reloads the snapshot once per confirmed batch. Reloading a mod, changing its workspace scope, disabling it or pausing mods discards the live updates. Invalid display items and malformed page views are omitted with a warning in review. Unsupported operations and missing capabilities prevent activation. Panels default to the thread surface. Use `"surfaces":["thread","bot"]` to also show one for bot chats. A panel with `"when":"thread"` requires a thread ID to render.
 
+### Static mod documents
+
+A panel, rail page or artifact may declare `html` or a relative `htmlFile` in place of `view`. The parser accepts static headings, lists, text, buttons and `werk-icon` names. The desktop uses the generated native card. A button named `go` may call a reviewed method via `"controls":{"go":{"rpcMethod":"load","rpcPayload":{"name":"werk"}}}`. A document with `"param":"executionId","fallback":"none"` can display `Exec #{{executionId}}` as text. Parameter values never supply markup.
+
+The host also stages a sandboxed, scriptless preview. Files under the document's sibling `assets/` folder are public to anyone with that preview URL. Put only public CSS and JSON in this folder. The host captures up to 50 resources within 64 KiB of metadata, with a limit of 48 KiB per asset. It excludes hidden files, links, external requests, imports and CSS functions. The staged copy lasts until it leaves the existing 30-item preview queue or pending previews are cleared.
+
 ### Runtime health
 
 An installation, RPC method or page can require a reviewed file with `"requires":{"file":"data/ready.json","message":"Data unavailable"}`. A method or page can also depend on a boolean storage flag with `"requires":{"storage":"down","equals":false,"message":"Offline"}`. A failed startup stops the installation immediately. Three consecutive failures of the same method, event handler or view do so as well. A success clears that operation's count. Caller mistakes and diagnostic checks leave it unchanged. Retry starts once and checks approval again. Explicitly disabled mods stay off.
@@ -167,7 +173,7 @@ Keymaps support JSONC comments, trailing commas, strict fields, separate platfor
 
 The three appearance open calls and `modsOpenFolder` prepare paths even in headless mode and return an explicit error when desktop reveal is disabled. `BLOODYWERK_ALLOW_DESKTOP=1` enables Finder reveal on macOS or directory opening via `/usr/bin/xdg-open` on Linux, using fixed programs and structured arguments. Tests never invoke those programs. No native save or open picker is wired. Export returns its generated path. Import without base64 gives an error.
 
-Each RPC rescans current state. The call interface has no event sink, file watchers or telemetry. Refresh snapshots after changes. The host supplies a read-only inventory of configured MCP servers and public authentication status for mod review. This inventory does not contact a server or include credentials. Automatic thread creation, bot execution, agent tool registration, MCP calls, direct network calls, executable host lifecycles, script evaluation and sandboxed HTML are unavailable. Unknown operations fail.
+Each RPC rescans current state. The call interface has no event sink, file watchers or telemetry. Refresh snapshots after changes. The host supplies a read-only inventory of configured MCP servers and public authentication status for mod review. This inventory does not contact a server or include credentials. Automatic thread creation, bot execution, agent tool registration, MCP calls, direct network calls, executable host lifecycles and script evaluation are unavailable. Unknown operations fail.
 
 ## Source mapping and verification
 
