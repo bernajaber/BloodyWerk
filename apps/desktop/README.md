@@ -25,10 +25,25 @@ On macOS, [voice input](../../docs/voice.md) requires activation in Settings and
 | `--light` | Start with the light palette. |
 | `--smoke` | Exit once startup requests settle. A startup error produces a nonzero exit code. |
 | `--snapshot FILE.png` | Run the smoke check and save the window image. Linux uses an offscreen surface for this option. |
+| `--offscreen-snapshot FILE.png` | Run the same startup check in a headless window and save the result. |
+
+## Account sync
+
+On macOS and Linux, open **Account**, verify the HTTPS server and sign in through the browser. For a one-time transfer, choose an upload or download and review the destination. For continuing two-way transfers, select **Background sync**, review what will be shared and choose **Turn on sync**. Signing in alone keeps the workspace local. A profile created before the sync engine that never completed its first sync may require a fresh sign-in.
+
+The Account page shows progress, the last sync time, retry delays and pending conflicts. If a conversation changed on both devices, look for its **(cloud conflict)** copy beside the original. To pause future transfers, turn off the switch or select **Stop background sync**. Already committed changes remain. Signing out removes the authorization.
+
+While enabled, sync runs across page changes and resumes after reopening the app. Smoke and snapshot modes leave the background worker disabled. Read [the storage and privacy details](../../packages/remote/SYNC.md) before sharing a profile.
 
 ## Chat and workspace panes
 
-Choose **Split view with chat** to keep a conversation beside Files, Search, Changes, Terminal or Browser where available. Drag the divider to resize. The dock control cycles through the four edges. The thread remembers its workspace view, dock and divider position. A restored layout does not automatically navigate to a URL or execute a shell command.
+Choose **Split view with chat** to keep a conversation beside Files, Search, Changes, Terminal or Browser where available. Use **+** in a strip to add a view to that group or choose an edge to split it. You can also drag a tab to the center or edge of another pane. Drag the divider to resize, use the arrow keys when it has focus, or double-click to balance the two sides.
+
+Use Command on macOS or Control on Linux and Windows with **T** to open **New artifact**, **D** for a split to the right, or **Shift+D** for one below. Search for an open tab, a completed artifact or a new view. A temporary picker disappears on relaunch. Selecting **New terminal** or **New browser** explicitly creates a session on supported platforms.
+
+Right-click a tab to pin it or set its color. Pinned tabs appear first. Closing the selected tab returns to the previous tab in its group if it is still open. A second close chooses a neighbor. **W** with Command or Control leaves pinned tabs open. Hiding a terminal tab keeps its shell running. Use **Close terminal** in the terminal panel to end it.
+
+The thread remembers its groups, proportions, selection, pins and tab colors. Restoring the window lists existing terminal and browser tabs for that thread without starting a shell or navigating to a URL. Choose **Reopen file** on a restored document to read its contents.
 
 On macOS and Linux, a connected window can receive `werk_panes` requests from a local model turn. The [host](../../packages/host/pane_context.blood) selects a window and supplies the layout. The [renderer](renderer.blood) checks the window, thread and active tab before applying a request. A request for a known inactive thread can be acknowledged and held in memory until that thread reopens. Closing the window drops unapplied requests.
 
@@ -36,7 +51,7 @@ On macOS and Linux, a connected window can receive `werk_panes` requests from a 
 - Artifacts come from completed versions in the selected conversation. Opening an artifact does not launch an external web page.
 - Browser requests with a URL require approval for that URL and a macOS browser helper.
 - A temporary pane normally closes at the end of the turn. Choose **Keep this tab open** to retain it. Editing the file, changing the dock or dragging the divider also retains it.
-- The window supports chat and one workspace pane. It can move an owned terminal pane. Close the shell directly from Terminal. Requests for additional splits, mod tabs or secondary artifact pages are unsupported. Windows currently uses manual panes without the model-driven renderer.
+- A request can address an existing pane, move an owned terminal tab or split a group. The renderer protects Chat, terminal termination and unsaved file edits. Windows uses manual panes without the model-driven renderer.
 
 ## Verify a build
 
