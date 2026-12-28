@@ -113,6 +113,7 @@ Fetch and pull retry only when Git reports remote-tracking ref contention or a p
 These functions take the caller's current data and return display decisions. The caller owns selection, rendering, prompts and dispatch.
 
 - Pass a branch log to `source_state`, then set the staged, unstaged, committable and request flags. `source_control_action` and `source_control_menu` use tracking counts independently of the selected comparison base.
+- Pass the current worktree status and expansion preference to `main_repo_view`. Repositories on different branches always display separate rows. A shared branch or a fully detached checkout lets the user toggle the list. `repos_open_key` gives the preference key for each placement.
 - Use `branches_to_record` to identify missing thread branch associations and `rehome_threads` to plan moves after branch switches. An omitted thread stays in place. A returned thread with no worktree target moves to Local.
 - `worktree_finished` reports whether a worktree appears deleted, merged or closed. It uses the registered base and status plus any review state the caller already has.
 - `TabDiffCache` keeps the most recently viewed `FileDiff` values. Use `tab_diff_key` to separate stages, files and checkouts. A cache holds up to 40 tabs and 16 MiB of UTF-16 text by default.
@@ -185,4 +186,4 @@ The protocol reference is Werk's `packages/protocol/src/host-api/{ipc-channels,i
 | `merge_recovery_tests`, `git_place_tests` | `test/worktrees.test.ts`, `test/worktree-service.test.ts`, `src/sources.ts` |
 | `ref_cache_tests`, `ref_update_tests` | `test/ref-cache.test.ts`, `test/git-ref-lock.test.ts`, `src/git/ref-cache.ts`, `src/git/git.ts` |
 | `staged_diff_tests`, `thread_branches_tests` | `test/commit-message-handlers.test.ts`, `test/thread-branches.test.ts` |
-| `branch_controls_tests`, `error_summary_tests`, `marker_tests`, `tab_diffs_tests`, `finished_tests` | Desktop tests under `apps/desktop/test` for source-control-action, stale-branch, git-error, conflicts, tab-diffs and worktree-finished |
+| `branch_controls_tests`, `error_summary_tests`, `marker_tests`, `tab_diffs_tests`, `finished_tests` | Desktop tests under `apps/desktop/test` for source-control-action, stale-branch, the branch view in places, git-error, conflicts, tab-diffs and worktree-finished |
