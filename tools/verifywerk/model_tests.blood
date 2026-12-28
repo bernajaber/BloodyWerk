@@ -1,0 +1,163 @@
+/// Each exchange crosses a fresh HTTP connection to an ephemeral IPv4
+/// loopback socket. No DNS lookup, profile, account or provider is involved.
+namespace verifywerk
+
+priv bundle Trial = { std.sys.Net, std.sys.Clock, std.r#test.Asserts }
+priv struct Http { status: u64, headers: str, body: str }
+
+priv fn exchange(listener: std.os.Fd, mut model: Model, path: str, data: str = "") -> Http
+        needs { Trial } fails { std.sys.IoError, Problem } {
+    let port = std.sys.Net.local_port(listener)?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let method = if data == "" { "GET" } else { "POST" }
+    let request = "$method $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n"
+    if data != "" { request.push("Content-Type: application/json\r\nContent-Length: ${data.len()}\r\n") }
+    request.push("\r\n$data")
+    std.sys.Net.send(fd, request)?
+    serve_next(listener, mut model)?
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Net.recv(fd, mut bytes)? != 0 {
+        if bytes.len() > 1_048_576 { fail problem("Fixture response exceeded its budget.") }
+    }
+    let wire = bytes.to_str() catch { _ => fail problem("Invalid HTTP response.") }
+    let end = wire.find("\r\n\r\n") catch { _ => fail problem("Missing HTTP response headers.") }
+    let head = wire[0..end].clone()
+    let body = wire[end + 4..].clone()
+    assert head.starts_with("HTTP/1.1 ")
+    if head.contains("Content-Type: application/json") {
+        assert head.contains("Content-Length: ${body.len()}") && bw.unique_json(body)
+    }
+    Http { status: std.num.parse_u64(head[9..12]) ?? 0, headers: head, body }
+}
+
+priv fn load_script(listener: std.os.Fd, mut model: Model, turns: str) needs { Trial } fails { std.sys.IoError, Problem } {
+    assert exchange(listener, mut model, "/__fake/reset", "{}")?.status == 200
+    let result = exchange(listener, mut model, "/__fake/script", "{\"script\":{\"turns\":$turns}}")?
+    assert result.status == 200 && bw.flag(result.body, "ok")
+}
+
+priv fn ask(listener: std.os.Fd, mut model: Model, text: str, extra: str = "{}") -> Http
+        needs { Trial } fails { std.sys.IoError, Problem } {
+    let data = "{\"model\":\"fake-main\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":${bw.q(text)}}]}"
+    for key in bw.keys(extra) { data = bw.put(data, key, bw.raw(extra, key)) }
+    exchange(listener, mut model, "/v1/chat/completions", data)?
+}
+
+priv fn choice(raw: str) -> str { bw.at(bw.raw(raw, "choices"), 0) }
+priv fn answer(response: Http) -> str { bw.text(bw.raw(choice(response.body), "message"), "content") }
+
+test "The loopback model plays one text turn and reports exhaustion on the next request" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let socket = listen(0)?
+        defer std.sys.Net.close_quiet(move socket)
+        let model = new_model([])
+        load_script(socket, mut model, r#"[{"say":"Hello from the fake model."}]"#)?
+        assert answer(ask(socket, mut model, "hi")?) == "Hello from the fake model."
+        assert answer(ask(socket, mut model, "again")?).contains("no scripted turn left")
+    }
+}
+
+test "A scripted tool response supplies the offered function and its JSON arguments" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let socket = listen(0)?
+        defer std.sys.Net.close_quiet(move socket)
+        let model = new_model([])
+        load_script(socket, mut model, r#"[{"tools":[{"name":"write_file","args":{"path":"a.txt","content":"x"}}]}]"#)?
+        let res = ask(socket, mut model, "write it", r#"{"tools":[{"type":"function","function":{"name":"write_file"}}]}"#)?
+        let c = choice(res.body)
+        assert bw.text(c, "finish_reason") == "tool_calls"
+        let call = bw.at(bw.raw(bw.raw(c, "message"), "tool_calls"), 0)
+        let func = bw.raw(call, "function")
+        assert bw.text(func, "name") == "write_file"
+        let args = bw.text(func, "arguments")
+        assert bw.unique_json(args) && bw.keys(args).len() == 2
+        assert bw.text(args, "path") == "a.txt" && bw.text(args, "content") == "x"
+        assert !has(call, "index")
+    }
+}
+
+test "An expectation mismatch flags the request without playing the scripted answer" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let socket = listen(0)?
+        defer std.sys.Net.close_quiet(move socket)
+        let model = new_model([])
+        load_script(socket, mut model, r#"[{"expect":"hello","say":"should not be said"}]"#)?
+        let reply = answer(ask(socket, mut model, "goodbye")?)
+        assert !reply.contains("should not be said") && reply.contains("expected") && reply.contains("goodbye")
+        let state = exchange(socket, mut model, "/__fake/state")?
+        assert bw.num(state.body, "flagged") == 1 && bw.num(state.body, "cursor") == 1
+    }
+}
+
+test "A prefixed models endpoint advertises both default IDs and the extra model" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let socket = listen(0)?
+        defer std.sys.Net.close_quiet(move socket)
+        let model = new_model(["vertex/claude-opus-5-5"])
+        let res = exchange(socket, mut model, "/openai/v1/models")?
+        let ids: Vec<str> = []
+        for row in bw.items(bw.raw(res.body, "data")) { ids.push(bw.text(row, "id")) }
+        assert ids == ["fake-main", "fake-small", "vertex/claude-opus-5-5"]
+    }
+}
+
+test "Scripted upstream failures propagate over HTTP with the configured status" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let socket = listen(0)?
+        defer std.sys.Net.close_quiet(move socket)
+        let model = new_model([])
+        load_script(socket, mut model, r#"[{"error":{"status":500,"message":"fake upstream failure"}}]"#)?
+        let res = ask(socket, mut model, "hi")?
+        assert res.status == 500
+        assert bw.text(bw.raw(res.body, "error"), "message") == "fake upstream failure"
+    }
+}
+
+test "The streamed answer arrives as ordered SSE deltas followed by usage and DONE" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let socket = listen(0)?
+        defer std.sys.Net.close_quiet(move socket)
+        let model = new_model([])
+        load_script(socket, mut model, r#"[{"say":"A streamed answer of some length."}]"#)?
+        let res = ask(socket, mut model, "hi", r#"{"stream":true}"#)?
+        assert res.status == 200 && res.headers.contains("Content-Type: text/event-stream")
+        assert res.body.starts_with("data: ") && res.body.ends_with("data: [DONE]\n\n")
+        let frames = res.body.trim().split("\n\n")
+        assert frames.len() == 7
+        let pieces: Vec<str> = []
+        for i in 1..4 {
+            let delta = bw.raw(choice(frames[i][6..]), "delta")
+            pieces.push(bw.text(delta, "content"))
+        }
+        assert pieces == ["A streamed a", "nswer of som", "e length."]
+        assert bw.text(choice(frames[4][6..]), "finish_reason") == "stop"
+        assert bw.num(bw.raw(frames[5][6..], "usage"), "total_tokens") == 120
+    }
+}
+
+test "The small model returns structured background JSON and preserves the main turn" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let socket = listen(0)?
+        defer std.sys.Net.close_quiet(move socket)
+        let model = new_model([])
+        load_script(socket, mut model, r#"[{"say":"main turn"}]"#)?
+        let data = r#"{"model":"fake-small","stream":false,"response_format":{"type":"json_object"},"messages":[{"role":"user","content":"title this"}]}"#
+        let res = exchange(socket, mut model, "/v1/chat/completions", data)?
+        let parsed = answer(res)
+        assert bw.unique_json(parsed) && bw.text(parsed, "title") == "Fake title"
+        let state = exchange(socket, mut model, "/__fake/state")?
+        assert bw.num(state.body, "remaining") == 1
+        assert answer(ask(socket, mut model, "hi")?) == "main turn"
+    }
+}
+
+test "Loading a malformed model script returns HTTP 400" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let socket = listen(0)?
+        defer std.sys.Net.close_quiet(move socket)
+        let model = new_model([])
+        let res = exchange(socket, mut model, "/__fake/script", r#"{"script":{"turns":[{"nope":true}]}}"#)?
+        assert res.status == 400 && !bw.items(bw.raw(res.body, "problems")).is_empty()
+    }
+}
