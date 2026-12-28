@@ -80,6 +80,11 @@ A declaration's `rpc` object maps method names to one of the following operation
 | `{"op":"settings.all"}` | Return all defined settings with the same fallback rules |
 | `{"op":"settings.changes"}` | Read this session's global and current workspace setting changes, including reset values |
 | `{"op":"workspace.list"}` or `{"op":"workspace.changes"}` | List project and bot workspace labels or this mod's recent access lists. Requires `workspace.read`. |
+| `{"op":"mcp.servers"}` or `{"op":"mcp.status","server":"calendar"}` | Show the state and permitted tools for all declared servers or one server. All MCP methods require `mcp.read`. |
+| `{"op":"mcp.slot","slot":"workflow-engine"}` | Resolve the named `mcpSlots` declaration and return the matching server names and compact tool lists. |
+| `{"op":"mcp.changes"}` or `{"op":"mcp.unsubscribe"}` | Read the change count for this workspace since activation, or stop counting changes until the next activation. |
+| `{"op":"mcp.call","slot":"workflow-engine","tool":"list_workflows"}` | Pass the payload as tool arguments. A fixed `server` can replace the slot. Writes require `mcp.write`, a writable slot when used, and approval for this specific call. |
+| `{"op":"mcp.listResources","server":"docs"}` or `{"op":"mcp.readResource","server":"docs"}` | List granted resources or supply `{"uri":"docs://context"}` as the read payload. `mcp.resources` lists resources and reads the first entry. |
 | `{"op":"session.info"}` | Read the installation's activation count. Editing settings leaves it unchanged. |
 | `{"op":"threads.events"}` | Read recent turn start and finish thread IDs in this workspace. Requires `threads.events`. |
 | `{"op":"bots.events"}` | Read recent bot change types and IDs in this workspace. Requires `bots.events`. |
@@ -228,7 +233,9 @@ Keymaps support JSONC comments, trailing commas, strict fields, separate platfor
 
 The three appearance open calls and `modsOpenFolder` prepare paths even in headless mode and return an explicit error when desktop reveal is disabled. `BLOODYWERK_ALLOW_DESKTOP=1` enables Finder reveal on macOS or directory opening via `/usr/bin/xdg-open` on Linux, using fixed programs and structured arguments. Tests never invoke those programs. No native save or open picker is wired. Export returns its generated path. Import without base64 gives an error.
 
-Each RPC rescans current state. The call interface has no event sink, file watchers or telemetry. Refresh snapshots after changes. The host supplies a read-only inventory of configured MCP servers and public authentication status for mod review. This inventory does not contact a server or include credentials. A mod cannot directly run a bot, issue network calls, execute a host file or evaluate scripts. Unknown operations fail.
+Each RPC rescans current state. Refresh snapshots after changes. The inventory for MCP review uses trusted local configuration and public authentication status. It shows configured servers as idle and includes only permitted tools. Listing it never contacts a server or returns credentials.
+
+MCP requests go through the host connector. A mod's declarations narrow the connector's grants. They cannot add tools or resources, bypass a saved deny rule or override a read-only policy. The host checks the current connector configuration and live tool schema before calling a tool. The desktop asks for each write separately and shows the exact arguments. Approval expires after five minutes and is tied to the installation, activation, workspace, server and tool. A connection change invalidates outstanding requests. Pausing the mod stops in-flight work. Mods cannot open their own sockets, execute host files or evaluate scripts.
 
 ## Source mapping and verification
 
