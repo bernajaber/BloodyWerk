@@ -22,6 +22,11 @@ unset BLOODYWERK_BUILD_MODE
 if [ "$(uname -s)" = Linux ] && [ "$phase" != check ]; then
     ./scripts/linux/setup.sh
     export BLOOD_CC="$PWD/.local/linux-wgpu/bin/clang"
+    # Blood reuses objects only after it verifies clang's default config files
+    # with a bare `clang -v`. The driver above always adds linker options, so
+    # that call tries to link and fails. Without config files there is nothing
+    # to verify, and the compiled objects stay reusable.
+    export CLANG_NO_DEFAULT_CONFIG=1
 fi
 blood pkg fetch
 queued_blood() { ./scripts/build-queue.sh blood --frozen "$@"; }
