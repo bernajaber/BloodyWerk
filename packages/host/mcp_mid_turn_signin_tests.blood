@@ -1,0 +1,107 @@
+/// Complete the pending sign-in using an already reconnected loopback
+/// server, then use both catalog gateways from the same running turn.
+namespace host
+
+priv fn mid_turn_peer(listener: std.os.Fd, stop: std.sync.Atomic<u32>, signed_in: std.sync.Atomic<u32>)
+    -> Vec<str> needs { std.sys.Clock, std.sys.Net } {
+    let calls: Vec<str> = []
+    let until = std.sys.Clock.now()+30_000_000_000
+    while stop.load(std.sync.Ordering.Acquire) == 0 && std.sys.Clock.now() < until {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let request = read_fixture(fd,until)
+        if !request.starts_with("POST /mcp ") || std.text.ascii_lower_str(request).contains("\r\nauthorization:") {
+            calls.push("unexpected request")
+            let _ = try std.sys.Net.send(fd,fixture_reply(400,""))
+            continue
+        }
+        let message = request_body(request)
+        if signed_in.load(std.sync.Ordering.Acquire) == 0 {
+            calls.push("needs-auth")
+            let _ = try std.sys.Net.send(fd,fixture_reply(401,"No token provided"))
+            continue
+        }
+        let result = match bw.text(message,"method") {
+            "initialize" => r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"linear","version":"1"}}"#,
+            "notifications/initialized" => {
+                let _ = try std.sys.Net.send(fd,fixture_reply(202,""))
+                continue
+            }
+            "tools/list" => r#"{"tools":[{"name":"list_issues","description":"List issues","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}"#,
+            "tools/call" => {
+                calls.push(bw.raw(message,"params"))
+                r#"{"content":[{"type":"text","text":"3 lab tickets"}]}"#
+            }
+            _ => { calls.push("unexpected method"); let _ = try std.sys.Net.send(fd,fixture_reply(400,"")); continue }
+        }
+        let _ = try std.sys.Net.send(fd,mcp_response(bw.num(message,"id"),result))
+    }
+    calls
+}
+
+priv fn mid_turn_sign_in(home: Home, signed_in: std.sync.Atomic<u32>)
+    needs { Runtime, std.test.Asserts } fails { Problem } {
+    let run = app_live(home,"auto")?
+    assert run.grants == "[]" && !run.system_prompt.contains("list_issues")
+    app_step(home,mut run,"call_tool",wrapped_mcp(r#"{"action":"sign_in","name":"linear"}"#),"")?
+    let request = bw.raw(app_test_approval(run,"mcp"),"request")
+    assert bw.text(request,"type") == "mcp.signIn" && bw.text(request,"name") == "linear"
+    assert bw.text(request,"projectId") == run.turn.project && bw.raw(app_last(run),"suggest") == "null"
+    let response = bw.put(r#"{"decision":"approve"}"#,"requestId",bw.q(run.turn.pending))
+    let thread = run.turn.id.clone()
+    let _ = finalize_run(home,mut run)?
+    signed_in.store(1,std.sync.Ordering.Release)
+    let fresh = unwrap(connectors.prepare(home.root,home.cwd,"",false,"auto"))?
+    assert bw.items(fresh).len() == 1 && bw.text(bw.at(fresh,0),"tool") == "list_issues"
+    let next = resume(home,thread,response,bw.id())?
+    assert next.turn.approved && next.grants == "[]"
+    publish(home,mut next)?
+    let .Some(call) = core.current(next.turn) else { fail problem("Missing sign-in call.") }
+    tool_step(home,mut next,call)?
+    assert app_test_success(next).contains("right now as the linear namespace")
+    assert !next.turn.approved && next.grants == fresh && next.system_prompt.contains("list_issues")
+    app_step(home,mut next,"find_tools",r#"{"namespace":"linear"}"#,"")?
+    let listing = app_test_success(next)
+    assert listing.contains("list_issues") && !listing.contains("werk_mcp")
+    app_step(home,mut next,"call_tool",r#"{"namespace":"linear","tool":"list_issues","arguments":{}}"#,"")?
+    assert app_test_success(next) == "3 lab tickets"
+    let cards: u64 = 0
+    let results: u64 = 0
+    for event in next.turn.events {
+        if bw.text(event,"type") == "approval.request" { cards += 1 }
+        if bw.text(event,"type") == "tool.finished" { assert bw.flag(event,"ok"); results += 1 }
+    }
+    assert cards == 1 && results == 3 && next.turn.pending.is_empty()
+}
+
+test "MCP sign-in from the deferred manager refreshes the current turn for a scoped lookup and a granted read" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Empty } {
+            let tmp = std.r#test.TempDir.with_prefix("mcp-same-turn-signin")?
+            defer tmp.close_quiet()
+            let home = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let server = "{\"url\":\"http://127.0.0.1:$port/mcp\",\"timeoutMs\":3000,\"tools\":{\"list_issues\":{\"access\":\"read\"}}}"
+            let config = "{\"mcpServers\":{\"linear\":$server}}"
+            let file = std.path.join(home.root,"mcp.json")
+            assert bw.save(file,config)
+            let stop = std.sync.Atomic.new<u32>(0)
+            let signed_in = std.sync.Atomic.new<u32>(0)
+            let (outcome,calls) = scope {
+                let peer = fork { mid_turn_peer(listener,stop,signed_in) }
+                let result = try mid_turn_sign_in(home,signed_in)
+                stop.store(1,std.sync.Ordering.Release)
+                (result,peer.join_ok())
+            }
+            if outcome is .Err(e) { fail e }
+            assert calls.len() == 2 && calls[0] == "needs-auth"
+            assert bw.text(calls[1],"name") == "list_issues" && bw.raw(calls[1],"arguments") == "{}"
+            assert bw.load(file,"") == config
+        }
+    }
+}
