@@ -53,6 +53,8 @@ Thread diffs resolve successful tool edits by file and replay them against the s
 
 Whole-checkout status uses porcelain v2 to read the branch, revision, upstream distances, changed paths and conflict counts together. On Git 2.37 or newer the status command can refresh the index's untracked directory cache. Project-scoped path queries retain NUL-delimited output and leave optional index writes off.
 
+For a project with several folders the host reads status from each distinct registered local repository. The first Git root supplies the displayed branch and default branch. Each root contributes a row and any conflicts. Detached roots contribute to the total dirty count when all roots are detached. A branch based on its own remote tracking ref is compared to the default branch, including when reading older worktree registrations.
+
 The shared-file choices are `own` (default), `skip` and `all`. As in Werk, `own` splits a file only when edit replay accounts for its full disk contents. An inseparable file is included whole. Choose `skip` to omit it. `stageForAgent` first reports other staged files without changing them. Pass `include` or `unstage` to decide what to do with those paths. Discard skips known shared files and non-Git files.
 
 | Project and worktree methods | Arguments | Value |
