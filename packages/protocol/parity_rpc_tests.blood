@@ -1,0 +1,144 @@
+namespace protocol
+
+test "Message only host errors retain their code and multiline detail" {
+    let failure = sample_host_error()
+    let wire = encode_host_error(failure)
+    assert wire == "Claude sign-in failed. Try again.\n\u{2063}loop-error:{\"code\":\"claude-cli.login-failed\",\"detail\":\"exit 1\\nOAuth error\"}"
+    let decoded = decode_host_error(wire)
+    assert decoded.message == "Claude sign-in failed. Try again."
+    let .Some(info) = decoded.info else { assert false; return }
+    assert info.code == "claude-cli.login-failed"
+    assert info.detail == .Some("exit 1\nOAuth error")
+    let plain = decode_host_error("plain message")
+    assert plain.message == "plain message" && plain.info.is_none()
+}
+
+test "Only protocol failures carry host metadata" {
+    let system = RpcFailure.System { message: "nope", code: "ENOENT" }
+    let text = RpcFailure.Text("string")
+    assert host_error_info(system.for_transport()).is_none()
+    assert host_error_info(text.for_transport()).is_none()
+    let error = HostError { message: "x", info: .Some(HostErrorInfo { code: "a" }) }
+    let host = RpcFailure.Host(error)
+    let .Some(info) = host_error_info(host.for_transport()) else { assert false; return }
+    assert info.code == "a" && info.detail.is_none()
+    let peer = RpcPeer.new()
+    assert peer.answer(1, .Failed(system)) == .Some(r#"{"t":"reply","id":1,"error":"nope"}"#)
+    assert peer.answer(2, .Failed(text)) == .Some(r#"{"t":"reply","id":2,"error":"string"}"#)
+}
+
+test "Port failures preserve host codes and detail separately from the message" {
+    let a = RpcPeer.new()
+    let b = RpcPeer.new()
+    let request = b.receive(a.begin("x").value()?)
+    let reply = b.handle(request) { _id, _name, _args =>
+        let info = HostErrorInfo { code: "claude-cli.outdated", detail: .Some("raw") }
+        .Failed(.Host(HostError { message: "short", info: .Some(info) }))
+    }
+    let .Some(frame) = reply else { assert false; return }
+    assert frame == r#"{"t":"reply","id":1,"error":"short","errorInfo":{"code":"claude-cli.outdated","detail":"raw"}}"#
+    let .Reply { id: 1, result: .Err(error) } = a.receive(frame) else { assert false; return }
+    assert error.message == "short"
+    let .Some(info) = host_error_info(error) else { assert false; return }
+    assert info.code == "claude-cli.outdated" && info.detail == .Some("raw")
+}
+
+test "Claude CLI problem codes round trip only known values" {
+    assert claude_cli_problem_of(claude_cli_code("api-key")) == "api-key"
+    assert claude_cli_problem_of("claude-cli.something-new").is_empty()
+    assert claude_cli_problem_of("other.missing").is_empty()
+    assert claude_cli_problem_of().is_empty()
+}
+
+test "Port calls return cloned bytes and complete deferred replies" {
+    let a = RpcPeer.new()
+    let b = RpcPeer.new()
+    let bytes: Vec<u8> = [1, 2, 250]
+    let frame = a.begin("echo", "[${encode_bytes(bytes)}]").value()?
+    bytes[0] = 99
+    let echo = b.receive(frame)
+    let reply = b.handle(echo) { _id, name, args =>
+        if name == "echo" && args[0] is .Bytes(data) { .Value(.Bytes(data.clone())) }
+        else { .Failed(.Text("Unknown call: $name.")) }
+    }
+    let .Some(immediate) = reply else { assert false; return }
+    let .Reply { id: 1, result: .Ok(back) } = a.receive(immediate) else { assert false; return }
+    assert decode_wire(back) is .Ok(.Bytes(data)) && data == [1, 2, 250]
+
+    let later = b.receive(a.begin("later").value()?)
+    let waiting: Vec<u64> = []
+    let pending = b.handle(later) { id, name, args =>
+        if name == "later" && args.is_empty() { waiting.push(id) }
+        .Pending
+    }
+    assert pending.is_none() && waiting == [2] && a.waiting() == 1
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let completed = scope {
+            let task = fork { b.answer(waiting[0], .Value(.Text("done"))) }
+            task.join_ok()
+        }
+        let .Some(delayed) = completed else { assert false; return }
+        assert a.receive(delayed) is .Reply { id: 2, result: .Ok(value) } && bw.unquote(value) == "done"
+    }
+    assert a.waiting() == 0
+}
+
+test "Port errors preserve immediate and deferred failure messages" {
+    let a = RpcPeer.new()
+    let b = RpcPeer.new()
+    let thrown = b.receive(a.begin("throw").value()?)
+    let reply = b.handle(thrown) { _id, name, _args =>
+        if name == "throw" { .Failed(.Text("thrown here")) } else { .Pending }
+    }
+    let .Some(frame) = reply else { assert false; return }
+    assert a.receive(frame) is .Reply { id: 1, result: .Err(error) } && error.message == "thrown here"
+    let rejected = b.receive(a.begin("reject").value()?)
+    let waiting: Vec<u64> = []
+    let pending = b.handle(rejected) { id, name, _args =>
+        if name == "reject" { waiting.push(id) }
+        .Pending
+    }
+    assert pending.is_none() && waiting == [2] && a.waiting() == 1
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let completed = scope {
+            let task = fork { b.answer(waiting[0], .Failed(.Text("no luck"))) }
+            task.join_ok()
+        }
+        let .Some(delayed) = completed else { assert false; return }
+        assert a.receive(delayed) is .Reply { id: 2, result: .Err(error) } && error.message == "no luck"
+    }
+    assert a.waiting() == 0
+}
+
+test "Port pushes reach the other peer in send order" {
+    let a = RpcPeer.new()
+    let b = RpcPeer.new()
+    let port = std.sync.Channel.unbounded<str>()
+    defer port.release()
+    assert port.send(a.push("one", "1")).is_ok()
+    assert port.send(a.push("two", r#"{"x":2}"#)).is_ok()
+    let .Ok(first) = port.try_recv() else { assert false; return }
+    let .Ok(second) = port.try_recv() else { assert false; return }
+    assert b.receive(first) is .Pushed(push) && push.name == "one" && push.payload == "1"
+    assert b.receive(second) is .Pushed(push) && push.name == "two" && push.payload == r#"{"x":2}"#
+    assert port.try_recv() is .Err(.Empty)
+}
+
+test "Closing a port rejects waiting and future calls" {
+    let a = RpcPeer.new()
+    let b = RpcPeer.new()
+    let call = b.receive(a.begin("never").value()?)
+    assert call is .Request { id: 1, name: "never", .. }
+    let pending = b.handle(call) { _id, _name, _args => .Pending }
+    assert pending.is_none() && a.waiting() == 1
+    let failures = a.close()
+    assert failures.len() == 1
+    assert failures[0] is .Reply { id: 1, result: .Err(error) } && error.message == RPC_CLOSED
+    assert a.begin("again") is .Err(message) && message == RPC_CLOSED
+    assert a.waiting() == 0
+    assert b.close().is_empty()
+    assert b.answer(1, .Value(.Text("late"))).is_none()
+    let calls: u64 = 0
+    let ignored = b.handle(call) { _id, _name, _args => calls += 1; .Pending }
+    assert ignored.is_none() && calls == 0
+}

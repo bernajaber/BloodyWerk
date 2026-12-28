@@ -23,7 +23,7 @@ assert protocol.validate("pinThread", r#"["t",1]"#) != ""
 assert protocol.validate_schema("Place", r#"{"projectId":"p","worktreeId":null}"#) == ""
 ```
 
-Pass one complete JSON array, even for zero arguments (`[]`). Omit trailing optional arguments. An explicit `null` requires a nullable slot. Checking leaves the original JSON unchanged. Use the parse functions to apply defaults, case conversion, whitespace trimming, display clipping and object projection. Strict objects reject extras, ordinary objects strip them on parse, and loose objects retain them. The host must recognize and authorize each operation independently, including its own extensions. This package has no `call` or storage API.
+Pass one complete JSON array, even for zero arguments (`[]`). Omit trailing optional arguments. An explicit `null` requires a nullable slot. Checking leaves the original JSON unchanged. Use the parse functions to apply defaults, case conversion, whitespace trimming, display clipping and object projection. Strict objects reject extras, ordinary objects strip them on parse, and loose objects retain them. The host must recognize and authorize each operation independently, including its own extensions. The caller supplies transport I/O and storage.
 
 Use `encode_bytes` and `decode_bytes` for a byte array and `encode_wire` and `decode_wire` for a recursive `WireValue`. Only an object with the single string property `"$bytes"` is a binary tag. For example, `{"$bytes":"AAH/"}` represents 0, 1 and 255. Attachments have a 20 MiB limit. `refuse_client_version` returns an empty string for accepted versions. The header is `x-n8n-loop-api` and the current and minimum versions are both 2.
 
@@ -45,9 +45,11 @@ The schema table uses named references so a lookup builds only the rules it visi
 
 ## Using the helpers
 
-- `RpcPeer.new()` creates an in-memory peer. Send the JSON from `begin`, `reply` or `push` over the caller's transport. Feed incoming frames to `receive` and handle the resulting `RpcEvent`. `close` cancels outstanding requests once.
-- `http_body` and `http_response` handle call envelopes. Feed text or bytes to `SseDecoder` for push framing. For reconnect handling, drive `EventStream` with `start`, `response`, `feed`, `dropped`, `tick` and `stop`. Pass monotonic milliseconds and act on `SseAction` for connects, retries, expired sessions and outdated clients.
-- `diff_workspace` returns `.Ok(.None)` for no change. `WorkspaceMirror.receive` accepts a snapshot, delta or ordered batch and reports gaps. `WorkspaceClient` coalesces fetches and requests a fresh snapshot once if incremental recovery fails. Execute the requested fetch in the caller.
+- `RpcPeer.new()` creates an in-memory peer. Send the JSON from `begin`, `reply` or `push` over the caller's transport. Feed incoming frames to `receive`. Pass request events to `handle` for typed arguments, including byte arrays. A handler returning `.Pending` can later use `answer` with the original request ID. `close` cancels outstanding requests once.
+- `HttpHostEndpoint.call_request` and `events_request` prepare the URL, method, headers and body. Use `.None` for omitted arguments and `.Some(.Null)` for explicit null. `call_remote_host` takes a fetch function and a callback for expired sessions or outdated clients. `http_body` and `http_response` remain available for JSON envelopes.
+- Feed text or bytes to `SseDecoder` for push framing. For reconnect handling, drive `EventStream` with `start`, `response`, `feed`, `dropped`, `tick` and `stop`. Pass monotonic milliseconds and act on `SseAction` for connects, retries, expired sessions and outdated clients.
+- `diff_workspace` returns `.Ok(.None)` for no change. `apply_workspace_delta` returns JSON. To retain row identity, use `apply_workspace_view` and keep the workspace and delta alive. Each row borrows a cursor from one input. Retained rows expose their previous position as `original_index`.
+- `WorkspaceMirror.receive` accepts a snapshot, delta or ordered batch and reports gaps. `WorkspaceClient` coalesces fetches and requests a fresh snapshot once if incremental recovery fails. Execute the requested fetch in the caller. Use `complete` to notify each waiter in registration order or `fetched` and `failed` to handle delivery yourself.
 - `check_view` returns JSON with `ok` and either a defaulted `spec` or a `problems` array. `parse_bot_share` reads current and legacy shares into a draft with review warnings. `export_bot_share` keeps only portable fields and excludes machine-local permissions and subscriptions.
 - Schedule calculations take epoch milliseconds and use `std.sys.Clock` for local offsets, including daylight saving gaps and overlaps. Random icon, shape and face selection use `std.sys.Random`. Other protocol operations require no system services.
 
@@ -56,10 +58,15 @@ The schema table uses named references so a lookup builds only the rules it visi
 Run the isolated package checks from the repository root.
 
 ```sh
-.local/verify protocol check
-.local/verify protocol lint
-.local/verify protocol test
+./scripts/bootstrap.sh
+export PATH="$PWD/.local/toolchain:$PATH"
+blood pkg fetch
+blood --frozen check packages/protocol packages/bw
+blood --frozen lint packages/protocol packages/bw
+blood --frozen test packages/protocol packages/bw
 ```
+
+The [protocol pairs](../../parity/pairs/protocol.tsv) map all 79 registrations in the 15 pinned test files to distinct Blood tests. Run just those cases with `blood --frozen test packages/protocol/parity_*_tests.blood`. The reference suite passed unchanged under Node 24 with Zod 4.6.5. The tests use synthetic inputs and in-memory transports.
 
 The native fixtures cover every invoke and named schema with reference-derived examples, including omitted fields, extended inputs, normalized results, invalid values and tuple arity. Focused tests cover length and number boundaries, enums, type errors, wire bytes, cross-field constraints, transports and domain helpers.
 

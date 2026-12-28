@@ -1,0 +1,115 @@
+namespace protocol
+
+priv fn paired_workspace(ids: Vec<str>) -> str {
+    let threads: Vec<str> = []
+    for id in ids {
+        threads.push("{\"id\":${bw.q(id)},\"title\":${bw.q(id)}}")
+    }
+    let base = r#"{
+        "projects":[{"id":"p","name":"p"}],"threads":[],"activeProjectId":"p","activeThreadId":null,
+        "activeWorktreeId":null,"activePlacement":"local","placements":["local"],"local":true,"gitJobs":[]
+    }"#
+    bw.put(base, "threads", array_json(threads))
+}
+
+priv fn workspace_push(update: str) -> str needs { std.r#test.Asserts } {
+    let host = RpcPeer.new()
+    let client = RpcPeer.new()
+    let .Pushed(push) = client.receive(host.push("workspaceChanged", update)) else { assert false; return "" }
+    assert push.name == "workspaceChanged" && same_json(push.payload, update)
+    push.payload
+}
+
+priv const WORKSPACE_GAP: str = r#"{"kind":"delta","base":{"epoch":"e","seq":1},"cursor":{"epoch":"e","seq":2}}"#
+
+test "Workspace deltas retain untouched rows while inserting deleting and reordering" {
+    let a = paired_workspace(["t1", "t2", "t3"])
+    let next = bw.put(paired_workspace(["t4", "t1", "t3"]), "activeThreadId", bw.q("t4"))
+    let b = next.replace(r#""title":"t3""#, r#""title":"renamed""#)
+    let .Some(delta) = diff_workspace(a, b).value()? else { assert false; return }
+    let expected = r#"{"threads":{
+        "put":[{"id":"t4","title":"t4"},{"id":"t3","title":"renamed"}],
+        "delete":["t2"],"order":["t4","t1","t3"]
+    },"set":{"activeThreadId":"t4"}}"#
+    assert same_json(delta, expected)
+    assert !bw.keys(delta).contains("projects")
+    let applied = apply_workspace_delta(a, delta).value()?
+    assert same_json(applied, b)
+    let .Ok(snapshot) = apply_workspace_view(a, delta) else { assert false; return }
+    assert snapshot.json() == applied
+    assert snapshot.threads.len() == 3
+    assert snapshot.threads[0].original_index.is_none()
+    assert snapshot.threads[1].original_index == .Some(0)
+    assert json_text(snapshot.threads[1].value) == bw.at(bw.raw(a, "threads"), 0)
+    assert snapshot.threads[2].original_index.is_none()
+    assert snapshot.projects[0].original_index == .Some(0)
+}
+
+test "Workspace diffs omit unchanged data and implied row order" {
+    assert diff_workspace(paired_workspace(["a"]), paired_workspace(["a"])) is .Ok(.None)
+    let before = paired_workspace(["a", "b"])
+    let after = paired_workspace(["a", "c"])
+    let .Some(delta) = diff_workspace(before, after).value()? else { assert false; return }
+    assert !bw.keys(bw.raw(delta, "threads")).contains("order")
+    assert same_json(delta, r#"{"threads":{"put":[{"id":"c","title":"c"}],"delete":["b"]}}"#)
+    assert same_json(apply_workspace_delta(before, delta).value()?, after)
+}
+
+test "Workspace mirrors ignore duplicate pushes and report sequence and epoch gaps" {
+    let mirror = WorkspaceMirror.new()
+    assert mirror.receive(workspace_push(WORKSPACE_GAP)) is .Err("stale")
+    let full = bw.put(r#"{"kind":"full","cursor":{"epoch":"e","seq":1}}"#, "workspace", paired_workspace(["a"]))
+    assert same_json(mirror.receive(workspace_push(full)).value()?, paired_workspace(["a"]))
+    let step = bw.put(WORKSPACE_GAP, "threads", r#"{"put":[{"id":"b","title":"b"}],"delete":[]}"#)
+    for _ in 0..2 {
+        let got = mirror.receive(workspace_push(step)).value()?
+        assert same_json(got, paired_workspace(["a", "b"]))
+    }
+    let gap = r#"{"kind":"delta","base":{"epoch":"e","seq":5},"cursor":{"epoch":"e","seq":6}}"#
+    let restarted = r#"{"kind":"delta","base":{"epoch":"restarted","seq":2},"cursor":{"epoch":"restarted","seq":3}}"#
+    assert mirror.receive(workspace_push(gap)) is .Err("stale")
+    assert mirror.receive(workspace_push(restarted)) is .Err("stale")
+    assert mirror.cursor() == r#"{"epoch":"e","seq":2}"#
+}
+
+test "Stale workspace listeners share a fetch and resume at its cursor" {
+    let client = WorkspaceClient.new()
+    let asked: Vec<str> = []
+    let got: Vec<(u64, str)> = []
+    for _ in 0..2 {
+        match client.received(workspace_push(WORKSPACE_GAP)) {
+            .Fetch(cursor) => asked.push(parse_args("getWorkspaceChanges", "[$cursor]").value()?),
+            .Waiting => (),
+            _ => { assert false; return },
+        }
+    }
+    assert asked == ["[null]"]
+    let workspace = paired_workspace(["x"])
+    let full = bw.put(r#"{"kind":"full","cursor":{"epoch":"e","seq":3}}"#, "workspace", workspace)
+    let completed = client.complete(.Ok("[$full]")) { index, outcome =>
+        if outcome is .Ready(value) { got.push((index, value.clone())) }
+    }
+    assert completed is .Ready(value) && same_json(value, workspace)
+    assert got.len() == 2 && got[0].0 == 0 && got[1].0 == 1
+    assert got[0].1 == got[1].1 && same_json(got[0].1, workspace)
+
+    let .Fetch(cursor) = client.get() else { assert false; return }
+    asked.push(parse_args("getWorkspaceChanges", "[$cursor]").value()?)
+    let .Ready(current) = client.fetched("[]") else { assert false; return }
+    assert same_json(current, workspace)
+    assert bw.raw(current, "threads") == r#"[{"id":"x","title":"x"}]"#
+    assert asked == ["[null]", r#"[{"epoch":"e","seq":3}]"#]
+
+    // If a restart forces another fetch, keep both waiters until it settles.
+    assert client.received(workspace_push(WORKSPACE_GAP)) is .Fetch(_)
+    assert client.get() is .Waiting
+    let failures: Vec<(u64, str)> = []
+    let retry = client.complete(.Ok("[$WORKSPACE_GAP]")) { index, _step => failures.push((index, "early")) }
+    assert retry is .Fetch("null") && failures.is_empty()
+    let result = client.complete(.Err("offline")) { index, step =>
+        if step is .Failed(message) { failures.push((index, message.clone())) }
+    }
+    assert result is .Failed("offline")
+    assert failures == [(0, "offline"), (1, "offline")]
+    assert client.get() is .Fetch(from) && from == cursor
+}
