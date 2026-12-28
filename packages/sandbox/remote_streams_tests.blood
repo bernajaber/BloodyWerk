@@ -1,0 +1,187 @@
+namespace sandbox
+
+test "Remote execution preserves streamed stdout, nonzero results and cancellation after 150 virtual milliseconds" {
+    let config = remote_options("/workspace")?
+    provide { MemoryBoxes, LocalRemotePeer, PrivateStreams } {
+        stream_text("{\"type\":\"chunk\",\"data\":\"alpha\\n\"}\n{\"type\":\"ping\"}\n{\"type\":\"ch")
+        stream_text("unk\",\"data\":\"beta\\n\"}\n")
+        stream_text(r#"{"type":"result","value":{"exitCode":0,"stdout":"alpha\nbeta\n","stderr":""}}"#)
+        let req = BoxRun { invocation: .Command(r#"printf "alpha\n"; printf "beta\n""#), cwd: "/workspace" }
+        let ok = remote_run(config, "box1", req)?
+        assert ok.exit_code == .Some(0) && ok.stdout == "alpha\nbeta\n" && ok.stderr.is_empty()
+        let log = StreamFixture.log()
+        assert log.chunks == ["alpha\n", "beta\n"] && log.closed == [1]
+        assert log.channels[0] is .Execution && bw.text(log.requests[0], "id") == "box1"
+        assert bw.text(bw.raw(log.requests[0], "opts"), "cwd") == "/workspace"
+        stream_text(r#"{"type":"result","value":{"exitCode":7,"stdout":"","stderr":"failed"}}"#)
+        let failed = remote_run(config, "box1", BoxRun { invocation: .Command("exit 7") })?
+        assert failed.exit_code == .Some(7) && failed.stderr == "failed"
+        StreamFixture.abort(150)
+        stream_text("{\"type\":\"chunk\",\"data\":\"first\"}\n")
+        for _ in 0..3 { StreamFixture.send(.Waiting) }
+        let stopped = remote_run(config, "box1", BoxRun { invocation: .Command("sleep 10"), timeout_ms: 0 })?
+        assert stopped.exit_code == .Some(137) && !stopped.timed_out && stopped.stdout == "first"
+        assert StreamFixture.log().closed == [1, 2, 3] && StreamFixture.log().now == 150
+        assert RemoteFixture.log().requests.is_empty()
+    }
+}
+
+test "The remote client sends one legacy request only when the streaming endpoint is absent" {
+    let config = remote_options("/workspace")?
+    provide { MemoryBoxes, LocalRemotePeer, PrivateStreams } {
+        let run = BoxRun { invocation: .Command("example"), shell: .Zsh, max_output_bytes: 128 }
+        run.env.insert("ONE", "two")
+        StreamFixture.status(404)
+        RemoteFixture.supply(RemoteReply { body: bw.ok(r#"{"exitCode":0,"stdout":"captured","stderr":""}"#) })
+        let result = remote_run(config, "old", run)?
+        assert result.stdout == "captured" && StreamFixture.log().chunks == ["captured"]
+        let log = RemoteFixture.log()
+        assert log.requests.len() == 1 && bw.text(log.requests[0], "op") == "exec"
+        let args = bw.items(bw.raw(log.requests[0], "args"))
+        assert args.len() == 3 && bw.unquote(args[0]) == "old" && bw.unquote(args[1]) == "example"
+        assert bw.text(args[2], "shell") == "zsh" && bw.num(args[2], "maxOutputBytes") == 128
+        assert bw.text(bw.raw(args[2], "env"), "ONE") == "two"
+        StreamFixture.status(503)
+        let .Err(down) = try remote_run(config, "old", run) else { assert false; return }
+        assert down.status == 503 && RemoteFixture.log().requests.len() == 1
+        StreamFixture.status(401)
+        let .Err(expired) = try remote_run(config, "old", run) else { assert false; return }
+        assert expired.unauthorized() && RemoteFixture.log().expired == 1
+        assert StreamFixture.log().closed == [1, 2, 3]
+    }
+}
+
+test "An accepted execution needs a final result even when output and a keepalive have arrived" {
+    let config = remote_options("/workspace")?
+    provide { MemoryBoxes, LocalRemotePeer, PrivateStreams } {
+        stream_text("{\"type\":\"chunk\",\"data\":\"began\"}\n{\"type\":\"ping\"}\n")
+        let call = BoxRun { invocation: .Command("fixture") }
+        let .Err(problem) = try remote_run(config, "b", call) else { assert false; return }
+        assert problem.kind is .InFlight && problem.status == 502 && problem.message.contains("before returning a result")
+        assert StreamFixture.log().closed == [1] && StreamFixture.log().chunks == ["began"]
+        assert RemoteFixture.log().requests.is_empty()
+    }
+}
+
+test "Remote interactive input uses the acknowledged terminal ID and preserves a same-read exit exactly once" {
+    let config = remote_options("/work")?
+    provide { MemoryBoxes, LocalRemotePeer, PrivateStreams } {
+        stream_text("{\"type\":\"opened\",\"ptyId\":\"term")
+        stream_text("\"}\n{\"type\":\"data\",\"data\":\"PING=pong\\n\"}\n{\"type\":\"exit\",\"exitCode\":0}\n")
+        let options = BoxTerminal { cwd: "/work" }
+        options.env.insert("CONTRACT_PING", "pong")
+        let terminal = remote_terminal(config, "box1", options)?
+        defer close_remote_terminal(move terminal)
+        let started = StreamFixture.log()
+        assert started.channels[0] is .Terminal && bw.num(started.requests[0], "cols") == 80
+        assert bw.num(started.requests[0], "rows") == 24 && bw.text(started.requests[0], "cwd") == "/work"
+        assert bw.text(bw.raw(started.requests[0], "env"), "CONTRACT_PING") == "pong"
+        assert terminal.resize(TerminalSize { cols: 100, rows: 30 })
+        let line = r#"echo "PING=$CONTRACT_PING"; exit 0"#
+        line.push("\n")
+        assert terminal.write(line)
+        assert !terminal.pump()? && !terminal.pump()? && !terminal.write("late")
+        let trace = StreamFixture.log()
+        assert trace.inputs.len() == 2 && trace.inputs[0] is .Resize && trace.inputs[1] is .Write
+        assert bw.text(trace.bodies[0], "ptyId") == "term" && bw.num(trace.bodies[0], "cols") == 100
+        assert bw.text(trace.bodies[1], "ptyId") == "term" && bw.text(trace.bodies[1], "data") == line
+        assert trace.exits == [0] && trace.terminal == "PING=pong\n"
+    }
+}
+
+test "A remote PTY closes on EOF, explicit kill or failed opening with distinct exit semantics" {
+    let config = remote_options("/work")?
+    provide { MemoryBoxes, LocalRemotePeer, PrivateStreams } {
+        let options = BoxTerminal { cwd: "/work" }
+        let header = "{\"type\":\"opened\",\"ptyId\":\"pty-eof\"}\n"
+        stream_text(header)
+        stream_text("{\"type\":\"ping\"}\n{\"type\":\"data\",\"data\":\"hello\"}\n")
+        let terminal = remote_terminal(config, "box-1", options)?
+        let result = try { assert terminal.pump()?; assert !terminal.pump()? }
+        close_remote_terminal(move terminal)
+        result?
+        let ended = StreamFixture.log()
+        assert ended.terminal == "hello" && ended.exits == [1] && ended.closed == [1] && ended.inputs.is_empty()
+        stream_text(header)
+        let second = remote_terminal(config, "box-1", options)?
+        close_remote_terminal(move second)
+        assert StreamFixture.log().inputs[0] is .Kill && StreamFixture.log().exits == [1]
+        let failed = try remote_terminal(config, "box-1", options)
+        match move failed {
+            .Ok(handle) => { close_remote_terminal(move handle); assert false }
+            .Err(problem) => { assert problem.message == "Cloud terminal closed before opening." }
+        }
+        assert StreamFixture.log().closed == [1, 2, 3] && StreamFixture.log().exits == [1]
+    }
+}
+
+test "Remote timeouts retain a bounded UTF-8 tail and an explicit stream error wins over a pending result" {
+    let config = remote_options("/workspace")?
+    provide { MemoryBoxes, LocalRemotePeer, PrivateStreams } {
+        stream_text("{\"type\":\"chunk\",\"data\":\"αβγδε\"}\n")
+        StreamFixture.send(.Waiting)
+        let call = BoxRun { invocation: .Command("sample"), timeout_ms: 23, max_output_bytes: 5 }
+        let partial = remote_run(config, "box", call)?
+        assert partial.timed_out && partial.exit_code.is_none() && partial.stdout == "δε" && partial.truncated
+        assert StreamFixture.log().chunks == ["αβγδε"] && StreamFixture.log().now == 23
+        stream_text("{\"type\":\"result\",\"value\":{\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\"}}\n")
+        stream_text(r#"{"type":"error","sandboxError":true,"status":503,"error":"service unavailable"}"#)
+        let .Err(problem) = try remote_run(config, "box", call) else { assert false; return }
+        assert problem.status == 503 && problem.kind is .InFlight && problem.message == "service unavailable"
+        assert RemoteFixture.log().requests.is_empty() && StreamFixture.log().closed == [1, 2]
+    }
+}
+
+test "A remote terminal with no acknowledgement releases its stream at the virtual deadline without an exit" {
+    let config = remote_options("/work")?
+    provide { MemoryBoxes, LocalRemotePeer, PrivateStreams } {
+        for _ in 0..300 { StreamFixture.send(.Waiting) }
+        let result = try remote_terminal(config, "box", BoxTerminal { cwd: "/work" })
+        match move result {
+            .Ok(terminal) => { close_remote_terminal(move terminal); assert false }
+            .Err(problem) => { assert problem.status == 504 }
+        }
+        let trace = StreamFixture.log()
+        assert trace.now == 15000 && trace.closed == [1] && trace.exits.is_empty() && trace.inputs.is_empty()
+    }
+}
+
+test "An opening record without a newline acknowledges the terminal before reporting the lost connection" {
+    let config = remote_options("/work")?
+    provide { MemoryBoxes, LocalRemotePeer, PrivateStreams } {
+        stream_text(r#"{"type":"opened","ptyId":"last"}"#)
+        let terminal = remote_terminal(config, "box", BoxTerminal { cwd: "/work" })?
+        defer close_remote_terminal(move terminal)
+        assert StreamFixture.log().exits.is_empty()
+        assert !terminal.pump()? && !terminal.pump()?
+        assert StreamFixture.log().exits == [1]
+    }
+}
+
+test "A saved remote workspace supplies the same private box and guest folder to files, commands and terminals" {
+    let config = remote_options("/workspace")?
+    provide { MemoryBoxes, ObservedBoxes, LocalRemotePeer } {
+        provide { RemoteBoxes(config), PrivateStreams } {
+            let machine = cloud_session(CloudOptions { repos: [CloudRepo { name: "Personal" }] })?
+            cloud_write(mut machine, "note.txt", "remember\n")?
+            let id = ready_cloud(mut machine)?
+            let cwd = resolve_cloud(machine, ".")?
+            assert cwd == "/workspace/Personal"
+            stream_text(r#"{"type":"result","value":{"exitCode":0,"stdout":"ready","stderr":""}}"#)
+            let result = remote_run(config, id, BoxRun { invocation: .Command("fixture"), cwd: cwd.clone() })?
+            assert result.stdout == "ready"
+            stop_cloud(mut machine)?
+            let woke = ready_cloud(mut machine)?
+            assert woke == id && cloud_read(mut machine, "note.txt")? == "remember\n"
+            stream_text("{\"type\":\"opened\",\"ptyId\":\"t\"}\n")
+            let terminal = remote_terminal(config, woke, BoxTerminal { cwd: cwd.clone() })?
+            close_remote_terminal(move terminal)
+            let trace = StreamFixture.log()
+            assert trace.requests.len() == 2 && trace.closed == [1, 2]
+            assert bw.text(trace.requests[0], "id") == id && bw.text(trace.requests[1], "id") == id
+            assert bw.text(bw.raw(trace.requests[0], "opts"), "cwd") == cwd && bw.text(trace.requests[1], "cwd") == cwd
+            assert LifecycleTrace.events().creates.len() == 1 && LifecycleTrace.events().saved == [id.clone()]
+            destroy_cloud(mut machine)?
+        }
+    }
+}

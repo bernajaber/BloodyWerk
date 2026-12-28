@@ -1,0 +1,119 @@
+/// A remote terminal owns exactly one stream. The consumer pumps the
+/// stream in its event loop and closes its owner even on early return.
+namespace sandbox
+
+priv struct OpenTerminal {
+    id: str
+    stream: PtyStream
+    pending: Vec<u8>
+    at_eof: bool = false
+}
+
+pub linear struct RemoteTerminal {
+    priv handle: u64
+    priv session: OpenTerminal
+}
+
+priv fn wait_terminal(handle: u64) -> OpenTerminal needs { RemoteStreams, TerminalEvents } fails { BoxError } {
+    let stream = PtyStream.new()
+    let start = RemoteStreams.now_ms()
+    let received: u64 = 0
+    for _ in 0..4096 {
+        if RemoteStreams.now_ms().saturating_sub(start) >= 15000 { break }
+        match RemoteStreams.receive(handle, 50)? {
+            .Waiting => ()
+            .Eof => {
+                // The last record of a newline-delimited stream may lack a
+                // trailing newline. Deliver the close after the open event.
+                if !stream.line.is_empty() { flush_pty_line(mut stream)? }
+                let .Some(id) = stream.id() else {
+                    fail BoxError { message: "Cloud terminal closed before opening.", status: 502 }
+                }
+                return OpenTerminal { id, stream: move stream, pending: [], at_eof: true }
+            }
+            .Bytes(bytes) => {
+                received += bytes.len()
+                if received > 1_048_576 { fail box_limit() }
+                // Process the acknowledgement first. Any data or exit in
+                // the same read belongs to the returned terminal.
+                let at: u64 = 0
+                while at < bytes.len() {
+                    let cut = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+                    let end = if cut == bytes.len() { cut } else { cut + 1 }
+                    stream.feed(bytes[at..end])?
+                    if stream.id() is .Some(id) {
+                        return OpenTerminal { id: id.clone(), stream: move stream, pending: bytes.slice(end, bytes.len()) }
+                    }
+                    at = end
+                }
+            }
+        }
+    }
+    fail BoxError { status: 504, message: "Cloud terminal did not open in time." }
+}
+
+pub fn remote_terminal(options: RemoteOptions, id: str, terminal: BoxTerminal) -> RemoteTerminal
+    needs { RemoteTransport, RemoteStreams, TerminalEvents } fails { BoxError } {
+    if !box_path(options.workdir, terminal.cwd) || !window_size(terminal.size) { fail invalid_box("Invalid terminal options") }
+    let _ = check_box_env(terminal.env)?
+    let doc = "{\"id\":${remote_box_id(id)?},\"cwd\":${bw.q(terminal.cwd)},"
+    doc.push("\"cols\":${terminal.size.cols},\"rows\":${terminal.size.rows}")
+    if !terminal.env.is_empty() { doc.push(",\"env\":${std.json.encode(terminal.env)}") }
+    doc.push("}")
+    let handle = remote_opened(RemoteStreams.open(.Terminal, doc)?)?
+    let opened = try wait_terminal(handle)
+    if opened.is_err() { RemoteStreams.close(handle) }
+    RemoteTerminal { handle, session: opened? }
+}
+
+pub fn RemoteTerminal.pump(mut terminal: RemoteTerminal, budget_ms: u64 = 50) -> bool
+    needs { RemoteStreams, TerminalEvents } fails { BoxError } {
+    if terminal.session.stream.id().is_none() { return false }
+    if terminal.session.at_eof {
+        terminal.session.stream.finish()?
+        return false
+    }
+    if !terminal.session.pending.is_empty() {
+        terminal.session.stream.feed(terminal.session.pending)?
+        terminal.session.pending.clear()
+    } else {
+        let next = try RemoteStreams.receive(terminal.handle, std.num.min<u64>(1000, budget_ms))
+        if next.is_err() {
+            terminal.session.stream.finish()?
+            return false
+        }
+        match next? {
+            .Waiting => return true,
+            .Eof => terminal.session.stream.finish()?,
+            .Bytes(bytes) => {
+                if bytes.len() > 1_048_576 {
+                    terminal.session.stream.finish()?
+                    fail box_limit()
+                }
+                terminal.session.stream.feed(bytes)?
+            }
+        }
+    }
+    terminal.session.stream.id().is_some()
+}
+
+pub fn RemoteTerminal.write(terminal: RemoteTerminal, data: str) -> bool needs { RemoteStreams } {
+    if terminal.session.stream.id().is_none() || data.len() > 1_048_576 { return false }
+    let doc = "{\"ptyId\":${bw.q(terminal.session.id)},\"data\":${bw.q(data)}}"
+    (try RemoteStreams.input(.Write, doc)).is_ok()
+}
+
+pub fn RemoteTerminal.resize(terminal: RemoteTerminal, size: TerminalSize) -> bool needs { RemoteStreams } {
+    if terminal.session.stream.id().is_none() || !window_size(size) { return false }
+    let doc = "{\"ptyId\":${bw.q(terminal.session.id)},\"cols\":${size.cols},\"rows\":${size.rows}}"
+    (try RemoteStreams.input(.Resize, doc)).is_ok()
+}
+
+pub fn close_remote_terminal(move terminal: RemoteTerminal) needs { RemoteStreams } {
+    let RemoteTerminal { handle, session } = move terminal
+    defer RemoteStreams.close(handle)
+    if session.stream.id().is_some() {
+        // Closing the local response is still required if the peer has gone.
+        RemoteStreams.input(.Kill, "{\"ptyId\":${bw.q(session.id)}}") catch { BoxError { .. } => return }
+    }
+}
