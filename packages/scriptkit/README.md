@@ -172,7 +172,8 @@ status footer and output capture. A handoff gives the job ID and up to
 32,000 bytes of initial output. Use the following operations inside
 `run_script` during that turn.
 
-- `bg.list()` lists active commands. `bg.status(id)` peeks at a bounded tail.
+- `bg.list()` lists active commands and retained background scripts.
+  `bg.status(id)` peeks at a bounded command tail or a script result.
 - `await bg.wait(id, ms?)` waits up to the remaining script budget and
   returns output since the previous read. A user message wakes the first
   wait. Foreground `sh` continues until it finishes or reaches its deadline.
@@ -198,6 +199,31 @@ session closure. A settings or workspace change drops the live registry.
 There is no cross-turn job handle or durable background log. The host
 supports the literal delay `await new Promise(r => setTimeout(r, 100))`
 without evaluating an arbitrary callback.
+
+## Background scripts
+
+In an eligible local turn, set `background: true` on a `run_script` request
+to receive a `scriptId`. A later foreground script in that turn can call
+`await bg.wait(scriptId, 5000)`, `bg.status(scriptId)` or `bg.stop(scriptId)`.
+The host advances statements between foreground steps and while waiting
+on supervised commands, timers and other scripts. A blocking model or tool
+call can delay the next step. The elapsed time still counts toward the
+script deadline.
+
+A background script can use simple local declarations, expressions,
+`log`, `return` and `throw`. Only top-level `sh`, `bg.wait` and literal promise
+timers can suspend. Each command goes through a fresh permission check.
+Only an inspection or sleep that can run without a new approval can start.
+Requests for `fs.*`, history, session state, catalog tools, nested commands
+and arbitrary callbacks are refused. A foreground wait can wake on a user
+message. A background script waiting on another script keeps waiting.
+
+The turn retains up to twelve script records with up to four running.
+Each script has an 8 MiB data budget and a 256 KiB result limit. Status
+includes the last 50 retained log entries and any detached commands still
+running. Stopping the script closes its current command. Already detached
+commands remain available for an explicit stop. Closing the turn clears
+all scripts, logs and commands.
 
 ## Catalog calls and approvals
 
@@ -277,7 +303,7 @@ sandbox operation can finish after the script's deadline. Values have
 copy semantics, Unicode scalar indexing, finite numeric arithmetic and no
 prototype chain. This subset omits the host JavaScript VM, arbitrary
 functions, TypeScript annotations, dynamic imports, durable session state,
-unregistered namespaces, arbitrary shell commands, background scripts
+unregistered namespaces, arbitrary shell commands, persistent background scripts
 and cross-thread loading. Unsupported calls fail explicitly.
 
 ## Verification
