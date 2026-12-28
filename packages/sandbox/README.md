@@ -87,6 +87,17 @@ clip at 2,000 bytes, keeping valid UTF-8 boundaries. Read and list pages reserve
 39,872 bytes for their rows and give continuation offsets when needed. Limits
 refer to decoded text before JSON escaping.
 
+For a selection of project folders the host can pass
+`FileContext { cwd, policy, folders: .Some(["api", "web"]) }` to
+`execute_in_session`. Select one to 32 existing, distinct child directories.
+One child becomes the file root. With multiple children, prefix file paths
+with a folder name. A root listing or search then visits the selected folders
+in host order, sorting within each one. All selections share the ordinary
+traversal and result limits. A listing under `web` omits the `web/` prefix.
+An empty selection fails. The default `.None` keeps the original workspace.
+This selection is for file tools only. The host must bind approval to the
+selection and use the effective single root when asking for a scheduling key.
+
 `read_file` recognizes PNG, JPEG, GIF and WebP by their leading bytes. It
 returns the description in `value.output` and one entry in `value.images` with
 `mediaType` and standard base64 `data`. The image limit of 3,750,000 bytes
