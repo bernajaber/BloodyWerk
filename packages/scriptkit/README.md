@@ -27,6 +27,9 @@ library's `std.os.Libc` service. Windows edits share the sandbox's
   tool, arguments and call order to a synchronous host callback. A callback
   can return a JSON value, bounded images, a denial or a suspension. The host
   checks the current account, policy and advertised tools for each call.
+- `execute_with_commands` also sends typed command requests through the host
+  callback. The host enables these explicitly with `definitions(policy, review, true)`.
+  A catalog namespace cannot request the same authority by name.
 - `history(input, events) -> str` is pure. These entry points take the
   current conversation's `CoreEvent[]` as JSON in `events`. Only the host
   chooses that event stream, the thread ID, project directory, app state
@@ -112,8 +115,8 @@ including compound arithmetic assignment and postfix `++ --`.
 
 ## File capabilities
 
-All workspace operations use fixed sandbox operations with `approved=false`.
-The script has no command, process, network or approval primitive.
+File helpers use fixed sandbox operations with `approved=false`.
+The host controls the workspace, approvals and process lifetime.
 
 - `fs.list(dir?, glob?)` returns sorted workspace-relative filenames.
   Additional pages are read internally up to 16 pages per list, 64 extra
@@ -132,6 +135,27 @@ The script has no command, process, network or approval primitive.
   Edits accept camelCase or snake_case keys. Each multi-edit is atomic for
   one file. A batch can report partial success. Under `ask` and `auto`
   use a separately approved direct tool. `read-only` and review reject writes.
+
+## Sandboxed commands
+
+Use `await sh(['cat', 'file name'], {cwd: 'sub', timeoutMs: 5000})` or
+`await sh('cat data')` in a local turn that offers both `run_script` and
+`run_command`. The result includes `ok`, `exitCode` and clean combined
+output. A nonzero exit returns a value with `ok: false`. The interpreter
+receives up to 1 MiB of captured bytes. Exceeding that cap stops the child
+and marks the result `truncated`. A shorter command deadline stops the
+process group and returns `timedOut` with a null exit code. The trace keeps
+the command subject, exit code and a bounded sample of the output.
+
+The host checks the live saved rules and exact command and folder before
+using the sandbox's fixed utility launcher. The ordinary interactive
+approval flow applies to gated actions. A prior mutation prevents replay.
+Literal vectors preserve empty arguments, quotes, dollar signs and backticks.
+Only data words of `echo` and `printf` accept literal line feeds. Shell
+syntax, interpreters, project tools and Git remain unavailable through
+`sh`. Review, read-only, child, bot, unattended, server, assigned and
+ephemeral turns have no scripted command access. Windows has no utility
+launcher. The one-shot and catalog-only interfaces also refuse `sh`.
 
 ## Catalog calls and approvals
 
@@ -210,7 +234,7 @@ sandbox operation can finish after the script's deadline. Values have
 copy semantics, Unicode scalar indexing, finite numeric arithmetic and no
 prototype chain. This subset omits the host JavaScript VM, arbitrary
 functions, TypeScript annotations, dynamic imports, durable session state,
-unregistered namespaces, shell commands, background
+unregistered namespaces, arbitrary shell commands, background
 jobs and cross-thread loading. Unsupported calls fail explicitly.
 
 ## Verification
