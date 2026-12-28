@@ -46,6 +46,10 @@ The catalog includes Stack, Rows, Row, Group, Section, Tabs, Text, Headline, Sta
 
 ## Page and guide versions
 
+For saved source, request `getCodeGuide` with the displayed thread and call IDs. Pass the matching `Artifact`, the reply value and the checkout root to `prose.saved_guide`. It checks the reference order, paths and ranges against the transcript and keeps only the excerpts for display. A single-checkout snapshot may prefix a path with the checkout folder name.
+
+Use `prose.draw_saved_guide` with a binding for the selected version. Each excerpt shows two lines of context on either side when available. Copy reads the captured text. File labels are inert, while explicit links in comments or diagrams use the caller's link handler. Discard a late reply when the selected call, thread or workspace changes. An unavailable snapshot should stay unavailable even when a file with the same name exists on disk.
+
 Build a `prose.ArtifactHistory.new()` when reducing the transcript. Count each non-steered user message as a new turn. Call `prose.record_artifact(mut history, tool, call_id, input_json, turn, index)` for each completed, successful presentation in order. The result is false for duplicate IDs, unsupported tools, inline views and unreadable inputs. The index references the host's message array. Rebuild it when the array changes, including after loading older messages.
 
 `prose.navigation(history, anchor_call_id, selected_call_id)` returns the displayed message index, title, version number, count, neighboring call IDs and a same-turn `superseded` flag. Store a selection per anchor. An empty selection displays the original card. Skip superseded cards in the transcript while retaining them for navigation. `prose.version_at(history, group, n)` finds a pinned version and follows the latest for zero or an unknown number. `prose.choice_text(page, nav)` produces a draft for choosing a page.
