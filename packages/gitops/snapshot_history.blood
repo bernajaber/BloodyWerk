@@ -1,0 +1,183 @@
+/// The index contains only object IDs and immutable, content-addressed patch
+/// names. It never supplies a checkout path or a path to pass to Git.
+namespace gitops
+
+priv const MAX_SNAPSHOT_PATCH: u64 = 64 * 1024 * 1024
+priv const MAX_SNAPSHOT_INDEX: u64 = 8 * 1024 * 1024
+
+@derive(std.Json)
+priv struct SnapshotTurn {
+    turn: u64,
+    at: u64,
+    commit: str,
+    tree: str,
+    patch: str = "",
+    bytes: u64 = 0,
+    squashed: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SnapshotHistory {
+    version: u64 = 1,
+    thread_id: str,
+    project_id: str,
+    host_id: str,
+    identity: str,
+    base: str,
+    branch: str,
+    turns: Vec<SnapshotTurn> = [],
+}
+
+priv struct SnapshotPatch {
+    hash: str = "",
+    data: Vec<u8> = [],
+}
+
+priv fn snapshot_error() -> Problem {
+    problem("Snapshot history is damaged or belongs to a different checkout. The original has been preserved.")
+}
+
+priv fn snapshot_thread_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 100 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn history_directory(state: str, thread: str, create: bool) -> str needs { std.sys.Fs } fails { Problem } {
+    let base = "$state/snapshots"
+    let dir = "$base/${digest(thread)}"
+    for path in [base, dir.clone()] {
+        if canonical(path)? != path { fail snapshot_error() }
+        if create {
+            std.sys.Fs.create_dir_mode(path, 0o700) catch {
+                std.sys.IoError { kind: .Exists, .. } => ()
+                e => fail io_problem(e)
+            }
+        }
+        let info = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return ""
+            e => fail io_problem(e)
+        }
+        if !(info.kind is .Dir) || (info.mode & 0o077) != 0 { fail snapshot_error() }
+    }
+    dir
+}
+
+priv fn valid_patch(turn: SnapshotTurn) -> bool {
+    if turn.patch == "" { return turn.bytes == 0 }
+    turn.patch.len() == 64 && std.enc.is_lower_hex(turn.patch) && turn.bytes > 0 && turn.bytes <= MAX_SNAPSHOT_PATCH
+}
+
+priv fn history_file(file: str) -> Option<SnapshotHistory> needs { std.sys.Fs } fails { Problem } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(file, MAX_SNAPSHOT_INDEX) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => fail snapshot_error()
+    }
+    let raw = data.to_str() catch { _ => fail snapshot_error() }
+    let saved = std.json.decode<SnapshotHistory>(raw) catch { _ => fail snapshot_error() }
+    if !bw.unique_json(raw) || saved.version != 1 || saved.project_id.is_empty() ||
+        !snapshot_thread_id(saved.thread_id) || saved.host_id.is_empty() ||
+        saved.identity.is_empty() || !valid_sha(saved.base) ||
+        saved.turns.len() > 10_000 { fail snapshot_error() }
+    let prior: u64 = 0
+    for t in saved.turns {
+        if t.turn == 0 || t.turn > 9_007_199_254_740_991 || (prior > 0 && t.turn != prior + 1) ||
+            !valid_sha(t.tree) || !valid_sha(t.commit) || !valid_patch(t) { fail snapshot_error() }
+        prior = t.turn
+    }
+    .Some(saved)
+}
+
+priv fn read_history(file: str, expected: SnapshotHistory) -> Option<SnapshotHistory>
+    needs { std.sys.Fs } fails { Problem } {
+    let .Some(saved) = history_file(file)? else { return .None }
+    if saved.project_id != expected.project_id || saved.thread_id != expected.thread_id ||
+        saved.host_id != expected.host_id || saved.identity != expected.identity { fail snapshot_error() }
+    .Some(saved)
+}
+
+/// An expired thread no longer has a binding. This hint can select an
+/// existing project ID only. The actual repository and owner must still
+/// match all the saved metadata and refs under the repository lock.
+pub fn snapshot_project(root: str, thread: str, host: str) -> str needs { std.sys.Fs } {
+    if !snapshot_thread_id(thread) { return "" }
+    let state = state_folder(root) ?? return ""
+    let dir = history_directory(state, thread, false) ?? return ""
+    if dir.is_empty() { return "" }
+    for leaf in ["index.json", "index.next.json"] {
+        let .Some(saved) = (history_file("$dir/$leaf") ?? return "") else { continue }
+        if saved.thread_id == thread && saved.host_id == host { return saved.project_id.clone() }
+        return ""
+    }
+    ""
+}
+
+priv fn write_snapshot_file(path: str, data: [u8]) needs { std.sys.Fs } fails { Problem } {
+    if canonical(path)? != path { fail snapshot_error() }
+    std.sys.Fs.write_durable(path, data, .Stable) catch { _ => fail problem("Could not save local snapshot history.") }
+}
+
+priv fn snapshot_delta(r: Repo, older: str, commit: str) -> SnapshotPatch needs { GitIO } fails { Problem } {
+    let result = run(r, ["diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
+        "--no-color", "--src-prefix=a/", "--dst-prefix=b/", older.clone(), commit.clone(), "--"])?
+    if result.status != .Code(0) || result.stdout.len() > MAX_SNAPSHOT_PATCH { fail problem("Cannot produce the turn patch.") }
+    if result.stdout.is_empty() { return SnapshotPatch {} }
+    let data = std.compress.gzip.compress(result.stdout)
+    if data.len() > MAX_SNAPSHOT_PATCH { fail problem("The compressed turn patch is too large.") }
+    SnapshotPatch { hash: std.enc.hex_32(std.crypto.sha256(data)), data }
+}
+
+priv fn patch_bytes(dir: str, turn: SnapshotTurn) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    if !valid_patch(turn) { fail snapshot_error() }
+    if turn.patch.is_empty() { return [] }
+    let packed = std.sys.Fs.read_regular_bounded_nofollow("$dir/${turn.patch}.patch.gz", turn.bytes) catch {
+        _ => fail snapshot_error()
+    }
+    if packed.len() != turn.bytes || std.enc.hex_32(std.crypto.sha256(packed.view_of())) != turn.patch { fail snapshot_error() }
+    std.compress.gzip.decompress(packed.view_of(), MAX_SNAPSHOT_PATCH) catch { _ => fail snapshot_error() }
+}
+
+priv fn snapshot_size(index: SnapshotHistory) -> u64 {
+    let bytes: u64 = 0
+    for t in index.turns { bytes += t.bytes }
+    bytes
+}
+
+priv fn append_snapshot(r: Repo, dir: str, mut index: SnapshotHistory, commit: str, tree: str, limit: u64)
+    needs { Disk, std.sys.Clock } fails { Problem } {
+    let n = index.turns.len()
+    let number = if n == 0 { 1 } else { index.turns[n - 1].turn + 1 }
+    let older = if n == 0 { index.base.clone() } else { index.turns[n - 1].commit.clone() }
+    let fresh = snapshot_delta(r, older, commit)?
+    index.turns.push(SnapshotTurn { turn: number, at: bw.now(), commit: commit.clone(), tree: tree.clone(),
+        patch: fresh.hash.clone(), bytes: fresh.data.len() })
+    let merged = SnapshotPatch {}
+    // The latest turn is always retained. A squashed patch is computed from
+    // the original base directly, so replay does not need any discarded ref.
+    while index.turns.len() > 1 && snapshot_size(index) > limit {
+        let _ = index.turns.remove(0) catch { NotFound => fail snapshot_error() }
+        merged = snapshot_delta(r, index.base, index.turns[0].commit)?
+        index.turns[0].patch = merged.hash.clone()
+        index.turns[0].bytes = merged.data.len()
+        index.turns[0].squashed = true
+    }
+    if index.turns.len() > 10_000 || number > 9_007_199_254_740_991 { fail problem("Too many turn snapshots.") }
+    if !merged.hash.is_empty() {
+        write_snapshot_file("$dir/${merged.hash}.patch.gz", merged.data)?
+    }
+    if !fresh.hash.is_empty() && index.turns[index.turns.len() - 1].patch == fresh.hash && fresh.hash != merged.hash {
+        write_snapshot_file("$dir/${fresh.hash}.patch.gz", fresh.data)?
+    }
+}
+
+priv fn remove_old_patches(dir: str, previous: SnapshotHistory, next: SnapshotHistory) needs { std.sys.Fs } {
+    let keep = Set.new<str>()
+    for turn in next.turns { let _ = keep.insert(turn.patch.clone()) }
+    for turn in previous.turns {
+        if !turn.patch.is_empty() && !keep.contains(turn.patch) { cleanup_file("$dir/${turn.patch}.patch.gz") }
+    }
+}
