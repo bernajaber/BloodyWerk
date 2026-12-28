@@ -1,0 +1,156 @@
+/// Consume recorded events in the same order as the upstream sign-in check.
+/// The reader receives a phase and an input boundary, never a shell command.
+namespace models
+
+@derive(Copy, Eq)
+pub enum ClaudePhase { Version, Status, Verify, Login, Picker }
+
+pub struct ClaudeRead {
+    pub phase: ClaudePhase,
+    pub timeout_ms: u64,
+    pub input: str = "",
+    pub close_stdin: bool = true,
+    pub environment: str = "{}",
+}
+
+pub struct ClaudeCapture {
+    pub stdout: str = "",
+    pub stderr: str = "",
+    pub code: i32 = 0,
+    pub elapsed_ms: u64 = 0,
+    pub failed_to_start: bool = false,
+}
+
+/// Supply only isolated transcripts. No production process adapter exists.
+pub service ClaudeTranscript {
+    fn canceled() -> bool
+    fn read(step: ClaudeRead) -> ClaudeCapture from {}
+    fn terminate()
+}
+
+priv fn cli_canceled() -> ClaudeCliError { cli_problem(.Canceled, "Claude sign-in was canceled.") }
+
+priv fn read_cli(step: ClaudeRead) -> ClaudeCapture needs { ClaudeTranscript } fails { ClaudeCliError } {
+    if ClaudeTranscript.canceled() { fail cli_canceled() }
+    let capture = ClaudeTranscript.read(step)
+    if ClaudeTranscript.canceled() {
+        ClaudeTranscript.terminate()
+        fail cli_canceled()
+    }
+    if capture.elapsed_ms >= step.timeout_ms {
+        ClaudeTranscript.terminate()
+        if step.phase == .Login {
+            fail cli_problem(.LoginTimedOut, "Claude sign-in timed out. Try connecting again.",
+                cli_login_detail("unknown", "${capture.stdout}${capture.stderr}"))
+        }
+        return ClaudeCapture { code: 1, stderr: "Timed out." }
+    }
+    if capture.failed_to_start {
+        if step.phase == .Version { fail cli_problem(.Missing, "Could not find Claude Code.") }
+        if step.phase == .Login {
+            fail cli_problem(.StartFailed, "Claude Code could not start.", cli_tail(capture.stderr))
+        }
+        return ClaudeCapture { code: 1, stderr: cli_tail(capture.stderr) }
+    }
+    if capture.stdout.len() > 16*1024*1024 || capture.stderr.len() > 16*1024*1024 {
+        fail cli_problem(.LoginFailed, "The recorded Claude Code output exceeded the capture limit.")
+    }
+    capture
+}
+
+priv fn cli_json_result(stdout: str) -> str {
+    let trimmed = stdout.trim()
+    if trimmed.starts_with("{") && bw.unique_json(trimmed) { return trimmed }
+    let result = "{}"
+    for raw in trimmed.lines() {
+        let line = raw.trim()
+        if line.starts_with("{") && bw.unique_json(line) { result = line.clone() }
+    }
+    result
+}
+
+priv fn cli_rejected(parsed: str, raw: ClaudeCapture) -> bool {
+    let status = bw.num(parsed, "api_error_status")
+    let name = bw.text(parsed, "api_error")
+    if status == 401 || status == 403 || bw.text(parsed, "api_error_type") == "authentication_error" ||
+        name == "authentication_failed" || name == "no_credential" || bw.text(parsed, "error") == "authentication_failed" {
+        return true
+    }
+    let message = std.text.ascii_lower_str("${bw.text(parsed, "result")}\n${raw.stderr}\n${raw.stdout}")
+    for marker in ["failed to authenticate", "oauth expired", "oauth session expired", "oauth access token is invalid",
+        "authentication_error", "authentication_failed", "invalid_grant", "invalid_token", "not logged in", "please run /login"] {
+        if message.contains(marker) { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum VerificationKind { Accepted, Rejected, Inconclusive }
+
+priv struct CliVerification { kind: VerificationKind, detail: str = "" }
+
+priv fn verify_cli() -> CliVerification needs { ClaudeTranscript } fails { ClaudeCliError } {
+    let raw = read_cli(ClaudeRead { phase: .Verify, timeout_ms: 20_000 })?
+    let parsed = cli_json_result(raw.stdout)
+    let detail = cli_tail(first(bw.text(parsed, "result"), first(raw.stderr.trim(), raw.stdout.trim())))
+    if cli_rejected(parsed, raw) { return CliVerification { kind: .Rejected, detail } }
+    let status = bw.num(parsed, "api_error_status")
+    if (raw.code == 0 && !bw.flag(parsed, "is_error")) || status == 404 || status == 429 || status >= 500 {
+        return CliVerification { kind: .Accepted }
+    }
+    CliVerification { kind: .Inconclusive, detail }
+}
+
+pub struct ClaudeReview {
+    pub previous: Option<ClaudeAccountLabel> = .None,
+    pub interactive: bool = true,
+    pub checked_at: u64 = 0,
+}
+
+priv fn cli_status() -> str needs { ClaudeTranscript } fails { ClaudeCliError } {
+    let result = read_cli(ClaudeRead { phase: .Status, timeout_ms: 8_000 })?
+    result.stdout
+}
+
+/// A hard rejection permits one fresh attempt. Unclear verification never
+/// requests interactive login and successful reconnects skip the old status.
+pub fn review_claude_connection(review: ClaudeReview) -> ClaudeAccountLabel
+    needs { ClaudeTranscript } fails { ClaudeCliError } {
+    let version = read_cli(ClaudeRead { phase: .Version, timeout_ms: 8_000 })?
+    check_cli_version(version.stdout)?
+    let dir = if review.previous is .Some(old) { old.config_dir.clone() } else { "" }
+    if review.previous is .None || !review.interactive {
+        let before = cli_status()?
+        match try cli_account(before, dir, review.checked_at) {
+            .Ok(label) => {
+                let check = verify_cli()?
+                if check.kind == .Accepted { return label }
+                if check.kind == .Inconclusive {
+                    fail cli_problem(.LoginFailed, "Could not verify your Claude Code session. Check your connection and try again.", check.detail)
+                }
+                if !review.interactive {
+                    fail cli_problem(.LoginFailed, "Claude Code’s session was rejected.", check.detail)
+                }
+            }
+            .Err(err) => { if !review.interactive { fail err } }
+        }
+    }
+    let login = read_cli(ClaudeRead { phase: .Login, timeout_ms: 300_000 })?
+    let detail = cli_login_detail("${login.code}", "${login.stdout}${login.stderr}")
+    if login.code != 0 {
+        fail cli_problem(.LoginFailed, "Claude sign-in failed. Claude Code stopped before you finished signing in. Try again.", detail)
+    }
+    let after = cli_status()?
+    if !cli_status_valid(after) {
+        fail cli_problem(.LoginIncomplete, "Claude sign-in did not finish. Claude Code closed without saying whether you’re signed in. Try again.", detail)
+    }
+    let label = cli_account(after, dir, review.checked_at)?
+    let check = verify_cli()?
+    if check.kind != .Accepted {
+        let message = if check.kind == .Rejected {
+            "Claude sign-in finished, but the session was rejected. Run `claude auth login` and try again."
+        } else { "Claude sign-in finished, but we could not verify the session. Check your connection and try again." }
+        fail cli_problem(.LoginFailed, message, first(check.detail, detail))
+    }
+    label
+}
