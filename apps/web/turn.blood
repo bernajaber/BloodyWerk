@@ -7,6 +7,7 @@ priv struct Turn {
     issued: bool = false
     stopping: bool = false
     observed: bool = false
+    preview_complete: bool = false
     status: str = ""
     requested_thread: str = ""
     attempt: u64 = 0
@@ -143,45 +144,87 @@ priv struct Stream {
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     headers: bool = false
     done: bool = false
+    rejected: bool = false
+    skip_frame: bool = false
     first: u64 = 0
     scan: u64 = 0
     data: str = ""
 }
 
-/// Shared event streams also carry other thread, account and settings notices.
-/// Associate a new thread only after seeing this request's own turn.started.
-priv fn observe(mut turn: Turn, data: str) {
-    if !bw.unique_json(data) || bw.text(data, "name") != "event" { return }
-    let row = bw.raw(data, "payload")
-    let id = bw.text(row, "sessionId")
-    if !identifier(id) || (!turn.thread.is_empty() && id != turn.thread) { return }
-    let seq = std.num.parse_u64(bw.raw(row, "seq")) ?? std.u64.MAX
+/// The server groups core events into arrays. Earlier servers sent one
+/// row per frame. Ignore malformed or unrelated rows independently.
+priv fn observe(mut turn: Turn, data: str, token: str) fails { Error } {
+    if !turn.active || turn.preview_complete || !bw.unique_json(data) || bw.text(data,"name") != "event" { return }
+    if reflected_token(data,token) { fail empty_result() }
+    let value = bw.raw(data,"payload")
+    if value.starts_with("[") {
+        for row in bw.items(value) {
+            if turn.preview_complete { break }
+            if row.starts_with("{") { observe_event(mut turn,row,token)? }
+        }
+    } else if value.starts_with("{") { observe_event(mut turn,value,token)? }
+}
+
+priv fn observe_event(mut turn: Turn, row: str, token: str) fails { Error } {
+    let id = bw.text(row,"sessionId")
+    if !identifier(id) || (!turn.thread.is_empty() && id != turn.thread) || bw.flag(row,"withdrawn") { return }
+    let seq = std.num.parse_u64(bw.raw(row,"seq")) ?? std.u64.MAX
     if seq > LAST_SEQUENCE { return }
-    let kind = bw.text(row, "type")
+    let kind = bw.text(row,"type")
     if !turn.observed {
-        if kind != "turn.started" || bw.text(row, "text") != turn.prompt { return }
-        if !turn.project.is_empty() && bw.text(row, "projectId") != turn.project { return }
+        if kind != "turn.started" || bw.text(row,"text") != turn.prompt { return }
+        if !turn.project.is_empty() && bw.text(row,"projectId") != turn.project { return }
         turn.observed = true
         turn.thread = id
-        turn.model = bw.text(bw.raw(bw.raw(row, "runtime"), "model"), "id")
-    } else if seq <= turn.last_seq { return }
-    turn.last_seq = seq
-    if kind == "model.status" {
-        let limit = bw.num(row,"maxAttempts")
-        let attempt = bw.num(row,"attempt")
-        if attempt > 0 && attempt <= limit && limit <= 100 {
+        turn.model = clipped(bw.text(bw.raw(bw.raw(row,"runtime"),"model"),"id"),200)
+        turn.last_seq = seq
+        return
+    }
+    if seq <= turn.last_seq { return }
+    match kind {
+        "turn.started" | "turn.finished" => turn.preview_complete = true
+        "model.status" => {
+            let limit = bw.num(row,"maxAttempts")
+            let attempt = bw.num(row,"attempt")
+            if attempt == 0 || attempt > limit || limit > 100 { return }
             turn.attempt = attempt
             turn.max_attempts = limit
         }
+        "context.updated" => {
+            let tokens = std.num.parse_u64(bw.raw(row,"contextTokens")) ?? return
+            if tokens > LAST_SEQUENCE { return }
+            turn.context = tokens
+        }
+        "assistant.delta" | "assistant.message" => {
+            if !bw.raw(row,"text").starts_with("\"") { return }
+            let text = bw.text(row,"text")
+            let retained: u64 = if kind == "assistant.delta" { turn.answer.len() } else { 0 }
+            if retained + text.len() > MIB { fail empty_result() }
+            turn.attempt = 0
+            if retained == 0 { turn.answer = text } else { turn.answer.push(text) }
+            // A bearer can also be split between consecutive delta frames.
+            let start = retained.saturating_sub(token.len())
+            let size = turn.answer.len()
+            if !token.is_empty() && std.bytes.find(turn.answer,start,size,token) < size {
+                turn.answer.clear()
+                fail empty_result()
+            }
+        }
+        _ => return
     }
-    if kind == "context.updated" { turn.context = bw.num(row,"contextTokens") }
-    if kind == "assistant.delta" || kind == "assistant.message" { turn.attempt = 0 }
-    if turn.answer.len() >= MIB { return }
-    if kind == "assistant.delta" { turn.answer.push(bw.text(row, "text")) }
-    if kind == "assistant.message" { turn.answer = bw.text(row, "text") }
+    turn.last_seq = seq
 }
 
-priv fn stream_received(mut feed: Stream, mut turn: Turn) fails { Error } {
+priv fn stream_received(mut feed: Stream, mut turn: Turn, token: str = "", publish: bool = true) fails { Error } {
+    stream_frames(mut feed,mut turn,token,publish)?
+    if feed.first >= 64 * 1024 {
+        feed.bytes.consume(feed.first)
+        feed.scan -= feed.first
+        feed.first = 0
+    }
+}
+
+priv fn stream_frames(mut feed: Stream, mut turn: Turn, token: str, publish: bool) fails { Error } {
     let bytes = feed.bytes.view_of()
     if bytes.len() > 8 * MIB { fail empty_result() }
     if !feed.headers {
@@ -194,13 +237,21 @@ priv fn stream_received(mut feed: Stream, mut turn: Turn) fails { Error } {
     while feed.scan < bytes.len() {
         let end = std.bytes.find_byte(bytes, feed.scan, bytes.len(), '\n')
         if end - feed.first > MIB { fail empty_result() }
-        if end == bytes.len() { feed.scan = end; break }
+        if end == bytes.len() {
+            if !publish { feed.skip_frame = true }
+            feed.scan = end
+            break
+        }
         let line = std.bytes.to_str(bytes[feed.first..end]) catch { _ => fail empty_result() }
         feed.first = end + 1
         feed.scan = feed.first
         if line.is_empty() || line == "\r" {
-            if !feed.data.is_empty() { observe(mut turn, feed.data); feed.data.clear() }
+            if publish && !feed.skip_frame && !feed.data.is_empty() { observe(mut turn,feed.data,token)? }
+            feed.skip_frame = false
+            feed.data.clear()
         } else if line.starts_with("data:") {
+            if !publish { feed.skip_frame = true }
+            if feed.skip_frame { continue }
             if !feed.data.is_empty() { feed.data.push("\n") }
             feed.data.push(line[5..].trim())
             if feed.data.len() > MIB { fail empty_result() }
@@ -210,7 +261,7 @@ priv fn stream_received(mut feed: Stream, mut turn: Turn) fails { Error } {
 
 /// The conversation remains usable if a reverse proxy disables SSE. A missing
 /// preview cannot replace the authoritative, separately authenticated result.
-priv fn read_events(mut child: std.sys.PipeChild, mut feed: Stream, mut turn: Turn, wait_ns: u64)
+priv fn read_events(mut child: std.sys.PipeChild, mut feed: Stream, mut turn: Turn, wait_ns: u64, token: str)
     needs { std.sys.Process }
 {
     if feed.done { return }
@@ -220,8 +271,15 @@ priv fn read_events(mut child: std.sys.PipeChild, mut feed: Stream, mut turn: Tu
             std.sys.IoError { .. } => { feed.done = true; turn.stream = false; return }
         }
         if n == 0 { feed.done = true; turn.stream = false; return }
-        stream_received(mut feed, mut turn) catch {
-            Error { .. } => { feed.done = true; turn.stream = false; return }
+        let publish = turn.issued
+        stream_received(mut feed,mut turn,token,publish) catch {
+            e => {
+                feed.rejected = e.code == 401
+                feed.done = true
+                turn.stream = false
+                return
+            }
         }
+        if turn.preview_complete { feed.done = true; return }
     }
 }
