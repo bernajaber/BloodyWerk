@@ -9,6 +9,7 @@ priv struct MemoryFixture {
     observer: Vec<str> = []
     history: str
     log: str
+    index_calls: u64 = 0
 }
 
 priv fn memory_call(name: str, id: str, tokens: u64, label: str = "") -> str {
@@ -50,14 +51,42 @@ priv fn drive_memory(h: Home, mut r: Run, outputs: Vec<str>, cursor: std.sync.At
     provide { WorkspaceTools, FixtureMemoryTools(outputs,cursor) } { drive(h,mut r)? }
 }
 
+priv layer FixtureObserverIndex(calls: std.sync.Atomic<u64>): ObserverIndex {
+    fn read(_root: str, _cwd: str, _thread: str, _project: str, _group: str) -> str {
+        let _ = calls.fetch_add(1,std.sync.Ordering.AcqRel)
+        bw.ok(bw.q("## Long-term\n- huge memory dump"))
+    }
+}
+
+priv fn run_memory_fixture(h: Home, mut r: Run, outputs: Vec<str>, cursor: std.sync.Atomic<u64>,
+    calls: std.sync.Atomic<u64>, settle: bool) -> str needs { Runtime } fails { Problem } {
+    drive_memory(h,mut r,outputs,cursor)?
+    let result = finalize_run(h,mut r)?
+    if settle {
+        if !keep_observations(r) || committed_history(h,r).is_empty() {
+            fail problem("Expected a persistent session eligible for after-turn observation.")
+        }
+        provide { FixtureObserverIndex(calls) } { settle_with_index(h,mut r) }
+    }
+    result
+}
+
 priv fn memory_fixture(h: Home, listener: std.os.Fd, prompt: str, window: u64,
     replies: Vec<str>, outputs: Vec<str>, off: bool = false,
-    policy: context.MemoryPolicy = context.MemoryPolicy {}, separate: str = "", observer_calls: u64 = 1) -> MemoryFixture
+    policy: context.MemoryPolicy = context.MemoryPolicy {}, separate: str = "", observer_calls: u64 = 1,
+    settle: bool = false) -> MemoryFixture
     needs { Runtime, std.r#test.Asserts } fails { Problem } {
     let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail problem("No local fixture port.") }
     let opts = bw.put(turn_options(port,prompt),"contextLimit","$window")
-    opts = bw.put(opts,"ephemeral","true")
-    let r = prepare(h,bw.id(),normalize_options(opts)?,bw.id())?
+    if !settle { opts = bw.put(opts,"ephemeral","true") }
+    let id = if settle { new_thread(h,opts)? } else { bw.id() }
+    let r = if settle {
+        // Persistent turns acquire a lease before preparation, creating the
+        // private turn directory that the after-turn observer must use.
+        let lock = lock_thread(h,id)?
+        defer std.sys.Fs.Lock.release(move lock)
+        prepare(h,id,normalize_options(opts)?,bw.id())?
+    } else { prepare(h,id,normalize_options(opts)?,bw.id())? }
     r.memory.policy = policy
     if off {
         r.options = bw.put(r.options,"memoryOff","true")
@@ -73,17 +102,18 @@ priv fn memory_fixture(h: Home, listener: std.os.Fd, prompt: str, window: u64,
         r.system_prompt = context.system(r.options,h.cwd,"{}",r.tools)
     }
     let cursor = std.sync.Atomic.new<u64>(0)
+    let calls = std.sync.Atomic.new<u64>(0)
     let done = std.sync.Atomic.new<u32>(0)
     scope {
         let server = fork {
             if separate.is_empty() { serve_steps(listener,replies,done) } else { memory_replies(listener,replies,separate,done) }
         }
-        let attempted = try drive_memory(h,mut r,outputs,cursor)
+        let attempted = try run_memory_fixture(h,mut r,outputs,cursor,calls,settle)
         done.store(1,std.sync.Ordering.Release)
         let requests = server.join_ok()
-        if attempted is .Err(e) { fail e }
-        let result = finalize_run(h,mut r)?
-        let captured = MemoryFixture { result, history:core.array(r.turn.messages), log:r.memory.record.clone() }
+        let result = match attempted { .Err(e) => fail e, .Ok(value) => value }
+        let captured = MemoryFixture { result, history:core.array(r.turn.messages), log:r.memory.record.clone(),
+            index_calls:calls.load(std.sync.Ordering.Acquire) }
         std.r#test.assert_msg(cursor.load(std.sync.Ordering.Acquire) == outputs.len(),r.turn.error)
         for request in requests {
             let body = request_body(request)
@@ -169,18 +199,36 @@ test "Provider context overflow forces private observation once and rejects a re
         let listener = fixture_listener()?
         defer std.sys.Net.close_quiet(move listener)
         let observer = text_reply("<observations>\n* 🔴 Agent ran a tool\n</observations>")
+        let policy = context.MemoryPolicy { after_percent:100,observe_percent:100,wait_percent:100 }
         let recovered = memory_fixture(h,listener,"go",100000,[
-            memory_call("ping","c1",10),memory_overflow(),observer.clone(),text_reply("Recovered!")
-        ],["pong"])?
+            memory_call("ping","c1",10),memory_overflow(),text_reply("Recovered!")
+        ],["pong"],false,policy,observer,1,true)?
         assert bw.text(recovered.result,"status") == "completed" && bw.text(recovered.result,"text") == "Recovered!"
-        assert recovered.observer.len() == 1 && recovered.agent.len() == 3
+        assert recovered.index_calls == 0 && recovered.observer.len() == 1 && recovered.agent.len() == 3
         assert !recovered.observer[0].contains("DURABLE FACTS") && !recovered.observer[0].contains("huge memory dump")
         assert recovered.agent[2].contains("Agent ran a tool") && !recovered.agent[2].contains("\"tool_call_id\":\"c1\"")
         let failed = memory_fixture(h,listener,"go again",100000,[
-            memory_call("ping","c1",10),memory_overflow(),observer,memory_overflow()
-        ],["pong"])?
+            memory_call("ping","c1",10),memory_overflow(),memory_overflow()
+        ],["pong"],false,policy,observer,1,true)?
         assert bw.text(failed.result,"status") == "context-full"
         assert failed.observer.len() == 1 && failed.agent.len() == 3
+        assert failed.index_calls == 0
+    }
+}
+
+test "The same long term callback runs once on eligible after turn observation" {
+    provide { GitTestHost, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-observer-index")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let observer = text_reply("<observations>\n* 🟡 complete\n</observations>")
+        let trial = memory_fixture(h,listener,"go",100000,[text_reply("Done.")],[],false,
+            context.MemoryPolicy { after_percent:0 },observer,1,true)?
+        assert trial.index_calls == 1 && trial.observer.len() == 1
+        assert trial.observer[0].contains("DURABLE FACTS") && trial.observer[0].contains("huge memory dump")
+        assert !trial.result.contains("huge memory dump") && !trial.history.contains("huge memory dump")
     }
 }
 
@@ -247,13 +295,16 @@ test "Tiny steps below the wait threshold do not observe again after a resume" {
         let h = isolated_home(tmp.path())?
         let listener = fixture_listener()?
         defer std.sys.Net.close_quiet(move listener)
+        let policy = context.MemoryPolicy { after_percent:100,fresh_percent:10 }
+        let observer = text_reply("<observations>\n* 🟡 small step\n</observations>")
         let run = memory_fixture(h,listener,"go",200000,[
-            memory_call("ping","c0",170000),text_reply("<observations>\n* 🟡 small step\n</observations>"),
+            memory_call("ping","c0",170000),
             memory_call("ping","c1",150000),memory_call("ping","c2",150000),memory_call("ping","c3",150000),
             text_reply("Done.")
-        ],["pong","pong","pong","pong"])?
+        ],["pong","pong","pong","pong"],false,policy,observer,1,true)?
         assert bw.text(run.result,"status") == "completed" && run.observer.len() == 1
-        assert run.agent.len() == 5 && bw.num(run.log,"covers") == 3
+        assert run.agent.len() == 5 && bw.num(run.log,"covers") == 3 && run.index_calls == 0
+        checked_resume(run.result)
     }
 }
 
