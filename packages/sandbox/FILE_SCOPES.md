@@ -179,3 +179,34 @@ Outside grants apply only to text. Listing, search and image reads stay
 inside the original project. The entry point provides no writes, commands,
 catalog, history, background job or cross-invocation state. The normal
 application host does not register additional folders implicitly.
+
+## Private provider utilities
+
+`DiskBoxes` supplies file operations alone unless the host also installs
+`DiskUtilities` and the native process service. The box provider is a
+trusted storage capability. The embedding host authorizes guest file
+operations before dispatch. The supplied file context identifies the
+project and applies the command policy when utilities are installed.
+
+This adapter accepts one foreground utility at a time in the guest
+workspace root. It supports
+`echo`, `printf`, `true`, `false`, `sleep` and a single-file `cat`.
+The regular launcher validates the request again under the host's policy.
+Shell syntax, caller environment overrides and operations requiring a fresh
+approval are unavailable.
+
+A file read uses the immutable block selected at launch. The adapter
+checks that block again before returning its bytes. It holds file output
+until the utility succeeds so private block names cannot appear in a
+diagnostic. Other commands can stream complete sanitized lines before
+exit. Polling checks the current box generation. Stop, restart or deletion
+invalidates the old handle. The caller must release the process on every
+exit path. The foreground runner and provider teardown do this automatically.
+The longest allowed lifetime is ten minutes, including for a request
+without a shorter deadline.
+
+The tests exercise native utilities directly and through a test-only
+loopback peer. They cover a nonzero status from `false`, cancellation on
+output, a silent sleep interrupted after 150 ms and a timeout. The exact
+upstream shell sequence and `exit 7` remain separate synthetic traces.
+No interactive terminal or shell is provisioned.

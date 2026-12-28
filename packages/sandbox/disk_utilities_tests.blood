@@ -1,0 +1,152 @@
+namespace sandbox
+
+priv struct OperationLog {
+    text: str = ""
+    stop_at: u64 = 0
+    interrupt: bool = false
+}
+
+priv service UtilityListener {
+    fn take() -> str
+    fn interrupt_next()
+    fn stop_at(at: u64)
+}
+
+priv layer CaptureUtility: BoxListener, UtilityListener needs { std.sys.Clock } {
+    let trace: std.sync.Mutex<OperationLog> = std.sync.Mutex.new<OperationLog>(OperationLog {})
+    fn take() -> str {
+        trace.with { mut log =>
+            let text = log.text.clone()
+            log = OperationLog {}
+            text
+        }
+    }
+    fn interrupt_next() { trace.with { mut log => log.interrupt = true } }
+    fn stop_at(at: u64) { trace.with { mut log => log.stop_at = at } }
+    fn chunk(text: str) { trace.with { mut log => log.text.push(text) } }
+    fn aborted() -> bool {
+        trace.with { log =>
+            (log.interrupt && !log.text.is_empty()) || (log.stop_at != 0 && std.sys.Clock.now() >= log.stop_at)
+        }
+    }
+}
+
+priv fn fixture_utility(command: str, timeout_ms: u64 = 3000) -> BoxRun {
+    BoxRun { invocation: .Command(command.clone()), cwd: MEMORY_WORKDIR.clone(), timeout_ms }
+}
+
+priv fn exercise_utilities(id: str, invoke: BoxRun -> Result<BoxOutput,BoxError>) -> bool
+    needs { std.sys.Clock, std.sys.Env, UtilityListener, std.r#test.Asserts } fails { BoxError } {
+    let first = fixture_utility(r#"printf "alpha\nbeta\n""#)
+    let success = invoke(first) catch {
+        BoxError { kind, status, message } => {
+            if std.os.linux() && message.contains("No unsandboxed retry.") {
+                assert std.sys.Env.var("BW_TEST_REQUIRE_SANDBOX") != .Some("1")
+                return false
+            }
+            fail BoxError { kind, status, message }
+        },
+    }
+    assert success.exit_code == .Some(0) && !success.timed_out && !success.truncated
+    assert success.stdout == "alpha\nbeta\n" && success.stdout == UtilityListener.take()
+    let read = invoke(fixture_utility("cat reports/note"))?
+    assert read.exit_code == .Some(0) && read.stdout == "résumé 🍐\nlast line"
+    assert UtilityListener.take() == read.stdout && !read.stdout.contains(id)
+    let unsuccessful = invoke(fixture_utility("false"))?
+    assert unsuccessful.exit_code == .Some(1) && unsuccessful.stdout.is_empty() && !unsuccessful.timed_out
+    assert UtilityListener.take().is_empty()
+    UtilityListener.interrupt_next()
+    let partial_result = invoke(fixture_utility("echo ready"))?
+    assert partial_result.exit_code != .Some(0) && !partial_result.timed_out
+    assert partial_result.stdout == "ready\n" && UtilityListener.take() == partial_result.stdout
+    let began = std.sys.Clock.now()
+    UtilityListener.stop_at(began + 150_000_000)
+    let stopped = invoke(fixture_utility("sleep 10", 0))?
+    let elapsed = std.sys.Clock.now() - began
+    assert elapsed >= 150_000_000 && elapsed < 5_000_000_000
+    assert !stopped.timed_out && stopped.exit_code != .Some(0)
+    assert UtilityListener.take().is_empty()
+    let timed = invoke(fixture_utility("sleep 10", 150))?
+    assert timed.timed_out && timed.exit_code.is_none()
+    assert invoke(fixture_utility("true"))?.exit_code == .Some(0)
+    true
+}
+
+test "Private disk provider streams sanitized utility output once and reaps aborted, timed out and unsuccessful children" {
+    provide { std.sys.Host, std.os.Libc, FileSession } {
+        let tmp = std.r#test.TempDir.with_prefix("disk-utilities")?
+        defer tmp.close_quiet()
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let profile = "$root/private"
+        let ctx = FileContext { cwd: "$root/project", policy: "auto" }
+        std.sys.Fs.create_dir_mode(profile, 0o700)?
+        std.sys.Fs.create_dir_mode(ctx.cwd, 0o700)?
+        provide { DiskBoxes(ctx, profile), DiskUtilities, CaptureUtility } {
+            let create = BoxCreate {}
+            create.labels.insert("suite", "contract-exec")
+            let id = BoxProvider.create(create)?
+            BoxProvider.write_file(id, "/workspace/reports/note", "résumé 🍐\nlast line")?
+            let ready = exercise_utilities(id) { request => try local_box_run(id, request) }?
+            if ready {
+                let program = BoxRun { invocation: .Program { file: "echo", args: ["line 1\nline 2", "🍐"] } }
+                let lines = local_box_run(id, program)?
+                assert lines.stdout == "line 1\nline 2 🍐\n" && UtilityListener.take() == lines.stdout
+                let handle = BoxProcesses.open(id, fixture_utility("sleep 10"))?
+                assert (try BoxProcesses.open(id, fixture_utility("true"))).is_err()
+                BoxProvider.stop(id)?
+                BoxProvider.start(id)?
+                assert (try BoxProcesses.poll(handle, 1)).is_err()
+                BoxProcesses.release(handle)
+                assert local_box_run(id, fixture_utility("true"))?.exit_code == .Some(0)
+            }
+            BoxProvider.destroy(id)?
+        }
+        assert std.sys.Fs.list(profile)?.is_empty() && std.sys.Fs.list(ctx.cwd)?.is_empty()
+    }
+}
+
+test "Private utility permissions remain bound to one box, a live file and the host policy" {
+    provide { std.sys.Host, std.os.Libc, FileSession } {
+        let tmp = std.r#test.TempDir.with_prefix("disk-utility-scope")?
+        defer tmp.close_quiet()
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let profile = "$root/private"
+        let ctx = FileContext { cwd: "$root/project", policy: "auto" }
+        std.sys.Fs.create_dir_mode(profile, 0o700)?
+        std.sys.Fs.create_dir_mode(ctx.cwd, 0o700)?
+        provide { DiskBoxes(ctx, profile), DiskUtilities, CaptureUtility } {
+            let id = BoxProvider.create(BoxCreate {})?
+            let second = BoxProvider.create(BoxCreate {})?
+            BoxProvider.write_file(id, "/workspace/only", "first")?
+            for command in ["cat only", "touch marker", "pwd"] {
+                assert (try local_box_run(second, fixture_utility(command))).is_err()
+            }
+            let shell = fixture_utility("echo hello")
+            shell.shell = .Zsh
+            assert (try local_box_run(id, shell)).is_err()
+            let env = fixture_utility("echo hello")
+            env.env.insert("LABEL", "test")
+            assert (try local_box_run(id, env)).is_err()
+            BoxProvider.stop(id)?
+            assert (try local_box_run(id, fixture_utility("cat only"))).is_err()
+            BoxProvider.start(id)?
+            assert box_text(id, "/workspace/only")? == "first"
+            assert UtilityListener.take().is_empty()
+        }
+        let ask = ctx.clone()
+        ask.policy = "ask"
+        ask.approved = true
+        provide { DiskBoxes(ask, profile), DiskUtilities, QuietBoxListener } {
+            let id = BoxProvider.create(BoxCreate {})?
+            assert (try local_box_run(id, fixture_utility("sleep 1"))).is_err()
+        }
+        let read_only = ctx.clone()
+        read_only.policy = "read-only"
+        read_only.approved = true
+        provide { DiskBoxes(read_only, profile), DiskUtilities, QuietBoxListener } {
+            let id = BoxProvider.create(BoxCreate {})?
+            assert (try local_box_run(id, fixture_utility("echo unavailable"))).is_err()
+        }
+        assert std.sys.Fs.list(profile)?.is_empty() && std.sys.Fs.list(ctx.cwd)?.is_empty()
+    }
+}
