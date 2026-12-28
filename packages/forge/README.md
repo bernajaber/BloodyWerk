@@ -56,14 +56,14 @@ Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline commen
 | `BLOODYWERK_LINEAR_KEY` | Optional personal Linear API key for read-only GraphQL over system TLS. This takes priority over MCP. |
 | `BLOODYWERK_LINEAR_MCP` | Trusted Linear server name. Defaults to `linear`. The host verifies the requested read grant, connection and tool definition without replacing an active model’s discovery receipt. |
 | `BLOODYWERK_LINEAR_ACCOUNT` | Stable, account-specific MCP identity, changed on account switches. Without it, MCP display caches are disabled. Direct API caches use a digest of the key. |
-| `BLOODYWERK_PLAIN_MCP` | Explicitly enables Plain resolution using the named server's read-only `get_thread`. |
+| `BLOODYWERK_PLAIN_MCP` | Enables Plain lookups using the named server's configured read grants. The reader prefers `get_thread`, `getThread` or `thread` and can use `search_threads` or `searchThreads`. |
 | `BLOODYWERK_FORGE_LAUNCH=1` | Allows local project worktree, thread and queue creation. |
 
 Use an already authenticated GitHub CLI. Only gh receives `GH_TOKEN` or `GITHUB_TOKEN` in the child environment. Commands use structured arguments, bounded capture and timeouts. Mutating request bodies and the Linear curl configuration travel on stdin. Clone URLs with embedded credentials are rejected. Command stderr is classified into fixed messages. Forge checks for configured GitHub and Linear credentials in command arguments, RPC inputs and returned text. The log viewer and PR draft input mask common credential markers and PEM blocks. Masking cannot identify every secret, so treat CI logs and committed changes as sensitive.
 
 The production command adapter targets Unix systems with `/usr/bin/git` and `/usr/bin/curl`. PR creation requires an existing remote branch and preserves the submitted body. It does not push commits. Edits and deletions require matching viewer ownership. On ambiguous write responses, inspect GitHub before retrying.
 
-For MCP, the host must have called `connectors.prepare(root, projectFolder, "", false, "auto")` for trusted read grants. Forge uses `connectors.invoke` with the same scope. Grant only the needed tools from `get_user`, `get_issue`, `get_project`, `list_issue_statuses`, `list_issues`, `list_projects` and optional Plain `get_thread`. The recent picker uses the active folder. A connector error preserves existing automatic links unless the response explicitly identifies a missing record. Forge makes no Linear writes.
+For MCP, the host must have called `connectors.prepare(root, projectFolder, "", false, "auto")` for trusted read grants. Forge uses `connectors.invoke` with the same scope. Grant only the needed tools from `get_user`, `get_issue`, `get_project`, `list_issue_statuses`, `list_issues`, `list_projects` and an optional Plain thread reader. A Plain search requests five results and accepts only an exact ID or matching short key. The recent picker uses the active folder. A connector error preserves existing automatic links unless the response explicitly identifies a missing record. Forge makes no Linear writes.
 
 ## Host integration and limits
 

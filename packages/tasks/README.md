@@ -121,6 +121,8 @@ The host can instead call `tasksSource` with `[{id,items,writable:true}]` to att
 
 Plain defaults to **Assigned to me**. Include `user` with its `id` and optional `fullName`, or annotate each row with `assignedToMe` or `scopes`. Matching IDs take precedence over display names. Changing scope clears the previous selection before refreshing. If identity is unavailable, switch to **All** to see the export. When the export includes a `tools` list, the identity must come from a supported current-user lookup. A writable Plain mirror with a tool list accepts internal notes only when it lists a note tool. Customer reply tools cannot substitute for it.
 
+Plain files can also contain the captured tool catalog alongside `user` and `threads`. For example, `"tools":[{"name":"get_current_user"},{"name":"list_threads"}]` enables the same selection and argument checks as a tool response. The reader requests only the current user's threads for **Assigned to me** and rechecks the assignment on every returned item. A missing identity clears that selection. The catalog and all responses come from the local file.
+
 ## Host integration
 
 The following additional names are available directly via `tasks.call`. They are intentionally absent from `methods()` to keep runner control and context updates out of ordinary desktop RPC discovery.
