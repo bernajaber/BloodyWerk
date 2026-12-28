@@ -94,7 +94,16 @@ if [ "$platform" = macos ]; then
     fi
 fi
 cp "$rg_bin" "$tmp/bin/rg"
-ln -s "$git_bin" "$tmp/bin/git"
+# The upstream local-box provider passes only a machine's usual shell
+# environment to its subprocesses. Keep nested clones on the same isolated
+# Git configuration even when those subprocesses drop the parent's flags.
+ln -s "$git_bin" "$tmp/bin/git.real"
+cat > "$tmp/bin/git" <<'SH'
+#!/bin/sh
+export GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0
+exec "${0%/*}/git.real" "$@"
+SH
+chmod 700 "$tmp/bin/git"
 # Script fixtures invoke node by name. Their subprocesses must use the
 # same verified runtime as the test runner, including inside bubblewrap.
 if [ "$platform" = linux ]; then
@@ -106,6 +115,7 @@ runtime_info() {
         if [ "$platform" = linux ]; then printf '%s %s\n' "$(id -u)" "$(id -g)"; fi
         shasum -a 256 < "$node"
         shasum -a 256 < "$tmp/bin/git"
+        shasum -a 256 < "$tmp/bin/git.real"
         shasum -a 256 < "$tmp/bin/rg"
         "$tmp/bin/git" --version
         "$tmp/bin/rg" --version
@@ -199,7 +209,7 @@ run_reference() (
     fi
 )
 run_module() {
-    local module=$1 key source pattern profile
+    local module=$1 key source pattern profile test_isolation
     printf 'Starting %s reference fixtures\n' "$module"
     while IFS=$'\t' read -r key source pattern; do
         profile=$(mktemp -d "$tmp/p.XXXXXXXX")
@@ -211,10 +221,18 @@ run_module() {
             # deterministic test doubles. Resolve their renderer aliases
             # from the immutable source tree only.
             set --
+            test_isolation=none
             tsx_env=()
             tsx_mount=()
             case "$source" in
-                apps/desktop/test/preview.test.ts|apps/desktop/test/browser-navigation.test.ts|apps/desktop/test/account-manager.test.ts|                apps/desktop/test/cli-install.test.ts|apps/desktop/test/keep-awake.test.ts|apps/desktop/test/updater.test.ts)
+                apps/desktop/test/account-manager.test.ts|apps/desktop/test/window-bounds.test.ts)
+                    # The CommonJS desktop imports host canvas assets. Let
+                    # Node install Werk's raw hooks in the test process.
+                    test_isolation=process
+                    set -- --experimental-test-module-mocks
+                    ;;
+                apps/desktop/test/preview.test.ts|apps/desktop/test/browser-navigation.test.ts|\
+                apps/desktop/test/cli-install.test.ts|apps/desktop/test/keep-awake.test.ts|apps/desktop/test/updater.test.ts)
                     set -- --experimental-test-module-mocks
                     ;;
                 apps/desktop/test/review-drafts.test.ts|apps/desktop/test/voice-realtime-clients.test.ts|apps/desktop/test/voice-shortcut.test.ts)
@@ -225,7 +243,7 @@ run_module() {
             esac
             run_reference "$profile" "$source" "$@" --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
                 --import tsx --import ./packages/host/raw-loader.mjs --test --test-timeout=30000 \
-                --test-isolation=none --test-reporter=tap "--test-name-pattern=$pattern" "$source" \
+                "--test-isolation=$test_isolation" --test-reporter=tap "--test-name-pattern=$pattern" "$source" \
                 < /dev/null > "$profile/result.tap" 2> "$profile/diagnostics" || result=$?
             # Node inspects its standard descriptors on startup. Keep them
             # in this sandbox until the child exits, then collect the TAP.
