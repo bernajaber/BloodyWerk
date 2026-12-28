@@ -1,0 +1,224 @@
+namespace knowledge
+
+/// The embedding session retains ownership of the model, permissions and sandbox.
+/// execute must apply normal tool authorization even after a memory pause.
+pub service RecallDriver {
+    fn load_tools()
+    fn cancelled() -> bool
+    fn respond(history: Vec<str>) -> str
+    fn execute(call: str) -> str
+    fn event(record: str)
+}
+
+/// A turn-aware host may use the individual source and action functions instead of this driver.
+pub struct RecallSession {
+    provider: RecallProvider = RecallProvider {}
+    history: Vec<str> = []
+    last: str = ""
+    announced: str = ""
+    disabled: bool = false
+}
+
+pub struct RecallTurn {
+    text: str
+    intent: str = ""
+    max_steps: u64 = 100
+}
+
+priv fn memory_notice(text: str) -> str {
+    if text == "" { "" } else { "<system_reminder>\n$text\n</system_reminder>" }
+}
+
+priv fn recall_event(moment: str, entries: Vec<str>) needs { RecallDriver } {
+    if !entries.is_empty() {
+        RecallDriver.event("{\"type\":\"memory.recalled\",\"moment\":${bw.q(moment)},\"entries\":${array(entries)}}")
+    }
+}
+
+priv fn merge_step_history(mut latest: Vec<str>, next: str, original: Vec<str>) fails { Problem } {
+    for key in recall_history(next)? {
+        if original.contains(key) || latest.contains(key) { continue }
+        let id = key.split(":")[0]
+        latest = latest.filter { active_key => active_key.split(":")[0] != id }
+        latest.push(key.clone())
+    }
+    latest = last_records(latest, 80)
+}
+
+priv fn start_memory_call(call: str) needs { RecallDriver, std.sys.Clock } {
+    RecallDriver.event("{\"type\":\"tool.started\",\"callId\":${bw.raw(call, "id")},\"tool\":${bw.raw(call, "tool")},\"input\":${bw.raw(call, "input")},\"at\":${bw.now()}}")
+}
+
+priv fn finish_memory_call(call: str, result: str) -> str needs { RecallDriver } {
+    let ok = bw.flag(result, "ok")
+    let output = bw.text(result, "output")
+    let summary = bw.text(result, "summary")
+    let id = bw.raw(call, "id")
+    let event = "{\"type\":\"tool.finished\",\"callId\":$id,\"ok\":$ok,\"summary\":${bw.q(summary)},\"output\":${bw.q(output)}}"
+    if has(result, "meta") { event = bw.put(event, "meta", bw.raw(result, "meta")) }
+    RecallDriver.event(event)
+    let kind = if !ok && !bw.flag(result, "paused") { "error-text" } else { "text" }
+    "{\"type\":\"tool-result\",\"toolCallId\":$id,\"toolName\":${bw.raw(call, "tool")},\"output\":{\"type\":\"$kind\",\"value\":${bw.q(output)}}}"
+}
+
+priv fn pause_call(call: str, note: str) -> str needs { RecallDriver, std.sys.Clock } {
+    start_memory_call(call)
+    let intro = "Action paused before execution so you can review relevant memory rules first. Review the rule(s) below, adjust if needed, and retry the call if you still want to proceed."
+    let text = "$intro\n\n${memory_notice(note)}"
+    finish_memory_call(call, "{\"ok\":false,\"paused\":true,\"summary\":\"Paused for memory rules\",\"output\":${bw.q(text)}}")
+}
+
+priv fn validate_memory_calls(calls: Vec<str>) fails { Problem } {
+    let ids: Set<str> = []
+    require(calls.len() <= 1000, "Too many calls in a memory step.")?
+    for call in calls {
+        require(bw.unique_json(call) && object(call), "Expected tool call objects.")?
+        let id = identifier(bw.raw(call, "id"))?
+        require(ids.insert(id) && within(bw.text(call, "tool"), 1, 200) && has(call, "input"), "Invalid or repeated tool call.")?
+    }
+}
+
+priv fn action_results(mut session: RecallSession, calls: Vec<str>) -> str
+    needs { RecallSource, RecallDriver, std.sys.Clock } fails { Problem } {
+    validate_memory_calls(calls)?
+    let original = recall_history(session.last)?
+    let latest = original.clone()
+    let recalled: Vec<str> = []
+    let pending: Vec<str> = []
+    let ran: Vec<str> = []
+    // Every sibling consults the same prior history. Two commits in one batch both need a pause.
+    for call in calls {
+        let note = ""
+        if !session.disabled && !has(call, "error") {
+            let check = RecallCheck { moment: "pre-step", calls: [call.clone()], last: session.last.clone() }
+            let result = check_recall_source(mut session.provider, check)?
+            note = bw.text(result, "text")
+            if note != "" {
+                merge_step_history(mut latest, bw.text(result, "last"), original)?
+                for row in bw.items(bw.raw(result, "entries")) {
+                    if by_id(recalled, bw.text(row, "id")) == "null" { recalled.push(row.clone()) }
+                }
+            }
+        }
+        pending.push(if note.is_empty() { "" } else { pause_call(call, note) })
+    }
+    for i in 0..calls.len() {
+        if pending[i] != "" { continue }
+        let call = calls[i]
+        start_memory_call(call)
+        let result = if RecallDriver.cancelled() { r#"{"ok":false,"summary":"Cancelled","output":"Cancelled"}"# }
+            else if has(call, "error") { "{\"ok\":false,\"output\":${bw.q(bw.text(call, "error"))}}" }
+            else { RecallDriver.execute(call) }
+        if !bw.unique_json(result) || !boolean(bw.raw(result, "ok")) || !is_string(bw.raw(result, "output")) {
+            result = r#"{"ok":false,"summary":"Tool error","output":"Invalid tool response."}"#
+        }
+        result = bw.put(result, "paused", "false")
+        pending[i] = finish_memory_call(call, result)
+        if !has(call, "error") && !RecallDriver.cancelled() {
+            ran.push(bw.put(call, "meta", bw.raw(result, "meta")))
+        }
+    }
+    session.last = std.text.join(latest, ",")
+    if !session.disabled && !ran.is_empty() {
+        let check = RecallCheck { moment: "step", calls: ran, last: session.last.clone() }
+        let result = check_recall_source(mut session.provider, check)?
+        let note = bw.text(result, "text")
+        if !note.is_empty() {
+            session.last = bw.text(result, "last")
+            for entry in bw.items(bw.raw(result, "entries")) { recalled.push(entry.clone()) }
+            let n = pending.len()
+            while n > 0 {
+                n -= 1
+                let output = bw.raw(pending[n], "output")
+                if bw.text(output, "type") != "text" { continue }
+                let text = "${bw.text(output, "value")}\n\n${memory_notice(note)}"
+                pending[n] = bw.put(pending[n], "output", bw.put(output, "value", bw.q(text)))
+                break
+            }
+        }
+    }
+    recall_event("step", recalled)
+    "{\"role\":\"tool\",\"content\":${array(pending)}}"
+}
+
+/// Run a batch through the driver's authorization boundary. The result is a tool message in call order.
+pub fn recall_actions(mut session: RecallSession, calls: Vec<str>) -> str needs { RecallSource, RecallDriver, std.sys.Clock } {
+    let result = action_results(mut session, calls) catch { err => return bw.err(err.message) }
+    bw.ok(result)
+}
+
+priv fn announce_turn(mut session: RecallSession, turn: RecallTurn) -> str
+    needs { RecallSource, RecallDriver, std.sys.Clock } fails { Problem } {
+    let typed = turn.intent == ""
+    let started = "{\"type\":\"turn.started\",\"text\":${bw.q(turn.text)}}"
+    if !typed { started = bw.put(started, "intent", turn.intent) }
+    RecallDriver.event(started)
+    RecallDriver.load_tools()
+    let context = ""
+    let note = ""
+    if !session.disabled {
+        let check = RecallCheck { moment: "turn", text: if typed { turn.text.clone() } else { "" }, last: session.last.clone() }
+        let result = check_recall_source(mut session.provider, check)?
+        context = recall_context(mut session.provider)
+        session.last = bw.text(result, "last")
+        if session.provider.with_context || !session.history.is_empty() {
+            note = bw.text(result, "text")
+            recall_event("turn", bw.items(bw.raw(result, "entries")))
+        }
+    }
+    let prefix = ""
+    if session.history.is_empty() {
+        prefix = "<context>\n$context\n</context>\n"
+    } else if session.announced != context {
+        let change = if context == "" { "This memory no longer applies." } else { context.clone() }
+        note = "Changed since earlier in this conversation. This replaces the earlier memory.\n$change\n\n$note"
+    }
+    session.announced = context
+    if note != "" { prefix.push("${memory_notice(note)}\n") }
+    let content = "$prefix${turn.text}"
+    "{\"role\":\"user\",\"content\":${bw.q(content)}}"
+}
+
+priv fn run_recalled_turn(mut session: RecallSession, turn: RecallTurn) -> str
+    needs { RecallDriver, RecallSource, std.sys.Clock } fails { Problem } {
+    let before = session.last.clone()
+    let announced = session.announced.clone()
+    let message = announce_turn(mut session, turn)?
+    if RecallDriver.cancelled() {
+        session.last = before
+        session.announced = announced
+        session.provider.told.clear()
+        return r#"{"status":"cancelled","withdrawn":true}"#
+    }
+    session.history.push(message)
+    for _step in 0..turn.max_steps {
+        if RecallDriver.cancelled() { return r#"{"status":"cancelled"}"# }
+        let response = RecallDriver.respond(session.history)
+        if RecallDriver.cancelled() { return r#"{"status":"cancelled"}"# }
+        require(object(response) && bw.unique_json(response), "Invalid model response.")?
+        if has(response, "error") { fail problem(bw.text(response, "error")) }
+        let calls = if has(response, "calls") { elements(bw.raw(response, "calls"), 0, 1000)? } else { [] }
+        let text = bw.text(response, "text")
+        if calls.is_empty() {
+            require(is_string(bw.raw(response, "text")), "The model did not return text or tool calls.")?
+            session.history.push("{\"role\":\"assistant\",\"content\":${bw.q(text)}}")
+            return "{\"status\":\"completed\",\"text\":${bw.q(text)}}"
+        }
+        validate_memory_calls(calls)?
+        session.history.push("{\"role\":\"assistant\",\"content\":${bw.q(text)},\"calls\":${array(calls)}}")
+        let results = action_results(mut session, calls)?
+        session.history.push(results)
+    }
+    fail problem("The memory turn reached its step budget.")
+}
+
+pub fn run_recall_turn(mut session: RecallSession, turn: RecallTurn) -> str needs { RecallSource, RecallDriver, std.sys.Clock } {
+    if turn.max_steps == 0 || turn.max_steps > 10000 { return bw.err("Invalid step budget.") }
+    if turn.intent != "" && (!object(turn.intent) || !bw.unique_json(turn.intent)) { return bw.err("Invalid turn intent.") }
+    let result = run_recalled_turn(mut session, turn) catch { err => {
+        RecallDriver.event("{\"type\":\"turn.finished\",\"status\":\"failed\",\"error\":${bw.q(err.message)}}")
+        return bw.err(err.message)
+    } }
+    RecallDriver.event(bw.put(result, "type", bw.q("turn.finished")))
+    bw.ok(result)
+}

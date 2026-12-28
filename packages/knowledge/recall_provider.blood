@@ -1,0 +1,149 @@
+namespace knowledge
+
+/// Implementations expose only scopes readable by this thread, plus permitted system entries.
+/// A change of membership during a read invalidates the whole result.
+pub service RecallSource {
+    fn scopes() -> Vec<str>
+    fn find(scopes: Vec<str>) -> Vec<str>
+    fn on_recalled(ids: Vec<str>)
+}
+
+pub service RecallNotifications {
+    fn take_ids() -> Vec<str>
+}
+
+priv fn local_scopes(store: Store, cwd: str, thread: str) -> Vec<str> {
+    let ctx = for_thread(store, cwd, thread)
+    let row = by_id(store.threads, thread)
+    if row != "null" && !visible(row, ctx.project, ctx.group) { return [] }
+    let scopes: Vec<str> = [USER_SCOPE]
+    if ctx.group != "" { scopes.push(group_scope(ctx.project, ctx.group)) }
+    scopes.push(project_scope(ctx.project))
+    scopes
+}
+
+pub layer FileRecall(root: str, cwd: str, thread: str): RecallSource, RecallNotifications needs { std.sys.Fs, std.sys.Clock } {
+    let sent: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn scopes() -> Vec<str> {
+        if !bw.local_path(cwd) || !within(thread, 1, 100) { return [] }
+        let store = open_store(root, bw.now()) catch { Problem { .. } => return [] }
+        local_scopes(store, cwd, thread)
+    }
+    fn find(scopes: Vec<str>) -> Vec<str> {
+        let now = bw.now()
+        let store = open_store(root, now) catch { Problem { .. } => return [] }
+        if scopes.is_empty() || local_scopes(store, cwd, thread) != scopes { return [] }
+        context_entries(store, scopes, now)
+    }
+    fn on_recalled(ids: Vec<str>) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(sent, |mut list: Vec<str>| {
+            for id in ids { list.push(id.clone()) }
+            list = last_records(list, 80)
+        })
+    }
+    fn take_ids() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(sent, |mut list: Vec<str>| {
+            std.mem.take(mut list)
+        })
+    }
+}
+
+/// Create one per thread. The rendered index stays stable while the scope set is unchanged.
+/// Trigger checks read fresh rows so corrections take effect between two tool calls.
+pub struct RecallProvider {
+    with_context: bool = true
+    told: Map<str, str> = Map.new()
+    legacy: Map<str, str> = Map.new()
+    scopes: Vec<str> = []
+    context: str = ""
+}
+
+priv struct RecallPool {
+    scopes: Vec<str> = []
+    entries: Vec<str> = []
+}
+
+priv fn scoped_pool(scopes: Vec<str>, entries: Vec<str>, now: u64) -> RecallPool {
+    let out = RecallPool { scopes: scopes.clone() }
+    let counts: Map<str, u64> = Map.new()
+    let groups: Map<str, Vec<str>> = Map.new()
+    for e in entries {
+        if !active(e, now) { continue }
+        let scope = bw.raw(e, "scope")
+        let system = bw.text(scope, "kind") == "system"
+        if !system && !scopes.contains(scope) { continue }
+        if system { counts.insert(scope.clone(), (counts.lookup(scope) ?? 0) + 1) }
+        let rows = groups.remove(scope) ?? []
+        if rows.len() < (if system { 500 } else { 200 }) { rows.push(e.clone()) }
+        groups.insert(scope, rows)
+    }
+    for scope in scopes {
+        for row in groups.remove(scope) ?? [] { out.entries.push(row.clone()) }
+    }
+    let systems: Vec<WordFrequency> = []
+    counts.for_each { scope, count => systems.push(WordFrequency { word: scope.clone(), count }) }
+    systems.sort_by { a, b => b.count.cmp(a.count) }
+    let n: u64 = 0
+    for i in 0..std.num.min(30, systems.len()) {
+        if i % 10 == 0 { n = 0 }
+        for row in groups.remove(systems[i].word) ?? [] {
+            if n >= 500 { break }
+            out.entries.push(row.clone())
+            n += 1
+        }
+    }
+    out
+}
+
+priv fn load_recall(mut provider: RecallProvider) -> RecallPool needs { RecallSource, std.sys.Clock } {
+    for _attempt in 0..2 {
+        let scopes = RecallSource.scopes()
+        if scopes.is_empty() { break }
+        let entries = RecallSource.find(scopes)
+        if scopes != RecallSource.scopes() { continue }
+        let pool = scoped_pool(scopes, entries, bw.now())
+        if provider.context == "" || provider.scopes != scopes {
+            let memory = render_memory(pool.entries, scopes, 2000)
+            let body = if memory == "" { "(empty)" } else { memory.clone() }
+            provider.context = "<memory>\n$body\n</memory>"
+            provider.scopes = scopes
+        }
+        return pool
+    }
+    provider = RecallProvider {}
+    RecallPool {}
+}
+
+pub fn recall_context(mut provider: RecallProvider) -> str needs { RecallSource, std.sys.Clock } {
+    if provider.context == "" || provider.scopes != RecallSource.scopes() { let _ = load_recall(mut provider) }
+    provider.context.clone()
+}
+
+pub struct RecallCheck {
+    moment: str
+    text: str = ""
+    calls: Vec<str> = []
+    last: str = ""
+}
+
+priv fn check_recall_source(mut provider: RecallProvider, check: RecallCheck) -> str
+    needs { RecallSource, std.sys.Clock } fails { Problem } {
+    let phase = check.moment
+    require(one_of(phase, ["turn", "pre-step", "step"]), "Unknown recall moment.")?
+    if phase == "turn" { provider.told.clear() }
+    let history = recall_history(check.last)?
+    let signals = if phase == "turn" { Triggers { moments: prompt_moments(prose(check.text)) } }
+        else { call_triggers(check.calls, phase == "pre-step") }
+    if signals.moments.is_empty() && signals.systems.is_empty() { return recall_result([], history) }
+    let pool = load_recall(mut provider)
+    if pool.scopes.is_empty() { return recall_result([], []) }
+    let picked = triggered_entries(pool.entries, signals, mut history, phase, mut provider)
+    if !picked.is_empty() { RecallSource.on_recalled(picked.map { e => bw.text(e, "id") }) }
+    recall_result(picked, history)
+}
+
+/// Retain the returned 'last' key with the conversation. An empty text indicates no new reminder.
+pub fn check_recall(mut provider: RecallProvider, check: RecallCheck) -> str needs { RecallSource, std.sys.Clock } {
+    let result = check_recall_source(mut provider, check) catch { err => return bw.err(err.message) }
+    bw.ok(result)
+}
