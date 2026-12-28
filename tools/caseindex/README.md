@@ -52,13 +52,15 @@ Review the whole test file, including the setup, imports, cleanup, possible chan
 
 The ordinary verify command checks every opt-in against the scenario table. Supplying the source directory also checks the expression against the pinned bytes. Rerun that check after changing the list. A changed title, line or blob requires review. During an upstream refresh, regenerate the scenario table first, list the new candidates, then remove or replace stale approvals before running the stamp command. A measured match still requires the exact reference and native tests to pass.
 
-## Review a literal loop
+## Review a literal loop or factory
 
 A `dynamic` declaration always retains its original ID and contributes one scenario per platform. The scanner can list concrete children for a limited subset of top-level `for (const … of […])` loops. It accepts literal strings or pairs of a decimal status code and a regular expression. With an `as const` array, it also accepts pairs of a literal label and an object, or objects whose titles use one direct field such as `${input.action}`. Object keys must be unique identifiers. Each value must be an unescaped string or a flat list of strings, and the selected field must be a string. The scanner rejects spreads, computed fields, references and nested expressions.
 
 For `[false, true] as const` the scanner accepts a title with a conditional between two distinct single-quoted words followed by a direct interpolation of the same boolean, as in `${active ? 'runs' : 'waits'} when active=${active}`. The scanner checks both children in source order. Swapped labels, repeats and missing observations invalidate the pair.
 
 The test must be the loop's only statement and have a block callback. All other supported loop forms require one direct interpolation. A callback may use its context once for a direct, top-level `mock.method` with a named receiver, a literal method and an async block replacement. A single direct `after(() => cleanup(…))` statement is also supported. Aliases, additional uses, computed calls and indirect context access disqualify the loop. The scanner never evaluates JavaScript. Unsupported loops, nested registrations, skip options, repeated values and transformed titles stay outside this candidate list.
+
+The scanner also accepts one direct test inside a top-level function with a string label and a zero-argument factory. Its async callback must first bind the factory result. Every call must be a standalone top-level statement after the function. Its literal label must match the constructor. The supported fixtures construct an empty store, open a single fresh temporary directory or wrap a previously seen empty store with a literal account prefix. Computed labels, aliases, conditional calls and extra factory uses disqualify the entire group.
 
 ~~~sh
 build/bin/caseindex expansions .local/werk > build/expansion-candidates.tsv
@@ -72,7 +74,7 @@ mv build/expansions.sha256 tools/caseguard/expansions.sha256
 build/bin/caseindex verify .local/werk
 ~~~
 
-The expansion stamp binds the reviewed rows to the pin. Offline verification checks the stamp and inventory. A source check or a new stamp also compares every approved title, ordinal and count with the verified loop. Changing an assertion, platform or child binding requires review of the updated stamp. On a pin change, review both platform conditions and loops before regenerating the two stamps. A candidate alone cannot select or credit a case.
+The expansion stamp binds the reviewed rows to the pin. Offline verification checks the stamp and inventory. A source check or a new stamp also compares every approved title, ordinal and count with the verified registration. Changing an assertion, platform or child binding requires review of the updated stamp. On a pin change, review both platform conditions and dynamic registrations before regenerating the two stamps. A candidate alone cannot select or credit a case.
 
 ## Review a candidate before accepting it
 

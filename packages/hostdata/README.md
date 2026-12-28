@@ -139,12 +139,15 @@ At upstream revision `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`,
 | --- | ---: | --- |
 | data-store | 7 | None |
 | storage-contract | 1 | Eight parameterized contracts |
-| blob-store | 5 | One parameterized contract |
+| blob-store | 5 | One contract reviewed separately for all three stores |
 | shared-data | 0 | Desktop and settings own all four original pairs |
 | optimize-storage | 5 | None |
 | storage | 2 | None |
 
-The nine parameterized declarations exercise memory and file implementations
+The blob contract has three separate Blood tests for the in-memory, file
+and prefixed stores. See `tools/caseguard/expansions.tsv` for their exact
+bindings. All three must pass for that one declaration to count.
+The eight storage contracts exercise the memory and file implementations
 here without original-pair rows. PostgreSQL is separate.
 When reviewing originals, select all three shared
 workspace tests together because they share a module-level project. The
