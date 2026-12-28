@@ -16,6 +16,8 @@ Each connection uses certificate verification to reach `127.0.0.1` as `werk_fixt
 
 The second test uses a separate transaction to index a conversation with a 12,000-character tool result. The search hit points to turn two. The native history reader receives SQL summaries and a single turn, then checks compact and expanded output without a full-history load. The test also checks incomplete legacy turn numbers, out-of-range reads and isolation by visibility and account.
 
+The indexed-history fixture also runs prepared thread searches. It checks an exact connector and subnet, context removal, an OR fallback, exclusions, an empty allowlist, two NUL-separated filenames, per-thread deduplication, turn selection and the result limit. Backfill attempts with the wrong original text or a hidden thread leave the row unchanged. A valid backfill updates the missing text once and restores the full-text match.
+
 The third test also runs a second transaction with the same fixture checks. It rolls back a legacy upgrade to a savepoint, retries it twice, checks the original document, writer, proposal and search index, then repeats the upgrade in a second tenant. It deletes one named project's entries, cards and history twice and checks that a sibling project, an unrelated log stream and the other tenant survive.
 
 ## Host statements
@@ -25,6 +27,10 @@ The third test also runs a second transaction with the same fixture checks. It r
 `postgres_thread_rows(messages)` returns indexed rows for a vector of message JSON strings in the usual envelope. Each row contains `idx`, the normalized full `body`, bounded `search_text`, `turn_num` and nullable `occurred_at`. The host supplies the account, thread id and visibility.
 
 `postgres_thread_window()` expects the trusted view `authorized_thread_messages` to enforce the caller's visibility and expose those columns along with `account_id` and `thread_id`. Bind thread id, nullable turn number, offset and limit. A null turn requests summaries. The `page` column is the JSON result for `ThreadArchive.read_window`. Missing or partially numbered histories return JSON null. Apply the same authorization checks before any fallback to a full read.
+
+Use `postgres_thread_search()` over the same authorized view with a generated English `search_tsv` column. Bind the query, a nullable `text[]` of thread ids and a limit from 1 to 50. Null ids allow every visible thread and an empty array allows none. The statement returns the best matching message in each thread, including a headline, rank and optional turn number. Strict matches take precedence. If none match, plain queries can use a ranked fallback. A negated term disables that fallback.
+
+Use `postgres_thread_text_backfill()` as a host maintenance operation inside a writable tenant transaction. Bind one thread id and the JSON array returned by `postgres_thread_rows` for that thread. The host can split the array into batches after assigning the original message indices. This statement updates only visible rows with null search text and unchanged bodies. It returns the indices actually updated. A retry after a successful repair returns no rows.
 
 `postgres_memory_upgrade(document, now, secrets)` and `postgres_group_removal(scope)` return an RPC envelope holding a fixed `statement` and a JSON `parameter`. After checking the envelope and the caller's authorization, bind the parameter as the single `jsonb` argument. Run the statement inside a tenant transaction using a trusted schema search path, with `app.account_id` set and row security enabled. Keep both operations private to the host.
 
