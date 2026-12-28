@@ -70,6 +70,16 @@ The host exports the available event log, settings display metadata and referenc
 
 ## Local session and setup sources
 
+To convert a single Claude Code transcript without creating a workspace, run this command from the repository root.
+
+```sh
+blood --frozen run claudeloop.main -- session.jsonl -o converted.loopthread
+```
+
+The converter reads the supplied file only. It omits sidechains and injected instructions, scrubs paths and sensitive text, and writes a private archive. `--no-tools` leaves only tool summaries in the message history. `--max-tool-output N` caps each result at N UTF-16 code units, with a default of 8,000. If the output is a directory or omitted, the converter derives a filename from the title and session ID.
+
+The conversion test calls the command directly by default. Set `BLOODYWERK_CLAUDELOOP_BIN` to the absolute path of a built `claudeloop` executable to run the same case as a child process with a temporary home.
+
 The default source is `root/bundles/home`. The host can explicitly select another absolute directory with `BLOODYWERK_IMPORT_HOME`. Discovery never defaults to the ambient user home. `HOME` is used for path placeholders during export and restoration. The selected root and application state should be trusted local directories. Paths are checked for normalization, containment and links. Keep these directories private and stable during an operation, since path checks do not lock out another process changing parent directories.
 
 Claude Code files live under `.claude/projects/<bucket>/<id>.jsonl` and Codex files under `.codex/sessions/**/rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl`. Discovery lists up to 300 sessions. Search returns up to 50 body matches for queries up to 500 UTF-16 units. Transcript reading stops at 500 entries, 5,000 lines or 16 MiB. Claude conversion requires a full bounded read of at most 32 MiB. Tool calls become historical events. Reasoning and tool payloads are excluded from display transcripts. Reveal invokes `/usr/bin/open -R` on macOS or `/usr/bin/xdg-open` on the containing directory on Linux, using structured arguments.
