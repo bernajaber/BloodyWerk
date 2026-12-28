@@ -86,6 +86,29 @@ gzip files, indexes and manifests before retiring originals. `flush_to_blobs`,
 `hydrate_eager`, `hydrate_thread` and
 `copy_for_fork` apply the local transfer allowlist.
 
+## Named GCS objects
+
+`gcs_store(bucket_name)` selects Werk's named-object JSON API. Supply
+`GcsTransport` to execute the generated relative paths. The transport owns
+the trusted origin, credentials and response limit. The package never looks
+up a platform token, reads a profile or selects a cloud endpoint. The local
+fixture uses a disposable loopback listener and a synthetic bearer. Existing
+deployments keep their configured storage and sync indexes.
+
+Use `gcs_get`, `gcs_put`, `gcs_list`, `gcs_delete` and `gcs_delete_prefix`
+with `bucket()` or `account_bucket(id)`. Reads represent a missing object
+as `.None`. Deleting a missing object succeeds. Bulk deletion uses the same
+canonical directory boundary as the local backend, validates all pages
+before issuing a delete and stops at the first failed deletion. There is no
+transaction across objects.
+
+Provide `GcsMetadata(api)` or `LocalMetadata(backend)` when calling
+`list_blob_metadata(scope, prefix)`. GCS reads size and MD5 from every
+listing page without downloading media. The memory provider reports size,
+MD5 and SHA-256. The file provider returns `.None` because it has no
+metadata index. A supported empty listing returns `.Some([])`. MD5 is
+reported only for interoperability with the listing format.
+
 ## Verification
 
 Run from the repository root with Blood 0.0.25. The following serial group
@@ -108,21 +131,21 @@ BLOOD_NO_VERDICT_CACHE=1 "$queue" /bin/bash -ec '
 '
 ```
 
-The tests use private temporary fixtures and a loopback model.
+The tests use private temporary fixtures, a loopback model and a loopback GCS service.
 At upstream revision `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`,
-`parity/pairs/host-data.tsv` proposes 18 single-declaration matches.
+`parity/pairs/host-data.tsv` and `parity/pairs/host-objects.tsv` propose 20 single-declaration matches.
 
 | Host suite | Pairs here | Remaining declarations |
 | --- | ---: | --- |
 | data-store | 7 | None |
 | storage-contract | 1 | Eight parameterized contracts |
-| blob-store | 3 | One parameterized contract and two GCS cases |
+| blob-store | 5 | One parameterized contract |
 | shared-data | 0 | Desktop and settings own all four original pairs |
 | optimize-storage | 5 | None |
 | storage | 2 | None |
 
 The nine parameterized declarations exercise memory and file implementations
-here without original-pair rows. PostgreSQL and GCS are separate.
+here without original-pair rows. PostgreSQL is separate.
 When reviewing originals, select all three shared
 workspace tests together because they share a module-level project. The
 blob suite starts its loopback server in a file-wide hook. The storage
