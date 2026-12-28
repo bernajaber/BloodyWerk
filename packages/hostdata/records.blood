@@ -1,0 +1,166 @@
+/// An atomic collection batch is a patch, never a replacement of the
+/// backend's whole view. An old writer may not know all the current IDs.
+namespace hostdata
+
+@derive(Show, Eq)
+pub struct Conflict {
+    pub kind: str
+    pub id: str
+    pub expected: Option<u64>
+    pub actual: Option<u64>
+}
+
+pub struct Expectation {
+    pub id: str
+    pub revision: Option<u64>
+}
+
+pub struct Write {
+    pub kind: str
+    pub put: Vec<str> = []
+    pub deleted: Vec<str> = []
+    pub order: Option<Vec<str>> = .None
+    pub expected: Vec<Expectation> = []
+}
+
+@derive(std.Json)
+priv struct Collection {
+    kind: str
+    version: u64 = 0
+    @std.Json(raw: true) rows: str = "[]"
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    schema: u64
+    serial: u64
+    collections: Vec<Collection>
+}
+
+priv const MAX_REV: u64 = 9_007_199_254_740_991
+
+priv fn valid_id(id: str) -> bool {
+    id != "" && id != "*" && id.len() <= 1024 && !id.contains("\n") && !id.contains("\r") && !id.contains("\0")
+}
+
+priv fn row_id(row: str) -> str fails { Error } {
+    let id = bw.text(row, "id")
+    require(valid_id(id) && row.trim().starts_with("{") && bw.unique_json(row), "Invalid record.")?
+    if bw.keys(row).contains("rev") {
+        let rev = std.json.decode<u64>(bw.raw(row, "rev")) catch { _ => fail problem("Invalid revision.") }
+        require(rev <= MAX_REV, "Invalid revision.")?
+    }
+    id
+}
+
+priv fn index_rows(rows: Vec<str>) -> Map<str, str> fails { Error } {
+    let out: Map<str, str> = []
+    for row in rows {
+        let id = row_id(row)?
+        require(!out.contains(id), "Duplicate record ID.")?
+        out.insert(id, row.clone())
+    }
+    out
+}
+
+priv fn rows_of(state: Snapshot, kind: str) -> Collection {
+    for table in state.collections { if table.kind == kind { return table.clone() } }
+    Collection { kind: kind.clone() }
+}
+
+priv fn read_state(backend: Backend) -> Snapshot needs { std.sys.Fs } fails { Error } {
+    let .Some(bytes) = read_bytes(backend, RECORD_FILE)? else {
+        return Snapshot { schema: 1, serial: 0, collections: [] }
+    }
+    let bad = "Corrupt record snapshot. Existing data retained."
+    let text = std.bytes.to_str(bytes) catch { _ => fail problem(bad) }
+    require(bw.unique_json(text), bad)?
+    let state = std.json.decode<Snapshot>(text) catch { _ => fail problem(bad) }
+    require(state.schema == 1 && state.serial <= MAX_REV, bad)?
+    let names = Set.new<str>()
+    for table in state.collections {
+        require(valid_id(table.kind) && names.insert(table.kind.clone()) && table.version <= state.serial &&
+            table.rows.starts_with("["), bad)?
+        let _ = index_rows(bw.items(table.rows))?
+    }
+    state
+}
+
+pub fn load_records(backend: Backend, kind: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    bw.items(rows_of(read_state(backend)?, kind).rows)
+}
+
+pub fn collection_version(backend: Backend, kind: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    rows_of(read_state(backend)?, kind).version
+}
+
+priv fn compare_rev(kind: str, id: str, expected: Option<u64>, actual: Option<u64>) fails { Error } {
+    if expected == actual { return }
+    let reason = if actual is .Some(rev) { "changed meanwhile (revision $rev)" } else { "is gone" }
+    let conflict = Conflict { kind: kind.clone(), id: id.clone(), expected, actual }
+    fail Error { message: "$kind $id $reason.", conflict: .Some(conflict) }
+}
+
+priv fn revision(index: Map<str, str>, id: str) -> Option<u64> {
+    let .Some(row) = index.get_view(id) else { return .None }
+    .Some(bw.num(row, "rev"))
+}
+
+priv fn patch_rows(before: Collection, write: Write) -> str fails { Error } {
+    let old = bw.items(before.rows)
+    let rows = index_rows(old)?
+    for expected in write.expected {
+        compare_rev(write.kind, expected.id, expected.revision, revision(rows, expected.id))?
+    }
+    let ids: Vec<str> = []
+    for row in old { ids.push(bw.text(row, "id")) }
+    let edited = Set.new<str>()
+    for id in write.deleted {
+        require(valid_id(id) && edited.insert(id.clone()), "Invalid record deletion.")?
+        let _ = rows.remove(id)
+    }
+    for row in write.put {
+        let id = row_id(row)?
+        require(edited.insert(id.clone()), "Conflicting record edits.")?
+        if !rows.contains(id) { ids.push(id.clone()) }
+        rows.insert(id, row.clone())
+    }
+    let ordered: Vec<str> = []
+    if write.order is .Some(order) {
+        for id in order {
+            if rows.remove(id) is .Some(row) { ordered.push(row) }
+        }
+    }
+    // Unmentioned IDs keep their relative order, including concurrent adds.
+    for id in ids {
+        if rows.remove(id) is .Some(row) { ordered.push(row) }
+    }
+    "[${std.text.join(ordered, ",")}]"
+}
+
+/// Read the latest image under one stable lock, validate all revisions,
+/// then make the multi-collection change visible with one durable rename.
+pub fn write_records(mut backend: Backend, batch: [Write]) needs { std.sys.Fs } fails { Error } {
+    if batch.is_empty() { return }
+    let held = exclusive(backend)?
+    defer release(move held)
+    let state = read_state(backend)?
+    let kinds = Set.new<str>()
+    for write in batch {
+        require(valid_id(write.kind) && kinds.insert(write.kind.clone()), "Invalid or duplicate collection name.")?
+        require(state.serial < MAX_REV, "Collection version exhausted.")?
+        let rows = patch_rows(rows_of(state, write.kind), write)?
+        state.serial += 1
+        let next = Collection { kind: write.kind.clone(), version: state.serial, rows }
+        let slot = state.collections.len()
+        for i in 0..state.collections.len() {
+            if state.collections[i].kind == write.kind { slot = i; break }
+        }
+        if slot == state.collections.len() { state.collections.push(move next) }
+        else { state.collections[slot] = move next }
+    }
+    let text = std.json.encode(state)
+    require(bw.unique_json(text), "Invalid record snapshot.")?
+    write_bytes(mut backend, RECORD_FILE, text)?
+    backend.writes += 1
+}

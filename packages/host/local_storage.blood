@@ -1,0 +1,141 @@
+/// Optional storage for an embedded local host. Existing host services
+/// operate in a fresh private working directory. Closing an idle host
+/// publishes its portable state and drops that working directory.
+namespace host
+
+pub struct StoredHost {
+    priv state: str
+    priv cwd: str
+    priv machine: str
+    priv data_dir: str
+    priv generation: str
+    priv directory: std.sys.Stat
+    priv closed: bool = false
+}
+
+priv fn storage_error(message: str) -> hostdata.Error { hostdata.Error { message: message.clone() } }
+
+priv fn storage_value(reply: str) -> str fails { hostdata.Error } {
+    if !bw.flag(reply, "ok") { fail storage_error(bw.text(reply, "error")) }
+    bw.raw(reply, "value")
+}
+
+priv fn storage_root(path: str) -> str needs { std.sys.Fs } fails { hostdata.Error } {
+    let bad = storage_error("Expected a local storage directory.")
+    if !bw.local_path(path) { fail bad }
+    let stat = std.sys.Fs.lstat(path) catch { _ => fail bad }
+    if !(stat.kind is .Dir) { fail bad }
+    std.sys.Fs.resolve(path) catch { _ => fail bad }
+}
+
+priv fn live_storage(h: StoredHost) -> bool needs { std.sys.Fs } {
+    if h.closed { return false }
+    let info = std.sys.Fs.lstat(h.state) ?? return false
+    info.kind is .Dir && info.dev == h.directory.dev && info.inode == h.directory.inode &&
+        info.inode_hi == h.directory.inode_hi
+}
+
+/// Use a trusted, disposable cache parent outside the ordinary data
+/// directory. A new session always starts from the supplied profile.
+pub fn open_storage(profile: hostdata.Profile, data_dir: str, cache_parent: str, cwd: str) -> StoredHost
+    needs { Services } fails { hostdata.Error } {
+    let cache = storage_root(cache_parent)?
+    let work = storage_root(cwd)?
+    let machine = hostdata.host_identity(data_dir)?
+    let data = storage_root(data_dir)?
+    if data == cache || work == cache || bw.inside(data, cache) || bw.inside(work, cache) {
+        fail storage_error("Use a separate cache folder.")
+    }
+    let nonce = bw.id()
+    if nonce.is_empty() { fail storage_error("Missing cache identity.") }
+    let state = std.path.join(cache, "host-$nonce")
+    std.sys.Fs.create_dir_mode(state, 0o700) catch { _ => fail storage_error("Cannot create private working folder.") }
+    errdefer { std.sys.Fs.remove_tree(state) ?? () }
+    let directory = std.sys.Fs.lstat(state) catch { _ => fail storage_error("Cannot open private working folder.") }
+    let h = StoredHost { state: state.clone(), cwd: work, machine, data_dir: data, directory, generation: hostdata.generation(profile) }
+    restore_storage(h, hostdata.profile_data(profile))?
+    h
+}
+
+/// No account services, credential setters or permission rules are part
+/// of this embedded storage surface. Preserve only local preferences.
+priv fn stored_preferences() -> Vec<str> {
+    ["policy","featureFlags","voiceName","voiceInputMode","promptSuggestions","maxImages","archiveRetentionDays"]
+}
+
+pub fn storage_call(h: StoredHost, name: str, args: str) -> str needs { Services } {
+    if !live_storage(h) { return bw.err("Stored host is closed or unavailable.") }
+    if name == "updateSettings" {
+        for key in bw.keys(bw.at(args, 0)) {
+            if !stored_preferences().contains(key) { return bw.err("Unsupported stored preference.") }
+        }
+    } else if !one_of(["createProject","getWorkspace","newThread","openThread","renameThread","getSession","runTurn",
+        "getSettings","memoryApply","memoryFind","memoryHistory","getUsage","getUsageHourly"], name) {
+        return bw.err("Method is unavailable on a stored host.")
+    }
+    call(name, args, h.state, h.cwd)
+}
+
+pub fn storage_record(h: StoredHost, usage: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    live_storage(h) && ledger.record(h.state, usage)
+}
+
+/// A caller-supplied model endpoint is scoped to this turn. Go through
+/// the workspace queue so pasted bytes become owned thread attachments.
+priv fn send_stored(home: Home, message: str, options: str) -> str needs { Runtime } fails { Problem } {
+    if !bw.unique_json(message) || !message.trim().starts_with("{") ||
+        !bw.unique_json(options) || !options.trim().starts_with("{") { fail problem("Invalid stored message.") }
+    let prefs = copy_into(options, ["model","baseUrl","effort","policy","maxSteps","observeOnFinish"], "{}")
+    let input = normalize_options(copy_into(message, ["text","attachments"], prefs))?
+    let _ = effective_options(home, input, "{}")?
+    let selected = workspace_value(home, "getWorkspace", "[]")?
+    let active = bw.text(selected, "activeThreadId")
+    let id = if active != "" { active.clone() } else {
+        let project = bw.text(selected, "activeProjectId")
+        if project.is_empty() { fail problem("Select a project before sending a stored message.") }
+        new_thread(home, bw.put(input, "projectId", bw.q(project)))?
+    }
+    let queue = bw.put(message, "threadId", bw.q(id))
+    let posted = unwrap(workspace.queue_for_host(home.root, "queueMessage", "[$queue]", .Queue))?
+    let ready = queued_options(home, id, prefs)?
+    if bw.flag(posted, "busy") || ready == "null" || bw.text(ready, "queueId") != bw.text(bw.raw(posted, "value"), "id") {
+        fail problem("The message is waiting behind another turn.")
+    }
+    run(home, ready)?
+}
+
+pub fn storage_send(h: StoredHost, message: str, options: str) -> str needs { Services } {
+    if !live_storage(h) { return bw.err("Stored host is closed or unavailable.") }
+    provide { Quiet } {
+        let result = send_stored(at_home(h.state, h.cwd), message, options) catch {
+            Problem { message: reason } => return bw.err(reason)
+        }
+        bw.ok(result)
+    }
+}
+
+pub fn storage_spend(h: StoredHost, thread: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if live_storage(h) { ledger.spend(h.state, thread) } else { "null" }
+}
+
+/// Use only between turns. The generation check rejects stale sessions.
+/// On failure retain the live working folder so the caller can retry.
+pub fn checkpoint_storage(mut h: StoredHost, mut profile: hostdata.Profile) needs { Services } fails { hostdata.Error } {
+    if !live_storage(h) { fail storage_error("Stored host is closed or unavailable.") }
+    let next = capture_storage(h, hostdata.profile_data(profile))?
+    hostdata.publish_profile(mut profile, h.generation, move next)?
+    h.generation = hostdata.generation(profile)
+}
+
+pub fn discard_storage(mut h: StoredHost) needs { std.sys.Fs } fails { hostdata.Error } {
+    if h.closed { return }
+    if !live_storage(h) { fail storage_error("Private working directory changed.") }
+    std.sys.Fs.remove_tree(h.state) catch { _ => fail storage_error("Cannot retire private working directory.") }
+    h.closed = true
+}
+
+pub fn close_storage(mut h: StoredHost, mut profile: hostdata.Profile) needs { Services } fails { hostdata.Error } {
+    if h.closed { return }
+    checkpoint_storage(mut h, mut profile)?
+    discard_storage(mut h)?
+}
