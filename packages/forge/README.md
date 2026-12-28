@@ -58,6 +58,7 @@ Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline commen
 | `BLOODYWERK_LINEAR_KEY` | Optional personal Linear API key for read-only GraphQL over system TLS. This takes priority over MCP. |
 | `BLOODYWERK_LINEAR_MCP` | Trusted Linear server name. Defaults to `linear`. The host verifies the requested read grant, connection and tool definition without replacing an active model’s discovery receipt. |
 | `BLOODYWERK_LINEAR_ACCOUNT` | Stable, account-specific MCP identity, changed on account switches. Without it, MCP display caches are disabled. Direct API caches use a digest of the key. |
+| `BLOODYWERK_FORGE_SUMMARY_MODEL` | Optional exact saved model ID for new local project outcomes. The host also requires the profile's approved background route for that connection and enabled prompt suggestions. The default is local counts. |
 | `BLOODYWERK_PLAIN_MCP` | Explicitly enables Plain resolution using the named server's read-only `get_thread`. |
 | `BLOODYWERK_FORGE_LAUNCH=1` | Allows local project worktree, thread and queue creation. |
 
@@ -70,6 +71,12 @@ Checks cache successful repository discovery for one minute per checkout and ori
 For MCP, the host must have called `connectors.prepare(root, projectFolder, "", false, "auto")` for trusted read grants. Forge uses `connectors.invoke` with the same scope. Grant only the needed tools from `get_user`, `get_issue`, `get_project`, `list_issue_statuses`, `list_issues`, `list_projects` and optional Plain `get_thread`. The recent picker uses the active folder. A connector error preserves existing automatic links unless the response explicitly identifies a missing record. The stateless `forge.call` makes no Linear writes.
 
 ### Session dispatcher
+
+The Blood host routes Forge methods through `session_call` and publishes committed turn boundaries through `session_event`. Each invocation consumes its own outcome jobs and performs plan reads synchronously. The host keeps automatic Linear transitions disabled and delivers reviewed ticket starts through the workspace queue. Opening a drawer can backfill local counts but cannot submit a conversation to a model.
+
+The host answers a single text or choice question only from a resumable interactive turn. It checks the saved approval against the last committed request, model connection, project, group and checkout while holding the turn lease. Other approvals still require the original conversation. The read-only `project_brief` tool is offered to eligible interactive project turns on saved connections. It uses local evidence and the same private workspace exclusions as application tools. A model connection alone does not authorize a Linear read.
+
+The optional summary helper must match both the explicit model ID and the current profile route stored under `bw.PROMPT_VIEW`. Billing requires the same approval at the start and finish, a saved primary connection, enabled project memory and a matching idle session sequence. Subscription helpers are excluded. The host publishes the finished event first, then consumes the summary job before returning from the turn.
 
 An owning host can expose `forge.session_methods()` through `forge.session_call(host, name, args)`. Construct `forge.SessionHost` from the private state directory and resolved checkout. Bind its services once for that host. Keep the queue alive across requests and drain it from a worker outside the event loop.
 
