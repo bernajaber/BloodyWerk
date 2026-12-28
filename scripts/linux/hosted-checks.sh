@@ -33,4 +33,4 @@ PROFILE
 fi
 export BW_TEST_REQUIRE_SANDBOX=1
 export BW_TEST_BLOOD_ROOT="$PWD/.local/toolchain"
-./scripts/ci.sh
+./scripts/ci.sh "$@"

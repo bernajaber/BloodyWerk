@@ -11,15 +11,15 @@ build() {
   # The bundled helpers include their own runtimes. Full LTO on macOS
   # eliminates unused code across package boundaries in each executable.
   if [ "${BLOODYWERK_BUILD_MODE:-}" = --dev ]; then
-    blood --frozen build "$1" -o "build/bin/$2" --dev
+    ./scripts/build-queue.sh blood --frozen build "$1" -o "build/bin/$2" --dev
   elif [ "$(uname -s)" = Darwin ] && [ "$1" = desktop.main ]; then
     # Exclude source locations from distributed GUI diagnostics. Development
     # builds and the CLI retain the compiler's source-level crash details.
-    blood --frozen build "$1" -o "build/bin/$2" --release --opt z --lto full --strip-blame
+    ./scripts/build-queue.sh blood --frozen build "$1" -o "build/bin/$2" --release --opt z --lto full --strip-blame
   elif [ "$(uname -s)" = Darwin ] && [ "$1" != server.main ] && [ "$1" != web.main ]; then
-    blood --frozen build "$1" -o "build/bin/$2" --release --opt z --lto full
+    ./scripts/build-queue.sh blood --frozen build "$1" -o "build/bin/$2" --release --opt z --lto full
   else
-    blood --frozen build "$1" -o "build/bin/$2" --release
+    ./scripts/build-queue.sh blood --frozen build "$1" -o "build/bin/$2" --release
   fi
 }
 case "${BLOODYWERK_BUILD_MODE:-}" in

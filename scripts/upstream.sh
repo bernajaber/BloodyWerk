@@ -1,5 +1,5 @@
 #!/bin/sh
-# Read only Git objects. This never checks out or runs upstream code.
+# Read Git objects and inspect temporary archives without executing upstream code.
 set -eu
 cd "$(dirname "$0")/.."
 repo=https://github.com/n8n-io/werk.git
@@ -46,4 +46,17 @@ if [ "$mode" = review ]; then
 fi
 ./scripts/bootstrap.sh
 .local/toolchain/blood pkg fetch
-.local/toolchain/blood --frozen run syncwerk.main -- "$mode" "$mirror" "$target"
+./scripts/build-queue.sh .local/toolchain/blood --frozen run syncwerk.main -- "$mode" "$mirror" "$target"
+
+if [ "$mode" = review ]; then
+    snapshot=$(mktemp -d "$PWD/.local/review.XXXXXXXX")
+    trap 'rm -rf "$snapshot"' EXIT
+    trap 'exit 1' HUP INT TERM
+    git -C "$mirror" archive "$target" > "$snapshot/source.tar"
+    mkdir "$snapshot/tree"
+    tar -xf "$snapshot/source.tar" -C "$snapshot/tree"
+    ./scripts/build-queue.sh .local/toolchain/blood --frozen build caseindex.main --dev -o "$snapshot/caseindex"
+    "$snapshot/caseindex" diff "$snapshot/tree" > "$snapshot/scenarios.tsv"
+    mv "$snapshot/scenarios.tsv" build/upstream/scenarios.tsv
+    head -n 2 build/upstream/scenarios.tsv
+fi

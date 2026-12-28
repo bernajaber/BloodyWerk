@@ -1,0 +1,201 @@
+#!/bin/bash
+# Launch the pinned test runners in disposable directories. The selection,
+# verdict interpretation, evidence and baseline checks live in Blood.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+case "${1:-run}" in
+  verify|run|incremental|--from-build) mode=${1:-run} ;;
+  *) echo 'Usage: ./scripts/parity.sh [verify | run | incremental | --from-build]' >&2; exit 2 ;;
+esac
+case "$(uname -s)" in
+  Darwin) platform=macos ;;
+  Linux) platform=linux ;;
+  *) echo 'Use a supported native test runner.' >&2; exit 2 ;;
+esac
+root=$(pwd -P)
+pin=$(cat upstream/werk.rev)
+revision=$(git rev-parse --verify HEAD)
+tmp=$(mktemp -d /tmp/bw-pair.XXXXXXXX)
+tmp=$(cd "$tmp" && pwd -P)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM HUP
+export PATH="$root/.local/toolchain:$PATH"
+if [ "$platform" = linux ] && [ -x "$root/.local/linux-wgpu/bin/clang" ]; then
+    export BLOOD_CC="$root/.local/linux-wgpu/bin/clang"
+fi
+
+./scripts/upstream.sh verify
+for tool in caseindex pairwerk parityreport; do
+    ./scripts/build-queue.sh blood --frozen build "$tool.main" --dev -o "$tmp/$tool"
+done
+mkdir -p "$tmp/run" "$tmp/home" "$tmp/tmp" "$tmp/ref"
+mirror="$root/.local/werk.git"
+git -C "$mirror" archive "$pin" | tar -xf - -C "$tmp/ref"
+# Verify the actual files the reference imports. No checkout hooks, developer
+# index changes, submodules or installation scripts are needed.
+reference_git() {
+    GIT_INDEX_FILE="$tmp/source-index" git --git-dir="$mirror" --work-tree="$tmp/ref" \
+        -c core.autocrlf=false -c core.filemode=true -c core.fsmonitor=false "$@"
+}
+verify_reference() {
+    reference_git diff --quiet --no-ext-diff --no-textconv "$pin" --
+    "$tmp/caseindex" verify "$tmp/ref"
+}
+reference_git read-tree "$pin"
+verify_reference
+"$tmp/pairwerk" plan "$tmp/run"
+if [ "$mode" = verify ]; then exit 0; fi
+check_checkout() {
+    if [ "$(git rev-parse HEAD)" != "$revision" ] ||
+        [ -n "$(git status --porcelain --untracked-files=normal -- apps packages tools parity scripts upstream workspace.blood package.lock)" ]; then
+        echo 'Run comparisons on one committed revision. The tested sources changed or have uncommitted files.' >&2
+        exit 1
+    fi
+}
+check_checkout
+node=$(command -v node)
+node=$(cd "$(dirname "$node")" && pwd -P)/$(basename "$node")
+"$node" --version > "$tmp/run/node.txt"
+if [ "$(cat "$tmp/run/node.txt")" != v24.22.3 ]; then
+    echo 'The pinned Werk runner uses Node 24.22.3.' >&2
+    exit 1
+fi
+# Include the binary and runtime metadata. Some package managers use a
+# small launcher that loads most of Node from a separate shared library.
+if [ "$platform" = macos ]; then
+    isolation=sandbox-exec
+    otool -L "$node" | awk '$1 ~ /libnode[.]/ { print $1 }' > "$tmp/libnode"
+else
+    isolation=bwrap
+    ldd "$node" | awk '/libnode[.]/ && $2 == "=>" { print $3 }' > "$tmp/libnode"
+fi
+runtime_info() {
+        shasum -a 256 < "$node"
+        env -i PATH="$PATH" HOME="$tmp/home" "$node" -p 'JSON.stringify(process.versions)'
+        while IFS= read -r library; do
+            case "$library" in
+                @rpath/*|@loader_path/*|@executable_path/*) library="$(dirname "$node")/../lib/$(basename "$library")" ;;
+            esac
+            shasum -a 256 < "$library" || exit 1
+        done < "$tmp/libnode"
+}
+runtime_hash=$(runtime_info | shasum -a 256 | cut -d' ' -f1)
+printf '%s\t%s\t%s\t%s\t12.4.2\t%s\t%s\n' "$platform" "$(uname -m)" "$(uname -r)" \
+    "$runtime_hash" "$isolation" "$(shasum -a 256 < "/usr/bin/$isolation" | cut -d' ' -f1)" > "$tmp/run/runtime.tsv"
+cache=.local/reference-cache
+scheduled="$tmp/run/plan.tsv"
+if [ "$mode" = incremental ]; then
+    "$tmp/pairwerk" cache-restore "$platform" "$tmp/run" "$cache"
+    "$tmp/pairwerk" shards "$tmp/run" pending
+    scheduled="$tmp/run/pending.tsv"
+else
+    "$tmp/pairwerk" shards "$tmp/run"
+fi
+if [ "$mode" != --from-build ]; then
+    if [ "$platform" = linux ]; then
+        ./scripts/linux/setup.sh
+        export BLOOD_CC="$root/.local/linux-wgpu/bin/clang"
+    fi
+    ./scripts/build.sh cli
+fi
+test -x build/bin/werk
+# Do not propagate the local npm config, a CI token or the user's profile.
+install_reference() {
+    env -i HOME="$tmp/home" TMPDIR="$tmp/tmp" CI=true PATH="$PATH" "$@"
+}
+if [ -s "$scheduled" ]; then (
+    cd "$tmp"
+    install_reference npm install --prefix "$tmp/pm" --ignore-scripts --no-audit --no-fund pnpm@12.4.2
+    cd "$tmp/ref"
+    install_reference "$tmp/pm/node_modules/.bin/pnpm" install --frozen-lockfile --ignore-scripts
+); fi
+verify_reference
+
+# Keep the network limited to in-process fixtures and loopback. Stock Werk's
+# persistence tests require fdatasync, which Node --permission disables.
+run_reference() {
+    local folder=$1
+    shift
+    if [ "$platform" = macos ]; then
+        env -i HOME="$folder/h" TMPDIR="$folder/t" USER=test LC_ALL=C TZ=UTC PATH=/usr/bin:/bin \
+            GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 \
+            /usr/bin/sandbox-exec -D BASE="$tmp" -D REF="$tmp/ref" -D RUN="$folder" -D NODE="$node" \
+            -f "$root/scripts/reference-macos.sb" "$node" "$@"
+    else
+        # Bubblewrap brings up only loopback in this network namespace.
+        # The runtime, pinned repository and Git are read-only. The home and
+        # temporary filesystem are private even if a child clears its env.
+        /usr/bin/bwrap --die-with-parent --new-session --unshare-all --unshare-user \
+            --disable-userns --cap-drop ALL --clearenv --ro-bind /usr /usr \
+            --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /bin /bin \
+            --dev /dev --proc /proc --ro-bind /etc/hosts /etc/hosts \
+            --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
+            --ro-bind "$node" /runtime/node --ro-bind "$tmp/ref" /ref --chdir /ref \
+            --bind "$folder" /tmp --setenv HOME /tmp/h --setenv TMPDIR /tmp/t \
+            --setenv PATH /usr/bin:/bin --setenv USER test --setenv TZ UTC --setenv LC_ALL C \
+            --setenv GIT_CONFIG_NOSYSTEM 1 --setenv GIT_ALLOW_PROTOCOL file --setenv GIT_TERMINAL_PROMPT 0 \
+            -- /runtime/node "$@"
+    fi
+}
+run_module() {
+    local module=$1 key source pattern profile
+    printf 'Starting %s reference fixtures\n' "$module"
+    while IFS=$'\t' read -r key source pattern; do
+        profile=$(mktemp -d "$tmp/p.XXXXXXXX")
+        mkdir "$profile/h" "$profile/t"
+        (
+            cd "$tmp/ref"
+            result=0
+            run_reference "$profile" --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
+                --import tsx --import ./packages/host/raw-loader.mjs --test --test-timeout=30000 \
+                --test-isolation=none --test-reporter=tap "--test-name-pattern=$pattern" "$source" \
+                > "$tmp/run/$key.tap" 2> "$tmp/run/$key.err" || result=$?
+            printf '%s\n' "$result" > "$tmp/run/$key.exit"
+            printf 'Reference exit %s  %s\n' "$result" "$source"
+        )
+    done < "$tmp/run/$module.tsv"
+}
+# Two workers per hosted VM. Both run the same immutable snapshot. The
+# profiles, TAP files and child processes are disjoint across modules.
+run_module desktop &
+worker=$!
+run_module core
+wait "$worker"
+run_module host &
+worker=$!
+run_module protocol
+wait "$worker"
+verify_reference
+if [ "$mode" = incremental ]; then
+    "$tmp/pairwerk" cache-store "$platform" "$tmp/run" "$cache"
+fi
+
+set -- --json --timeout 180 --engine native --exact --all-reaching
+while IFS= read -r name; do
+    test -n "$name"
+    set -- "$@" -k "$name"
+done < "$tmp/run/native.txt"
+export BLOOD_NO_VERDICT_CACHE=1
+export BLOODYWERK_HOME="$tmp/native-profile"
+export BLOODYWERK_TEST_BIN="$root/build/bin/werk"
+export BLOODYWERK_TEST_WORKER="$BLOODYWERK_TEST_BIN"
+export BLOODYWERK_TERMINAL_WORKER="$root/build/bin/bloodywerk-terminal"
+native_exit=0
+./scripts/build-queue.sh ./scripts/test-native.sh "$@" > "$tmp/run/native.json" || native_exit=$?
+check_checkout
+
+# Only sanitized records are published. Keep the raw logs outside build/.
+out="build/parity/$platform"
+mkdir -p build/parity
+if [ -e "$out" ]; then mv "$out" "$tmp/previous"; fi
+comparison_exit=0
+set -- compare "$platform" "$revision" "$tmp/run" "$out"
+if [ "$mode" = incremental ]; then set -- "$@" "$cache"; fi
+"$tmp/pairwerk" "$@" || comparison_exit=$?
+"$tmp/parityreport" --platform "$platform" --revision "$revision" --evidence "$out/results.tsv" \
+    --out "$out" --baseline parity/baseline.tsv
+if [ "$native_exit" != 0 ] || [ "$comparison_exit" != 0 ]; then
+    echo 'A reviewed pair failed or did not run. See the evidence in the report.' >&2
+    exit 2
+fi
