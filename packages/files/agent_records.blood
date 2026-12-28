@@ -4,15 +4,26 @@ namespace files
 
 priv const AGENT_BYTES: u64 = 64 * 1024 * 1024
 
-priv fn agent_events(body: str, agent: str) -> Vec<str> fails { Error } {
+priv fn agent_events(body: str, thread: str, agent: str) -> Vec<str> fails { Error } {
     if body.len() > AGENT_BYTES || !body.starts_with("[") || !bw.unique_json(body) { fail invalid() }
     let rows = bounded_rows(body, 200_000)?
     if rows.is_empty() || bw.text(rows[0], "type") != "turn.started" ||
         !bw.raw(rows[0], "text").starts_with("\"") || bw.text(rows[0], "projectId").is_empty() { fail invalid() }
+    let parent_seq = bw.num(rows[0], "agentParentSeq")
     for i in 0..rows.len() {
         let kind = bw.text(rows[i], "type")
-        if kind.is_empty() || bw.text(rows[i], "sessionId") != agent || bw.raw(rows[i], "seq") != "$i" ||
-            (i > 0 && kind == "turn.started") || (kind == "turn.finished" && i + 1 != rows.len()) { fail invalid() }
+        if kind.is_empty() || bw.text(rows[i], "sessionId") != agent || bw.raw(rows[i], "seq") != "$i" { fail invalid() }
+        if kind == "turn.started" && (bw.keys(rows[i]).contains("agentParentSeq") || bw.keys(rows[i]).contains("agentOwner")) {
+            let seq = bw.num(rows[i], "agentParentSeq")
+            if seq == 0 || bw.raw(rows[i], "agentParentSeq") != "$seq" || bw.text(rows[i], "agentOwner") != thread { fail invalid() }
+        }
+        if i > 0 && kind == "turn.started" {
+            let seq = bw.num(rows[i], "agentParentSeq")
+            if seq <= parent_seq || !bw.raw(rows[i], "text").starts_with("\"") ||
+                bw.text(rows[i], "projectId") != bw.text(rows[0], "projectId") { fail invalid() }
+            parent_seq = seq
+        }
+        if kind == "turn.finished" && i + 1 < rows.len() && bw.text(rows[i + 1], "type") != "turn.started" { fail invalid() }
     }
     rows
 }
@@ -36,14 +47,25 @@ priv fn agent_folder(parent: std.os.DirFd, name: str, create: bool) -> std.os.Di
     dir
 }
 
-priv fn existing_agent(dir: std.os.DirFd, agent: str, name: str) -> str
+priv fn agent_file(dir: std.os.DirFd, name: str) -> str
     needs { std.os.Libc, std.sys.Fs } fails { Error } {
     let .Some(info) = at_info(dir, name)? else { fail outside() }
     if !(info.kind is .File) || info.nlink != 1 || info.len > AGENT_BYTES || info.file_id().is_none() { fail outside() }
     let bytes = read_at(dir, name, AGENT_BYTES)?
     if bytes.len() != info.len || at_info(dir, name)? != .Some(info) { fail outside() }
-    let body = bytes.to_str() catch { _ => fail invalid() }
-    let _ = agent_events(body, agent)?
+    bytes.to_str() catch { _ => fail invalid() }
+}
+
+priv fn existing_agent(dir: std.os.DirFd, thread: str, agent: str, name: str) -> str
+    needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let body = agent_file(dir,name)?
+    let state = "$agent.host"
+    if at_info(dir,state)?.is_some() {
+        body = restore_checkpoint(body,agent_file(dir,state)?,thread,agent)?
+    } else {
+        for row in bw.items(body) { if public_agent_event(row) != row { fail invalid() } }
+    }
+    let _ = agent_events(body, thread, agent)?
     body
 }
 
@@ -59,7 +81,7 @@ pub fn load_agent_record(root: str, thread: str, agent: str) -> str needs { std.
     if !thread_key(thread) || !safe_id(agent, 100) { return "null" }
     let dir = open_agent(root, thread, false) catch { Error { .. } => return "null" }
     defer dir.close_quiet()
-    existing_agent(dir, agent, "$agent.json") ?? "null"
+    existing_agent(dir, thread, agent, "$agent.json") ?? "null"
 }
 
 priv fn write_agent(root: str, started: str, body: str) needs { Host, winfiles.System } fails { Error } {
@@ -68,8 +90,14 @@ priv fn write_agent(root: str, started: str, body: str) needs { Host, winfiles.S
     if !safe_id(agent, 100) || !is_leaf("$agent.json") { fail problem("Invalid subagent id.") }
     let seq = bw.num(started, "seq")
     if !thread_key(thread) || seq == 0 || bw.text(started, "type") != "agent.started" { fail invalid() }
-    let rows = agent_events(body, agent)?
-    if bw.text(rows[0], "text") != bw.text(started, "task") { fail invalid() }
+    let rows = agent_events(body, thread, agent)?
+    let turn = 0u64
+    for i in 1..rows.len() {
+        if bw.text(rows[i], "type") == "turn.started" { turn = i }
+    }
+    let bound = bw.num(rows[turn], "agentParentSeq")
+    if bw.text(rows[turn], "text") != bw.text(started, "task") || (bound != 0 && bound != seq) ||
+        (turn > 0 && !bw.flag(started, "resumed")) { fail invalid() }
 
     // Removal uses the same file lock after committing the workspace edit.
     // A late child can neither re-create a deleted thread nor replace a
@@ -83,11 +111,37 @@ priv fn write_agent(root: str, started: str, body: str) needs { Host, winfiles.S
     defer dir.close_quiet()
     let name = "$agent.json"
     let replace = at_info(dir, name)?.is_some()
+    let private = "$agent.host"
+    let had_private = at_info(dir,private)?.is_some()
+    let previous = ""
     if replace {
-        let before = existing_agent(dir, agent, name)?
+        let before = existing_agent(dir, thread, agent, name)?
         if before == body { return }
-        if before != "[${rows[0]}]" { fail invalid() }
-    }
+        previous = public_agent_events(before)
+        // Repeating the public, unmodified first turn is an idempotent
+        // write. It must never erase private state or bind a new owner.
+        if previous == body && turn == 0 && bw.num(bw.at(before,0),"agentParentSeq") == seq { return }
+        // A continuation first appends exactly one new turn marker to the
+        // existing bytes. A checkpoint may then only extend that same turn.
+        // This also rejects two writers racing to resume the same record.
+        let prefix = before[0..before.len() - 1].clone()
+        if !body.starts_with("$prefix,") { fail invalid() }
+        let count = bw.items(before).len()
+        if count < turn || (count == turn && rows.len() != turn + 1) ||
+            (count > turn && bw.text(rows[count - 1], "type") == "turn.finished") { fail invalid() }
+        if bound == 0 && count != 1 { fail invalid() }
+    } else if turn > 0 || bw.flag(started, "resumed") || had_private { fail invalid() }
+    let public = public_agent_events(body)
+    let state = checkpoint_payload(thread,agent,rows,public,previous)
+    if !state.is_empty() {
+        if state.len() > AGENT_BYTES { fail invalid() }
+        publish_agent_file(dir,private,state,had_private)?
+    } else if had_private { fail invalid() }
+    publish_agent_file(dir,name,public,replace)?
+}
+
+priv fn publish_agent_file(dir: std.os.DirFd, name: str, body: str, replace: bool)
+    needs { Host, winfiles.System } fails { Error } {
     if !publish_private(dir, name, body, replace)? { fail invalid() }
     if !std.os.windows() {
         let fd = dir.open_at_bytes(name, std.sys.open_flags(.ReadNonBlockNoFollow), 0) catch {
@@ -120,9 +174,12 @@ priv fn drop_agents(root: str, thread: str) needs { std.os.Libc, std.sys.Fs } fa
         let id = name[0..name.len() - 5].clone()
         if !safe_id(id, 100) { continue }
         let before = at_info(folder, name) catch { Error { .. } => continue }
-        let _ = existing_agent(folder, id, name) catch { Error { .. } => continue }
-        if before.is_none() || at_info(folder, name)? != before { continue }
+        let private = "$id.host"
+        let state = at_info(folder, private) catch { Error { .. } => continue }
+        let _ = existing_agent(folder, thread, id, name) catch { Error { .. } => continue }
+        if before.is_none() || at_info(folder, name)? != before || at_info(folder, private)? != state { continue }
         folder.unlink_at(name, 0) catch { std.os.Errno { code } => fail io_failure(code) }
+        if state.is_some() { folder.unlink_at(private, 0) catch { std.os.Errno { code } => fail io_failure(code) } }
     }
     let .Some(start) = original else { return }
     let .Some(end) = at_info(parent, thread)? else { return }

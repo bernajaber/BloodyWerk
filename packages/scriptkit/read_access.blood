@@ -1,0 +1,204 @@
+/// A host that has no general tool dispatcher can still run a read-only
+/// foreground script. A missing session grants no filesystem access.
+namespace scriptkit
+
+/// An embedding review may start with smaller pages. Explicit requests
+/// still pass through the standard 200 line and 30 match hard limits.
+@derive(Copy, Eq)
+pub struct ReviewPages {
+    pub read_lines: u64 = 200
+    pub search_matches: u64 = 30
+}
+
+pub struct ScriptReads {
+    priv workspace: sandbox.LocalWorkspace
+    priv folders: sandbox.OutsideReads
+    priv ctx: sandbox.FileContext
+    priv review: sandbox.ReadReview
+    priv defaults: ReviewPages
+}
+
+priv struct ReadProject {
+    workspace: sandbox.LocalWorkspace
+    defaults: ReviewPages
+}
+
+priv enum ReadMode { Host, Missing, Scoped(ReadProject) }
+
+priv fn review_defaults(r: Runtime) -> ReviewPages {
+    if r.file_access is .Scoped(project) { project.defaults } else { ReviewPages {} }
+}
+
+/// Choose a single project and any candidate read directories before
+/// accepting a script. The input itself cannot supply these values.
+pub fn script_reads(ctx: sandbox.FileContext, candidates: Vec<sandbox.WorkspaceMount>, call_id: str,
+    rules: str = "[]", timeout_ms: u64 = 0, defaults: ReviewPages = ReviewPages {})
+    -> Option<ScriptReads> needs { std.os.Libc } {
+    let review = sandbox.ReadReview { policy: ctx.policy.clone(), rules: rules.clone(), call_id: call_id.clone(), timeout_ms }
+    if ctx.folders.is_some() || !review.valid() { return .None }
+    if defaults.read_lines == 0 || defaults.read_lines > 200 || defaults.search_matches == 0 ||
+        defaults.search_matches > 30 || (!ctx.review && defaults != ReviewPages {}) { return .None }
+    let mount = sandbox.WorkspaceMount { name: "project", path: ctx.cwd.clone() }
+    let boxed = sandbox.local_workspace([mount]) ?? return .None
+    let folders = sandbox.outside_reads(boxed, candidates) ?? return .None
+    .Some(ScriptReads { workspace: boxed, folders, ctx: ctx.clone(), review, defaults })
+}
+
+/// The host receives the original approval.request and approval.resolved
+/// events. Only a positive response for the pending request grants access.
+/// The callback is private to this invocation. No command, catalog, history,
+/// background or persistent script state is installed.
+pub fn execute_read_script(input: str, access: Option<ScriptReads>, review: str -> bool) -> str
+    needs { std.sys.Fs, SandboxServices, std.tasks.Tasks } {
+    let session = session_state()
+    defer session.close()
+    let .Some(selected) = access else {
+        session.data.with { data => data.file_access = .Missing }
+        return execute_in_session(session, input, "", "", "", "[]", "read-only", true)
+    }
+    let project = ReadProject { workspace: selected.workspace.clone(), defaults: selected.defaults }
+    session.data.with { data => data.file_access = .Scoped(project.clone()) }
+    let scope = selected.clone()
+    // This callback is internal. Catalog dispatch is disabled for this
+    // interpreter. Only checked, bounded page descriptions enter it.
+    evaluate_script(session, input, "", selected.ctx.cwd, "", "[]", selected.ctx.policy, selected.ctx.review,
+        false, false, false, |item: CatalogCall| -> CatalogReply {
+            if !item.server.is_empty() || item.tool != "read_file" || item.command || item.background_control {
+                return no_catalog(item)
+            }
+            reviewed_responses(mut scope, item.arguments, review)
+        })
+}
+
+@derive(std.Json)
+priv struct FilePage {
+    path: str
+    start: u64
+    limit: u64
+    requested: u64
+    numbers: bool
+}
+
+priv fn file_page(args: Vec<str>, review: bool, default_lines: u64 = 200) -> FilePage fails { Fault } {
+    arity("fs.read", args.len(), 1, 2)?
+    let path = checked_path(text_arg(args, 0, "fs.read")?)?
+    let opts = if argument(args, 1) == "" { "{}" } else { args[1].clone() }
+    keys_checked(opts, ["offset", "limit", "lineNumbers", "line_numbers"])?
+    let start = line_number(opts, "offset", 1)?
+    let requested = line_number(opts, "limit", 0)?
+    let limit: u64 = if review && requested == 0 { default_lines }
+        else if review { std.num.min<u64>(requested, 200) } else { requested }
+    let numbers = boolean(opt(opts, "lineNumbers", "line_numbers"), false, "lineNumbers")?
+    FilePage { path, start, limit, requested, numbers }
+}
+
+priv fn read_page(scope: ScriptReads, page: FilePage) -> str from {} needs { std.os.Libc } {
+    if std.tasks.scope_cancelled() { return bw.err("The read was cancelled.") }
+    let data = sandbox.read_folder_page(scope.folders, scope.workspace, page.path, scope.ctx.policy,
+        scope.ctx.review, page.start, if page.requested == 0 { page.limit } else { page.requested }) catch {
+        sandbox.LocalError { message } => return bw.err(message),
+    }
+    let reply = bw.ok(std.json.encode(data))
+    if reply.len() > MAX_VALUE { return bw.err("Use offset and limit for a smaller file page.") }
+    reply
+}
+
+priv fn page_value(mut r: Runtime, page: FilePage, reply: str) -> str fails { Fault } {
+    let text = unwrapped(reply) catch {
+        Fault { message, at, fatal } => {
+            record_step(mut r, "read_file", page.path, Outcome { value: "", status: "error" })
+            fail Fault { message, at, fatal }
+        },
+    }
+    bounded(text.len())?
+    let body = bw.text(text, "text")
+    let total = bw.num(text, "total")
+    if page.limit != 0 && body.ends_with("\n") && body.count("\n") == page.limit {
+        body = body.strip_suffix("\n") ?? ""
+    }
+    let empty_tail = page.start == total + 1 && (total == 0 || bw.flag(text, "final_newline"))
+    if page.numbers && (page.start <= total || empty_tail) { body = numbered(body, page.start)? }
+    let more = page.requested == 0 && page.limit > 0 && page.start <= total && total - page.start >= page.limit
+    if more || bw.flag(text, "review_clipped") {
+        let next = page.start + page.limit
+        log_line(mut r, "[reviewProfile] fs.read(${bw.q(page.path)}): returned lines ${page.start}-${next - 1} of $total. Continue with offset $next.")
+    }
+    let count = body.count("\n") + (if body.is_empty() || body.ends_with("\n") { 0 } else { 1 })
+    let value = bw.q(body)
+    bounded(value.len())?
+    record_step(mut r, "read_file", page.path, Outcome { value: "", count: .Some(count) })
+    if r.calls == 1 { r.first_path = page.path.clone(); r.first_line = page.start; r.first_read = value.clone() }
+    value
+}
+
+// The caller that owns the task pool performs the reads. Ordinary
+// ScriptKit hosts need no additional capabilities. Answers and grants
+// remain inside the callback for the lifetime of this evaluation only.
+priv fn reviewed_responses(mut scope: ScriptReads, arguments: str, notify: str -> bool)
+    -> CatalogReply needs { std.os.Libc, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let pages = std.json.decode<Vec<FilePage>>(arguments) ?? []
+    if pages.is_empty() || pages.len() > 4 {
+        return CatalogReply { error: "Invalid read group.", denied: true }
+    }
+    let paths: Vec<str> = []
+    for page in pages { paths.push(page.path.clone()) }
+    let waited = sandbox.review_read_group(mut scope.folders, scope.workspace, scope.review, paths, notify) catch {
+        sandbox.LocalError { message } => return CatalogReply { error: message, denied: true },
+    }
+    let responses: Vec<str> = if pages.len() == 1 { [read_page(scope, pages[0])] } else {
+        let approved = scope.clone()
+        std.tasks.par_map(pages.view_of(), |page: FilePage| -> str { read_page(approved, page) })
+    }
+    if std.tasks.scope_cancelled() { return CatalogReply { error: "The read was cancelled.", denied: true } }
+    CatalogReply { value: "{\"waited\":$waited,\"responses\":[${std.text.join(responses,",")}]}", read_only: true }
+}
+
+priv fn session_pages(mut r: Runtime, requests: Vec<FilePage>, notify: CatalogCall -> CatalogReply)
+    -> Vec<str> needs { std.sys.Clock } fails { Fault } {
+    if !(r.file_access is .Scoped(_)) { fail stopped("read_file requires approval") }
+    if r.calls + requests.len() > MAX_CALLS { fail stopped("Script exceeded maximum of 300 tool calls") }
+    check_time(mut r)?
+    r.calls += requests.len()
+    r.first_read = ""
+    let reply = notify(CatalogCall { server: "", tool: "read_file", arguments: std.json.encode(requests),
+        ordinal: r.calls - requests.len(), wrote_files: false })
+    r.started = r.started.saturating_add(bw.num(reply.value, "waited"))
+    if reply.denied || !reply.error.is_empty() || !reply.read_only {
+        for item in requests { record_step(mut r, "read_file", item.path, Outcome { value: "", status: "denied" }) }
+        fail stopped(if reply.error.is_empty() { "read_file requires approval" } else { reply.error.clone() })
+    }
+    check_time(mut r)?
+    let responses = bw.items(bw.raw(reply.value, "responses"))
+    if responses.len() != requests.len() { fail stopped("The file group did not return all results.") }
+    let values: Vec<str> = []
+    let bytes: u64 = 0
+    for i in 0..responses.len() {
+        let value = page_value(mut r, requests[i], responses[i])?
+        bytes += value.len()
+        bounded(bytes)?
+        if requests.len() > 1 { charge(mut r, value.len())? }
+        values.push(move value)
+    }
+    check_time(mut r)?
+    values
+}
+
+priv fn session_capability(program: Program, mut r: Runtime, domain: str, method: str, args: Vec<str>,
+    notify: CatalogCall -> CatalogReply) -> str needs { SandboxServices } fails { Fault } {
+    if r.file_access is .Host { return capability(program, mut r, domain, method, args, notify)? }
+    let tool = if method == "batchEdit" && domain == "fs" { "multi_edit" } else { tool_name(domain, method)? }
+    if r.file_access is .Missing || domain != "fs" ||
+        (method != "read" && method != "list" && method != "search" && method != "readImage") {
+        fail stopped("$tool requires approval")
+    }
+    if method == "read" {
+        let page = file_page(args, program.review, review_defaults(r).read_lines)?
+        let pages = session_pages(mut r, [page], notify)?
+        return pages[0].clone()
+    }
+    if r.file_access is .Scoped(selected) {
+        let _ = sandbox.resolve_local(selected.workspace, ".") ?? fail stopped("The project changed before the read.")
+    }
+    // Other read methods retain their ordinary, project-only scope.
+    capability(program, mut r, domain, method, args, no_catalog)?
+}

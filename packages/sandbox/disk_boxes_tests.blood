@@ -1,0 +1,175 @@
+namespace sandbox
+
+// Exercise the actual RPC document and envelope over two halves of a
+// short-lived loopback connection. No peer input is dispatched unless it
+// equals the document constructed by this test's RemoteBoxes client.
+priv fn transfer_fixture(sender: std.os.Fd, recipient: std.os.Fd, data: str) -> str
+    needs { std.sys.Net } fails { BoxError, std.sys.IoError } {
+    if data.is_empty() || data.len() > 8192 { fail box_limit() }
+    std.sys.Net.send(sender, data)?
+    let bytes: Vec<u8> = []
+    let block = std.bytes.Bytes.new()
+    while bytes.len() < data.len() {
+        block.clear()
+        let n = std.sys.Net.recv_upto(recipient, mut block, std.num.min<u64>(13, data.len() - bytes.len()))?
+        if n == 0 { break }
+        for byte in block.view_of() { bytes.push(byte) }
+    }
+    let request = std.text.from_utf8(bytes) ?? fail remote_malformed()
+    if request != data { fail remote_malformed() }
+    request
+}
+
+priv fn fixture_round_trip(document: str) -> RemoteReply
+    needs { std.sys.Net, RemoteTransport } fails { BoxError, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move client)
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let body = transfer_fixture(client, peer, document)?
+    let reply = RemoteTransport.rpc(body)?
+    RemoteReply { status: reply.status, body: transfer_fixture(peer, client, reply.body)? }
+}
+
+priv layer DiskLoopback: RemoteTransport needs { std.sys.Net, RemoteTransport } {
+    fn rpc(document: str) -> RemoteReply fails { BoxError } {
+        fixture_round_trip(document) catch {
+            std.sys.IoError { .. } => fail remote_malformed(),
+            BoxError { kind, status, message } => fail BoxError { kind, status, message },
+        }
+    }
+    ..
+}
+
+priv layer LocalDiskText: RemoteText needs { BoxProvider } {
+    fn read_file(id: str, path: str) -> str fails { BoxError } { box_text(id, path)? }
+}
+
+priv fn disk_contract(profile: str) needs { BoxProvider, RemoteText, std.sys.Fs, std.r#test.Asserts }
+    fails { BoxError, std.sys.IoError, std.Malformed } {
+    let options = BoxCreate {}
+    options.labels.insert("suite", "contract")
+    let id = BoxProvider.create(options)?
+    assert !id.is_empty()
+    let directory = "${BoxProvider.info().workdir}/contract"
+    let file = "$directory/hello.txt"
+    let text = "hello contract\n"
+    BoxProvider.write_file(id, file, text)?
+    assert RemoteText.read_file(id, file)? == text
+    assert BoxProvider.read_bytes(id, file)? == std.bytes.of_str(text)
+    let .Some(st) = BoxProvider.stat(id, file)? else { assert false; return }
+    assert st.size == text.len() && st.mtime_ms > 0 && !st.directory
+    let entries = BoxProvider.list(id, directory)?
+    assert entries.len() == 1 && entries[0].name == "hello.txt" && !entries[0].directory
+    let missing = "$directory/missing.txt"
+    assert BoxProvider.stat(id, missing)?.is_none()
+    let .Err(failure) = try RemoteText.read_file(id, missing) else { assert false; return }
+    assert failure.code() == "ENOENT"
+    BoxProvider.stop(id)?
+    assert (try RemoteText.read_file(id, file)).is_err()
+    let dirs = std.sys.Fs.list(profile)?
+    assert dirs.len() == 1 && dirs[0].kind is .Dir
+    let base = "$profile/${dirs[0].name}"
+    let blocks = std.sys.Fs.list(base)?
+    assert blocks.len() == 1 && blocks[0].name.starts_with("block-")
+    let path = "$base/${blocks[0].name}"
+    assert std.sys.Fs.read_text(path)? == text
+    assert std.sys.Fs.lstat(path)?.modified.ns.to_u64() / 1_000_000 == st.mtime_ms
+    BoxProvider.start(id)?
+    assert RemoteText.read_file(id, file)? == text
+    BoxProvider.destroy(id)?
+    assert std.sys.Fs.list(profile)?.is_empty()
+    assert (try BoxProvider.start(id)).is_err()
+}
+
+test "Disk boxes implement create, file I/O, stat, list, stop, start and deletion directly and through loopback RPC" {
+    provide { std.sys.Host, std.os.Libc, FileSession } {
+        let tmp = std.r#test.TempDir.with_prefix("disk-box-contract")?
+        defer tmp.close_quiet()
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let profile = "$root/private"
+        let ctx = FileContext { cwd: "$root/project", policy: "ask" }
+        std.sys.Fs.create_dir_mode(profile, 0o700)?
+        std.sys.Fs.create_dir_mode(ctx.cwd, 0o700)?
+        provide { DiskBoxes(ctx, profile), LocalDiskText } { disk_contract(profile)? }
+        let config = remote_options("/workspace")?
+        provide { DiskBoxes(ctx, profile), ObservedBoxes, LocalRemotePeer } {
+            provide { DiskLoopback, RemoteBoxes(config) } { disk_contract(profile)? }
+            let log = LifecycleTrace.events()
+            assert log.creates.len() == 1 && log.creates[0].labels.get("suite")? == "contract"
+            let wire = RemoteFixture.log()
+            let ops: Vec<str> = []
+            for item in wire.requests { ops.push(bw.text(item, "op")) }
+            assert ops == ["create", "writeFile", "readFile", "readBytes", "stat", "list", "stat", "readFile",
+                "stop", "readFile", "start", "readFile", "delete", "start"]
+        }
+        assert std.sys.Fs.list(ctx.cwd)?.is_empty() && std.sys.Fs.list(profile)?.is_empty()
+    }
+}
+
+test "Disk boxes preserve case and isolation, replace a single file and clean up on provider scope exit" {
+    provide { std.sys.Host, std.os.Libc, FileSession } {
+        let tmp = std.r#test.TempDir.with_prefix("disk-box-lifetime")?
+        defer tmp.close_quiet()
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let ctx = FileContext { cwd: "$root/project", policy: "ask" }
+        let profile = "$root/private"
+        std.sys.Fs.create_dir_mode(profile, 0o700)?
+        std.sys.Fs.create_dir_mode(ctx.cwd, 0o700)?
+        provide { DiskBoxes(ctx, profile) } {
+            let first = BoxProvider.create(BoxCreate {})?
+            let other = BoxProvider.create(BoxCreate {})?
+            let dir = "/workspace/src"
+            let path = "$dir/Name"
+            BoxProvider.mkdir(first, dir)?
+            BoxProvider.write_file(first, path, "old")?
+            BoxProvider.write_file(first, path, "résumé")?
+            BoxProvider.write_file(first, "$dir/name", "lower")?
+            BoxProvider.write_file(other, path, "other")?
+            assert box_text(first, path)? == "résumé" && box_text(first, "$dir/name")? == "lower"
+            let entries = BoxProvider.list(first, dir)?
+            assert entries.len() == 2 && entries[0].name == "Name" && entries[1].name == "name"
+            assert (try BoxProvider.write_file(first, dir, "file")).is_err()
+            assert (try BoxProvider.mkdir(first, path)).is_err()
+            assert (try BoxProvider.write_file(first, "$path/child", "file")).is_err()
+            assert box_text(first, path)? == "résumé"
+            BoxProvider.destroy(first)?
+            BoxProvider.destroy(first)?
+            assert box_text(other, path)? == "other"
+            assert std.sys.Fs.list(profile)?.len() == 1
+        }
+        assert std.sys.Fs.list(profile)?.is_empty()
+    }
+}
+
+test "Disk boxes retire a changed backing file without deleting its replacement or unrelated profile entries" {
+    provide { std.sys.Host, std.os.Libc, FileSession } {
+        let tmp = std.r#test.TempDir.with_prefix("disk-box-replaced")?
+        defer tmp.close_quiet()
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let profile = "$root/private"
+        let ctx = FileContext { cwd: "$root/project", policy: "ask" }
+        std.sys.Fs.create_dir_mode(profile, 0o700)?
+        std.sys.Fs.create_dir_mode(ctx.cwd, 0o700)?
+        provide { DiskBoxes(ctx, profile) } {
+            let id = BoxProvider.create(BoxCreate {})?
+            let path = "/workspace/test"
+            BoxProvider.write_file(id, path, "original")?
+            let base = "$profile/${std.sys.Fs.list(profile)?[0].name}"
+            let block = "$base/${std.sys.Fs.list(base)?[0].name}"
+            std.sys.write_text(block, "replacement")?
+            std.sys.write_text("$profile/leave", "unrelated")?
+            assert (try box_text(id, path)).is_err() && (try BoxProvider.stat(id, path)).is_err()
+            assert (try BoxProvider.write_file(id, path, "later")).is_err()
+            BoxProvider.destroy(id)?
+            assert std.sys.Fs.read_text(block)? == "replacement"
+            assert std.sys.Fs.read_text("$profile/leave")? == "unrelated"
+        }
+        provide { DiskBoxes(ctx, ctx.cwd) } {
+            assert (try BoxProvider.create(BoxCreate {})).is_err()
+        }
+    }
+}

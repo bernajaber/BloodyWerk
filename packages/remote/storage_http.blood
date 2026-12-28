@@ -1,0 +1,142 @@
+namespace remote
+
+priv const STORAGE_GZIP_AT: u64 = 16 * 1024
+priv const STORAGE_ENDPOINT: str = "/api/storage"
+
+priv fn storage_conflict(wire: str, call: StorageCall) -> StorageFailure {
+    let code = bw.text(wire,"code")
+    let expected = try number(bw.raw(wire,"expected"))
+    let actual = try number(bw.raw(wire,"actual"))
+    if code == "REV_CONFLICT" && call.op == "workspace.write" {
+        let kind = bw.text(wire,"kind")
+        let id = bw.text(wire,"id")
+        let changes = bw.raw(bw.at(call.args,0),kind)
+        let revision = bw.raw(bw.raw(changes,"expectedRev"),id)
+        if storage_kind(kind) && valid_id(id) && bw.keys(wire).contains("actual") && revision != "null" && revision == bw.raw(wire,"expected") &&
+            expected is .Ok(wanted) && (actual.is_ok() || bw.raw(wire,"actual") == "null") {
+            let version: Option<u64> = if actual is .Ok(value) { .Some(value) } else { .None }
+            return StorageFailure {
+                code, kind, id, expected: .Some(wanted), actual: version
+                message: "The remote record changed. Reload it before applying this batch."
+            }
+        }
+    }
+    if code == "SCRATCHPAD_VERSION_CONFLICT" && call.scope is .Scratchpad {
+        let pad = bw.text(wire,"padId")
+        let key = bw.text(wire,"key")
+        let entry = bw.at(call.args,0)
+        if valid_id(pad) && safe_text(key,512) && bw.text(entry,"padId") == pad && bw.text(entry,"key") == key &&
+            bw.raw(entry,"expectedVersion") == bw.raw(wire,"expected") && expected is .Ok(wanted) && actual is .Ok(current) {
+            return StorageFailure {
+                code, pad_id: pad, key, expected: .Some(wanted), actual: .Some(current)
+                message: "This scratchpad entry changed. Review its current version."
+            }
+        }
+    }
+    StorageFailure { code: "STORAGE_REJECTED", message: "The server could not complete this storage operation." }
+}
+
+priv fn storage_timeout(ms: u64) -> StorageFailure {
+    StorageFailure { code: "STORAGE_TIMEOUT", message: "The account storage request timed out after ${ms}ms." }
+}
+
+priv fn storage_response(c: Client, call: StorageCall, reply: Reply) -> str fails { StorageFailure } {
+    if reply.status != 200 {
+        fail StorageFailure { code: "HTTP_${reply.status}", message: "The account storage request failed with HTTP ${reply.status}." }
+    }
+    if reply.body.len() > MAX_RESPONSE { fail storage_bad_reply() }
+    let wire = std.bytes.to_str(reply.body) catch { _ => fail storage_bad_reply() }
+    if !wire.trim_start_view().starts_with("{") || !bw.unique_json(wire) { fail storage_bad_reply() }
+    guard_json(c,wire) catch { Error { .. } => fail storage_bad_reply() }
+    if bw.raw(wire,"ok") == "false" { fail storage_conflict(wire,call) }
+    if !bw.flag(wire,"ok") || !bw.keys(wire).contains("value") || bw.keys(wire).contains("error") { fail storage_bad_reply() }
+    let value = bw.raw(wire,"value")
+    let valid = match call.op {
+        "workspace.load" | "logs.read" | "logs.streams" | "blobs.list" | "threadLog.readHistory" |
+        "threadLog.readEvents" | "threadLog.ids" | "threadLog.journal" | "threadLog.journalIds" |
+        "threadLog.search" | "threadLog.readEventsBySeqs" | "scratchpad.listPads" | "scratchpad.readEntries" |
+        "tombstones" => value.starts_with("[")
+        "documents.read" => value == "null" || value.starts_with("\"")
+        "workspace.collectionVersion" | "documents.version" | "threadLog.size" | "threadLog.version" |
+        "scratchpad.pruneExpired" | "pruneTombstones" | "threadLog.backfillSearchText" => (try number(value)).is_ok()
+        "workspace.nextEpoch" | "threadLog.eventsVersion" => value.starts_with("\"")
+        "blobs.get" => value == "null" || (try storage_blob_payload(c,value)).is_ok()
+        "threadLog.read" => storage_thread_data(value)
+        "threadLog.writePatch" => bw.raw(value,"applied") == "false" ||
+            (bw.flag(value,"applied") && (try number(bw.raw(value,"version"))).is_ok())
+        "threadLog.readEventsWithMeta" => bw.raw(value,"events").starts_with("[") &&
+            bw.raw(value,"journal").starts_with("[") && (try number(bw.raw(value,"size"))).is_ok() &&
+            (try number(bw.raw(value,"version"))).is_ok()
+        "threadLog.recover" | "threadLog.readEventTail" | "threadLog.readEventsBefore" => bw.raw(value,"events").starts_with("[")
+        "scratchpad.deletePad" | "scratchpad.deleteEntry" | "threadLog.writtenElsewhere" | "threadLog.acquireLease" => value == "true" || value == "false"
+        "threadLog.leaseOwner" => value == "null" || valid_id(bw.unquote(value))
+        "threadLog.leaseInfo" => value == "null" || valid_id(bw.text(value,"owner"))
+        "scratchpad.getPad" => value == "null" || (valid_id(bw.text(value,"id")) && bw.text(value,"id") == bw.unquote(bw.at(call.args,0)))
+        "scratchpad.upsertPad" => valid_id(bw.text(value,"id"))
+        "scratchpad.upsertEntry" | "scratchpad.appendEntry" => valid_id(bw.text(value,"padId")) && bw.num(value,"version") > 0
+        "scratchpad.snapshot" => bw.raw(value,"pads").starts_with("[") && bw.raw(value,"entries").starts_with("[")
+        "workspace.write" | "workspace.flush" | "documents.write" | "documents.setAside" |
+        "logs.append" | "logs.replace" | "blobs.put" | "blobs.delete" | "blobs.deletePrefix" |
+        "threadLog.write" | "threadLog.writeBatch" | "threadLog.remove" | "threadLog.appendJournal" |
+        "threadLog.clearJournal" | "threadLog.releaseLease" | "threadLog.releaseOwnerLeases" | "compact" => value == "null"
+        _ => false
+    }
+    if !valid { fail storage_bad_reply() }
+    value
+}
+
+priv fn storage_request(store: RemoteStorage, c: Client, call: StorageCall) -> str
+    needs { Access } fails { StorageFailure }
+{
+    storage_exchange(store,c,call,MAX_RESPONSE) { req => try authenticated(c,req) }?
+}
+
+priv fn storage_exchange(store: RemoteStorage, c: Client, call: StorageCall, limit: u64, send: Request -> Result<Reply,Error>)
+    -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { StorageFailure }
+{
+    let raw = "{\"op\":${bw.q(call.op)},\"args\":${call.args}}"
+    if raw.len() > MAX_RESPONSE { fail storage_invalid() }
+    guard_json(c,raw) catch { Error { .. } => fail storage_invalid() }
+    if call.op == "blobs.put" { let _ = storage_blob_payload(c,bw.at(call.args,1))? }
+    let req = signed_request(c,STORAGE_ENDPOINT)
+    req.method = "POST"
+    req.limit = limit
+    req.origin = store.origin.clone()
+    req.storage_timeout_ms = store.options.timeout_ms
+    if store.options.compress && raw.len() >= STORAGE_GZIP_AT {
+        let zipped = std.compress.gzip.compress(raw)
+        req.upload = private_upload(c.dir,zipped) catch { Error { .. } => fail storage_invalid() }
+        req.gzip = true
+    } else if raw.len() > 1024 * 1024 {
+        req.upload = private_upload(c.dir,raw) catch { Error { .. } => fail storage_invalid() }
+    } else {
+        req.json = move raw
+    }
+    defer { if req.upload != "" { std.sys.Fs.remove(req.upload) ?? () } }
+    let attempts: u64 = if call.mode is .Change { 1 } else { store.options.read_retries+1 }
+    for attempt in 0..attempts {
+        if attempt > 0 { std.sys.Clock.sleep(std.time.millis((50*attempt).to_i64())) }
+        if !current_binding(c.dir,c.config) { fail storage_expired() }
+        let began = std.sys.Clock.now()
+        let response = send(req)
+        let elapsed = std.sys.Clock.now().saturating_sub(began)/1_000_000
+        if !current_binding(c.dir,c.config) { fail storage_expired() }
+        if elapsed >= store.options.timeout_ms {
+            if attempt+1 < attempts { continue }
+            fail storage_timeout(store.options.timeout_ms)
+        }
+        match response {
+            .Ok(reply) => {
+                if (reply.status == 502 || reply.status == 503 || reply.status == 504) && attempt+1 < attempts { continue }
+                if reply.body.len() > limit { fail storage_bad_reply() }
+                return storage_response(c,call,reply)?
+            }
+            .Err(e) => {
+                if e.message == NETWORK_ERROR && attempt+1 < attempts { continue }
+                if e.message == http_error(401).message { fail storage_expired() }
+                fail StorageFailure { code: "STORAGE_TRANSPORT", message: "Could not confirm the remote storage request. Check your session and connection." }
+            }
+        }
+    }
+    fail storage_bad_reply()
+}

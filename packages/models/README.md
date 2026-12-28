@@ -197,3 +197,15 @@ Run the isolated package checks from the repository root with Blood 0.0.25.
 The ChatGPT adapter follows the supported portions of Werk's `subscriptions/chatgpt-oauth.ts` and `harness/layers.ts`. Current provider documentation determines the account catalog format, tool namespaces, credential boundaries and supported routes.
 
 The tests exercise the system curl process against disposable loopback HTTP fixtures. A private test transport checks the exact official ChatGPT URL and synthetic bearer before routing to loopback. The fixtures cover streamed usage, account model visibility, expiry, errors, cancellation, deadlines and a second request carrying encrypted state. Vertex credential handling uses an isolated environment, disabled native spawns for the Cloud SDK and a local pipe containing synthetic data. The streaming fixtures withhold later chunks until the first callback is observed. Verification uses synthetic data only. No live account, plan entitlement, provider response or catalog refresh was tested.
+
+### Updating the bundled provider data
+
+Review the model rows in `snapshot.blood` first. The CLI links compressed copies of the five providers. Direct lookups unpack only the requested provider. Fallback catalog loading reconstructs the same JSON in its original order. Refresh the provider blocks and run the checks from the repository root.
+
+```sh
+scripts/build-queue.sh blood --frozen run catalogwerk.main -- write
+scripts/build-queue.sh blood --frozen run catalogwerk.main -- check
+scripts/build-queue.sh blood --frozen test packages/models --engine native
+```
+
+The generator compares every decompressed provider with its source and checks the full, ordered catalog. The native test repeats these comparisons against the committed blocks.

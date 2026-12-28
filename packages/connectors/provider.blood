@@ -1,4 +1,4 @@
-/// Stateless host integration. A successful preflight records only digests of
+/// Host discovery and dispatch. A successful preflight records only digests of
 /// discovered grants. Re-read trust on every call, and refuse changed sources,
 /// undiscovered names, or a different policy before touching the transport.
 namespace connectors
@@ -191,33 +191,61 @@ priv layer StartupSignal(stop: std.sync.Atomic<u32>): Cancellation {
     fn cancelled() -> bool { stop.load(std.sync.Ordering.Acquire) != 0 }
 }
 
-priv fn discover_tools(launch: Launch, secrets: Vec<str>, guide: bool) -> str
+@derive(Copy, Eq)
+priv enum DiscoveryMode { Plain, Turn, Live }
+
+priv struct Discovery {
+    reply: str
+    retained: Option<InitialSession> = .None
+}
+
+priv fn discover_tools(launch: Launch, secrets: Vec<str>, mode: DiscoveryMode) -> Discovery
     needs { std.sys.Clock, std.sys.Process, Cancellation } fails { Problem } {
     checkpoint()?
     if !ready(launch,secrets) { fail Problem { message: "Configuration unavailable." } }
     let x = begin(launch.server,"","{}")?
-    x.guide = guide
-    let tools = perform(launch,mut x,secrets)?
-    if guide && tools != "[]" { return bw.put(bw.ok(tools),"guide",turn_guide(x)) }
-    bw.ok(tools)
+    x.guide = mode != .Plain
+    x.live = mode == .Live
+    x.preflight = x.live
+    let token = ""
+    errdefer close_http(launch,token,x.version)
+    let tools = if x.live && !launch.url.is_empty() { http_exchange(launch,mut x,secrets,mut token)? }
+        else { perform(launch,mut x,secrets)? }
+    let reply = bw.ok(tools)
+    if x.guide && tools != "[]" { reply = bw.put(reply,"guide",turn_guide(x)) }
+    if !x.live { return Discovery { reply } }
+    // The live list carries the output validators as well. Only the smaller
+    // grant descriptors are returned in the ordinary provider envelope.
+    let view = ToolView {
+        peer: ToolPeer { token: token.clone(),version: x.version.clone(),legacy_stream: x.legacy_stream },
+        tools: std.mem.take(mut x.tools),
+        readable: std.mem.take(mut x.readable),
+        description: x.description.clone(),instructions: x.instructions.clone(),
+        expires: deadline(LISTING_TTL_MS),next_id: 1+LISTING_IDS,dirty: x.list_changed
+    }
+    let bytes = x.bytes + x.description.len() + x.instructions.len()
+    Discovery { reply,retained: .Some(InitialSession { server: launch.server.name.clone(),view,bytes }) }
 }
 
-priv fn discover(launch: Launch, secrets: Vec<str>, stop: std.sync.Atomic<u32>, guide: bool) -> str
+priv fn discover(launch: Launch, secrets: Vec<str>, stop: std.sync.Atomic<u32>, mode: DiscoveryMode) -> Discovery
     needs { std.sys.Clock, std.sys.Process } {
-    if !launch.startup_error.is_empty() { return bw.err(scrub(launch.startup_error,secrets)) }
+    if !launch.startup_error.is_empty() { return Discovery { reply: bw.err(scrub(launch.startup_error,secrets)) } }
     provide { StartupSignal(stop) } {
-        discover_tools(launch,secrets,guide) catch {
-            Problem { message, .. } => return bw.err(scrub("MCP server \"${launch.server.name}\": $message", secrets))
+        discover_tools(launch,secrets,mode) catch {
+            Problem { message, .. } => {
+                let detail = scrub("MCP server \"${launch.server.name}\": $message",secrets)
+                return Discovery { reply: bw.err(detail) }
+            }
         }
     }
 }
 
-priv fn discover_all(launches: Vec<Launch>, secrets: Vec<str>, stop: std.sync.Atomic<u32>, guide: bool) -> Vec<str>
+priv fn discover_all(launches: Vec<Launch>, secrets: Vec<str>, stop: std.sync.Atomic<u32>, mode: DiscoveryMode) -> Vec<Discovery>
     needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     if launches.is_empty() { return [] }
-    if launches.len() == 1 { return [discover(launches[0], secrets, stop,guide)] }
-    std.tasks.for_n_bounded<str>(launches.len(), 32, |i: u64| -> str {
-        discover(launches[i], secrets, stop,guide)
+    if launches.len() == 1 { return [discover(launches[0],secrets,stop,mode)] }
+    std.tasks.for_n_bounded<Discovery>(launches.len(),32,|i: u64| -> Discovery {
+        discover(launches[i],secrets,stop,mode)
     })
 }
 
@@ -228,7 +256,7 @@ priv fn preflight(root: str, cwd: str, path: str, ephemeral: bool, policy: str, 
 }
 
 priv fn startup(root: str, cwd: str, path: str, ephemeral: bool, policy: str, assigned: Option<Vec<str>>, stop: std.sync.Atomic<u32>,
-    guide: bool = false) -> PreparedCatalog
+    mode: DiscoveryMode = .Plain) -> PreparedCatalog
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks, Keyring } fails { Problem } {
     if ephemeral && path.is_empty() { return PreparedCatalog {} }
     if !bw.local_path(root) || !bw.local_path(cwd) { fail invalid() }
@@ -250,8 +278,19 @@ priv fn startup(root: str, cwd: str, path: str, ephemeral: bool, policy: str, as
     for launch in source.launches {
         if launch.server.required && !ready(launch, secrets) { fail invalid() }
     }
-    let replies = discover_all(source.launches, secrets, stop,guide)
+    let replies = discover_all(source.launches,secrets,stop,mode)
+    // Until publication succeeds, a failure anywhere in this batch owns
+    // cleanup of every negotiated peer, including later successful probes.
+    errdefer {
+        for i in 0..replies.len() {
+            if replies[i].retained is .Some(initial) {
+                let peer = initial.view.peer
+                close_http(source.launches[i],peer.token,peer.version)
+            }
+        }
+    }
     provide { StartupSignal(stop) } { checkpoint()? }
+    let retained_bytes: u64 = 2
     let tools: Vec<str> = []
     let entries: Vec<Verified> = []
     let reports: Vec<Observation> = []
@@ -259,7 +298,7 @@ priv fn startup(root: str, cwd: str, path: str, ephemeral: bool, policy: str, as
     let guide_bytes: u64 = 2
     let bytes: u64 = 2
     for i in 0..replies.len() {
-        let reply = replies[i]
+        let reply = replies[i].reply
         let server = source.launches[i].server
         if !ephemeral { reports.push(observation(source.launches[i],reply)) }
         if !bw.flag(reply, "ok") {
@@ -268,7 +307,11 @@ priv fn startup(root: str, cwd: str, path: str, ephemeral: bool, policy: str, as
             std.os.eprint("$message\n") catch { std.os.Errno { .. } => continue }
             continue
         }
-        if guide {
+        if replies[i].retained is .Some(initial) {
+            retained_bytes += initial.bytes
+            if retained_bytes > MAX_MESSAGE { fail Problem { message: "MCP tool catalog too large." } }
+        }
+        if mode != .Plain {
             let text = bw.raw(reply,"guide")
             let row = "${bw.q(server.name)}:$text"
             if text != "null" && guide_bytes + row.len() + 1 <= 65536 {
@@ -290,9 +333,15 @@ priv fn startup(root: str, cwd: str, path: str, ephemeral: bool, policy: str, as
     provide { StartupSignal(stop) } { checkpoint()? }
     let ask_source = if policy == "ask" && !ephemeral && assigned.is_none() { source.fingerprint.clone() } else { "" }
     if !entries.is_empty() || !reports.is_empty() || !ask_source.is_empty() {
-        publish_receipt(root, file, Receipt { issued, entries, reports, ask_source, assigned: assigned.clone() }, false)?
+        publish_receipt(root, file, Receipt { issued: issued.clone(), entries, reports, ask_source, assigned: assigned.clone() }, false)?
     }
-    PreparedCatalog { tools: "[${std.text.join(tools, ",")}]", guides: "{${std.text.join(guides,",")}}" }
+    let retained: Vec<InitialSession> = []
+    if mode == .Live {
+        replies.drain_with { move probe =>
+            if move probe.retained is .Some(initial) { retained.push(move initial) }
+        }
+    }
+    PreparedCatalog { tools: "[${std.text.join(tools, ",")}]", guides: "{${std.text.join(guides,",")}}", issued, retained }
 }
 
 /// Run discovery shares one host-owned cancellation flag across all probes.
@@ -317,17 +366,22 @@ pub fn prepare(root: str, cwd: str, config_path: str, ephemeral: bool, policy: s
     bw.ok(tools)
 }
 
+priv fn assignment(servers: Vec<str>) -> Vec<str> fails { Problem } {
+    let ids: Vec<str> = []
+    for name in servers {
+        if !valid_name(name,false) || reserved_server(name) { fail bad_request() }
+        remember(mut ids,digest("mcp/assigned\0$name"))
+    }
+    ids.sort()
+    ids
+}
+
 /// A scheduler or scoped thread supplies an exact, case-sensitive subset.
 /// The receipt stores only sorted digests and binds the subset to discovery.
 /// An empty selection retires the previous grants without opening any peer.
 pub fn prepare_assigned(root: str, cwd: str, policy: str, servers: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks } {
-    let ids: Vec<str> = []
-    for name in servers {
-        if !valid_name(name,false) || reserved_server(name) { return bw.err(bad_request().message) }
-        remember(mut ids,digest("mcp/assigned\0$name"))
-    }
-    ids.sort()
+    let ids = assignment(servers) catch { Problem { message, .. } => return bw.err(message) }
     provide { SystemKeyring } {
         let tools = preflight(root,cwd,"",false,policy,.Some(ids)) catch { Problem { message, .. } => return bw.err(message) }
         bw.ok(tools)

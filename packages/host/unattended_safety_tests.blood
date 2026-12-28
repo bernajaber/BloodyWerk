@@ -1,0 +1,228 @@
+/// Additional host boundaries for unattended card delivery and cancellation.
+namespace host
+
+priv fn parked_report(h: Home, listener: std.os.Fd, dispatch: str, reply: str) -> str
+    needs { Runtime, std.r#test.Asserts } fails { Problem } {
+    let done = std.sync.Atomic.new<u32>(0)
+    scope {
+        let fixture = fork { serve_steps(listener,[reply.clone()],done) }
+        let attempt = try perform_dispatch(h,dispatch)
+        done.store(1,std.sync.Ordering.Release)
+        assert fixture.join_ok().len() == 1
+        match attempt {
+            .Ok(result) => { assert bw.text(result,"status") == "awaiting-approval"; result }
+            .Err(e) => fail e
+        }
+    }
+}
+
+priv fn waiting_timer(payload: str, now: u64, armed: std.sync.Latch, release: std.sync.Latch) -> u8
+    needs { Services } {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(now.to_i64()))
+        provide { BotTimerGate(armed,release) } { worker(payload) }
+    }
+}
+
+test "Unattended cancellation during the timer wait closes the saved card once without sending another prompt" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-timer-cancel")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            std.sys.Env.Test.set("HOME",h.root)
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let thread = asking_thread(h,listener)?
+            std.sys.Env.Test.set("WERK_UNANSWERED_AFTER_MS","40")
+            let _ = parked_report(h,listener,job_request(h,weekly_report(h,thread)?)?,report_call())?
+            let ticket = report_timer(h,thread)?
+            let pending = load_pending(h,thread)?
+            let .Some(deadline) = pending.unanswered else { fail problem("Missing timer.") }
+            let opened = deadline.opened
+            let armed = std.sync.Latch.new(1)
+            let release = std.sync.Latch.new(1)
+            scope {
+                let timer = fork { waiting_timer(ticket,opened,armed,release) }
+                let waiting = armed.wait_timeout(std.time.millis(4000))
+                let cancelled = try cancel_turn(h,thread)
+                release.count_down()
+                let code = timer.join_ok()
+                assert waiting && (cancelled is .Ok("true")) && code != 0
+            }
+            let events = report_rows(h,thread)?
+            let resolved = report_events(events,"approval.resolved")
+            assert resolved.len() == 1 && bw.text(resolved[0],"requestId") == pending.turn.pending
+            assert !bw.keys(resolved[0]).contains("expired") && bw.raw(resolved[0],"approved") == "false"
+            assert bw.text(events[events.len()-1],"status") == "cancelled"
+            assert !std.sys.Fs.exists(pause_file(h,thread))? && !still_pending(listener)
+            assert worker(ticket) != 0 && bw.num(task_value(h,"taskRunnerStatus","[]")?,"waiting") == 0
+        }
+    }
+}
+
+test "Unattended timer rejects fabricated fields, stale ownership and changed permissions while preserving cancellation" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-timer-scope")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            std.sys.Env.Test.set("HOME",h.root)
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let spec = job_model(h,std.sys.Net.local_port(listener)?)?
+            let bot = job_bot(h,spec,"ask")?
+            let thread = bw.text(bot,"threadId")
+            let folder = folder_for(h,bw.q(thread))?
+            std.sys.Env.Test.set("WERK_UNANSWERED_AFTER_MS","40")
+            let write = tool_reply("write_file",r#"{"path":"report.txt","content":"never approved"}"#)
+            let result = parked_report(h,listener,job_request(h,bot_job(h,bot)?)?,write)?
+            let ticket = report_timer(h,thread)?
+            let offered = bw.raw(result,"pending")
+            assert worker(bw.put(ticket,"decision",bw.q("approve"))) == 2
+            assert worker(bw.put(ticket,"interval","0")) == 2
+            assert worker(bw.put(ticket,"cwd",bw.q(h.cwd))) == 2
+            assert worker(bw.put(ticket,"id",bw.q(bw.id()))) == 1
+            assert worker(bw.put(ticket,"threadId",bw.q(bw.id()))) == 1
+            let changes = copy_into(bot,["name","job","model","mcpServers","routines"],r#"{"policy":"read-only"}"#)
+            let changed = verified(call("saveBot","[${bw.raw(bot,"id")},$changes]",h.root,h.cwd))
+            assert bw.text(changed,"policy") == "read-only"
+            assert worker(ticket) == 1 && !still_pending(listener)
+            let saved = load_pending(rooted(h,"{}",thread)?,thread)?
+            assert saved.turn.pending == bw.text(offered,"requestId") && saved.turn.action == bw.raw(offered,"action")
+            assert report_events(report_rows(h,thread)?,"approval.resolved").is_empty()
+            assert !std.sys.Fs.exists(std.path.join(folder,"report.txt"))? && cancel_turn(h,thread)? == "true"
+        }
+    }
+}
+
+test "Unattended user supplied routine metadata and expired flags cannot create or force a deadline" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-untrusted-intent")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            std.sys.Env.Test.set("HOME",h.root)
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let thread = asking_thread(h,listener)?
+            let input = r#"{"interactive":true,"prompt":"send the weekly report","intent":{"kind":"routine","routineId":"weekly"}}"#
+            let options = bw.put(input,"threadId",bw.q(thread))
+            assert (try normalize_options(bw.put(options,"dispatchId",bw.q(bw.id())))).is_err()
+            assert (try normalize_options(bw.put(options,"unanswered","{}"))).is_err()
+            let (paused,first) = report_fixture(h,listener,options,report_call())
+            assert bw.text(verified(paused),"status") == "awaiting-approval" && first.len() == 1
+            let saved = load_pending(h,thread)?
+            assert saved.unanswered.is_none()
+            let declined = "{\"threadId\":${bw.q(thread)},\"approval\":{\"requestId\":${bw.q(saved.turn.pending)},\"decision\":\"deny\",\"expired\":true}}"
+            let (done,last) = report_fixture(h,listener,declined,report_reply())
+            assert bw.text(verified(done),"status") == "completed" && last.len() == 1
+            let resolved = report_events(report_rows(h,thread)?,"approval.resolved")
+            assert resolved.len() == 1 && bw.raw(resolved[0],"approved") == "false"
+            assert !bw.keys(resolved[0]).contains("expired") && !request_body(last[0]).contains("Nobody answered in")
+        }
+    }
+}
+
+test "An answer before an unattended deadline retires its timer and a late approval cannot execute a write" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Test } {
+            for late in [false,true] {
+                let tmp = std.r#test.TempDir.with_prefix("bw-timer-answer")?
+                defer tmp.close_quiet()
+                let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+                std.sys.Env.Test.set("HOME",h.root)
+                let listener = fixture_listener()?
+                defer std.sys.Net.close_quiet(move listener)
+                let thread = asking_thread(h,listener,true)?
+                let write = tool_reply("write_file",r#"{"path":"report.txt","content":"approved only if timely"}"#)
+                let result = parked_report(h,listener,job_request(h,weekly_report(h,thread)?)?,write)?
+                let ticket = report_timer(h,thread)?
+                let .Some(deadline) = load_pending(h,thread)?.unanswered else { fail problem("Missing timer.") }
+                let card = bw.raw(result,"pending")
+                let response = "{\"threadId\":${bw.q(thread)},\"approval\":{\"requestId\":${bw.raw(card,"requestId")},\"decision\":\"approve\"}}"
+                let finished = std.sync.Atomic.new<u32>(0)
+                let wire = scope {
+                    let server = fork { serve_steps(listener,[text_reply("Finished.")],finished) }
+                    let done = provide { std.sys.Clock.Test } {
+                        let offset = if late { deadline.interval } else { deadline.interval-1 }
+                        std.sys.Clock.Test.advance(std.time.millis((deadline.opened+offset).to_i64()))
+                        stream_turn("[$response]",h.root,h.cwd)
+                    }
+                    finished.store(1,std.sync.Ordering.Release)
+                    let requests = server.join_ok()
+                    assert bw.text(verified(done),"status") == "completed" && requests.len() == 1
+                    request_body(requests[0])
+                }
+                assert worker(ticket) != 0 && !std.sys.Fs.exists(pause_file(h,thread))?
+                let resolved = report_events(report_rows(h,thread)?,"approval.resolved")
+                assert resolved.len() == 1 && bw.flag(resolved[0],"approved") != late
+                assert bw.flag(resolved[0],"expired") == late && wire.contains("Nobody answered in 30 minutes") == late
+                assert std.sys.Fs.exists(std.path.join(h.cwd,"report.txt"))? != late
+            }
+        }
+    }
+}
+
+test "An unattended stop delivered while releasing the publisher wins before the timer can start" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("bw-unanswered-release")?
+            defer tmp.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            std.sys.Env.Test.set("HOME",h.root)
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let thread = asking_thread(h,listener)?
+            let dispatch = job_request(h,weekly_report(h,thread)?)?
+            let done = std.sync.Atomic.new<u32>(0)
+            scope {
+                let fixture = fork { serve_steps(listener,[report_call()],done) }
+                let stopped = provide { SendAtRelease(h,thread,true) } { try perform_dispatch(h,dispatch) }
+                done.store(1,std.sync.Ordering.Release)
+                assert fixture.join_ok().len() == 1
+                let .Ok(result) = stopped else { fail problem("The parked routine did not stop.") }
+                assert bw.text(result,"status") == "cancelled"
+            }
+            let events = report_rows(h,thread)?
+            let resolved = report_events(events,"approval.resolved")
+            assert resolved.len() == 1 && !bw.keys(resolved[0]).contains("expired") && !bw.flag(resolved[0],"approved")
+            assert report_events(events,"turn.finished").len() == 1 && !std.sys.Fs.exists(pause_file(h,thread))?
+            let queued = bw.items(bw.raw(selected_session(h,thread)?,"queued"))
+            assert queued.len() == 1 && bw.text(queued[0],"text") == "use MySQL" && !bw.flag(queued[0],"steering")
+            assert bw.num(task_value(h,"taskRunnerStatus","[]")?,"waiting") == 0 && !still_pending(listener)
+        }
+    }
+}
+
+test "An expired unattended write cannot grant access or close the next card in the same dispatch" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Test } {
+            let dir = std.r#test.TempDir.with_prefix("bw-timer-two-cards")?
+            defer dir.close_quiet()
+            let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+            std.sys.Env.Test.set("HOME",h.root)
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let thread = asking_thread(h,listener,true)?
+            std.sys.Env.Test.set("WERK_UNANSWERED_AFTER_MS","40")
+            let write = tool_reply("write_file",r#"{"path":"report.txt","content":"never approved"}"#)
+            let _ = parked_report(h,listener,job_request(h,weekly_report(h,thread)?)?,write)?
+            let old = report_timer(h,thread)?
+            std.sys.Env.Test.set("WERK_UNANSWERED_AFTER_MS","5000")
+            let (code,requests) = report_worker(listener,old,[report_call()])
+            assert code == 0 && requests.len() == 1
+            let pending = load_pending(h,thread)?
+            let current = report_timer(h,thread)?
+            assert bw.text(current,"id") != bw.text(old,"id") && worker(old) == 1
+            assert load_pending(h,thread)?.turn.pending == pending.turn.pending
+            assert bw.text(pending.turn.action,"kind") == "question" && !std.sys.Fs.exists(std.path.join(h.cwd,"report.txt"))?
+            let (done,wire) = report_fixture(h,listener,report_response(thread,pending.turn.pending),report_reply())
+            assert bw.text(verified(done),"status") == "completed" && wire.len() == 1
+            let resolved = report_events(report_rows(h,thread)?,"approval.resolved")
+            assert resolved.len() == 2 && bw.flag(resolved[0],"expired") && !bw.flag(resolved[0],"approved")
+            assert !bw.keys(resolved[1]).contains("expired") && bw.flag(resolved[1],"approved")
+            assert worker(current) == 1 && !std.sys.Fs.exists(std.path.join(h.cwd,"report.txt"))?
+        }
+    }
+}

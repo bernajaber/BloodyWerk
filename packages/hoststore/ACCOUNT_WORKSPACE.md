@@ -35,3 +35,23 @@ The example assumes a live stored host, a trusted checkout path and an enclosing
 Only the owner may call `append_journal(id,entry)` or `save_thread(id,data)`. A different machine receives `workspace.NotThreadOwner` and can read or fork the conversation. A legacy thread without an owner is claimed by its first successful write. A conflicting lease prevents that claim. A normal save replaces history and visible events while preserving the running journal and lease.
 
 The file backend stages both changes under the account lock before publishing a durable intent. The PostgreSQL backend uses one transaction. A rejected edit leaves the previous metadata and conversation available together. After a storage error, reread both before deciding whether an append needs another attempt.
+
+## Leases and journal completion
+
+Call `owns_thread(id)` to check whether this machine is the recorded owner or the row still has no owner. A missing, hidden or unreadable row returns false. Each write checks ownership again.
+
+- `acquire_thread_lease(id,ttl_ms)` acquires or renews the local machine's lease. A live peer lease returns false. A different recorded owner raises `workspace.NotThreadOwner`. Zero and overflowing durations are invalid.
+- `thread_lease_owner(id)` returns an optional machine ID. Expiry is measured in Unix milliseconds. The holder can renew before expiry or call `release_thread_lease(id)` after the write. Releasing an absent lease is harmless.
+- When saving history that includes the journal, keep the `journal_version` from `thread(id)`. After a successful save call `clear_journal(id,.Some(saved.journal_version))`. A newer append, recovery or clear changes the journal version and a stale clear fails. Reread and reconcile those entries before retrying. The one-argument form clears the current journal, so reserve it for an intentional discard.
+
+A journal clear leaves saved history, events, metadata and leases intact. These helpers use the identity attached by the shell. They cannot assign a different owner.
+
+## Check a local session
+
+Use `server.check_account_turn(store,id)?` for a stored host. A portable or catalog host also needs the shell's machine ID as in `server.check_account_turn(store,machine_id,id)?`. This optional in-process check inspects a local session before the shell attempts to run it.
+
+The check first reserves the thread for up to 45 seconds. A live lease on either machine rejects the attempt. The host then resolves this computer's local folders or worktree checkouts and checks the selected model against the saved picker IDs. It avoids provider connections and the credential vault. Both successful and failed checks release their own reservation. A delayed check cannot release a newer lease.
+
+The result describes the local folders, selected model ID and observed ownership. It grants no permission to run a model or write another machine's thread. A runner must still verify its provider connection, recheck ownership and acquire a write lease. To work independently on another computer, make a fork.
+
+For a custom shell, `account.reserve_start(id)?` returns a linear `hoststore.AccountStart`. Consume it exactly once with `hoststore.AccountStart.finish(move reservation)?` on every exit path, including a failed check. Treat false as a stale or expired result.

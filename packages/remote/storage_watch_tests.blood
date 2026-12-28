@@ -1,0 +1,167 @@
+namespace remote
+
+/// Only this layer accepts an unencrypted loopback fixture. It refuses any
+/// caller outside the synthetic profile, and never takes an arbitrary URL.
+priv fn storage_loop_config(port: u16, config: str) -> str fails { Error } {
+    let marker = "url = \"$FIXTURE_BASE/"
+    if port == 0 || !config.starts_with(marker) || !config.contains("Authorization: Bearer fixture.bearer\"") ||
+        !config.contains("x-loop-origin: ") { fail gateway_error() }
+    "url = \"http://127.0.0.1:$port/${config[marker.len()..]}"
+}
+
+priv fn storage_loop_command() -> std.sys.Command {
+    system_tool("/usr/bin/curl",["-q","--silent","--globoff","--noproxy","*","--proto","=http",
+        "--connect-timeout","2","--max-time","6","--no-buffer","--include","--config","-"],7)
+}
+
+priv layer StorageLoopback(port: u16): StorageStream, Http needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    fn connect(config: str) -> std.sys.PipeChild fails { Error } {
+        let local = storage_loop_config(port,config)?
+        start_storage_pipe(storage_loop_command(),local)?
+    }
+    fn send(request: Request) -> Reply fails { Error } {
+        let local = storage_loop_config(port,curl_config(request)?)?
+        let cmd = storage_loop_command()
+        cmd.timeout_ns = request_command(request).timeout_ns
+        let _ = filter_bytes(cmd,local,32768,"",NETWORK_ERROR)?
+        fail gateway_error()
+    }
+}
+
+test "The storage transport stops a stalled loopback request at the selected 30ms timeout" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("bw-storage-stall")?
+        defer temp.close_quiet()
+        let options = StorageOptions { timeout_ms: 30, read_retries: 0 }
+        let store = storage_fixture(temp.path(),options)?
+        defer close_remote_storage(move store)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        provide { StorageLoopback(port) } {
+            let start = monotonic_ms()
+            let failure = storage_failure(store,"workspace.load",r#"["projects"]"#)
+            let elapsed = monotonic_ms().saturating_sub(start)
+            assert failure.code == "STORAGE_TIMEOUT" && failure.message.contains("timed out after 30ms")
+            assert elapsed >= 30 && elapsed < 3000
+        }
+        assert Fixture.vault_size() == 1 && Fixture.requests().is_empty()
+    }
+}
+
+priv fn storage_accept(socket: std.os.Fd, deadline: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { Error }
+{
+    while monotonic_ms() < deadline {
+        let client = std.sys.Net.accept_nonblocking(socket) catch {
+            e => {
+                if !(e.kind is .WouldBlock) && !e.is_interrupted() { fail gateway_error() }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+        }
+        return move client
+    }
+    fail gateway_error()
+}
+
+priv fn storage_headers(socket: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { Error }
+{
+    std.sys.Net.set_nonblocking(socket,true) catch { _ => fail gateway_error() }
+    let buffer = std.bytes.Bytes.new()
+    while monotonic_ms() < deadline && buffer.len() < 32768 {
+        let n = std.sys.Net.recv(socket,mut buffer) catch {
+            e => {
+                if !(e.kind is .WouldBlock) && !e.is_interrupted() { fail gateway_error() }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+        }
+        if n == 0 { break }
+        let text = buffer.to_str() catch { _ => fail gateway_error() }
+        if text.contains("\r\n\r\n") { return text }
+    }
+    fail gateway_error()
+}
+
+priv fn storage_changes_server(listener: std.os.Fd, origin: str) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { Error }
+{
+    let end = monotonic_ms()+6000
+    let accepted: u64 = 0
+    for i in 0..3 {
+        let socket = storage_accept(listener,end)?
+        defer std.sys.Net.close_quiet(move socket)
+        let headers = storage_headers(socket,end)?
+        let path = if i == 0 { "/api/sync/events" } else { "/api/events" }
+        if !headers.starts_with("GET $path HTTP/") || !headers.contains("Authorization: Bearer fixture.bearer\r\n") ||
+            !headers.contains("x-loop-origin: $origin\r\n") || !headers.contains("Accept: text/event-stream\r\n") {
+            fail gateway_error()
+        }
+        if i == 0 {
+            std.sys.Net.send(socket,"HTTP/1.1 404 Missing\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") catch { _ => fail gateway_error() }
+            continue
+        }
+        accepted += 1
+        let data = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        if i == 1 {
+            data.push("data: {\"scope\":\"all\",\"origin\":\"$origin\"}\n\n")
+            data.push("event: workspace\ndata: {}\n\nevent: workspace\ndata: {}\n\nevent: event\ndata: []\n\n")
+        } else {
+            data.push("event: workspace\ndata: {}\n\n")
+        }
+        std.sys.Net.send(socket,data) catch { _ => fail gateway_error() }
+        std.sys.Clock.sleep(std.time.millis(if i == 1 { 60 } else { 250 }))
+    }
+    accepted
+}
+
+priv fn storage_collect(store: RemoteStorage, mut watch: StorageWatch) -> Vec<StorageScope>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, StorageStream } fails { StorageFailure }
+{
+    let deadline = monotonic_ms()+5000
+    let seen: Vec<StorageScope> = []
+    while monotonic_ms() < deadline && seen.len() < 2 {
+        if storage_poll(store,mut watch)? is .Some(scope) { seen.push(scope.clone()) }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    seen
+}
+
+test "A login-bound storage watcher coalesces loopback bursts, ignores self echoes, reconnects and stops on opt-out" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-storage-sse")?
+        defer temp.close_quiet()
+        let store = storage_fixture(temp.path(),StorageOptions { cache_ttl_ms: 10_000 })?
+        defer close_remote_storage(move store)
+        let denied = try storage_opt_in(store)
+        let rejected = denied.is_err()
+        if move denied is .Ok(watch) { close_storage_watch(move watch) }
+        assert rejected
+        let cfg = set_background(store.dir,read_config(store.dir)?,true)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener,true)?
+        let port = std.sys.Net.local_port(listener)?
+        let origin = storage_origin(store)
+        Fixture.enqueue(200,bw.ok("[]"))
+        assert storage_call(store,"workspace.load",r#"["projects"]"#)? == "[]"
+        provide { StorageLoopback(port) } {
+            let watch = storage_opt_in(store)?
+            let (events,connections) = scope {
+                let server = fork { try storage_changes_server(listener,origin) }
+                let events = try storage_collect(store,mut watch)
+                (events,server.join_ok())
+            }
+            let revoked = try set_background(store.dir,cfg,false)
+            let late = try storage_poll(store,mut watch)
+            let stopped = watch.stopped && watch.pipe.is_none()
+            close_storage_watch(move watch)
+            let _ = revoked?
+            let seen = events?
+            assert connections? == 2 && seen.len() == 2 && seen[0] is .Workspace && seen[1] is .All
+            assert stopped && late.is_err() && store.memo.with { state => state.recent.is_empty() }
+        }
+    }
+}

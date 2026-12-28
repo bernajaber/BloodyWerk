@@ -30,7 +30,7 @@ On a supported terminal the message prompt offers arrow-key editing, Home and En
 
 ## Sign in
 
-`./werk login`, `./werk login --server URL` and `./werk logout` use the host's account service. Live sign-in depends on the server, its client registration and the machine's credential services.
+`./werk login`, `./werk login --server URL` and `./werk logout` use the host's account service. For login, an explicit `--server` wins, followed by `BLOODYWERK_ACCOUNT_SERVER`, `N8N_WERK_ACCOUNT_SERVER` and `N8N_LOOP_ACCOUNT_SERVER`. Without an override the host chooses the saved server or its default. Live sign-in depends on the server, its client registration and the machine's credential services. The host stores the session in the OS keyring. The local account configuration contains a reference and sync preferences. Signing in does not start a transfer.
 
 For an eligible installation on your own machine, use `./werk login chatgpt` in an interactive terminal. Open the displayed authorization page in your browser. After consent, copy the complete loopback callback URL from the address bar, even if the page cannot load. Paste it at the hidden terminal prompt. Leave the prompt empty to cancel. Never put the callback in a command argument, a chat message or a log. A new authorization page may appear once if the provider asks for a retry. Check any consent message before assuming model access is available.
 
@@ -53,7 +53,8 @@ printf '%s\n' 'Summarize README.md' | ./werk \
 ```
 
 - Explicit `--data-dir` wins, followed by `BLOODYWERK_HOME`, `WERK_DATA_DIR`, `LOOP_DATA_DIR` and `~/.bloodywerk`. New profile directories use mode 0700 on POSIX. There is no automatic migration of earlier CLI data.
-- A pre-existing `telemetry-disabled` marker sets the preference to false when the CLI creates native settings. A later explicit preference takes precedence. The native CLI has no telemetry sender.
+- Legacy Werk `account-session.json` and `cli-session.json` files do not authenticate a native profile. `werk logout` leaves them untouched and warns when it finds one. Use the original application or CLI to end a legacy session.
+- On first local use, the CLI honors a `telemetry-disabled` marker or an explicit `"telemetryEnabled": false` in the profile’s legacy `settings.json`. Neither an older opt-in nor accepting a notice enables counters. A later explicit native preference controls local counts, subject to the marker, environment opt-outs and test flags. The native CLI has no telemetry sender.
 - `--model` overrides `WERK_MODEL` and its legacy alias `LOOP_MODEL`. With no override the host can use the selected model. A custom `--base-url` requires a qualified `provider/model` name.
 - On macOS and Linux, a local print run with `--model custom/name --base-url URL` reuses the matching Werk or Loop endpoint in Settings or creates a keyless connection. It registers the model once and keeps any existing default selected. Use `--ephemeral` to leave the saved profile untouched. A supplied URL never inherits a saved API key.
 - Relative CLI paths resolve from the invoking directory. `--cwd` selects the project and leaves the destinations of `--usage-file` and `--export-session` unchanged.
@@ -133,4 +134,6 @@ The native port keeps its own profile location and first-run notice. It reads wo
 | `commands/print.ts`, `output.ts`, `render.ts`, `artifacts.ts` | `output.blood`, `progress.blood`, `render.blood`, `artifacts.blood` |
 | `host/connect.ts`, `host/turn.ts`, `host/run-model.ts`, `run-artifacts.ts` | `rpc.blood`, `proxy.blood` and the shared `host`, `models`, `bundles` and `ledger` packages |
 
-BloodyWerk uses direct local host calls and profile-backed persistence. It does not attach to upstream's Electron host socket. The CLI uses the terminal bell for approvals and long turns. Native desktop notifications are outside this CLI implementation. The first-run notice describes BloodyWerk's local storage and provider access. `server.blood` and `transport.blood` implement the optional BloodyWerk HTTP turn client.
+BloodyWerk uses direct local host calls and profile-backed persistence. Before opening a profile with a Werk `host.lock`, the CLI checks for a live holder. On macOS and Linux it reads only a bounded version greeting from a same-user `host.sock` and sends nothing. It can report which side to update, but does not attach to an Electron host. Quit the holder or choose a separate `--data-dir`. A dead PID and stale endpoint do not block native commands. Legacy files stay in place. This startup check does not lock out an app opened later.
+
+The CLI uses the terminal bell for approvals and long turns. Native desktop notifications are outside this CLI implementation. The first-run notice describes BloodyWerk's local storage and provider access. `server.blood` and `transport.blood` implement the optional BloodyWerk HTTP turn client.

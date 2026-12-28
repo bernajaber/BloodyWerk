@@ -1,0 +1,223 @@
+namespace host
+
+/// Scan decoded values as an independent receiving client. Index markers
+/// in this test describe array positions, never JSON object names.
+priv fn exposed_address(value: std.json.Value, root: str, path: str, context: bool) -> bool {
+    if context && (path == "messages" || path == "system") { return false }
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                if exposed_address(items[i], root, "$path[]", context) { return true }
+            }
+            false
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let field = if path == "" { keys[i].clone() } else { "$path.${keys[i]}" }
+                if keys[i].contains(root) || exposed_address(values[i], root, field, context) { return true }
+            }
+            false
+        },
+        .Str { value: text } => text.contains(root) && !one_of([
+            "projects[].sources[].path", "projects[].worktrees[].path",
+            "projects[].worktrees[].repos[].path", "projects[].worktrees[].repos[].repoRoot",
+            "sources[].path", "folders[].path",
+        ], path),
+        _ => false,
+    }
+}
+
+priv struct StorageClient {
+    peer: protocol.RpcPeer
+    root: str
+    finished: u64 = 0
+    updates: u64 = 0
+}
+
+priv fn storage_request(owner: StorageOwner, mut port: StoredPort, mut client: StorageClient, name: str, args: str = "[]")
+    -> str needs { Services, HostLifecycle, std.r#test.Asserts } fails { hostdata.Error } {
+    assert protocol.invoke_capability(name) == "portable"
+    let .Ok(request) = client.peer.begin(name, args) else { fail storage_error("Client port closed.") }
+    let frames = owner.receive(mut port, request)?
+    for pushed in frames.pushes {
+        let .Pushed(event) = client.peer.receive(pushed) else { fail storage_error("Expected a push frame.") }
+        let value = std.json.Value.parse(event.payload) catch { _ => fail storage_error("Invalid pushed payload.") }
+        assert !exposed_address(value, client.root, "", false)
+        if event.name == "event" && bw.text(event.payload, "type") == "turn.finished" { client.finished += 1 }
+        if event.name == "sessionChanged" {
+            assert bw.raw(event.payload, "events") == "[]" && bw.raw(event.payload, "queued") == "[]"
+            client.updates += 1
+        }
+    }
+    let .Reply { result, .. } = client.peer.receive(frames.reply) else { fail storage_error("Missing portable reply.") }
+    let raw = match result { .Ok(text) => text.clone(), .Err(e) => fail storage_error("$name failed: ${e.message}") }
+    let value = std.json.Value.parse(raw) catch { _ => fail storage_error("Invalid result.") }
+    assert !exposed_address(value, client.root, "", name == "getThreadContext")
+    assert client.peer.waiting() == 0
+    raw
+}
+
+test "Stored portable calls and push frames expose local addresses only in bindings or model context" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("stored-rpc")?
+        defer temp.close_quiet()
+        let root = std.sys.Fs.resolve(temp.path())?
+        let data = "$root/data"
+        let work = "$data/project"
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.write_text("$work/notes.md", "# notes\n")?
+        provide { std.sys.Env.Empty, BootShell(false) } {
+            let profile = hostdata.memory_profile()
+            let session = open_storage(profile, data, root, work)?
+            let cache = session.state.clone()
+            let owner = storage_owner(move session, move profile)
+            defer release_storage_owner(move owner)
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = owner.boot()?
+            let client = StorageClient { peer: protocol.RpcPeer.new(), root: data.clone() }
+            let (main, helper, _) = app_fixture_models(port.host.home, std.sys.Net.local_port(listener)?)
+            let prefs = "{\"defaultModelId\":${bw.q(main)},\"smallModelId\":${bw.q(helper)},\"policy\":\"read-only\",\"network\":\"off\"}"
+            let _ = verified(call("updateSettings", "[$prefs]", cache, work, true))
+            let args = "[{\"name\":\"demo\",\"sources\":[{\"kind\":\"folder\",\"path\":${bw.q(work)}}]}]"
+            let project = storage_request(owner, mut port, mut client, "createProject", args)?
+            assert bw.text(bw.at(bw.raw(project, "sources"), 0), "path") == work
+            let input = r#"[{"text":"where are the notes?","attachments":[]}]"#
+            let replies: Vec<str> = [text_reply("see notes.md"), title_reply(r#"{"title":"Project notes"}"#)]
+            let done = std.sync.Atomic.new<u32>(0)
+            let (response, requests) = scope {
+                let fixture = fork { serve_steps(listener, replies, done) }
+                let sent = try storage_request(owner, mut port, mut client, "sendMessage", input)
+                done.store(1, std.sync.Ordering.Release)
+                (sent, fixture.join_ok())
+            }
+            let result = match response { .Ok(raw) => raw.clone(), .Err(e) => fail e }
+            assert result == "true" && !requests.is_empty()
+            assert request_body(requests[0]).contains("where are the notes?")
+            assert client.finished == 1 && client.updates >= 1
+            let selected = storage_request(owner, mut port, mut client, "getSession")?
+            let thread = bw.text(selected, "threadId")
+            assert !thread.is_empty() && selected.contains("see notes.md")
+            let workspace_view = storage_request(owner, mut port, mut client, "getWorkspace")?
+            assert bw.text(workspace_view, "activeThreadId") == thread
+            assert bw.text(workspace_view, "activeProjectId") == bw.text(project, "id")
+            let _ = storage_request(owner, mut port, mut client, "getSettings")?
+            let tail = storage_request(owner, mut port, mut client, "threadEventsSince", "[${bw.q(thread)},-1]")?
+            assert tail.contains("turn.finished")
+            let found = storage_request(owner, mut port, mut client, "findFile", r#"["notes.md"]"#)?
+            let file = storage_request(owner, mut port, mut client, "readFile", r#"["notes.md"]"#)?
+            assert found.contains("notes.md") && bw.text(file, "text") == "# notes\n"
+            let _ = storage_request(owner, mut port, mut client, "getThreadContext", "[${bw.q(thread)}]")?
+            let _ = storage_request(owner, mut port, mut client, "getGitState", "[${bw.q(thread)},[]]")?
+            let .Ok(local_only) = client.peer.begin("pickFolders") else { fail storage_error("Client closed.") }
+            let denied = owner.receive(mut port, local_only)?
+            assert client.peer.receive(denied.reply) is .Reply { result: .Err(_), .. }
+            assert client.peer.close().is_empty()
+            assert (try owner.result()).is_err()
+            assert owner.dispose(mut port)? && owner.dispose(mut port)? && !std.sys.Fs.exists(cache)?
+            let closed = owner.result()?
+            let saved = hostdata.profile_data(closed)
+            assert hostdata.read_document(saved, "auth.json")?.is_none()
+            assert std.text.join(hostdata.read_thread(saved, thread)?.events, "\n").contains("turn.finished")
+            let next = open_storage(closed, data, root, work)?
+            let _ = storage_value(storage_call(next, "openThread", "[${bw.q(thread)}]"))?
+            let restored = storage_value(storage_call(next, "getSession", "[]"))?
+            assert bw.text(restored, "threadId") == thread && restored.contains("see notes.md")
+            discard_storage(mut next)?
+        }
+    }
+}
+
+test "A stored host cleans up on rejected startup and refuses a second boot or disposal through another owner" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("stored-boot")?
+        defer temp.close_quiet()
+        let root = std.sys.Fs.resolve(temp.path())?
+        let data = "$root/data"
+        let work = "$data/project"
+        std.sys.Fs.make_dir_all(work)?
+        provide { std.sys.Env.Empty, BootShell(false) } {
+            let one = hostdata.memory_profile()
+            let first = open_storage(one, data, root, work)?
+            let cache = first.state.clone()
+            let rejected = storage_owner(move first, move one)
+            defer release_storage_owner(move rejected)
+            assert (try rejected.boot(r#"{"mods":1}"#)).is_err()
+            assert !std.sys.Fs.exists(cache)?
+            let _ = rejected.result()?
+            assert (try rejected.boot()).is_err()
+            let prior = hostdata.memory_profile()
+            let old = open_storage(prior, data, root, work)?
+            let retired = old.state.clone()
+            discard_storage(mut old)?
+            let unavailable = storage_owner(move old, move prior)
+            defer release_storage_owner(move unavailable)
+            assert (try unavailable.boot()).is_err() && !std.sys.Fs.exists(retired)?
+            assert (try unavailable.result()).is_err()
+            let two = hostdata.memory_profile()
+            let second = open_storage(two, data, root, work)?
+            let owner = storage_owner(move second, move two)
+            defer release_storage_owner(move owner)
+            let active = owner.boot("{}", .Some(25))?
+            assert (try owner.boot()).is_err()
+            assert (try rejected.dispose(mut active)).is_err()
+            let ticket = BootProbe.trace().ticket
+            assert !ticket.is_empty() && BootProbe.trace().delay == 25
+            assert !active.mcp_timer("other") && active.mcp_timer(ticket) && !active.mcp_timer(ticket)
+            let request = r#"{"t":"call","id":1,"name":"getWorkspace","args":[]}"#
+            assert (try rejected.receive(mut active, request)).is_err()
+            let reply = owner.receive(mut active, request)?
+            assert bw.text(reply.reply, "t") == "reply" && bw.keys(reply.reply).contains("value")
+            assert owner.dispose(mut active)?
+            let _ = owner.result()?
+            assert owner.receive(mut active, request)?.reply.is_empty()
+            assert !active.mcp_timer(ticket) && BootProbe.trace().starts == 1
+            assert BootProbe.trace().shutdowns == 1 && BootProbe.trace().closes == 0
+        }
+    }
+}
+
+test "A stale owner reports failed checkpoint after transport shutdown and keeps its cache until explicit discard" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("stored-retry")?
+        defer temp.close_quiet()
+        let root = std.sys.Fs.resolve(temp.path())?
+        let data = "$root/data"
+        let work = "$data/project"
+        std.sys.Fs.make_dir_all(work)?
+        provide { std.sys.Env.Empty, BootShell(false) } {
+            let first = hostdata.file_profile("$root/storage")?
+            let second = hostdata.file_profile("$root/storage")?
+            let writer = open_storage(first, data, root, work)?
+            let stale = open_storage(second, data, root, work)?
+            let cache = stale.state.clone()
+            let owner = storage_owner(move stale, move second)
+            defer release_storage_owner(move owner)
+            let server = owner.boot()?
+            assert (try owner.discard_after_failure()).is_err()
+            let project = stored_project(writer)?
+            close_storage(mut writer, mut first)?
+            assert owner.dispose(mut server)? && server.host.port.waiting() == 0
+            assert (try owner.result()) is .Err(e) && e.message.contains("changed")
+            assert (try owner.retry()).is_err() && std.sys.Fs.exists(cache)?
+            owner.discard_after_failure()?
+            assert !std.sys.Fs.exists(cache)? && (try owner.retry()).is_err()
+            let retained = hostdata.profile_data(hostdata.file_profile("$root/storage")?)
+            assert bw.text(hostdata.load_records(retained, "projects")?[0], "id") == project
+        }
+    }
+}
+
+test "Only typed binding paths and model content bypass the private root filter" {
+    let roots: Vec<str> = ["/private/work", "C:\\private\\cache"]
+    let raw = r#"{"projects":[{"sources":[{"path":"/private/work/ok","label":"/private/work/no"}]}],"projects.0.sources.0.path":"\u002fprivate/work/no","folders":{"0":{"path":"/private/work/no"}},"other":"C:/private/cache/no","system":"/private/work/prompt","messages":[{"value":"/private/work/user"}]}"#
+    let view = portable_payload("getWorkspace", raw, roots)?
+    assert view.contains("/private/work/ok") && !view.contains("/private/work/no")
+    assert !view.contains("/private/work/user") && !view.contains("/private/work/prompt")
+    assert !view.contains("C:/private/cache") && view.contains("[local]/no")
+    let context = portable_payload("getThreadContext", raw, roots)?
+    assert context.contains("/private/work/prompt") && context.contains("/private/work/user")
+    assert !context.contains("/private/work/no")
+    assert (try portable_payload("getSession", r#"{"/private/work/key":1}"#, roots)).is_err()
+    assert (try portable_payload("getSession", r#"{"event":1,"event":2}"#, roots)).is_err()
+}

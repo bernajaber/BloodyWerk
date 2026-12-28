@@ -1,0 +1,152 @@
+/// Cross-site navigations terminate on a separate, temporary IPv4 loopback
+/// socket. No application routes or cookies are interpreted here. Only the
+/// browser that started the attempt can confirm redemption at the main origin.
+namespace web
+
+priv struct LoginPump {
+    listener: Option<std.os.Fd>
+    sockets: Vec<Option<std.os.Fd>>
+    peers: Vec<Peer> = []
+    owner: str = ""
+    serial: u64 = 0
+}
+
+priv fn fresh_login_pump() -> LoginPump {
+    LoginPump { listener: .None, sockets: Vec.new_linear<Option<std.os.Fd>>() }
+}
+
+priv fn close_login_socket(move socket: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn close_login_pump(move pump: LoginPump) needs { std.sys.Net } {
+    close_login_socket(move pump.listener)
+    close_all(move pump.sockets)
+}
+
+priv fn listen_for_login(mut pump: LoginPump, mut session: Session) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 4 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd,true)?
+    session.login.port = std.sys.Net.local_port(fd)?
+    session.login.step = .Waiting
+    pump.owner = session.digest.clone()
+    pump.serial = session.login.serial
+    close_login_socket(std.mem.replace(mut pump.listener,.Some(move fd)))
+}
+
+priv fn login_code(cfg: Config, login: GoogleLogin, raw: [u8]) -> str fails { Error } {
+    if !(login.step is .Waiting) || login.port == 0 || !url_code(login.nonce,43) || raw.len() > HEADER_LIMIT { fail denied() }
+    let text = std.bytes.to_str(raw) catch { _ => fail malformed() }
+    let lines = text.split("\r\n")
+    if lines.is_empty() || lines.len() > 80 { fail malformed() }
+    let headers = request_headers(lines,login.port)?
+    if (headers.lookup("content-length") ?? "0") != "0" || headers.contains("authorization")
+        || headers.contains("proxy-authorization") || headers.contains("purpose") || headers.contains("sec-purpose")
+        || (headers.lookup("sec-fetch-mode") ?? "navigate") != "navigate"
+        || (headers.lookup("sec-fetch-dest") ?? "document") != "document" { fail denied() }
+    let origin = headers.lookup("origin") ?? ""
+    if !origin.is_empty() && origin != "null" && origin != cfg.endpoint { fail denied() }
+    let prefix = "GET /callback?state="
+    let suffix = " HTTP/1.1"
+    let line = lines[0]
+    if !line.starts_with(prefix) || !line.ends_with(suffix) || line.len() != prefix.len()+43+6+32+suffix.len()
+        || !clean(line) || !std.text.is_ascii(line) { fail malformed() }
+    let start = prefix.len()+43
+    if !std.crypto.ct_eq(line[prefix.len()..start],login.nonce) || line[start..start+6] != "&code=" { fail denied() }
+    let code = line[start+6..start+6+32].clone()
+    if !url_code(code,32) || std.crypto.ct_eq(code,cfg.token) || std.crypto.ct_eq(digest(code),cfg.access_digest) { fail denied() }
+    code
+}
+
+priv fn receive_login(cfg: Config, mut login: GoogleLogin, fd: std.os.Fd, mut peer: Peer, now: u64) needs { std.sys.Net } {
+    let n = std.sys.Net.recv_upto(fd,mut peer.input,HEADER_LIMIT+4-peer.input.len()) catch {
+        e => {
+            if !(e.kind is .WouldBlock) && !e.is_interrupted() { peer.close = true }
+            return
+        }
+    }
+    if n == 0 { peer.close = true; return }
+    let raw = peer.input.view_of()
+    let end = std.bytes.find(raw,0,raw.len(),b"\r\n\r\n")
+    if end == raw.len() && raw.len() < HEADER_LIMIT+4 { return }
+    let code = if end+4 == raw.len() { login_code(cfg,login,raw[0..end]) ?? "" } else { "" }
+    let response = Response { status: 400, media: "text/plain", body: "Invalid or expired sign-in. Return to BloodyWerk.\n" }
+    if !code.is_empty() {
+        login.step = .Ready
+        login.code = code
+        login.nonce = ""
+        login.port = 0
+        login.started = now
+        login.expires = now+60000
+        response = Response { media: "text/plain", body: "Return to the original BloodyWerk tab. Check sign-in status and finish within one minute.\n" }
+    }
+    peer.output = serialize(cfg,move response,false)
+    peer.input = std.bytes.Bytes.new()
+}
+
+priv fn accept_login(mut pump: LoginPump, now: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    if pump.listener is .Some(listener) {
+        for _ in 0..4 {
+            let slot = for i in 0..pump.peers.len() {
+                if pump.sockets[i] is .None { break i }
+            } else { pump.peers.len() }
+            if slot >= 4 { break }
+            let fd = std.sys.Net.accept_nonblocking(listener) catch {
+                e => {
+                    if e.kind is .WouldBlock || e.is_interrupted() { return }
+                    fail e
+                }
+            }
+            let peer = Peer { deadline: now+2000 }
+            if slot == pump.peers.len() {
+                pump.sockets.push_linear(.Some(move fd))
+                pump.peers.push(peer)
+            } else {
+                close_login_socket(std.mem.replace<Option<std.os.Fd>>(mut pump.sockets[slot],.Some(move fd)))
+                pump.peers[slot] = peer
+            }
+        }
+    }
+}
+
+priv fn advance_login(cfg: Config, mut pump: LoginPump, mut session: Session, now: u64) needs { std.sys.Net } {
+    expire_login(mut session.login,now)
+    let active = cfg.auth == "google" && !session.digest.is_empty() && session.grant.is_empty()
+        && !expired(session,now) && login_pending(session.login)
+    if !pump.owner.is_empty() && (!active || pump.owner != session.digest || pump.serial != session.login.serial) {
+        close_login_pump(std.mem.replace(mut pump,fresh_login_pump()))
+    }
+    if !active { return }
+    if session.login.step is .Opening {
+        listen_for_login(mut pump,mut session) catch {
+            std.sys.IoError { .. } => { clear_login(mut session.login,.Failed); return }
+        }
+    }
+    if session.login.step is .Waiting {
+        accept_login(mut pump,now) catch {
+            std.sys.IoError { .. } => {
+                close_login_pump(std.mem.replace(mut pump,fresh_login_pump()))
+                clear_login(mut session.login,.Failed)
+                return
+            }
+        }
+    }
+    for i in 0..pump.peers.len() {
+        if pump.sockets[i] is .Some(fd) {
+            if now >= pump.peers[i].deadline { pump.peers[i].close = true }
+            if !pump.peers[i].close && pump.peers[i].output.len() == 0 {
+                if session.login.step is .Waiting { receive_login(cfg,mut session.login,fd,mut pump.peers[i],now) }
+                else { pump.peers[i].close = true }
+            }
+            if !pump.peers[i].close && pump.peers[i].output.len() > 0 { send_next(fd,mut pump.peers[i]) }
+        }
+        if pump.peers[i].close {
+            close_login_socket(std.mem.replace<Option<std.os.Fd>>(mut pump.sockets[i],.None))
+            pump.peers[i] = Peer {}
+        }
+    }
+    if session.login.step is .Ready && pump.listener.is_some() {
+        close_login_socket(std.mem.replace(mut pump.listener,.None))
+    }
+}

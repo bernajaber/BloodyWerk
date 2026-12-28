@@ -20,6 +20,10 @@ The schema 3 evidence preserves the reviewed assertions, titles, resolved source
 
 ## Database fixtures
 
+The native scratchpad comparisons require all three storage backends on Linux and macOS. Each PostgreSQL test starts a private PostgreSQL 17 cluster with a new TLS certificate, restricted role and disposable account. The launcher detects Homebrew PostgreSQL 17 under `/opt/homebrew` and the Linux installation under `/usr/lib/postgresql/17`. To select another installation, set `BLOODYWERK_HOSTSTORE_EMBEDDED_BIN` to the absolute directory containing `initdb` and `postgres` and `BLOODYWERK_HOSTSTORE_EMBEDDED_PSQL` to the absolute path to `psql`. The programs must be trusted local binaries.
+
+With no such installation, a local Docker engine, cached `postgres:17-alpine` image, OpenSSL and `psql` enable the marked [container fixture](../../packages/cloudstore/README.md). Its credentials are generated after the reference processes exit. The launcher ignores existing database connection settings. Missing native fixture observations leave the affected groups pending and fail the comparison. The 50-thread remote storage measurement also requires the server built from the same revision.
+
 The reviewed host database tests create their own PostgreSQL cluster from the pinned optional dependency. They connect on loopback and never use a developer database. On macOS the launcher disables the unused Unix socket in the disposable installation’s configuration sample before initdb runs. It replaces the file to avoid changing a hard-linked pnpm store entry. The shared system temporary directory stays read-only. Linux gives each file a private temporary directory and shared memory mount, plus synthetic user and group records for the unprivileged runner. The runtime digest includes the numeric IDs on Linux.
 
 The archive deletion fixture checks asynchronous cleanup after a fixed 100 ms. A late cleanup is a failed reference run. Keep that result out of the cache and investigate the timing separately.
