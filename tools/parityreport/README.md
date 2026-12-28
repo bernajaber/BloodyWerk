@@ -1,0 +1,75 @@
+# Behavioral parity report
+
+`parityreport` joins measured outcomes to the pinned Werk inventory. It runs offline in Blood and generates a standalone HTML dashboard without JavaScript. Its links point to the referenced sources and local artifacts. It never launches either application or infers a behavioral match from names, routes, declarations or test counts.
+
+## Run from the repository root
+
+```sh
+blood --frozen build parityreport.main -o build/parityreport
+build/parityreport --platform all --revision "$(git rev-parse HEAD)" \
+  --evidence build/parity/results.tsv --out build/parity \
+  --baseline parity/baseline.tsv
+```
+
+Supply the full, lowercase, 40-digit Git SHA of the implementation actually tested. The command above assumes a clean checkout tested at HEAD. Use `--platform macos`, `linux` or `windows` to report one platform. Omit `--baseline` to render without a prior comparison. A header-only evidence file is valid and shows all cases as pending.
+
+The output directory receives three files.
+
+| File | Contents |
+| --- | --- |
+| `index.html` | Summary, area and platform breakdowns, source links, expandable evidence and gate diagnostics |
+| `report.json` | Versioned counts, complete inventory, per-platform results and gate findings |
+| `equivalent.tsv` | Sorted candidate baseline of valid, in-scope equivalent pairs |
+
+Keep the protected baseline outside the generated files. A single-platform candidate contains only that platform. Review any changes against the previous baseline before adopting a candidate. A failed run can produce a candidate with fewer keys. The tool never advances a baseline.
+
+## Inputs
+
+The reference files are `upstream/werk.rev`, `upstream/files.tsv`, `parity/scenarios.tsv` and `upstream/contracts.tsv`. The reporter checks paths, areas and blobs against the test-file manifest. Use the reviewed inventory from `caseindex`, which verifies the scenario index against the source snapshot. The reporter cannot reconstruct a deleted declaration from its file's blob ID alone.
+
+The evidence input is one UTF-8 TSV with this exact header. Each row has eight tab-separated fields, including the empty fields. Do not quote or escape the fields as CSV. Use a single line for the detail.
+
+```text
+key	platform	status	pin	revision	native	evidence	detail
+```
+
+| Field | Required value |
+| --- | --- |
+| `key` | First column of the scenario index, or the first two contract columns joined with `:`, such as `invoke:abortConflicts` |
+| `platform` | `macos`, `linux` or `windows` |
+| `status` | `equivalent`, `partial`, `divergent` or `pending` |
+| `pin` | Exact Werk SHA from `upstream/werk.rev` |
+| `revision` | Exact implementation SHA passed to `--revision` |
+| `native` | Repository-relative native test file and positive line number, such as `apps/desktop/pane_layout_tests.blood:42`, or empty |
+| `evidence` | Repository-relative artifact path, or empty |
+| `detail` | Single-line explanation of the observed result, limitation or gap |
+
+Both references are mandatory for `equivalent`. All supplied references are checked. Use `/` separators, no parent traversal or symlinks, and existing nonempty regular files. A native path must identify a real line of UTF-8 text. Each input and referenced file is limited to 64 MiB. The report records the SHA-256 of the exact evidence bytes. Keep artifacts under the output directory, for example `build/parity/evidence/run.json`, so their relative links survive publication. Publish only suitable evidence and detail text.
+
+The runner determines whether the compared behaviors match. The report validates the records, identifiers, revisions and files. A digest identifies the artifact inspected at generation time. It does not establish the correctness of the comparison or bind a local checkout to a Git commit by itself.
+
+## Denominators
+
+- **Behavioral pairs** equal the number of `test`, `skip` and `dynamic` declarations times the number of selected platforms. Each pair has exactly one status. Only `equivalent` enters the numerator. A skipped or unresolved dynamic declaration contributes one pending pair per platform, regardless of possible runtime expansion. The report makes no estimate of undiscovered behavior.
+- **File coverage** counts each upstream test file once, including fixtures. Indexed files have at least one scenario or fixture row. Files with results have at least one non-pending behavioral pair. A fully equivalent file has behavioral cases and every one matches on every selected platform. Fixture rows appear in the evidence view and never enter behavioral totals.
+- **Public contracts** use separate operation, push-event and CLI-option denominators. Each contract also has one result per selected platform. Matching names alone receive no credit.
+
+The JSON schema is `1`. The top-level `pin` and `revision` apply to every valid row. `inventory` counts declarations once. `totals` aggregates the selected scope, `platforms` splits it, and `areas[].platforms` provides the feature breakdown. `files[].scenarios[].results` and `contracts[].results` hold individual outcomes. `unreported` is a subset of pending pairs without a valid record. These results have `reported: false`. An explicit pending row has `reported: true`. Empty optional reference and detail fields are omitted.
+
+## Regression gate
+
+The optional baseline is a UTF-8 TSV of previously equivalent pairs, one pair per row, with this exact header.
+
+```text
+platform	key
+```
+
+Every selected baseline pair must still be equivalent. A missing measurement, downgrade, newly skipped case or removed key fails the gate even if new matches make the total increase. A platform run checks baseline losses only for that platform. All submitted evidence rows are validated, including rows outside the selected scope. Duplicate pairs invalidate every copy. Unknown keys, stale SHAs, invalid paths and non-pending claims for skipped, dynamic or fixture rows fail validation. Missing or rejected records remain pending for inventory keys. An unindexed test file remains visible and fails the gate.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Valid report with no in-scope baseline losses. Pending or divergent cases can still exist. |
+| `1` | Bad arguments, unreadable input, malformed inventory, header or baseline, or output failure. Do not publish files from this invocation. |
+| `2` | Report rendered with validation failures or regressions. Inspect `gate.errors` and `gate.regressions`. |
+
+Run `blood --frozen test tools/parityreport` for the isolated fixtures. They include stale pins, lost keys, duplicate evidence, invalid references, missing files, escaping and JSON round trips.

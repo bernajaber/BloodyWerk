@@ -1,0 +1,77 @@
+# Werk test declaration inventory
+
+[parity/scenarios.tsv](../../parity/scenarios.tsv) records the behavioral tests declared in the [pinned Werk source](../../upstream/werk.rev). Use it to find an upstream example or review changes to an existing one. **Every row describes source. None records a run, a pass, a mapped Blood test or a coverage percentage.** The names come from n8n Werk under the terms in [NOTICE](../../NOTICE).
+
+## Current baseline
+
+At `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`, all 527 `test` paths in [upstream/files.tsv](../../upstream/files.tsv) appear in manifest order across 25 areas. Of those, 518 files contain 4,123 declarations. The other nine each have one fixture row. The table has 4,132 data rows in total.
+
+| Kind | Rows | Interpretation |
+|---|---:|---|
+| `test` | 4,035 | A named test registration with no recognized conditional, parameterized or skip marker. Its execution and outcome are unknown. |
+| `dynamic` | 34 | A template, computed name, factory, loop, conditional registration or uncertain options. A site can produce zero or many runtime cases. |
+| `skip` | 54 | A potential skip or TODO, including platform options, environment checks, context calls and inherited markers. Some run in suitable environments. This takes precedence over `dynamic`. |
+| `fixture` | 9 | No recognized registration. The pinned files are helpers, setup hooks and fixture programs. An empty file or binary resource also gets a single explicit row. |
+
+The pin contains 3,608 `test` calls, 500 `it` calls and 15 context subtests. The 125 `describe` calls qualify names without adding scenarios. The two calls to the local `suite` factory in `pg-multi-host.test.ts` do not create extra rows. Its parameterized declarations retain their template names. The pane-layout file has 40 cases. The terminal-above-chat example is at line 52 with ID `eec375f4c1bb6932add17bf1`.
+
+## Check a checkout
+
+Run from the repository root with the pinned Blood toolchain and its dependencies already present. The tool needs no additional packages.
+
+```sh
+mkdir -p build/bin
+.local/toolchain/blood --frozen test caseindex
+.local/toolchain/blood --frozen build caseindex.main -o build/bin/caseindex
+build/bin/caseindex verify
+```
+
+`verify` works offline with no Werk checkout or Git mirror. It validates the seven fields, file membership, matching areas and blobs, ordering, fixture exclusivity, unique IDs and representation of every test path. [snapshot.tsv](snapshot.tsv) records the reviewed revision and SHA-256 of both input and output tables. This catches edits such as deleting a single row from a file that still has other tests. The snapshot is a review record that must be checked in version control. Authenticating the revision and file manifest against Git is the job of [syncwerk](../syncwerk) and [the upstream workflow](../../docs/upstream.md).
+
+With a clean extraction of the pinned source at `.local/werk`, check the actual bytes and repeat the extraction.
+
+```sh
+build/bin/caseindex verify .local/werk
+build/bin/caseindex generate .local/werk > build/scenarios.tsv
+cmp parity/scenarios.tsv build/scenarios.tsv
+```
+
+Each manifest test file must match its Git blob ID. The tool hashes `blob `, the decimal byte count, a NUL and the original bytes with Git's SHA-1 format before decoding. A line-ending conversion, omitted helper or stale fixture invalidates generation. Files outside the manifest's test entries are ignored. All commands are read-only and write results to stdout only after checking the entire input. Errors go to stderr and return a nonzero status.
+
+## Review a candidate before accepting it
+
+First run `./scripts/upstream.sh review` for the desired candidate. Keep the old pin and scenario table in place. The following commands use the reviewed commit in the existing local mirror and a fresh directory. Keep the archive and extraction outside the tracked source tree.
+
+```sh
+set -eu
+candidate=$(cat build/upstream/werk.rev)
+dir=$(mktemp -d .local/caseindex.XXXXXXXX)
+git --git-dir=.local/werk.git archive --format=tar --output="$PWD/$dir.tar" "$candidate"
+tar -xf "$dir.tar" -C "$dir"
+build/bin/caseindex diff "$dir" > build/upstream/scenario-changes.tsv
+```
+
+`diff` requires `build/upstream/base` to match the current pin, reads the candidate revision and file inventory from the same review, and checks every candidate test blob. Its first two comment lines identify the range and counts. The remaining TSV starts with `change`, the seven inventory fields and the previous area, line, blob and kind for modifications.
+
+* `A` identifies a new ID. `D` uses the removed row. A renamed file or full title produces both.
+* `M` identifies a surviving ID whose row changed. A changed blob flags **every surviving row in that file** for inspection, even if the edit only touched shared setup or moved lines. A modified row does not establish that the assertions changed.
+* A complete review succeeds even when it reports changes. Compare with `build/upstream/werk.patch` for assertion details, shared helper edits and production changes outside the test inventory.
+
+Only after reviewing and accepting that exact revision through the upstream workflow, regenerate both tracked tables with the same extraction. `stamp` regenerates the declarations and requires an exact match with the installed TSV before emitting a new snapshot. Review both outputs along with the pin change.
+
+```sh
+build/bin/caseindex generate "$dir" > build/scenarios.tsv
+mv build/scenarios.tsv parity/scenarios.tsv
+build/bin/caseindex stamp "$dir" > build/caseindex-snapshot.tsv
+mv build/caseindex-snapshot.tsv tools/caseindex/snapshot.tsv
+build/bin/caseindex verify "$dir"
+```
+
+## Identity and parser limits
+
+* The header is `id`, `area`, `path`, `line`, `blob`, `kind`, `title`, separated by single tabs. Encoding is UTF-8 with LF endings. Area is the primary review area from the manifest. Line is the one-based start of the registration call, or 1 for a fixture. Actual control characters, line separators and bidi overrides in names are rendered as visible escapes.
+* The ID is the first 24 lowercase hex digits of SHA-256 over `path + TAB + full title + TAB + ordinal`, with no trailing LF. Ordinals start at 1 within each path and title, in source order. Moving lines, editing a body or changing skip status preserves the ID. Reordering or inserting exact duplicate names can change their interpretation. The verifier rejects collisions.
+* The lexer balances groups and skips comments, string bodies, regexes and nested template expressions. The declaration pass recognizes ESM imports from `node:test`, including aliases and namespace imports. Suites and enclosing tests prefix descendant names with ` > `. Static strings are decoded. Dynamic templates keep their source expressions, and parameter tables and loop iterations are never evaluated or expanded. Skip detection handles direct options, simple module-level constant objects and calls on the callback's context parameter.
+* This is a static parser for Werk's current conventions. It cannot resolve arbitrary bindings, shadowing, indirect test helpers, new runners, generated code, return-early conditions or all TypeScript and JSX syntax. Review new fixture and dynamic rows, changes in registration style and any parser error before updating the record. A change inside a helper does not automatically mark its callers in other files.
+* The program never launches an upstream test, compiler, shell, module loader or lifecycle script. It uses Blood's standard directory-descriptor APIs with no-follow opens under the supplied root. The empty FFI declaration permits those standard libc operations. It rejects traversal, quoted Git paths, symlinks beneath the root, multiply linked files, non-regular files, invalid UTF-8 in test code and mismatched blobs.
+* Review limits are 4 MiB per source, 64 MiB of source in total, 32,000,000 bytes per TSV, 8,192 bytes per title, 262,144 tokens per lexical segment, 512 delimiter levels and 32 nested template expressions. Exceeding a limit fails generation without truncating the inventory.
