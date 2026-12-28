@@ -108,3 +108,7 @@ jq -e '.complete and ([.trials[].kind] == ["upstream","native","native","upstrea
 ```
 
 The script builds the separate Blood AppKit fixture, creates its disposable bundle, and supplies the same fixture to both sides of two rounds. Expect four small blank windows in succession. Each launch checks its empty state, working directory, environment and arguments, starts one sleeping helper, waits 120 ms before displaying the window, and schedules its own exit as a fallback. The observer normally stops it at 10 seconds. The two archive inputs are short synthetic byte strings. The `0.0.0-synthetic` results test the observer only. Never use them as a Werk comparison.
+
+## Virtualized runners
+
+An otherwise visible application can miss the sampling requirements if macOS deschedules the observer. Exit status 3 identifies a coverage failure with a verified window through the end. CI keeps the full rejected report, restarts the entire three-launch series up to twice, and uploads all observations. It never retries a budget overrun, window failure or crash. The comparison command accepts only one complete report and replays every trial. The published paired test uses the same strict coverage checks.

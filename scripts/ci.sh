@@ -50,7 +50,20 @@ if [ "$(uname -s)" = Darwin ]; then
     blood --frozen build benchwerk.main -o build/bin/benchwerk
     build/bin/benchwerk static native > build/native-macos.json
     build/bin/checkwerk budget build/native-macos.json
-    build/bin/benchwerk run native 3 > build/runtime-macos.json
+    # Keep the failed raw traces. Never combine partial trials or retry a
+    # performance budget failure, application exit, or missing window.
+    attempt=1
+    while :; do
+        if build/bin/benchwerk run native 3 > build/runtime-macos.json; then
+            break
+        else
+            result=$?
+        fi
+        if [ "$result" != 3 ] || [ "$attempt" -ge 3 ]; then exit "$result"; fi
+        mv build/runtime-macos.json "build/runtime-macos-incomplete-$attempt.json"
+        echo "Incomplete observer coverage on attempt $attempt. Restarting the full series." >&2
+        attempt=$((attempt + 1))
+    done
     build/bin/benchwerk budget build/runtime-macos.json benchmarks/macos-runtime-budget.json
 else
     ./scripts/linux/package.sh --from-build
