@@ -81,6 +81,8 @@ While enabled, sync runs across page changes and resumes after reopening the app
 
 ## Chat and workspace panes
 
+When a tool starts a thread or sends a message, its card follows the thread’s current title, workspace and status. Choose a local thread to open it. A queued message waits for that thread’s current turn to finish. Once it arrives, choose the sender beside **From** to return to the message card. Each direction briefly highlights the matching message when it’s in recent loaded history. **Tool details** shows the original call separately.
+
 In an open local conversation, type `/btw` followed by a question to ask for a read-only answer alongside the main turn. The command accepts mixed case and multiline text. A bare `/btw` stays in the composer until you add a question. Side questions accept text only.
 
 Choose **Split view with chat** to keep a conversation beside Files, Search, Changes, Terminal or Browser where available. Use **+** in a strip to add a view to that group or choose an edge to split it. You can also drag a tab to the center or edge of another pane. Drag the divider to resize, use the arrow keys when it has focus, or double-click to balance the two sides.
