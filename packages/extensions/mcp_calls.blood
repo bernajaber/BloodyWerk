@@ -1,0 +1,169 @@
+/// The extension store only prepares work. Release the store lock before
+/// touching a connector so a pause, removal or reload can interrupt it.
+namespace extensions
+
+priv fn mcp_value(result: str) -> str { "{\"value\":$result}" }
+
+priv fn mcp_error(message: str) -> str {
+    mcp_value("{\"ok\":false,\"text\":\"\",\"error\":${bw.q(message)}}")
+}
+
+priv fn mcp_target(m: Manifest, def: str, payload: str, servers: Map<str, str>) -> str fails { Problem } {
+    if has(def, "slot") {
+        let names = mcp_slot(m, bw.text(def, "slot"), servers)?
+        require(!names.is_empty(), "No MCP server matches this slot.")?
+        return names[0].clone()
+    }
+    if has(def, "server") { return bw.text(def, "server") }
+    bw.text(payload, "server")
+}
+
+priv fn mcp_packet(plan: str) -> str needs { std.sys.Clock } {
+    let duration = bw.num(plan, "timeoutMs")
+    let deadline = bw.now().saturating_add(if duration == 0 { 30000 } else { duration })
+    let outgoing = bw.put(plan, "deadline", std.json.encode(deadline))
+    "{\"mcp\":$outgoing}"
+}
+
+priv fn mcp_write_confirm(mut store: Store, catalog: Catalog, item: Mod, plan: str) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    require(store.prompts.len() < 32, "Too many pending mod prompts.")?
+    let ticket = new_id()?
+    let name = bw.text(plan, "server")
+    let tool = bw.text(plan, "tool")
+    let title = "Allow ${item.manifest.name} to run $tool?"
+    let detail = "Server  $name\nArguments\n${bw.raw(plan, "args")}"
+    let prompt = pick(plan, ["modId", "server", "tool", "args", "runId", "workspaceId"])
+    prompt = bw.put(prompt, "requestId", bw.q(ticket))
+    prompt = bw.put(prompt, "kind", bw.q("confirm"))
+    prompt = bw.put(prompt, "title", bw.q(title))
+    prompt = bw.put(prompt, "message", bw.q(detail))
+    prompt = bw.put(prompt, "confirmLabel", bw.q("Allow"))
+    prompt = bw.put(prompt, "cancelLabel", bw.q("Deny"))
+    prompt = bw.put(prompt, "destructive", "true")
+    let pending = Pending {
+        request_id: ticket, identity: item.identity.clone(), fingerprint: item.hash.clone(),
+        project_id: catalog.checkout_id.clone(), workspace: catalog.workspace_id.clone(), scoped: true,
+        run_id: bw.text(plan, "runId"), expires: bw.now().saturating_add(300000), key: "", kind: "mcp-write",
+        options: [], method: bw.text(plan, "method"), mcp: plan.clone()
+    }
+    store.prompts.push(move pending)
+    mcp_value(prompt)
+}
+
+priv fn mcp_tool_args(def: str, payload: str) -> str fails { Problem } {
+    let fixed = has(def, "tool") && (has(def, "slot") || has(def, "server"))
+    let data = if payload == "null" { "{}" } else { payload.clone() }
+    if !fixed {
+        require(strict(data, ["server", "tool", "args"]), "An MCP call takes a server, a tool and object arguments.")?
+        require(!(has(data, "server") && (has(def, "server") || has(def, "slot"))) &&
+            !(has(data, "tool") && has(def, "tool")), "A declared MCP target cannot be overridden.")?
+    }
+    let args = if fixed { data.clone() } else if has(data, "args") { bw.raw(data, "args") } else { "{}" }
+    require(args.starts_with("{") && args.len() <= 16000 && valid_document(args), "MCP arguments must be a JSON object up to 16 KiB.")?
+    args
+}
+
+priv fn mcp_request(mut store: Store, catalog: Catalog, item: Mod, rec: Record, input: str) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    let m = item.manifest
+    let method = bw.text(input, "method")
+    let def = bw.raw(m.rpc, method)
+    let op = bw.text(def, "op")
+    let payload = bw.raw(input, "payload")
+    let name = mcp_target(m, def, payload, catalog.servers)?
+    let access = mcp_access(m, name, catalog.servers)?
+    let info = catalog.servers.get(name) ?? "{}"
+    let state = mod_server_state(catalog.servers, name)
+    let plan = pick(def, ["op", "timeoutMs"])
+    plan = bw.put(plan, "method", bw.q(method))
+    plan = bw.put(plan, "modId", bw.q(m.id))
+    plan = bw.put(plan, "workspaceId", bw.q(catalog.workspace_id))
+    plan = bw.put(plan, "identity", bw.q(item.identity))
+    plan = bw.put(plan, "runId", bw.q(mod_run_id(item, rec)))
+    plan = bw.put(plan, "mcpRevision", std.json.encode(store.mcp_revision))
+    plan = bw.put(plan, "server", bw.q(name))
+    plan = bw.put(plan, "revision", bw.raw(info, "revision"))
+    plan = bw.put(plan, "statusId", bw.q(digest(info)))
+    plan = bw.put(plan, "state", bw.q(state))
+    let write = false
+    if op == "mcp.call" {
+        let tool = if has(def, "tool") { bw.text(def, "tool") } else { bw.text(payload, "tool") }
+        require(clean_id(tool, 120) && tool != "*", "Expected an MCP tool name.")?
+        require(mcp_allowed_tool(access, tool),
+            "Mod \"${m.id}\" must declare \"$name/$tool\" in mod.json \"mcp\" to call it.")?
+        let args = mcp_tool_args(def, payload)?
+        for spec in bw.items(bw.raw(info, "tools")) {
+            if bw.text(spec, "name") != tool { continue }
+            write = !bw.flag(spec, "readOnly")
+            break
+        }
+        if write && !access.write {
+            return mcp_error("Tool \"$name/$tool\" is not read-only. Declare \"mcp.write\" permission and enable writes for this slot.")
+        }
+        plan = bw.put(plan, "tool", bw.q(tool))
+        plan = bw.put(plan, "args", args)
+        plan = bw.put(plan, "readOnlyOnly", std.json.encode(!write))
+    } else {
+        let data = if payload == "null" { "{}" } else { payload.clone() }
+        require(strict(data, ["server", "uri"]), "Expected a server and optional MCP resource URI.")?
+        require(!has(data, "server") || (!has(def, "slot") && !has(def, "server")), "A declared MCP target cannot be overridden.")?
+        if op == "mcp.readResource" {
+            require(is_text(bw.raw(data, "uri"), 1, 4096), "Expected a resource URI.")?
+            plan = bw.put(plan, "uri", bw.raw(data, "uri"))
+        } else { require(!has(data, "uri"), "This operation lists granted resources.")? }
+    }
+    if state == "not-configured" || state == "disabled" { return mcp_error("This MCP server is not configured or is disabled.") }
+    if write { return mcp_write_confirm(mut store, catalog, item, plan)? }
+    mcp_packet(plan)
+}
+
+priv fn mcp_confirmed(store: Store, catalog: Catalog, pending: Pending, input: str) -> str
+    needs { std.sys.Env, std.sys.Clock } fails { Problem } {
+    let plan = pending.mcp
+    let server = bw.text(plan, "server")
+    let tool = bw.text(plan, "tool")
+    if bw.flag(input, "cancelled") || bw.raw(input, "value") == "false" {
+        return mcp_error("User denied MCP write call \"$server/$tool\".")
+    }
+    require(bw.raw(input, "value") == "true" && strict(input, ["requestId", "cancelled", "value"]),
+        "Confirm or deny the original MCP request without changing its arguments.")?
+    let item = catalog.mods[mod_index(catalog, bw.text(plan, "modId"))?]
+    let rec = require_active(store, item, pending.workspace)?
+    let info = catalog.servers.get(server) ?? "{}"
+    require(item.identity == pending.identity && item.hash == pending.fingerprint &&
+        pending.run_id == mod_run_id(item, rec) && pending.workspace == catalog.workspace_id,
+        "The mod or workspace changed while waiting for approval.")?
+    let def = bw.raw(item.manifest.rpc, pending.method)
+    require(bw.text(def, "op") == "mcp.call" && !bw.flag(plan, "readOnlyOnly") &&
+        bw.num(plan, "mcpRevision") == store.mcp_revision && bw.text(plan, "statusId") == digest(info),
+        "The MCP connection changed. Review the call again.")?
+    let access = mcp_access(item.manifest, server, catalog.servers)?
+    require(access.write && mcp_allowed_tool(access, tool), "The mod no longer has write access to this tool.")?
+    if has(def, "slot") {
+        let names = mcp_slot(item.manifest, bw.text(def, "slot"), catalog.servers)?
+        require(!names.is_empty() && names[0] == server, "The MCP slot changed while waiting for approval.")?
+    }
+    mcp_packet(plan)
+}
+
+/// A connector polls this during transport I/O. A newer activation must
+/// never inherit the original call, even when the manifest is unchanged.
+pub fn mod_mcp_stopped(root: str, request: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if bw.now() >= bw.num(request, "deadline") || !(enabled("$root/extensions") ?? false) { return true }
+    let store = load_store("$root/extensions") catch { Problem { .. } => return true }
+    if bw.num(request, "mcpRevision") != store.mcp_revision { return true }
+    let identity = bw.text(request, "identity")
+    let .Some(rec) = store.mods.get_view(identity) else { return true }
+    let .Some(run) = rec.run else { return true }
+    if store.paused || !rec.enabled || !rec.approved || !allowed_in(rec, bw.text(request, "workspaceId")) { return true }
+    digest("$identity\n${run.fingerprint}\n${rec.starts}") != bw.text(request, "runId")
+}
+
+pub fn prompt_for_host(args: str, root: str, cwd: str, index: WorkspaceIndex, servers: Map<str, str>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let parsed = arguments("modsPromptRespond", args) catch { err => return bw.err(err.message) }
+    let value = dispatch("modsHostPrompt", parsed, std.path.normalize(root), std.path.normalize(cwd),
+        servers, index) catch { err => return bw.err(err.message) }
+    bw.ok(value)
+}
