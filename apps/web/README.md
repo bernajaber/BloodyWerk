@@ -93,6 +93,7 @@ Use **Settings → Connection** to check the API version, sign-in mode, storage 
 - Rename, pin, mark read or unread, switch, fork, archive, restore or permanently delete an archived thread. Project selection supports bulk read, unread, restore and archive. Archive review includes same-checkout descendants and blocks running or waiting threads. Host queues and pending decisions can be discarded. Group deletion and archive previews require a complete visible project listing of up to 5,000 threads.
 - Find conversations by title, project or worktree. **Find** inside a conversation searches user and assistant message text on one page of up to 200 events at a time. Search phrases for this view travel in form bodies. Thread and project navigation leaves desktop selection alone. Creating, forking and archiving can change the host's active selection.
 - Open **View text attachment** on an idle turn to confirm reading a saved UTF-8 text, Markdown, CSV or JSON attachment up to 128 KiB. The client looks up its managed ID on the reviewed history page, suppresses paths, and displays inert text. It blocks known account credentials and common secret markers. Inspect sensitive files on the desktop.
+- **Read code guide** appears on a turn with a successful guide call. Open the saved outline, then choose a step to view its cited source lines with separate consent. File paths, unrelated lines, tool payloads and executable diagrams stay out of the browser. The client checks the snapshot again before showing an excerpt.
 
 ### Cloud checkouts
 
