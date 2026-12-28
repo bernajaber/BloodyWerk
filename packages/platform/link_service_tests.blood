@@ -1,0 +1,290 @@
+/// Exercise the RPC handler with synthetic MCP and HTTPS services, using
+/// the desktop's actual pending-request and result cache across replies.
+namespace platform
+
+priv struct LinkCase {
+    state: str = "connected"
+    tools: Vec<str> = ["get_issue", "issue_read", "pull_request_read"]
+    answers: Vec<PreviewResult> = []
+    http: Vec<Response> = []
+    wait_ms: u64 = 0
+    throw_error: str = ""
+}
+
+priv struct LinkCall {
+    server: str
+    tool: str
+    args: str
+}
+
+priv struct LinkTape {
+    sample: LinkCase = LinkCase {}
+    requests: Vec<Request> = []
+    calls: Vec<LinkCall> = []
+}
+
+priv service LinkScript {
+    fn install(sample: LinkCase)
+    fn tape() -> LinkTape
+    fn sign_in()
+}
+
+priv layer LinkTransport: Http, PreviewMcp, LinkScript needs { std.sys.Clock.TestControl } {
+    let history: std.sync.Mutex<LinkTape> = std.sync.Mutex.new(LinkTape {})
+
+    fn install(sample: LinkCase) { history.with { t => t = LinkTape { sample: sample.clone() } } }
+    fn tape() -> LinkTape { history.with { t => t.clone() } }
+    fn sign_in() { history.with { t => t.sample.state = "connected" } }
+
+    fn server(_ctx: PreviewContext, _name: str) -> PreviewServer {
+        let sample = history.with { t => t.sample.clone() }
+        if sample.wait_ms > 0 { std.sys.Clock.Test.advance(std.time.millis(sample.wait_ms.to_i64())) }
+        PreviewServer { state: sample.state.clone(), tools: sample.tools.clone() }
+    }
+
+    fn read(_ctx: PreviewContext, name: str, tool: str, args: str) -> PreviewResult fails { Error } {
+        let sample = history.with { t =>
+            t.calls.push(LinkCall { server: name.clone(), tool: tool.clone(), args: args.clone() })
+            t.clone()
+        }
+        if !sample.sample.throw_error.is_empty() { fail problem(sample.sample.throw_error) }
+        let answers = sample.sample.answers
+        if answers.is_empty() { fail problem("Unexpected MCP read.") }
+        answers[std.num.min(sample.calls.len(), answers.len()) - 1].clone()
+    }
+
+    fn send(request: Request) -> Response fails { Error } {
+        let _ = curl_input(request)?
+        let sample = history.with { t => t.requests.push(request.clone()); t.clone() }
+        let answers = sample.sample.http
+        if answers.is_empty() { fail problem("Unexpected API call.") }
+        let answer = answers[std.num.min(sample.requests.len(), answers.len()) - 1]
+        if answer.status == 0 { fail problem("fetch failed") }
+        answer.clone()
+    }
+}
+
+priv layer LinkFixtures = { std.sys.Env.Test, std.sys.Clock.Test, LinkTransport }
+
+priv fn sent_tools() -> str needs { LinkScript } {
+    let names: Vec<str> = []
+    for call in LinkScript.tape().calls { names.push(call.tool.clone()) }
+    std.json.encode(names)
+}
+
+priv fn app_ok(data: str) -> PreviewResult { PreviewResult { ok: true, text: data.clone() } }
+priv fn app_failure(text: str) -> PreviewResult { PreviewResult { detail: text.clone(), diagnostic: text.clone() } }
+
+priv fn request_link(href: str, timeout: u64 = 15_000) -> str
+    needs { Http, PreviewMcp, std.sys.Clock, std.sys.Env } fails { Error } {
+    link_preview([bw.q(href)], "/fixture-data", "/fixture-project", timeout)?
+}
+
+priv fn lookup_card(mut requests: protocol.LinkRequests, href: str) -> str
+    needs { Http, PreviewMcp, std.sys.Clock, std.sys.Env, LinkScript } fails { Error } {
+    let now = std.sys.Clock.now() / 1_000_000
+    let lookup = protocol.begin_link(mut requests, href, LinkScript.tape().sample.state, 1, now)
+    if !lookup.load { return lookup.value.clone() }
+    let answer = request_link(href)?
+    let reports = protocol.finish_link(mut requests, lookup.id, answer, std.sys.Clock.now() / 1_000_000)
+    if reports.len() != 1 || reports[0].caller != 1 { fail invalid() }
+    reports[0].value.clone()
+}
+
+test "Connected Linear reads exactly the requested issue and the displayed fields" {
+    provide { LinkFixtures } {
+        LinkScript.install(LinkCase { answers: [app_ok(GOV_616)] })
+        let result = request_link(GOV_URL)?
+        let calls = LinkScript.tape().calls
+        assert bw.text(result, "state") == "ok" && bw.text(bw.raw(result, "preview"), "title") == bw.text(GOV_616, "title")
+        assert calls.len() == 1 && calls[0].server == "linear" && calls[0].tool == "get_issue"
+        assert bw.text(calls[0].args, "id") == "GOV-616"
+        assert bw.raw(calls[0].args, "fields") == r#"["id","title","url","status","statusType","priority","assignee","team","updatedAt"]"#
+    }
+}
+
+test "Unavailable Linear and unrelated links produce no card or connector calls" {
+    provide { LinkFixtures } {
+        for state in ["", "disabled"] {
+            LinkScript.install(LinkCase { state: state.clone(), answers: [app_ok(GOV_616)] })
+            assert request_link(GOV_URL)? == UNSUPPORTED && LinkScript.tape().calls.is_empty()
+        }
+        LinkScript.install(LinkCase { answers: [app_ok(GOV_616)] })
+        assert request_link("https://example.com/x")? == UNSUPPORTED && LinkScript.tape().calls.is_empty()
+    }
+}
+
+test "A Linear sign in requirement prevents all preview reads" {
+    provide { LinkFixtures } {
+        for state in ["needs-auth", "authorizing"] {
+            LinkScript.install(LinkCase { state: state.clone(), answers: [app_ok(GOV_616)] })
+            assert request_link(GOV_URL)? == UNSUPPORTED && LinkScript.tape().calls.is_empty()
+        }
+    }
+}
+
+test "A failed Linear connector stays stopped on preview" {
+    provide { LinkFixtures } {
+        LinkScript.install(LinkCase { state: "error", answers: [app_ok(GOV_616)] })
+        assert request_link(GOV_URL)? == UNSUPPORTED && LinkScript.tape().calls.is_empty()
+    }
+}
+
+test "A sign in expiring during a call produces no cached failure" {
+    provide { LinkFixtures } {
+        LinkScript.install(LinkCase { answers: [PreviewResult { needs_auth: true }, app_ok(GOV_616)] })
+        let requests = protocol.link_requests()
+        assert lookup_card(mut requests, GOV_URL)? == UNSUPPORTED
+        assert bw.text(lookup_card(mut requests, GOV_URL)?, "state") == "ok"
+        assert LinkScript.tape().calls.len() == 2
+    }
+}
+
+test "Missing Linear issue socket failure and thrown error stay distinct" {
+    provide { LinkFixtures } {
+        LinkScript.install(LinkCase { answers: [app_failure("Could not find referenced Issue.")] })
+        assert bw.text(request_link(GOV_URL)?, "state") == "not-found"
+        LinkScript.install(LinkCase { answers: [app_failure("socket hang up")] })
+        assert request_link(GOV_URL)? == r#"{"state":"error","source":"linear","kind":"issue","key":"GOV-616","error":"socket hang up"}"#
+        LinkScript.install(LinkCase { throw_error: "boom" })
+        let thrown = request_link(GOV_URL)?
+        assert bw.text(thrown, "state") == "error" && bw.text(thrown, "error") == "boom"
+    }
+}
+
+test "A 404 identifier or missing tool is an uncached preview error" {
+    provide { LinkFixtures } {
+        for pair in [
+            ("https://github.com/o/r/pull/404", "failed to get pull request: GET https://api.github.com/repos/o/r/pulls/404: 502 Bad Gateway []"),
+            ("https://linear.app/n8n/issue/ENG-404", "Something went wrong loading ENG-404"),
+            (PULL_URL, "MCP error -32602: Tool pull_request_read not found"),
+            (GOV_URL, "MCP error -32602: Tool get_issue not found")] {
+            LinkScript.install(LinkCase { answers: [app_failure(pair.1)] })
+            let requests = protocol.link_requests()
+            assert bw.text(lookup_card(mut requests, pair.0)?, "state") == "error"
+            let count = LinkScript.tape().calls.len()
+            assert count > 0 && bw.text(lookup_card(mut requests, pair.0)?, "state") == "error"
+            assert LinkScript.tape().calls.len() == count * 2
+        }
+    }
+}
+
+test "A missing item diagnostic only describes its own provider" {
+    provide { LinkFixtures } {
+        for pair in [(GOV_URL, "failed to get issue: GET https://x/issues/1: 404 Not Found []"),
+                     (PULL_URL, "Could not find referenced Issue.")] {
+            LinkScript.install(LinkCase { answers: [app_failure(pair.1)] })
+            assert bw.text(request_link(pair.0)?, "state") == "error"
+        }
+    }
+}
+
+test "Link preview timeout includes the wait for a server and ignores late replies" {
+    provide { LinkFixtures } {
+        LinkScript.install(LinkCase { state: "connecting", wait_ms: 20, answers: [app_ok(GOV_616)] })
+        assert bw.text(request_link(GOV_URL, 20)?, "state") == "error"
+        assert LinkScript.tape().calls.is_empty()
+        let requests = protocol.link_requests()
+        let ticket = protocol.begin_link(mut requests, GOV_URL, "connected", 7, 0, 20)
+        assert ticket.load && protocol.expire_links(mut requests, 19).is_empty()
+        let expired = protocol.expire_links(mut requests, 20)
+        assert expired.len() == 1 && expired[0].caller == 7 && bw.text(expired[0].value, "state") == "error"
+        assert protocol.finish_link(mut requests, ticket.id, "{}", 21).is_empty()
+    }
+    // Leave the local socket listening and never answer the client's MCP
+    // handshake. Its configured 15 s transport timeout exceeds this request's
+    // 20 ms budget, so a real blocked read must yield to the preview deadline.
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("preview-timeout")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move socket)
+        let address = "http://127.0.0.1:${std.sys.Net.local_port(socket)?}/preview"
+        let config = bw.put(r#"{"tools":{"get_issue":{"access":"read"}},"timeoutMs":15000}"#, "url", bw.q(address))
+        assert bw.save(std.path.join(root, "mcp.json"), "{\"mcpServers\":{\"linear\":$config}}")
+        provide { std.sys.Env.Empty, NativePreviewMcp, UnavailableHttp } {
+            assert connectors.preview_grants(root, root, "linear").contains("get_issue")
+            let started = std.sys.Clock.now()
+            let result = link_preview([bw.q(GOV_URL)], root, root, 20)?
+            assert bw.text(result, "state") == "error" && bw.text(result, "error") == "Link preview timed out."
+            assert std.sys.Clock.now() - started < 8_000_000_000
+        }
+    }
+}
+
+test "Old Linear servers get one retry without field selection" {
+    provide { LinkFixtures } {
+        LinkScript.install(LinkCase { answers: [app_failure("Invalid arguments: unrecognized key \"fields\""), app_ok(GOV_616)] })
+        assert bw.text(request_link(GOV_URL)?, "state") == "ok"
+        let calls = LinkScript.tape().calls
+        assert calls.len() == 2 && bw.keys(calls[0].args).contains("fields")
+        assert calls[1].args == r#"{"id":"GOV-616"}"#
+    }
+}
+
+test "Preview answers share a slug independent five minute cache and failures retry" {
+    provide { LinkFixtures } {
+        LinkScript.install(LinkCase { answers: [app_failure("flaky"), app_ok(GOV_616)] })
+        let requests = protocol.link_requests()
+        assert bw.text(lookup_card(mut requests, GOV_URL)?, "state") == "error"
+        assert bw.text(lookup_card(mut requests, GOV_URL)?, "state") == "ok"
+        assert bw.text(lookup_card(mut requests, "https://linear.app/n8n/issue/gov-616")?, "state") == "ok"
+        assert LinkScript.tape().calls.len() == 2
+        std.sys.Clock.Test.advance(std.time.millis(360_000))
+        assert bw.text(lookup_card(mut requests, GOV_URL)?, "state") == "ok"
+        assert LinkScript.tape().calls.len() == 3
+    }
+}
+
+test "Two waiting links share one provider call and the same full card" {
+    provide { LinkFixtures } {
+        LinkScript.install(LinkCase { answers: [app_ok(GOV_616)] })
+        let requests = protocol.link_requests()
+        let a = protocol.begin_link(mut requests, GOV_URL, "connected", 21, 0)
+        let b = protocol.begin_link(mut requests, GOV_URL, "connected", 22, 1)
+        assert a.load && !b.load && a.id == b.id && b.value.is_empty()
+        let result = request_link(GOV_URL)?
+        let replies = protocol.finish_link(mut requests, a.id, result, 2)
+        assert LinkScript.tape().calls.len() == 1 && replies.len() == 2
+        assert replies[0].caller == 21 && replies[1].caller == 22
+        assert replies[0].value == replies[1].value && replies[0].value == result
+    }
+}
+
+test "Closing one link caller preserves the load for the remaining subscriber" {
+    provide { LinkFixtures } {
+        LinkScript.install(LinkCase { answers: [app_ok(GOV_616)] })
+        let requests = protocol.link_requests()
+        let a = protocol.begin_link(mut requests, GOV_URL, "connected", 1, 0)
+        let b = protocol.begin_link(mut requests, GOV_URL, "connected", 2, 1)
+        assert a.load && !b.load && a.id == b.id
+        let cancelled = protocol.cancel_link(mut requests, a.id, 1, "closed")
+        assert cancelled is .Some(c) && c.error == "closed" && c.caller == 1
+        let replies = protocol.finish_link(mut requests, a.id, request_link(GOV_URL)?, 3)
+        assert replies.len() == 1 && replies[0].caller == 2 && bw.text(replies[0].value, "state") == "ok"
+        assert LinkScript.tape().calls.len() == 1
+    }
+}
+
+test "A GitHub retry shares the original monotonic deadline and a nearly expired command never gets zero time" {
+    provide { LinkFixtures } {
+        std.sys.Env.Test.set("BLOODYWERK_GITHUB_TOKEN", "gho_test")
+        LinkScript.install(LinkCase { http: [github_api(200, PULL_AS_ISSUE), github_api(200, PULL_20001)] })
+        let started = std.sys.Clock.now()
+        assert github_state(request_link("https://github.com/n8n-io/n8n/issues/20001", 2100)?) == "merged"
+        let tape = LinkScript.tape()
+        assert tape.requests.len() == 2
+        let deadline = tape.requests[0].deadline_ns
+        assert deadline == started + 2_100_000_000 && tape.requests[1].deadline_ns == deadline
+        let first = timed_curl_command(deadline, started)?
+        assert first.timeout_ns == 2_100_000_000 && first.args.contains("2.100")
+        let final_call = timed_curl_command(deadline, deadline - 1_001_000)?
+        assert final_call.timeout_ns == 1_000_000 && final_call.args.contains("0.001")
+        assert (try timed_curl_command(deadline, deadline - 1)).is_err()
+        assert (try timed_curl_command(deadline, deadline)).is_err()
+        LinkScript.install(LinkCase { http: [github_api(200, bw.put(PULL_20001, "title", bw.q("gho_test")))] })
+        let refused = request_link(PULL_URL)?
+        assert bw.text(refused, "state") == "error" && !refused.contains("gho_test")
+    }
+}

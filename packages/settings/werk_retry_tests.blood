@@ -1,0 +1,175 @@
+namespace settings
+
+priv const PROBE_ACCEPTED: str = r#"{"id":"probe","type":"message","role":"assistant","model":"test-model",
+    "content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","stop_sequence":null,
+    "usage":{"input_tokens":5,"output_tokens":1}}"#
+
+priv struct RetryFixture {
+    id: str,
+    credential: str,
+    custom: bool,
+}
+
+priv fn retry_setup(root: str, keyed: bool = true, custom: bool = false) -> RetryFixture
+    needs { AuthIO, std.sys.Process, std.sys.Net, std.r#test.Asserts } {
+    let id = ""
+    if keyed {
+        let c = r#"{"name":"Provider key","adapter":"anthropic","baseURL":"https://provider.test/v1","apiKey":"old-key"}"#
+        c = bw.put(c, "providerId", bw.q(if custom { "custom" } else { "anthropic" }))
+        let added = invoke(root, "addCredential", "[$c]")
+        id = bw.text(first_credential(added), "id")
+        assert id != ""
+    }
+    let m = r#"{"kind":"catalog","providerId":"anthropic","modelId":"claude-sonnet-5-5"}"#
+    if custom { m = werk_custom("My model", "my-model", id, 8000) }
+    else if keyed { m = bw.put(m, "credentialId", bw.q(id)) }
+    let view = invoke(root, "addModels", "[[$m]]")
+    let selected = bw.text(view, "defaultModelId")
+    assert selected != "" && bw.text(stored_model(view, selected), "credentialId") == id
+    RetryFixture { id: selected, credential: id, custom }
+}
+
+/// The original HTTPS binding must reach the adapter boundary unchanged.
+/// Only the test transport swaps the origin for a private loopback listener.
+/// The real adapter still serializes the headers, path and complete body.
+priv fn retry_fixture(root: str, state: RetryFixture, status: u64 = 200, race: bool = false)
+    -> (SettingsResult, str) needs { AuthIO, std.sys.Process, std.sys.Net, std.tasks.Tasks, FixtureControl, std.r#test.Asserts }
+    fails { std.sys.IoError } {
+    let listener = inventory_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let base = "${inventory_root(listener)?}/v1"
+    let calls: u64 = 0
+    let captured = ""
+    let args = "[${bw.q(state.id)},\"replacement-key\"]"
+    let outcome = retry_key(root, args) { original, candidate =>
+        calls += 1
+        assert candidate == "replacement-key"
+        assert bw.text(original, "adapter") == "anthropic"
+        if state.credential == "" {
+            assert bw.raw(invoke(root, "getSettings", "[]"), "credentials") == "[]"
+        } else {
+            assert bw.text(original, "baseURL") == "https://provider.test/v1"
+            assert bw.text(store_connection(root, state.id) ?? "null", "apiKey") == "old-key"
+        }
+        let selected = bw.put(bw.put(original, "baseURL", bw.q(base)), "baseUrl", bw.q(base))
+        let payload = if status == 200 { PROBE_ACCEPTED }
+            else { r#"{"type":"error","error":{"type":"authentication_error","message":"invalid replacement-key"}}"# }
+        let (reply, requests) = scope {
+            let server = fork { serve_inventory(listener, [(status, payload.clone())]) }
+            let probe = models.call("testModelKey", "[$selected,${bw.q(candidate)}]", root, root)
+            (probe, server.join_ok())
+        }
+        assert requests.len() == 1
+        captured = requests[0].clone()
+        if race {
+            let patch = r#"{"baseURL":"https://changed.test/v1","apiKey":"newer-key"}"#
+            let _ = invoke(root, "updateCredential", "[${bw.q(state.credential)},$patch]")
+        }
+        reply
+    }
+    assert calls == 1 && !FixtureControl.snapshot().unexpected
+    assert captured.starts_with("POST /v1/messages HTTP/")
+    let expected = if state.custom { "my-model" } else { "claude-sonnet-5-5" }
+    let body = captured.split("\r\n\r\n")[1].clone()
+    assert bw.text(body, "model") == expected
+    (outcome, captured)
+}
+
+priv fn api_connected(events: Vec<SettingsEvent>) needs { std.r#test.Asserts } {
+    assert events.len() == 1 && events[0].event == "provider_connected"
+    assert events[0].properties == r#"{"provider":"anthropic","billing":"api","source":"user"}"#
+}
+
+test "Werk retry checks the candidate on the saved Anthropic endpoint before replacing its key" {
+    provide { InventoryHost, std.tasks.Tasks = std.tasks.PoolTasks, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("loop-key-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let state = retry_setup(root)
+        let (result, request) = retry_fixture(root, state)?
+        assert request.contains("x-api-key: replacement-key") && !request.contains("old-key")
+        let body = request.split("\r\n\r\n")[1].clone()
+        assert bw.num(body, "max_tokens") == 32
+        assert bw.raw(body, "messages") == r#"[{"role":"user","content":[{"type":"text","text":"Reply with OK."}]}]"#
+        assert bw.items(bw.raw(body, "tools")).is_empty()
+        assert bw.flag(result.reply, "ok") && bw.flag(first_credential(bw.raw(result.reply, "value")), "hasKey")
+        assert !result.reply.contains("replacement-key") && result.events.is_empty()
+        assert bw.text(store_connection(root, state.id)?, "apiKey") == "replacement-key"
+        assert !std.sys.Fs.exists("$root/workspace")?
+    }
+}
+
+test "Werk refused retry leaves the saved credential and transcript untouched" {
+    provide { InventoryHost, std.tasks.Tasks = std.tasks.PoolTasks, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("loop-key-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let state = retry_setup(root)
+        let before = bw.load(store_path(root), "")
+        let (result, _) = retry_fixture(root, state, 401)?
+        assert !bw.flag(result.reply, "ok") && bw.text(result.reply, "error").contains("didn't accept this API key")
+        assert !result.reply.contains("replacement-key") && result.events.is_empty()
+        assert bw.load(store_path(root), "") == before && !std.sys.Fs.exists("$root/workspace")?
+        assert bw.text(store_connection(root, state.id)?, "apiKey") == "old-key"
+    }
+}
+
+test "Werk retry creates and reports a new credential only after adapter success" {
+    provide { InventoryHost, std.tasks.Tasks = std.tasks.PoolTasks, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("loop-key-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let state = retry_setup(root, false)
+        let (result, _) = retry_fixture(root, state)?
+        assert bw.flag(result.reply, "ok")
+        let saved = load_store(root)?
+        assert saved.credentials.len() == 1 && bw.text(saved.credentials[0], "id") != ""
+        assert bw.text(by_id(saved.models, state.id), "credentialId") == bw.text(saved.credentials[0], "id")
+        assert bw.text(store_connection(root, state.id)?, "apiKey") == "replacement-key"
+        api_connected(result.events)
+    }
+}
+
+test "Werk retry keeps a custom model on its own credential, endpoint and wire model" {
+    provide { InventoryHost, std.tasks.Tasks = std.tasks.PoolTasks, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("loop-key-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let state = retry_setup(root, true, true)
+        let (result, _) = retry_fixture(root, state)?
+        assert bw.flag(result.reply, "ok")
+        let current = store_connection(root, state.id)?
+        assert bw.text(current, "credentialId") == state.credential && bw.text(current, "apiKey") == "replacement-key"
+        assert bw.text(current, "baseURL") == "https://provider.test/v1" && result.events.is_empty()
+    }
+}
+
+test "Werk retry refuses to overwrite a newer key and endpoint saved during the check" {
+    provide { InventoryHost, std.tasks.Tasks = std.tasks.PoolTasks, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("loop-key-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let state = retry_setup(root)
+        let (result, _) = retry_fixture(root, state, 200, true)?
+        assert !bw.flag(result.reply, "ok") && bw.text(result.reply, "error").contains("connection changed")
+        let current = store_connection(root, state.id)?
+        assert bw.text(current, "apiKey") == "newer-key" && bw.text(current, "baseURL") == "https://changed.test/v1"
+        assert result.events.is_empty()
+    }
+}
+
+test "Werk retry rejects a missing model before any provider request" {
+    provide { TestHost, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("loop-key-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let _ = retry_setup(root)
+        let calls: u64 = 0
+        let result = retry_key(root, r#"["missing","replacement-key"]"#) { _, _ =>
+            calls += 1
+            bw.err("Unexpected request")
+        }
+        assert !bw.flag(result.reply, "ok") && bw.text(result.reply, "error").contains("Model not found")
+        assert calls == 0 && result.events.is_empty()
+    }
+}

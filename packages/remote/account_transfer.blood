@@ -1,0 +1,153 @@
+/// Initial transfer pauses the local host. Manual retries keep their local
+/// session on failure. A failed automatic sign-in discards the new identity.
+namespace remote
+
+@derive(Copy, Eq)
+pub enum AccountTransfer { Upload, Download }
+
+priv fn paused_upload(m: AccountManager) -> bool {
+    m.run == .Initial || m.run == .SignInUpload
+}
+
+priv fn prepare_storage(mut m: AccountManager) needs { AccountBridge } fails { AccountFailure } {
+    if paused_upload(m) {
+        AccountBridge.pause_local()?
+        m.paused = true
+    }
+    issue_work(mut m, .Open)
+}
+
+priv fn rollback_host(mut m: AccountManager) needs { AccountBridge } {
+    if m.paused { AccountBridge.rollback_local() }
+    m.paused = false
+}
+
+priv fn close_detached(m: AccountManager, operation: u64) needs { AccountBridge } {
+    AccountBridge.post(AccountWork { replica: m.replica.clone(), operation, step: .Close })
+}
+
+priv fn stop_worker(mut m: AccountManager) needs { AccountBridge } {
+    if m.step == .Open { let _ = m.opening_after_cancel.insert(m.serial) }
+    let closing = m.step == .Close
+    if !closing { issue_work(mut m, .Abort) }
+    if m.opened && !closing { close_detached(m, m.serial) }
+    m.opened = false
+    rollback_host(mut m)
+}
+
+priv fn transfer_failed(mut m: AccountManager, message: str) -> str needs { AccountBridge } {
+    if m.opened { close_detached(m, m.serial) }
+    m.opened = false
+    rollback_host(mut m)
+    if m.run == .SignInUpload || m.run == .Browser {
+        m.identity = "null"
+        m.synced = false
+    }
+    finish_run(mut m, message)
+}
+
+pub fn managed_transfer(mut m: AccountManager, direction: AccountTransfer) -> str needs { AccountBridge } fails { AccountFailure } {
+    let upload = direction == .Upload
+    if m.identity == "null" {
+        if upload { fail account_failure("Sign in before syncing local data to the cloud.") }
+        fail account_failure("Sign in before downloading cloud data to this computer.")
+    }
+    if m.run != .Idle { return managed_status(m) }
+    require_permission(m, if upload { .Upload } else { .Download })?
+    let run = if !upload { AccountRun.Download } else if m.synced { AccountRun.Upload } else { AccountRun.Initial }
+    start_run(mut m, run)?
+    prepare_storage(mut m) catch {
+        AccountFailure { message } => return transfer_failed(mut m, message),
+    }
+    announce(m)
+}
+
+pub fn managed_sign_out(mut m: AccountManager) -> str needs { AccountBridge } fails { AccountFailure } {
+    if m.identity == "null" { return managed_status(m) }
+    if m.run != .Idle { fail account_failure("An account operation is in progress.") }
+    require_permission(m, .SignOut)?
+    // Remembering the preference alone never grants transfer permission.
+    let copy = m.auto_sync && m.synced && approval(m, .Download)
+    start_run(mut m, .SignOut)?
+    if copy { issue_work(mut m, .Workspace, r#"{"name":"getWorkspace","args":[]}"#) }
+    else { issue_work(mut m, .Revoke) }
+    announce(m)
+}
+
+pub fn managed_cancel_sync(mut m: AccountManager) -> str needs { AccountBridge, std.sys.Fs } {
+    if active_transfer(m).is_empty() { return managed_status(m) }
+    stop_worker(mut m)
+    m.skipped = true
+    if m.run == .SignOut {
+        require_permission(m, .SignOut) catch { AccountFailure { message } => return finish_run(mut m, message) }
+        issue_work(mut m, .Revoke)
+        return announce(m)
+    }
+    if m.run == .SignInUpload {
+        save_replica(mut m) catch { AccountFailure { message } => return transfer_failed(mut m, message) }
+    }
+    finish_run(mut m)
+}
+
+priv fn complete_cutover(mut m: AccountManager) needs { AccountBridge, std.sys.Fs } fails { AccountFailure } {
+    if !paused_upload(m) { return }
+    let before = m.revision.clone()
+    let (current, _) = replica_input(m.folder)?
+    if before != fingerprint(current) { fail account_failure("The account changed. Reload the replica and try again.") }
+    AccountBridge.use_account(m.identity)?
+    m.synced = true
+    errdefer { m.synced = false }
+    save_replica(mut m)?
+    m.paused = false
+}
+
+priv fn remove_replica_login(mut m: AccountManager, expired: bool) needs { AccountBridge, std.sys.Fs } fails { AccountFailure } {
+    let user = m.identity.clone()
+    let connected = m.synced
+    m.identity = "null"
+    m.synced = false
+    errdefer { m.identity = user.clone(); m.synced = connected }
+    save_replica(mut m)?
+    m.notice = "null"
+    if expired {
+        let reason = "Your cloud session is no longer active. It may have been ended from another device or reset on the server."
+        m.notice = bw.put(bw.put("{}", "reason", bw.q(reason)), "email", bw.raw(user, "email"))
+    }
+    if connected { AccountBridge.use_local() }
+}
+
+priv fn check_manifest(mut m: AccountManager, raw: str) needs { AccountBridge, std.sys.Random } fails { AccountFailure } {
+    let manifest = parse_manifest(raw) catch { _ => fail account_failure(MANIFEST_ERROR) }
+    // This replica exchanges thread records and metadata. A replica unable
+    // to honor a blob or deletion must leave the current host in place.
+    if manifest.blobs.len() != 0 || manifest.deleted.len() != 0 || manifest.projects_deleted.len() != 0 {
+        fail account_failure("This account needs the full sync engine.")
+    }
+    if active_transfer(m) == "upload" {
+        let data = AccountBridge.export_metadata()?
+        check_meta(data)?
+        issue_work(mut m, .Publish, data)
+        return
+    }
+    m.ids = bw.keys(bw.raw(raw, "threads"))
+    if m.ids.is_empty() { issue_work(mut m, .Metadata) }
+    else { issue_work(mut m, .Threads, "{\"threadIds\":${std.json.encode(m.ids)}}") }
+}
+
+priv fn check_meta(raw: str) fails { AccountFailure } {
+    if !bw.unique_json(raw) || bw.num(raw, "version") != 1 || !object(bw.raw(raw, "collections")) ||
+        !object(bw.raw(raw, "documents")) || !object(bw.raw(raw, "logs")) {
+        fail account_failure(SNAPSHOT_ERROR)
+    }
+}
+
+priv fn merge_threads(m: AccountManager, raw: str) needs { AccountBridge } fails { AccountFailure } {
+    let threads = bw.raw(raw, "threads")
+    if !bw.unique_json(raw) || bw.num(raw, "version") != 1 || !object(threads) ||
+        bw.keys(threads).len() != m.ids.len() { fail account_failure(SNAPSHOT_ERROR) }
+    for id in m.ids {
+        let t = bw.raw(threads, id)
+        if bw.text(t, "id") != id || !array(bw.raw(t, "events")) { fail account_failure(SNAPSHOT_ERROR) }
+    }
+    AccountBridge.merge("threads", raw, "merge")?
+}

@@ -1,0 +1,216 @@
+/// Werk's control/loop/read-loop-guard.ts (Apache-2.0). One instance tracks
+/// one turn. The caller resets it on user steering and decides how to pause.
+namespace core
+
+@derive(std.Json)
+priv struct SeenRange {
+    start: u64,
+    end: u64,
+    hash: str,
+}
+
+@derive(std.Json)
+pub struct Guard {
+    pub stopped: bool = false,
+    reads: u64 = 0,
+    ranges: Map<str, Vec<SeenRange>> = Map.new(),
+    repeats: Map<str, u64> = Map.new(),
+    top: str = "",
+    most: u64 = 0,
+    read_warned: bool = false,
+    previous: str = "",
+    prior: str = "",
+    calls: u64 = 0,
+    noops: u64 = 0,
+    repeat_warned: bool = false,
+}
+
+priv const HEALTHY: str = r#"{"kind":"ok"}"#
+
+priv fn plus_one(n: u64) -> u64 { if n == std.u64.MAX { n } else { n + 1 } }
+
+priv fn warning(msg: str) -> str { "{\"kind\":\"warn\",\"message\":${bw.q(msg)}}" }
+
+priv fn stopped(why: str) -> str {
+    let reason = "Paused: the agent $why. Continue to let it keep going, or send a message to steer it."
+    "{\"kind\":\"stop\",\"reason\":${bw.q(reason)}}"
+}
+
+priv fn bump(mut guard: Guard, key: str) {
+    let count = plus_one(guard.repeats.lookup(key) ?? 0)
+    if count > guard.most {
+        guard.top = key.clone()
+        guard.most = count
+    }
+    guard.repeats.insert(key.clone(), count)
+}
+
+priv fn track_search(mut guard: Guard, search: str) {
+    let key = "search $search"
+    if guard.repeats.contains(key) { bump(mut guard, key) }
+    else { guard.repeats.insert(key, 0) }
+}
+
+priv fn last_line(start: u64, count: u64) -> u64 {
+    let delta = if count == 0 { 1999 } else { count - 1 }
+    start + std.num.min(delta, std.u64.MAX - start)
+}
+
+priv fn track_range(mut guard: Guard, path: str, start: u64, end: u64, hash: str) {
+    if path.is_empty() || start == 0 || end < start { return }
+    let seen = guard.ranges.remove(path) ?? []
+    let append = true
+    for i in 0..seen.len() {
+        let low = std.num.max(start, seen[i].start)
+        let high = std.num.min(end, seen[i].end)
+        // At least half of the newly requested lines were already returned.
+        if high < low || high - low < (end - start) / 2 { continue }
+        if !hash.is_empty() && !seen[i].hash.is_empty() && hash != seen[i].hash {
+            seen[i].hash = hash.clone()
+            append = false
+        } else {
+            bump(mut guard, "file $path")
+            if start == seen[i].start && end == seen[i].end { append = false }
+        }
+        break
+    }
+    if append { seen.push(SeenRange { start, end, hash: hash.clone() }) }
+    guard.ranges.insert(path.clone(), seen)
+}
+
+priv fn track_script(mut guard: Guard, meta: str) {
+    let searches = bw.items(bw.raw(meta, "scriptSearches"))
+    for key in searches { track_search(mut guard, bw.unquote(key)) }
+    let read = bw.raw(meta, "scriptRead")
+    for step in bw.items(bw.raw(meta, "scriptSteps")) {
+        let subject = bw.text(step, "subject")
+        if subject.is_empty() { continue }
+        let tool = bw.text(step, "tool")
+        if tool == "search" && searches.is_empty() { track_search(mut guard, subject) }
+        if tool == "read_file" && subject == bw.text(read, "path") {
+            let start = std.num.max(1, bw.num(read, "startLine"))
+            track_range(mut guard, subject, start, last_line(start, bw.num(step, "count")), bw.text(read, "hash"))
+        }
+    }
+}
+
+priv fn track_read(mut guard: Guard, call: str) {
+    let name = bw.text(call, "tool")
+    let input = bw.raw(call, "input")
+    let meta = bw.raw(call, "meta")
+    if name == "run_script" { track_script(mut guard, meta); return }
+    if name == "search" { track_search(mut guard, canonical(if input == "null" { "{}" } else { input })); return }
+    if name != "read_file" { return }
+    let range = bw.raw(meta, "readRange")
+    if range.starts_with("{") {
+        track_range(mut guard, bw.text(range, "path"), bw.num(range, "startLine"), bw.num(range, "endLine"), "")
+    } else {
+        let start = std.num.max(1, bw.num(input, "offset"))
+        track_range(mut guard, bw.text(input, "path"), start, last_line(start, bw.num(input, "limit")), "")
+    }
+}
+
+priv fn same_edit(input: str) -> bool {
+    bw.raw(input, "old_string").starts_with("\"") && bw.raw(input, "new_string").starts_with("\"")
+        && bw.text(input, "old_string") == bw.text(input, "new_string")
+}
+
+priv fn noop_edit(name: str, input: str) -> bool {
+    if name == "edit_file" { return same_edit(input) }
+    if name != "multi_edit" { return false }
+    let edits = bw.items(bw.raw(input, "edits"))
+    if edits.is_empty() { return false }
+    for e in edits { if !same_edit(e) { return false } }
+    true
+}
+
+priv fn read_action(mut guard: Guard, options: str) -> str {
+    let stop_repeats = default_num(options, "stopAfterRepeats", 8)
+    let warn_repeats = default_num(options, "warnAfterRepeats", 4)
+    let count = guard.most
+    let path = if guard.top.starts_with("file ") { label(guard.top[5..guard.top.len()].clone(), 300) } else { "" }
+    if guard.reads >= default_num(options, "stopAfterSteps", 80) || count >= stop_repeats {
+        let what = if count < stop_repeats { "read for ${guard.reads} steps in a row" }
+            else if path.is_empty() { "ran the same search ${plus_one(count)} times" }
+            else { "re-read parts of $path $count times" }
+        return stopped("$what without editing, running anything or replying")
+    }
+    if !guard.read_warned && (count >= warn_repeats || guard.reads >= default_num(options, "warnAfterSteps", 40)) {
+        guard.read_warned = true
+        let detail = if count < warn_repeats { "" }
+            else if path.is_empty() { " You have run the same search ${plus_one(count)} times." }
+            else { " You have re-read lines of `$path` you already read $count times." }
+        return warning("You have spent ${guard.reads} consecutive steps only reading or searching without editing files, running commands, or answering the user.$detail What you read earlier in this turn is still true: stop re-reading and either make your next edit or action now, or report your findings to the user. The turn will pause for the user if this continues.")
+    }
+    HEALTHY
+}
+
+priv fn repeat_action(mut guard: Guard, calls: Vec<str>, options: str) -> str {
+    let count = std.num.max(guard.calls, guard.noops)
+    if count == 0 { guard.repeat_warned = false; return HEALTHY }
+    let noop = guard.noops >= guard.calls
+    let name = if calls.len() == 1 { label(bw.text(calls[0], "tool"), 200) } else { "the same tool calls" }
+    let n = plus_one(guard.calls)
+    if count >= default_num(options, "stopAfterCallRepeats", 6) {
+        if noop { return stopped("attempted $count no-op edits in a row without changing any file") }
+        return stopped("repeated $name $n times in a row without making progress")
+    }
+    if !guard.repeat_warned && count >= default_num(options, "warnAfterCallRepeats", 3) {
+        guard.repeat_warned = true
+        if calls.len() == 1 && bw.raw(bw.raw(calls[0], "meta"), "scriptRead").starts_with("{") {
+            return warning("This script has read the same file content again. Stop repeating this read. Use the previous result, read a different part of the file, or reply to the user. The turn will pause if you continue.")
+        }
+        if noop {
+            return warning("You have made $count consecutive no-op edits where old_string and new_string were identical. Stop repeating edits that change nothing, inspect the current file state, and either make a real change or reply to the user. The turn will pause for the user if this continues.")
+        }
+        return warning("You have repeated $name $n times in a row with the same inputs. Stop repeating the same call and either try a different approach or reply to the user. The turn will pause for the user if this continues.")
+    }
+    HEALTHY
+}
+
+/// Record exactly one step (an array of {tool,input,meta?}). The JSON result
+/// is {kind:"ok"}, {kind:"warn",message} or {kind:"stop",reason}.
+pub fn read_guard_step(mut guard: Guard, step_calls: str, options: str) -> str {
+    let calls = bw.items(step_calls)
+    if calls.is_empty() { return HEALTHY }
+    let signatures: Vec<str> = []
+    let reads = true
+    let noops = true
+    for call in calls {
+        let tool = bw.text(call, "tool")
+        let input = bw.raw(call, "input")
+        let meta = bw.raw(call, "meta")
+        let script = bw.raw(meta, "scriptRead")
+        let value = canonical(if script == "null" { input } else { script })
+        signatures.push("[${bw.q(tool)},$value]")
+        if !is_read(tool) && !(tool == "run_script" && bw.flag(meta, "readOnly")) { reads = false }
+        if !noop_edit(tool, input) { noops = false }
+    }
+    let key = array(signatures)
+    let repeated = key == guard.previous || key == guard.prior
+    guard.calls = if repeated { plus_one(guard.calls) } else { 0 }
+    guard.prior = std.mem.take(mut guard.previous)
+    guard.previous = key
+    let read = HEALTHY.clone()
+    if reads {
+        guard.noops = 0
+        guard.reads = plus_one(guard.reads)
+        for call in calls { track_read(mut guard, call) }
+        read = read_action(mut guard, options)
+    } else if noops {
+        guard.noops = plus_one(guard.noops)
+    } else {
+        guard.noops = 0
+        guard.reads = 0
+        guard.ranges.clear()
+        guard.repeats.clear()
+        guard.top = ""
+        guard.most = 0
+        guard.read_warned = false
+    }
+    let repeat = repeat_action(mut guard, calls, options)
+    if bw.text(read, "kind") == "stop" { return read }
+    if bw.text(repeat, "kind") == "stop" { return repeat }
+    if read != HEALTHY { return read }
+    repeat
+}

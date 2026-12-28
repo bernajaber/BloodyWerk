@@ -7,18 +7,29 @@ priv fn known_policy(policy: str) -> bool {
 }
 
 /// OpenAI Chat Completions tool array. read_history is supplied by core.
-pub fn definitions(policy: str, review: bool) -> str {
+pub fn definitions(policy: str, review: bool, commands: bool = false) -> str {
     if !known_policy(policy) { return "[]" }
     let description = "Run a bounded script to inspect workspace files and this thread. Use const/let, await, return, if, for-of, arrays, map/filter/reduce with inline arrows, JSON, Math and log(...). "
     description.push("await fs.list(dir?, glob?) returns workspace-relative paths. await fs.read(path, {offset?, limit?, lineNumbers?}?) reads UTF-8 with 1-based lines. ")
-    description.push("await fs.search(pattern, dir?, {glob?, literal?, ignoreCase?, maxResults?, filesOnly?}?) returns {path,line,text}[] or paths. Promise.all runs in order. ")
+    description.push("await fs.search(pattern, dir?, {glob?, literal?, ignoreCase?, maxResults?, filesOnly?}?) returns {path,line,text}[] or paths. ")
+    description.push("Use fs.readImage(path) for images. For tools offered in this conversation use await call(namespace, tool, arguments) or namespace.tool(arguments). Each invocation has its own permission check. ")
     description.push("Use await history.list({turn?, tail?, offset?, limit?}), history.search(pattern, {tool?, role?, limit?}) or history.read({turn?, steps?, toolCallId?}). ")
     if policy == "yolo" && !review {
         description.push("Host-enabled edits: fs.write(path, text), fs.edit(path, old, replacement, {replaceAll?}?), fs.multiEdit(path, edits), fs.batchEdit(entries). ")
     } else { description.push("File operations are read-only. ") }
     if review { description.push("Review limits are 200 lines per read and 30 matches per search. ") }
-    description.push("No shell, arbitrary JavaScript, network or background jobs. Return only a compact result.")
+    description.push("Reuse bounded JSON fields on state across successful scripts in one running turn. The state resets after a pause. ")
+    let local = commands && !review && policy != "read-only" && !std.os.windows()
+    if local {
+        description.push("await sh(command or string[] argv, {cwd?, timeoutMs?}?) runs one sandboxed system utility under the run_command policy. It returns {ok, exitCode, output, running?, job?, timedOut?, truncated?}. No operators, redirects or development tools. ")
+        description.push("Up to 8 independent inspection commands or sleeps can run together in Promise.all. At the deadline up to 4 can continue in this turn. Check running before relying on output. Use bg.list(), bg.status(id), await bg.wait(id, ms?) or bg.stop(id). Only literal new Promise(r => setTimeout(r, milliseconds)) timers are supported. Jobs end on turn completion, cancellation or pause. ")
+    }
+    if local {
+        description.push("background:true returns a scriptId for work in this turn. Use only top-level declarations, log, literal timers, bg.wait and sh for sandboxed inspections or sleep without new approvals. No fs.*, session state, history or catalog in background scripts. ")
+    }
+    description.push("No shell interpreter, arbitrary JavaScript or network. Return only a compact result.")
     let properties = r#"{"title":{"type":"string","minLength":1,"maxLength":120},"script":{"type":"string","minLength":1,"maxLength":65536,"description":"Bounded script body with an explicit return."},"timeout_ms":{"type":"integer","minimum":1000,"maximum":300000}}"#
+    if local { properties = bw.put(properties,"background",r#"{"type":"boolean"}"#) }
     let schema = "{\"type\":\"object\",\"properties\":$properties,\"required\":[\"title\",\"script\"],\"additionalProperties\":false}"
     "[{\"type\":\"function\",\"function\":{\"name\":\"run_script\",\"description\":${bw.q(description)},\"parameters\":$schema}}]"
 }
@@ -29,7 +40,7 @@ priv struct Request {
     timeout: u64,
 }
 
-priv fn request(input: str) -> Request fails { Fault } {
+priv fn request(input: str, allow_background: bool = false) -> Request fails { Fault } {
     keys_checked(input, ["title", "script", "code", "timeout_ms", "background"])?
     let title = bw.text(input, "title").trim()
     if title == "" || title.char_count() > 120 { fail problem("Expected a title of 1 to 120 characters") }
@@ -39,7 +50,7 @@ priv fn request(input: str) -> Request fails { Fault } {
     let source = bw.unquote(opt(input, "script", "code"))
     if source.trim() == "" || source.len() > MAX_SOURCE { fail problem("Expected a nonempty script of at most 65536 bytes") }
     let timeout = natural(get_field(input, "timeout_ms"), 120000, 1000, 300000, "timeout_ms")?
-    if boolean(get_field(input, "background"), false, "background")? {
+    if boolean(get_field(input, "background"), false, "background")? && !allow_background {
         fail problem("Background scripts are unavailable")
     }
     Request { title, source, timeout }
@@ -49,10 +60,48 @@ priv fn request(input: str) -> Request fails { Fault } {
 /// Invalid input, policy denials, and unhandled exceptions use the bw.err shape.
 pub fn execute(input: str, root: str, cwd: str, thread: str, events: str, policy: str, review: bool) -> str
     needs { std.sys.Fs, SandboxServices } {
+    let session = session_state()
+    defer session.close()
+    execute_in_session(session,input,root,cwd,thread,events,policy,review)
+}
+
+pub fn execute_in_session(session: SessionState, input: str, root: str, cwd: str, thread: str,
+    events: str, policy: str, review: bool) -> str needs { std.sys.Fs, SandboxServices } {
+    evaluate_script(session,input,root,cwd,thread,events,policy,review,false,false,false,no_catalog)
+}
+
+/// This callback is scoped to the current invocation. The host validates the
+/// offered tools, policy, account and individual review for every request.
+pub fn execute_with_catalog(input: str, root: str, cwd: str, thread: str, events: str,
+    policy: str, review: bool, catalog: CatalogCall -> CatalogReply) -> str
+    needs { std.sys.Fs, SandboxServices } {
+    let session = session_state()
+    defer session.close()
+    execute_in_session_with_catalog(session,input,root,cwd,thread,events,policy,review,false,catalog)
+}
+
+/// During approval replay a changed read must never cause an intervening edit.
+/// Only the host can release the guard, after checking the original request.
+pub fn execute_in_session_with_catalog(session: SessionState, input: str, root: str, cwd: str, thread: str, events: str,
+    policy: str, review: bool, resuming: bool, catalog: CatalogCall -> CatalogReply) -> str
+    needs { std.sys.Fs, SandboxServices } {
+    evaluate_script(session,input,root,cwd,thread,events,policy,review,true,false,resuming,catalog)
+}
+
+/// The host must separately authorize each command. Catalog callers that
+/// do not implement command review keep their original, narrower interface.
+pub fn execute_with_commands(session: SessionState, input: str, root: str, cwd: str, thread: str, events: str,
+    policy: str, review: bool, resuming: bool, catalog: CatalogCall -> CatalogReply) -> str
+    needs { std.sys.Fs, SandboxServices } {
+    evaluate_script(session,input,root,cwd,thread,events,policy,review,true,true,resuming,catalog)
+}
+
+priv fn evaluate_script(session: SessionState, input: str, root: str, cwd: str, thread: str, events: str, policy: str, review: bool,
+    catalog_enabled: bool, commands_enabled: bool, awaiting_review: bool, catalog: CatalogCall -> CatalogReply) -> str needs { std.sys.Fs, SandboxServices } {
     if !known_policy(policy) { return bw.err("Unknown approval policy") }
     if input.len() > 524288 { return bw.err("Script arguments exceed 512 KiB") }
     let req = request(input.trim()) catch { Fault { message, .. } => return bw.err(message) }
-    let r = Runtime { started: std.sys.Clock.now(), timeout_ms: req.timeout }
+    let r = Runtime { started: std.sys.Clock.now(), timeout_ms: req.timeout, awaiting_review }
     let nodes = parse(req.source) catch {
         Fault { message, at, .. } => return failed(req.title, message, location(req.source, at), r),
     }
@@ -60,20 +109,31 @@ pub fn execute(input: str, root: str, cwd: str, thread: str, events: str, policy
         if node.kind is .Name && node.word == "history" { break true }
     } else { false }
     let program = Program {
-        nodes: move nodes, cwd: cwd.clone(), policy: policy.clone(), review,
+        nodes: move nodes, cwd: cwd.clone(), policy: policy.clone(), review, catalog_enabled, commands_enabled,
         events: if reads_history && events.len() <= MAX_EVENTS_BYTES { events.clone() } else { "[]" },
         history_oversized: events.len() > MAX_EVENTS_BYTES,
         spill_dir: output_directory(root, cwd, thread),
     }
+    let .Some(seed) = begin_state(session,root,cwd,thread,policy,review) else {
+        return bw.err("Another script is using this session.")
+    }
+    r.state = seed.clone()
+    let committed = ""
+    defer { end_state(session,committed) }
     let result = try {
-        let value = returned(execute_node(program, mut r, program.nodes.len() - 1)?)?
+        let value = returned(execute_node(program, mut r, catalog, program.nodes.len() - 1)?)?
         check_time(mut r)?
         value
     } catch {
         Fault { message, .. } => {
+            refresh_commands(session,mut r)
+            if !r.terminal_value.is_empty() { return finish(req.title, r, r.terminal_value, "") }
             if !r.timed_out { return failed(req.title, message, location(req.source, r.at), r) }
             ""
         },
     }
-    finish(req.title, r, result, program.spill_dir)
+    refresh_commands(session,mut r)
+    let response = finish(req.title, r, result, program.spill_dir)
+    if !r.timed_out && !r.awaiting_review && bw.flag(response,"ok") { committed = r.state.clone() }
+    response
 }

@@ -36,6 +36,8 @@ For an eligible installation on your own machine, use `./werk login chatgpt` in 
 
 The manual flow also works over SSH and requires an unlocked system keyring. Only an explicitly configured local desktop host with `BLOODYWERK_DESKTOP=1` starts the browser and callback listener automatically. The host enforces its own sign-in eligibility rules. Claude personal subscription sign-in is disabled. For Claude, add an approved Anthropic API key in Settings → Models. The offline tests use synthetic callbacks and never sign in to a personal account.
 
+For a fresh interactive chat, an explicit `--model openai/<model>` can select a model offered by the only registered ChatGPT account. The CLI pins that account’s picker ID for the chat and leaves the saved default alone. A saved OpenAI API route, a locked key, an environment key or a base URL prevents this shortcut. With multiple registrations, choose the exact picker ID. Resumed chats, piped prompts, RPC calls and print runs keep their existing routes.
+
 ## Run one turn
 
 Supply `-p`, a positional prompt, or UTF-8 text on stdin. A one-turn invocation can persist its conversation. Use `--one-shot` to skip automatic follow-up work. `--ephemeral` implies `--one-shot` and `--local`, uses a private temporary profile, and removes it on return. The selected provider still receives the prompt and context. Temporary profiles do not isolate the project filesystem or prevent network access.

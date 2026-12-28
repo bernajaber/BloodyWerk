@@ -1,0 +1,79 @@
+/// Serialize refreshes by the private store and OAuth resource, across
+/// checkouts and host processes. Never hold the settings lock during I/O.
+namespace connectors
+
+priv fn refresh_lock(root: str, key: str, limit: u64) -> std.sys.Fs.Lock
+    needs { std.sys.Fs, std.sys.Clock, Cancellation } fails { Problem } {
+    let path = std.path.join(root,"mcp-refresh-${digest(key)}.lock")
+    loop {
+        checkpoint()?
+        let left = remaining(limit)?
+        let .Some(lock) = std.sys.Fs.try_lock_path(path) catch { std.sys.IoError { .. } => fail settings_error() }
+            else {
+                std.sys.Clock.sleep(std.time.nanos(std.num.min(left,10_000_000)))
+                continue
+            }
+        return move lock
+    }
+}
+
+/// Discard a revoked grant only when both the in-flight attempt and the
+/// credential index still identify the record rejected by the issuer.
+priv fn discard_grant(target: SignInTarget, attempt: Attempt, dirs: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Keyring } fails { Problem } {
+    let lock = std.sys.Fs.lock_path(std.path.join(attempt.root,"mcp.lock")) catch { std.sys.IoError { .. } => fail settings_error() }
+    defer std.sys.Fs.Lock.release(move lock)
+    verify_attempt(attempt)?
+    check_target(target,attempt.root,dirs)?
+    stage_secrets(attempt.root,bw.put("{}",target.key,"null"),[])?
+}
+
+/// A noninteractive renewal has no redirect state or new account. These
+/// local version labels separate attempted writes and keyring slots under
+/// the per-account lock. They carry no authorization and never go on wire.
+priv fn refresh_version(slot: str, kind: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let (pid,serial) = std.sys.Fs.temp_seed("mcp-renew")
+    let label = digest("mcp/renew/1\0$kind\0$slot\0$pid\0$serial\0${std.sys.Clock.now()}")
+    label[0..36].clone()
+}
+
+priv fn refresh_once(root: str, dirs: Vec<str>, name: str, slot: str, limit: u64, force: bool)
+    needs { BoundServices } fails { Problem } {
+    let initial = sign_in_target(root,dirs,name,true)?
+    if slot.is_empty() || digest(bw.raw(initial.index,initial.key)) != slot { return }
+    let lock = refresh_lock(root,initial.key,limit)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let target = sign_in_target(root,dirs,name,true)?
+    // A waiter re-resolves its original receipt after the lock. A rotation
+    // is usable only for the same account, policy, files and tool definition.
+    if target.key != initial.key { fail changed_account() }
+    if digest(bw.raw(target.index,target.key)) != slot { return }
+    if target.fingerprint != initial.fingerprint { fail changed_account() }
+    let previous = saved_grant(root,target.index,target.key)?
+    if !force && !expired(previous) { return }
+    if bw.text(previous,"refresh").is_empty() { fail auth_needed() }
+    checkpoint()?
+    if !Keyring.available() { fail keyring_error() }
+    let attempt = Attempt { root: root.clone(), path: auth_file(root,target.key), id: refresh_version(slot,"attempt") }
+    set_attempt(attempt,0)?
+    let success = false
+    defer finish_attempt(attempt,success)
+    check_target(target,root,dirs)?
+    let client = preset_registration(root,target.index,preset_for(target.launch.url))?
+    let grant = provide { CaptureCaller } {
+        provide { ActiveSignIn(attempt) } {
+            let authority = discover_authority(target.launch,limit)?
+            verify_attempt(attempt)?
+            check_target(target,root,dirs)?
+            renewed(authority,client,previous) catch {
+                e => {
+                    if e.invalid_grant { discard_grant(target,attempt,dirs)? }
+                    fail e
+                }
+            }
+        }
+    }
+    checkpoint()?
+    commit_version(target,attempt,dirs,rotated_grant(target,previous,grant),refresh_version(slot,"slot"))?
+    success = true
+}

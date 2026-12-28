@@ -1,0 +1,172 @@
+/// Werk session/middleware.test.ts (Apache-2.0). The embedding owns the
+/// mock model, the echo adapter and hook implementations. The normal turn
+/// owns the prompt, counters, approval cursor, results and terminal events.
+namespace host
+
+priv service HookEvents {
+    fn recorded() -> Vec<str> from {}
+}
+
+priv layer HookFixture: core.SessionHooks, HookEvents {
+    let log: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn recorded() -> Vec<str> { log.with { events => events.clone() } }
+    fn cancelled() -> bool { false }
+    fn before_model(name: str, call: core.ModelCallInfo) -> str {
+        let row = "$name:model:${call.step}"
+        log.with { events => events.push(row.clone()) }
+        if name == "stop" { return "Model hook failed" }
+        ""
+    }
+    fn after_model(name: str, call: core.ModelCallInfo, ok: bool) {
+        if !ok { log.with { events => events.push("stopped:$name") } }
+    }
+    fn gate(name: str, call: core.ToolCallInfo, current: core.ToolGate) -> core.ToolGate {
+        if name != "gate" { return current.clone() }
+        let row = "${call.tool_name}:${call.policy}:${call.saved_rule}:${current.decision}"
+        log.with { events => events.push(row.clone()) }
+        if call.tool_name == "echo" { return core.ToolGate { decision:"ask",action:r#"{"kind":"exec","command":"echo"}"# } }
+        core.ToolGate { decision:"allow",action:current.action.clone() }
+    }
+    fn before_tool(name: str, call: core.ToolCallInfo) {
+        log.with { events => events.push("$name:tool:${call.tool_name}>") }
+    }
+    fn after_tool(name: str, call: core.ToolCallInfo, reply: core.ToolReply) -> str {
+        log.with { events => events.push("$name:tool:${call.tool_name}<") }
+        "${reply.output}+$name"
+    }
+}
+
+priv fn hook_turn(prompt: str, policy: str = "ask") -> core.Turn {
+    let options = "{\"prompt\":${bw.q(prompt)},\"policy\":${bw.q(policy)}}"
+    core.start("session","project",options,"[]",core.role_message("user",prompt),0,100)
+}
+
+priv fn echo_call(with_write: bool = false) -> str {
+    let calls: Vec<str> = [r#"{"id":"c1","name":"echo","arguments":{}}"#]
+    if with_write { calls.push(r#"{"id":"c2","name":"write_file","arguments":{"path":"x.txt","content":"x"}}"#) }
+    bw.ok("{\"toolCalls\":${core.array(calls)},\"usage\":{\"input\":10,\"output\":5}}")
+}
+
+priv fn echo_tool(call: core.ToolCallInfo) -> core.ToolReply {
+    if call.tool_name != "echo" || call.call_id != "c1" || call.input != "{}" || call.session_id != "session" {
+        return core.ToolReply { ok:false,summary:"wrong call",output:"wrong input" }
+    }
+    core.ToolReply { ok:true,summary:"echo",output:"echoed" }
+}
+
+test "Model and tool middleware enter in order and unwind around the actual tool result" {
+    let t = hook_turn("go")
+    let chain: Vec<core.Middleware> = [core.middleware("a"),core.middleware("b")]
+    let log = provide { HookFixture } {
+        core.model_with_middleware(mut t,chain,101) { _prompt => echo_call() }
+        core.tool_with_middleware(mut t,chain,core.ToolGate { decision:"allow" },"","",102,echo_tool)
+        core.model_with_middleware(mut t,chain,103) { prompt =>
+            if prompt.contains("echoed+b+a") { bw.ok(r#"{"text":"ok"}"#) } else { bw.ok(r#"{"text":"wrong output"}"#) }
+        }
+        HookEvents.recorded()
+    }
+    core.finish(mut t,"{}",4)
+    assert t.status == "completed" && t.text == "ok"
+    assert log == ["a:model:0","b:model:0","a:tool:echo>","b:tool:echo>","b:tool:echo<","a:tool:echo<","a:model:1","b:model:1"]
+    let row = t.messages[t.messages.len()-2]
+    assert bw.text(row,"role") == "tool" && bw.text(row,"tool_call_id") == "c1"
+    assert bw.text(row,"content") == "echoed+b+a" && !bw.flag(row,"isError")
+}
+
+test "A middleware can request review for echo and cannot override a read only write denial" {
+    let t = hook_turn("go","read-only")
+    let chain: Vec<core.Middleware> = [core.middleware("gate")]
+    let log = provide { HookFixture } {
+        core.model_with_middleware(mut t,chain,101) { _prompt => echo_call(true) }
+        core.tool_with_middleware(mut t,chain,core.ToolGate { decision:"allow" },"","review",102,echo_tool)
+        assert t.status == "awaiting-approval" && t.pending == "review" && t.cursor == 0
+        let event = t.events[t.events.len()-1]
+        assert bw.text(event,"type") == "approval.request" && bw.text(event,"callId") == "c1"
+        assert bw.raw(event,"action") == r#"{"kind":"exec","command":"echo"}"#
+        assert core.answer(mut t,r#"{"requestId":"review","decision":"reject"}"#,103)
+        let gate = core.ToolGate { decision:sandbox.decide_write(t.policy),action:r#"{"kind":"write","path":"x.txt"}"#,reason:"Blocked by read-only policy" }
+        core.tool_with_middleware(mut t,chain,gate,"","write",104,echo_tool)
+        core.model_with_middleware(mut t,chain,105) { _prompt => bw.ok(r#"{"text":"ok"}"#) }
+        HookEvents.recorded()
+    }
+    core.finish(mut t,"{}",6)
+    assert t.status == "completed" && t.cursor == 0
+    let summaries: Vec<str> = []
+    let requests: u64 = 0
+    for event in t.events {
+        if bw.text(event,"type") == "approval.request" { requests += 1 }
+        if bw.text(event,"type") == "tool.finished" {
+            assert !bw.flag(event,"ok") && bw.flag(event,"denied")
+            summaries.push(bw.text(event,"summary"))
+        }
+    }
+    assert requests == 1 && summaries == ["Rejected by user","Blocked by read-only policy"]
+    assert log == ["gate:model:0","echo:read-only::allow","write_file:read-only::deny","gate:model:1"]
+}
+
+test "A token budget fails the turn after a tool step and before contacting the next model" {
+    let t = hook_turn("go")
+    let chain: Vec<core.Middleware> = [core.token_budget(10)]
+    let requests: Vec<str> = []
+    provide { core.NoSessionHooks } {
+        core.model_with_middleware(mut t,chain,101) { prompt => requests.push(prompt.clone()); echo_call() }
+        core.tool_with_middleware(mut t,chain,core.ToolGate { decision:"allow" },"","",102,echo_tool)
+        core.model_with_middleware(mut t,chain,103) { prompt => requests.push(prompt.clone()); bw.ok(r#"{"text":"never"}"#) }
+    }
+    core.finish(mut t,"{}",4)
+    assert requests.len() == 1 && t.steps == 1 && t.text.is_empty()
+    let done = t.events[t.events.len()-1]
+    assert bw.text(done,"type") == "turn.finished" && bw.text(done,"status") == "failed"
+    assert bw.text(done,"error") == "Token budget of 10 spent (15 used)"
+    assert !core.array(t.messages).contains("never") && core.array(t.messages).contains("echoed")
+}
+
+test "A saved denial after positive review stops execution and cannot be replaced by another gate" {
+    let t = hook_turn("go","auto")
+    let chain: Vec<core.Middleware> = [core.middleware("gate")]
+    let own = core.ToolGate { decision:"allow" }
+    let log = provide { HookFixture } {
+        core.model_with_middleware(mut t,chain,101) { _prompt => echo_call() }
+        core.tool_with_middleware(mut t,chain,own,"","review",102,echo_tool)
+        assert core.answer(mut t,r#"{"requestId":"review","decision":"approve"}"#,103)
+        assert t.approved
+        core.tool_with_middleware(mut t,chain,own,"deny","new",104,echo_tool)
+        assert !t.approved && t.cursor == 1 && t.pending.is_empty()
+        let event = t.events[t.events.len()-1]
+        assert bw.flag(event,"denied") && bw.text(event,"summary") == "Blocked by saved permission rule"
+        HookEvents.recorded()
+    }
+    assert log == ["gate:model:0","echo:auto::allow","echo:auto:deny:deny"]
+    assert !core.array(t.messages).contains("echoed")
+}
+
+test "A failed inner model hook unwinds only entered middleware without invoking the adapter" {
+    let t = hook_turn("go")
+    let chain: Vec<core.Middleware> = [core.middleware("a"),core.middleware("stop"),core.middleware("c")]
+    let log = provide { HookFixture } {
+        core.model_with_middleware(mut t,chain,101) { _prompt => echo_call() }
+        HookEvents.recorded()
+    }
+    assert log == ["a:model:0","stop:model:0","stopped:a"]
+    assert t.status == "failed" && t.error == "Model hook failed" && t.steps == 0 && t.calls.is_empty()
+}
+
+test "A positive middleware answer authorizes only the exact gate that was shown" {
+    for changed in [false,true] {
+        let t = hook_turn("go","auto")
+        let ask = core.ToolGate { decision:"ask",action:r#"{"kind":"exec","command":"echo"}"# }
+        provide { core.NoSessionHooks } {
+            core.model_with_middleware(mut t,[],101) { _prompt => echo_call() }
+            core.tool_with_middleware(mut t,[],ask,"","review",102,echo_tool)
+            assert core.answer(mut t,r#"{"requestId":"review","decision":"approve"}"#,103)
+            if changed { ask.action = r#"{"kind":"exec","command":"another action"}"# }
+            core.tool_with_middleware(mut t,[],ask,"","",104,echo_tool)
+        }
+        let finished = t.events[t.events.len()-1]
+        assert bw.text(finished,"type") == "tool.finished" && t.cursor == 1 && !t.approved
+        if changed {
+            assert bw.flag(finished,"denied") && bw.text(finished,"summary") == "Approval changed"
+            assert !core.array(t.messages).contains("echoed")
+        } else { assert bw.flag(finished,"ok") && bw.text(finished,"output") == "echoed" }
+    }
+}

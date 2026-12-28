@@ -1,0 +1,296 @@
+namespace host
+
+priv fn background_fixture(h: Home, mut r: Run, scripts: scriptkit.SessionState, code: str, timeout: u64 = 120000)
+    -> str needs { Runtime, std.r#test.Asserts } fails { Problem } {
+    let input = bw.put(bw.put(script_input(code),"timeout_ms","$timeout"),"background","true")
+    job_tool_step(h,mut r,scripts,"run_script",input)?
+    let response = app_test_success(r)
+    let id = bw.text(response,"scriptId")
+    std.r#test.assert_msg(id.starts_with("scr_") && bw.flag(response,"background"),response)
+    id
+}
+
+priv fn background_action(h: Home, mut r: Run, scripts: scriptkit.SessionState, method: str,
+    id: str, timeout: u64 = 120000) -> str needs { Runtime, std.r#test.Asserts } fails { Problem } {
+    job_script_step(h,mut r,scripts,"return await bg.$method(${bw.q(id)})",timeout)?
+    let value = script_value(r)
+    std.r#test.assert_msg(bw.text(value,"id") == id,value)
+    value
+}
+test "A timeout keeps partial logs, a large result spills and a background timer returns its value once" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-async-start")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            let slow = "log('step 1 done'); await new Promise(r=>setTimeout(r,3500)); return 'never'"
+            job_script_step(h,mut r,scripts,slow,1000)?
+            let partial = app_test_success(r)
+            assert bw.flag(partial,"timedOut") && bw.raw(partial,"logs") == r#"["step 1 done"]"#
+            assert bw.raw(partial,"result") == "null"
+            job_script_step(h,mut r,scripts,"return 'x'.repeat(30000)")?
+            let spill = app_test_success(r)
+            assert bw.flag(spill,"truncated") && !bw.text(bw.raw(spill,"spill"),"path").is_empty()
+            let source = "log('working'); await new Promise(r=>setTimeout(r,50)); return {answer:42};"
+            let id = background_fixture(h,mut r,scripts,source)?
+            let result = background_action(h,mut r,scripts,"wait",id,5000)?
+            assert bw.text(result,"status") == "completed" && bw.num(bw.raw(result,"result"),"answer") == 42
+            assert bw.raw(result,"logs") == r#"["working"]"#
+            assert background_action(h,mut r,scripts,"status",id)? == result
+            let before = core.array(r.turn.events)
+            assert !before.contains("job.updated") && !before.contains("logFile")
+        }
+    }
+}
+test "A background script wait respects the caller budget and steering, then stopping preserves only detached commands" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-async-limit")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            let source = "await sh('sleep 30',{timeoutMs:1000}); await sh('sleep 30'); return 'unexpected'"
+            let id = background_fixture(h,mut r,scripts,source)?
+            let before = std.sys.Clock.now()
+            job_script_step(h,mut r,scripts,"return await bg.wait(${bw.q(id)},60000)",4500)?
+            let capped = script_value(r)
+            assert bw.text(capped,"status") == "running" && bw.num(capped,"calls") == 2
+            assert !bw.flag(app_test_success(r),"timedOut") && std.sys.Clock.now()-before < 4_500_000_000
+            let jobs = bw.items(bw.raw(capped,"backgroundJobs"))
+            assert jobs.len() == 1 && fixture_jobs(scripts).len() == 1
+            let detached = bw.text(jobs[0],"id")
+            assert script_job_id(detached) && command_states(r,detached) == ["running"]
+            let thread = r.turn.id.clone()
+            let start = std.sys.Clock.now()
+            scope {
+                let user = fork { job_steer(h,thread) }
+                let attempt = try job_script_step(h,mut r,scripts,"return await bg.wait(${bw.q(id)},30000)")
+                let _ = verified(user.join_ok())
+                if attempt is .Err(e) { fail e }
+            }
+            let woke = script_value(r)
+            assert std.sys.Clock.now()-start < 5_000_000_000
+            assert bw.text(woke,"status") == "running" && bw.text(woke,"note").contains("user sent a message")
+            let stopped = background_action(h,mut r,scripts,"stop",id)?
+            assert bw.text(stopped,"status") == "stopped" && bw.raw(stopped,"backgroundJobs") == bw.raw(capped,"backgroundJobs")
+            assert !scriptkit.has_background(scripts) && fixture_jobs(scripts).len() == 1
+            let ended = background_action(h,mut r,scripts,"stop",detached)?
+            assert bw.text(ended,"status") == "stopped" && fixture_jobs(scripts).is_empty()
+            assert command_states(r,detached) == ["running","stopped"]
+            assert bw.raw(background_action(h,mut r,scripts,"status",id)?,"backgroundJobs") == "null"
+        }
+    }
+}
+test "A waiting background script finishes after a user message without consuming the foreground wake" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-async-steer")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            let worker = background_fixture(h,mut r,scripts,"await new Promise(r=>setTimeout(r,600)); return 'worker-finished'")?
+            let code = "const w=await bg.wait(${bw.q(worker)},5000); return {status:w.status,result:w.result,note:w.note}"
+            let watcher = background_fixture(h,mut r,scripts,code)?
+            let thread = r.turn.id.clone()
+            scope {
+                let user = fork { job_steer(h,thread) }
+                let attempt = try job_script_step(h,mut r,scripts,"await new Promise(r=>setTimeout(r,900)); return 1")
+                let _ = verified(user.join_ok())
+                if attempt is .Err(e) { fail e }
+            }
+            assert workspace.delivery(h.root,thread).steer != "null"
+            let last = background_action(h,mut r,scripts,"status",watcher)?
+            assert bw.text(last,"status") == "completed" && bw.num(last,"calls") == 1
+            let result = bw.raw(last,"result")
+            assert bw.text(result,"status") == "completed" && bw.text(result,"result") == "worker-finished"
+            assert !result.contains("note") && !scriptkit.has_background(scripts)
+        }
+    }
+}
+test "Untrusted background work has no file, catalog, history, state, nested command or inherited approval access" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-async-denied")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            for body in ["return await fs.write('blocked','bad')","return history.list()","state.flag=1",
+                "return await call('demo','delete_item',{})","return [sh('echo nested')]",
+                "return new Promise(r=>setTimeout(other,100))","while(true) { log(1) }"] {
+                let args = bw.put(script_input(body),"background","true")
+                job_tool_step(h,mut r,scripts,"run_script",args)?
+                assert !bw.flag(app_last(r),"ok") && !scriptkit.has_background(scripts) && fixture_jobs(scripts).is_empty()
+            }
+            for code in ["await sh('touch blocked')","return await sh('echo a && echo b')","return await sh('sh')"] {
+                let id = background_fixture(h,mut r,scripts,code)?
+                let denied = background_action(h,mut r,scripts,"status",id)?
+                assert bw.text(denied,"status") == "failed" && !bw.text(denied,"error").is_empty()
+                assert fixture_jobs(scripts).is_empty() && r.turn.pending.is_empty()
+            }
+            let kept = r.options.clone()
+            let tools = r.tools.clone()
+            let input = bw.put(script_input("return 42"),"background","true")
+            r.tools = scriptkit.definitions("auto",false,true)
+            job_tool_step(h,mut r,scripts,"run_script",input)?
+            assert !bw.flag(app_last(r),"ok") && !scriptkit.has_background(scripts)
+            r.tools = tools
+            for option in ["reviewProfile","unattended","serverTurn"] {
+                r.options = bw.put(kept,option,"true")
+                job_tool_step(h,mut r,scripts,"run_script",input)?
+                assert !bw.flag(app_last(r),"ok") && !scriptkit.has_background(scripts)
+                assert !allowed_tools(r.options,"[]","[]").contains("background:true")
+            }
+            r.options = kept
+            assert !std.sys.Fs.exists("${h.cwd}/blocked")? && !core.array(r.turn.events).contains("job.updated")
+        }
+    }
+}
+test "A saved refusal added during a suspended background script wins before its next command" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-async-policy")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            let source = "log('before'); await new Promise(r=>setTimeout(r,500)); return await sh('echo blocked')"
+            let id = background_fixture(h,mut r,scripts,source)?
+            let rule = r#"{"decision":"deny","match":{"kind":"exec","command":"echo *"}}"#
+            let _ = verified(settings.call("settings","[{\"type\":\"settings.addRule\",\"rule\":$rule}]",h.root,h.cwd))
+            let result = background_action(h,mut r,scripts,"wait",id)?
+            assert bw.text(result,"status") == "failed" && bw.text(result,"error").contains("saved permissions refuse")
+            assert bw.raw(result,"logs") == r#"["before"]"# && bw.raw(result,"result") == "null"
+            assert !scriptkit.has_background(scripts) && fixture_jobs(scripts).is_empty()
+            assert !core.array(r.turn.events).contains("job.updated") && r.turn.pending.is_empty()
+        }
+    }
+}
+test "Background scripts enforce their own limit, allow selective stop and expire without replay" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-async-cap")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            let delay = "log('started'); await new Promise(r=>setTimeout(r,30000)); return 42"
+            let ids: Vec<str> = []
+            for _ in 0..4 { ids.push(background_fixture(h,mut r,scripts,delay)?) }
+            let input = bw.put(script_input(delay),"background","true")
+            job_tool_step(h,mut r,scripts,"run_script",input)?
+            assert !bw.flag(app_last(r),"ok") && bw.text(app_last(r),"output").contains("Four background scripts")
+            let first = background_action(h,mut r,scripts,"stop",ids[0])?
+            assert bw.text(first,"status") == "stopped" && bw.raw(first,"logs") == r#"["started"]"#
+            let replacement = background_fixture(h,mut r,scripts,delay,1000)?
+            let expired = background_action(h,mut r,scripts,"wait",replacement,4000)?
+            assert bw.text(expired,"status") == "failed" && bw.text(expired,"error").contains("timed out")
+            assert bw.raw(expired,"logs") == r#"["started"]"#
+            job_script_step(h,mut r,scripts,"return bg.list()")?
+            let entries = bw.items(script_value(r))
+            assert entries.len() == 5 && scriptkit.has_background(scripts)
+            for i in 1..4 {
+                let live = background_action(h,mut r,scripts,"status",ids[i])?
+                assert bw.text(live,"status") == "running" && bw.raw(live,"logs") == r#"["started"]"#
+            }
+            finish_script_jobs(h,mut r,scripts)
+            assert !scriptkit.has_background(scripts) && fixture_jobs(scripts).is_empty()
+            for id in ids { assert !bw.flag(scriptkit.background_result(scripts,"status",id),"ok") }
+        }
+    }
+}
+test "Cancelling a paused command rejects late approval and a stopped script cannot open a new card" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-async-approval")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME",tmp.path())
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let options = loop_prompt(std.sys.Net.local_port(listener)?,"Request a fixture")
+            let code = "await sh('touch should-not-exist-fg.txt'); return 'done';"
+            let input = bw.put(script_input(code),"timeout_ms","5000")
+            let (first,wire) = model_fixture(h,listener,options,[tool_reply("run_script",input)])
+            let paused = verified(first)
+            let thread = bw.text(paused,"threadId")
+            assert wire.len() == 1 && bw.text(paused,"status") == "awaiting-approval"
+            let card = bw.raw(bw.raw(paused,"pending"),"action")
+            assert bw.text(card,"kind") == "exec" && bw.text(card,"command") == "touch should-not-exist-fg.txt"
+            let late = bw.raw(loop_answer(paused,"approve",""),"approval")
+            let before = std.sys.Clock.now()
+            let _ = cancel_turn(h,thread)?
+            assert std.sys.Clock.now() - before < 500_000_000
+            assert (try resume(h,thread,late,bw.id())).is_err()
+            assert !std.sys.Fs.exists("${h.cwd}/should-not-exist-fg.txt")?
+            let r = app_live(h,"ask")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            let source = "await new Promise(r=>setTimeout(r,1000)); await sh('touch should-not-exist-bg.txt');"
+            let id = background_fixture(h,mut r,scripts,source)?
+            let start = std.sys.Clock.now()
+            let stopped = background_action(h,mut r,scripts,"stop",id)?
+            assert bw.text(stopped,"status") == "stopped" && bw.num(stopped,"calls") == 0
+            assert std.sys.Clock.now()-start < 1_000_000_000
+            let rejected = background_fixture(h,mut r,scripts,"await sh('touch should-not-exist-bg.txt'); return 1;")?
+            let result = background_action(h,mut r,scripts,"status",rejected)?
+            assert bw.text(result,"status") == "failed" && bw.text(result,"error").contains("interactive approval")
+            assert r.turn.pending.is_empty() && !core.array(r.turn.events).contains("approval.request")
+            assert !core.answer(mut r.turn,late,bw.now())
+            assert !std.sys.Fs.exists("${h.cwd}/should-not-exist-bg.txt")? && fixture_jobs(scripts).is_empty()
+        }
+    }
+}
+test "Cancelling a turn closes suspended scripts and their in-flight commands before a later step" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-script-async-cancel")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { return }
+            let r = app_live(h,"auto")?
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            defer finish_script_jobs(h,mut r,scripts)
+            let source = "log('once'); await sh('sleep 30'); return await sh('sleep 30',{timeoutMs:100})"
+            let id = background_fixture(h,mut r,scripts,source)?
+            let current = bw.raw(scriptkit.background_result(scripts,"status",id),"value")
+            assert bw.text(current,"status") == "running" && bw.num(current,"calls") == 1
+            assert bw.raw(current,"logs") == r#"["once"]"# && fixture_jobs(scripts).is_empty()
+            let before = std.sys.Clock.now()
+            provide { ScriptCommandStop(0) } {
+                advance_job_scripts(h,mut r,scripts)
+            }
+            assert r.turn.status == "cancelled"
+            finish_script_jobs(h,mut r,scripts)
+            advance_job_scripts(h,mut r,scripts)
+            assert std.sys.Clock.now() - before < 3_000_000_000
+            assert !scriptkit.has_background(scripts) && !bw.flag(scriptkit.background_result(scripts,"status",id),"ok")
+            assert fixture_jobs(scripts).is_empty() && !core.array(r.turn.events).contains("job.updated")
+        }
+    }
+}

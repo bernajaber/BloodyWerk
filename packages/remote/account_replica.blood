@@ -1,0 +1,127 @@
+/// Read only an explicit private copy. Persist a separate, token-free view
+/// so neither legacy plaintext nor inaccessible encrypted files are replaced.
+namespace remote
+
+priv fn replica_server(input: str) -> str fails { AccountFailure } {
+    // Plain HTTP is a label for a loopback replica only. The HTTPS transport
+    // and the OS account configuration use normalize_server independently.
+    if input.starts_with("http://127.0.0.1:") {
+        let value = std.url.parse(input) catch { _ => fail account_failure(INVALID_STATE) }
+        if value.port is .Some(port) && port != 0 && input == "http://127.0.0.1:$port" {
+            return input.clone()
+        }
+    }
+    normalize_server(input) catch { _ => fail account_failure(INVALID_STATE) }
+}
+
+priv fn check_replica(folder: str) needs { std.sys.Fs } fails { AccountFailure } {
+    if !bw.local_path(folder) || !safe_text(folder, 3800) { fail account_failure(STORAGE_ERROR) }
+    let info = std.sys.Fs.lstat(folder) catch { _ => fail account_failure(STORAGE_ERROR) }
+    if !(info.kind is .Dir) || (!std.os.windows() && (info.mode & 0o077) != 0) { fail account_failure(STORAGE_ERROR) }
+}
+
+priv fn replica_data(path: str) -> Option<str> needs { std.sys.Fs } fails { AccountFailure } {
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => fail account_failure(STORAGE_ERROR),
+    }
+    if !(info.kind is .File) || info.nlink != 1 { fail account_failure(STORAGE_ERROR) }
+    let value = private_text(path) catch { _ => fail account_failure(INVALID_STATE) }
+    .Some(value)
+}
+
+priv fn replica_input(folder: str) -> (str, bool) needs { std.sys.Fs } fails { AccountFailure } {
+    check_replica(folder)?
+    if replica_data("$folder/account-replica.json")? is .Some(raw) { return (raw.clone(), false) }
+    ((replica_data("$folder/account-session.json")? ?? ""), true)
+}
+
+priv fn read_replica(mut m: AccountManager, raw: str, legacy: bool) needs { AccountBridge } fails { AccountFailure } {
+    if !object(raw) || !bw.unique_json(raw) { fail account_failure(INVALID_STATE) }
+    if bw.raw(raw, "serverUrl") != "null" { m.server = replica_server(bw.text(raw, "serverUrl"))? }
+    m.auto_sync = bw.flag(raw, "autoSync")
+    if bw.raw(raw, "encrypted") != "null" {
+        fail account_failure("Your saved session could not be unlocked because system encryption is unavailable. Sign in again to reconnect.")
+    }
+    let user = if legacy { bw.raw(raw, "plain") } else { bw.raw(raw, "account") }
+    if user == "null" { return }
+    let identity = if legacy {
+        if bw.text(user, "serverUrl") != m.server { fail account_failure(INVALID_STATE) }
+        managed_user(bw.put(user, "id", bw.raw(user, "accountId")))?
+    } else { managed_user(user)? }
+    if !AccountBridge.permitted(.Restore, m.server, bw.text(identity, "id")) {
+        fail account_failure("The saved account is unavailable in this replica.")
+    }
+    m.identity = identity
+    m.synced = bw.flag(if legacy { user } else { raw.clone() }, "synced")
+}
+
+pub fn managed_init(mut m: AccountManager) needs { AccountBridge, std.sys.Fs } fails { AccountFailure } {
+    if m.loaded { return }
+    let (raw, legacy) = replica_input(m.folder)?
+    m.revision = fingerprint(raw)
+    m.loaded = true
+    if raw.is_empty() && legacy && (replica_data("${m.folder}/account-session.json")?).is_none() { return }
+    read_replica(mut m, raw, legacy) catch {
+        AccountFailure { message } => {
+            m.unreadable = true
+            m.notice = bw.put("{}", "reason", bw.q(message))
+        }
+    }
+}
+
+pub fn managed_account(folder: str, server: str, defer_load: bool = false) -> AccountManager
+    needs { AccountBridge, std.sys.Fs, std.sys.Random } fails { AccountFailure } {
+    let id = bw.id()
+    if !valid_slot(id) { fail account_failure(STORAGE_ERROR) }
+    let m = AccountManager { replica: id, folder: folder.clone(), server: replica_server(server)? }
+    if !defer_load { managed_init(mut m)? }
+    m
+}
+
+priv fn write_replica_file(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let temp = "$path.pending"
+    std.sys.Fs.write_atomic(temp, data)?
+    errdefer { std.sys.Fs.remove(temp) ?? () }
+    {
+        let file = std.sys.Fs.open(temp, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        if !std.os.windows() { std.sys.set_file_mode(file, 0o600)? }
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    std.sys.Fs.rename(temp, path)?
+}
+
+priv fn save_replica(mut m: AccountManager) needs { std.sys.Fs } fails { AccountFailure } {
+    if !m.loaded { fail account_failure("Initialize the account first.") }
+    if m.unreadable { return }
+    check_replica(m.folder)?
+    let path = "${m.folder}/account-replica.json"
+    let lock = std.sys.Fs.lock_path(path) catch { _ => fail account_failure(STORAGE_ERROR) }
+    defer std.sys.Fs.Lock.release(move lock)
+    let (current, _) = replica_input(m.folder)?
+    if m.revision != fingerprint(current) { fail account_failure("The account changed. Reload the replica and try again.") }
+    let raw = "{\"serverUrl\":${bw.q(m.server)},\"autoSync\":${m.auto_sync},\"account\":${m.identity},\"synced\":${m.synced}}"
+    write_replica_file(path, raw) catch { _ => fail account_failure(STORAGE_ERROR) }
+    m.revision = fingerprint(raw)
+}
+
+pub fn managed_auto_sync(mut m: AccountManager, enabled: bool) -> str
+    needs { AccountBridge, std.sys.Fs } fails { AccountFailure } {
+    if m.run != .Idle { fail account_failure("An account operation is in progress.") }
+    let previous = m.auto_sync
+    errdefer { m.auto_sync = previous }
+    m.auto_sync = enabled
+    save_replica(mut m)?
+    announce(m)
+}
+
+pub fn managed_server(mut m: AccountManager, server: str) -> str
+    needs { AccountBridge, std.sys.Fs } fails { AccountFailure } {
+    if m.run != .Idle || m.identity != "null" { fail account_failure("Sign out before changing the account server.") }
+    let previous = m.server.clone()
+    errdefer { m.server = previous.clone() }
+    m.server = replica_server(server)?
+    save_replica(mut m)?
+    announce(m)
+}

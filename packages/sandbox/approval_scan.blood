@@ -1,0 +1,216 @@
+/// Adapted from Werk control/policy/shell-scan.ts (Apache-2.0).
+/// This scanner classifies proposals. Execution still requires the
+/// independent, single-command argument parser and a valid command plan.
+namespace sandbox
+
+priv struct CommandScan {
+    parts: Vec<str> = []
+    complex: bool = false
+}
+
+priv fn shell_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+priv fn shell_boundary(c: u8) -> bool {
+    shell_space(c) || c == ';' || c == '&' || c == '|'
+}
+
+/// Recognize only complete output discards and descriptor merges. A
+/// longer path, quoted suffix or different descriptor is a real redirect.
+priv fn discard_end(input: str, at: u64) -> u64 {
+    let n = input.len()
+    let i = at
+    let c = input.byte(i)
+    let descriptor = c == '1' || c == '2'
+    if descriptor && i > 0 && !shell_boundary(input.byte(i-1)) { return at }
+    if descriptor || c == '&' { i += 1 }
+    if i >= n || input.byte(i) != '>' { return at }
+    i += 1
+    if descriptor && i+1 < n && input.byte(i) == '&' && (input.byte(i+1) == '1' || input.byte(i+1) == '2') {
+        i += 2
+    } else {
+        if i < n && input.byte(i) == '>' { i += 1 }
+        while i < n && (input.byte(i) == ' ' || input.byte(i) == '\t') { i += 1 }
+        if i >= n || !input[i..n].starts_with("/dev/null") { return at }
+        i += 9
+    }
+    if i == n || shell_boundary(input.byte(i)) { i } else { at }
+}
+
+priv fn scan_command(input: str) -> CommandScan {
+    if input.len() > 16384 { return CommandScan { complex:true } }
+    let scan = CommandScan {}
+    let current = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let space = false
+    let i: u64 = 0
+    while i < input.len() {
+        let c = input.byte(i)
+        if c == 0 || (c < 32 && !shell_space(c)) { scan.complex = true }
+        if quote == 0 {
+            if c == '1' || c == '2' || c == '&' || c == '>' {
+                let end = discard_end(input,i)
+                if end > i { i = end; space = true; continue }
+            }
+            let doubled = (c == '|' || c == '&') && i+1 < input.len() && input.byte(i+1) == c
+            if doubled || c == ';' || c == '|' || c == '\n' {
+                scan.parts.push(current.to_str() ?? "")
+                current.clear()
+                space = false
+                i += if doubled { 2 } else { 1 }
+                continue
+            }
+            if shell_space(c) { space = true; i += 1; continue }
+            if c == '\\' && i+1 < input.len() && input.byte(i+1) == '\n' { space = true; i += 2; continue }
+            if space && current.len() > 0 { current.push_byte(' ') }
+            space = false
+        }
+        current.push_byte(c)
+        i += 1
+        if quote != '\'' && c == '\\' {
+            if i >= input.len() { scan.complex = true; break }
+            current.push_byte(input.byte(i))
+            i += 1
+        } else if quote == c {
+            quote = 0
+        } else if quote == 0 && (c == '\'' || c == '"') {
+            quote = c
+        } else if (quote != '\'' && (c == '$' || c == '`')) ||
+            (quote == 0 && (c == '<' || c == '>' || c == '(' || c == ')' || c == '&')) {
+            scan.complex = true
+        }
+    }
+    if quote != 0 { scan.complex = true }
+    scan.parts.push(current.to_str() ?? "")
+    scan
+}
+
+/// Preserve quoted whitespace and operators when explaining a refusal.
+pub fn chain_parts(input: str) -> Vec<str> { scan_command(input).parts }
+
+pub fn command_parts(input: str) -> Option<Vec<str>> {
+    let scan = scan_command(input)
+    if scan.complex { .None } else { .Some(scan.parts) }
+}
+
+/// The mask marks unquoted shell punctuation at byte offsets in the text.
+/// The two buffers never contain host paths or an execution argument list.
+priv struct PolicyWord {
+    text: str
+    mask: str
+}
+
+priv struct ExpandedWords {
+    words: Vec<str> = []
+    budget: u64 = 262144
+}
+
+priv fn range_value(text: str, numeric: bool) -> Option<i64> {
+    if numeric {
+        if text.len() > 10 { return .None }
+        return (try std.num.parse_i64(text)).ok()
+    }
+    if text.len() == 1 && std.text.is_ascii_alpha(text.byte(0)) { .Some(text.byte(0).to_i64()) } else { .None }
+}
+
+priv fn range_words(body: str) -> Vec<PolicyWord> {
+    let values = body.split("..")
+    if values.len() < 2 || values.len() > 3 { return [] }
+    let numeric = !values[0].is_empty() && !std.text.is_ascii_alpha(values[0].byte(0))
+    let .Some(first) = range_value(values[0],numeric) else { return [] }
+    let .Some(last) = range_value(values[1],numeric) else { return [] }
+    let step = if values.len() < 3 { 1i64 } else { range_value(values[2],true) ?? 0 }
+    if step < 0 { step = -step }
+    if step == 0 { step = 1 }
+    let distance = if first < last { last-first } else { first-last }
+    if distance/step > 1000 { return [] }
+    let out: Vec<PolicyWord> = []
+    let n = first
+    while (first <= last && n <= last) || (first > last && n >= last) {
+        let word = if numeric { "$n" } else { std.text.from_scalar(n.to_u32()) }
+        out.push(PolicyWord { mask:".".repeat(word.len()), text:word })
+        n += if first <= last { step } else { -step }
+    }
+    out
+}
+
+priv fn brace_group(word: PolicyWord, open: u64, mut out: ExpandedWords)
+    -> (u64,Vec<PolicyWord>) fails { Refusal } {
+    let options: Vec<PolicyWord> = []
+    let start = open+1
+    let depth: u64 = 0
+    for i in start..word.mask.len() {
+        if out.budget == 0 { fail refused("Command expansion limit exceeded.") }
+        out.budget -= 1
+        let c = word.mask.byte(i)
+        if c == '{' { depth += 1; continue }
+        if c == '}' && depth > 0 { depth -= 1; continue }
+        if depth != 0 || (c != ',' && c != '}') { continue }
+        if c == '}' && options.is_empty() { return (i,range_words(word.text[start..i].clone())) }
+        if options.len() >= 1024 { fail refused("Too many command alternatives.") }
+        options.push(PolicyWord { text:word.text[start..i].clone(),mask:word.mask[start..i].clone() })
+        if c == '}' { return (i,options) }
+        start = i+1
+    }
+    (open,[])
+}
+
+priv fn expand_word(word: PolicyWord, mut out: ExpandedWords, level: u64) fails { Refusal } {
+    if level > 16 || out.words.len() >= 2048 || out.budget <= word.text.len() {
+        fail refused("Command expansion limit exceeded.")
+    }
+    out.budget -= word.text.len()+1
+    for i in 0..word.mask.len() {
+        if word.mask.byte(i) != '{' { continue }
+        let (close,alternatives) = brace_group(word,i,mut out)?
+        if alternatives.is_empty() { continue }
+        for alt in alternatives {
+            let text = "${word.text[0..i]}${alt.text}${word.text[close+1..word.text.len()]}"
+            let mask = "${word.mask[0..i]}${alt.mask}${word.mask[close+1..word.mask.len()]}"
+            expand_word(PolicyWord { text,mask },mut out,level+1)?
+        }
+        return
+    }
+    out.words.push(word.text.clone())
+}
+
+/// Quote removal for policy checks only. Expansion is bounded across the
+/// whole command so nested braces cannot exhaust memory during a decision.
+priv fn shell_words(input: str) -> Vec<str> fails { Refusal } {
+    let out = ExpandedWords {}
+    let word = std.bytes.Bytes.new()
+    let marks = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let active = false
+    let i: u64 = 0
+    while i <= input.len() {
+        let end = i == input.len()
+        let c: u8 = if end { ' ' } else { input.byte(i) }
+        i += 1
+        if end || (quote == 0 && shell_space(c)) {
+            if active {
+                let value = PolicyWord { text:word.to_str() ?? "",mask:marks.to_str() ?? "" }
+                expand_word(value,mut out,0)?
+                word.clear()
+                marks.clear()
+                active = false
+            }
+            continue
+        }
+        active = true
+        if quote == c { quote = 0; continue }
+        if quote == 0 && (c == '\'' || c == '"') { quote = c; continue }
+        if quote != '\'' && c == '\\' && i < input.len() {
+            let next = input.byte(i)
+            if next == '\n' { i += 1; continue }
+            if quote == 0 || next == '$' || next == '`' || next == '"' || next == '\\' {
+                word.push_byte(next)
+                marks.push_byte('.')
+                i += 1
+                continue
+            }
+        }
+        word.push_byte(c)
+        marks.push_byte(if quote == 0 && (c == '{' || c == '}' || c == ',') { c } else { '.' })
+    }
+    out.words
+}

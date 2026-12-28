@@ -4,6 +4,14 @@ This Blood package implements the 13 Werk account RPCs and 7 cloud RPCs. Discove
 
 Supply an absolute, trusted, user-specific application state directory as `root` and the active project directory as `cwd`. The caller supplies `std.sys.Fs`, `std.sys.Env`, `std.sys.Clock`, `std.sys.Process`, `std.sys.Random`, `std.sys.Net` and `std.os.Libc`. The package depends on `bw`, `workspace`, `gitops`, `knowledge` and `cloudproject`. It uses Blood's directory descriptor APIs and declares no custom externs.
 
+## Offline desktop account manager
+
+`managed_account(folder, server)` opens a private, disposable replica for an embedding host. With `defer_load` set, call `managed_init` before making changes. Supply an `AccountBridge` for permissions, local host switching, storage and simulated work. Each bridge serves one manager. Run callbacks on the manager's event loop. Queue each `AccountWork`, then pass the same work item and its reply to `managed_complete`. The manager publishes status with `changed` and settles an operation with `finished`. A late successful open still needs a close, even after cancellation.
+
+The preference in `managed_auto_sync` grants no permission. The bridge approves each operation for its server and account. Initial upload pauses the local host until the account switch succeeds. Skipping or failing the switch rolls back that pause. A skipped automatic upload and a failed manual upload both leave a pending account. This replica supports metadata exchange and thread downloads. Blobs and deletions need the full sync engine.
+
+Use synthetic account data only. The manager can read a copied `account-session.json` and saves only the display identity, server and sync flags in a separate `account-replica.json`. It preserves unreadable encrypted input. It has no default bridge or link to the operating system vault. The RPCs below keep their own session and consent checks.
+
 ## RPCs
 
 | Method | Argument array | Result and effects |
@@ -54,6 +62,12 @@ Manual transfers use the version 1 sync endpoints under `/api/sync/` for `manife
 - Downloads require exact length and SHA-256 and stay inert under `<root>/remote/downloads/<account-and-server-digest>`. The client never installs downloaded skills, opens downloaded paths or replaces active attachments. Signing out retains the isolated cache.
 - Optimization acts only on staged files. It migrates legacy previews to content-addressed gzip assets, verifies compressed agent logs and turn patches before removing originals, updates turn indexes and removes unreferenced assets after a five-minute grace period. Invalid manifests prevent garbage collection.
 - Limits include 20 MiB per thread, 256 MiB per workspace snapshot, 25 MiB per blob, 2 GiB of changed blobs per direction, 100,000 records or files per inventory, and 64 MiB per JSON response. Thread fetches start at 40 IDs and shrink on size errors. Small files below 256 KiB use batches targeting 2 MiB, with individual PUT fallback on a missing batch endpoint. Only idempotent sync requests have bounded retries.
+
+## Cloud preview integration
+
+`remote.read_preview` serves registered local snapshots and can recover missing pages through the [current sync account](SYNC.md#reading-saved-previews). The caller supplies a scheme URL, never a server, token or local file path. A server without the preview endpoint can return a missing page.
+
+`remote.publish_cloud_canvas` is a typed integration point for a trusted sandbox runner. It requires the runner’s `CloudPageAuthority` for the current server, account, project and thread along with the account’s active sync grant. It accepts fresh inline page input only, verifies the stored gzip asset, uploads that asset first and publishes its manifest last. A failed upload can resume only with the same input and call. This operation is unavailable through the desktop RPC and the current local turn runner never supplies cloud authority.
 
 ## Cloud host requirements
 

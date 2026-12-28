@@ -77,6 +77,11 @@ The table gives suffixes for `BLOODYWERK_`. Empty values fall through to `N8N_WE
 
 Keep `WEB_DIR`, `FOLDERS` and `DATA_DIR` separate. The server rejects overlap and bearer files under web content, workspace folders or `DATA_DIR/server`. Keep secret files outside all three trees, readable only by the service account. Use a fresh service home with no personal CLI credentials or project configuration. The service cannot isolate untrusted tenants from the privileges of its OS user.
 
+Two optional settings require the exact names below and default to off.
+
+- `BLOODYWERK_TRUST_PROXY_CLIENT_IP=1` gives each client a separate rolling MCP OAuth rate limit. Only enable it behind the explicitly configured private TLS proxy when the proxy appends the direct client's numeric address to `X-Forwarded-For` on every request and no client can reach the listener directly. The server considers only the final address. Missing or malformed entries share one limit. The server keeps short-lived address hashes in memory and never accepts a forwarded identity.
+- `BLOODYWERK_CACHE_PREVIEW_ASSETS=1` allows private client caching of verified, content-addressed preview assets for a year. A client cache may retain downloaded assets after sign-out. Leave this off on shared devices, when a gateway injects authentication or when a preview can change at the same URL. HTML and staged attachments always use `no-store`.
+
 ## Authentication and TLS
 
 **Pairing** gives authorized devices the same owner workspace and privileges on files under `FOLDERS`. An authorized client requests and redeems a short-lived pairing code with its bearer. A trusted operator can do both steps locally and provision the returned device token over a secure channel. A six-digit code alone grants no access. Only share a folder dedicated to this service. Creating a project can create missing subdirectories beneath it. A change to the canonical shared folder selects a separate owner profile. Headless file deletion is permanent.

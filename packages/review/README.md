@@ -1,6 +1,6 @@
 # Review, guides and canvas
 
-This Blood package implements Werk's review state, local diff analysis, code walkthroughs, pages, diagrams and interactive cards. Its only exports are `review.methods()` and `review.call(name, args, root, cwd)`. Pass a JSON array as `args`, the absolute application state directory as `root`, and the resolved project checkout as `cwd`. A result is `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. Unknown methods return `Unknown method`.
+This Blood package implements Werk's review state, local diff analysis, code walkthroughs, pages, diagrams and interactive cards. The RPC surface uses `review.methods()` and `review.call(name, args, root, cwd)`. Pass a JSON array as `args`, the absolute application state directory as `root`, and the resolved project checkout as `cwd`. A result is `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. Unknown methods return `Unknown method`.
 
 The host owns authorization, thread membership and checkout selection. It provides `std.sys.Fs`, `std.sys.Env`, `std.sys.Clock`, `std.sys.Process`, `std.sys.Random` and `std.os.Libc`. Standard-library file locks and descriptor-relative file access require `ffi: Ffi {}`. There is no custom native code. Dependencies are `bw`, `gitops` and `protocol`.
 
@@ -85,7 +85,7 @@ The host can call `show_code_guide`, `show_page` and `show_view` or their camelC
 | `navigateCodeGuide [threadId, callId, target?]` | Returns the current reference, full saved file, excerpt with two lines of context, previous and next indices, and the saved diagram filename when present |
 | `renderGuideDiagram [threadId, title, diagram, step?]` | Returns static HTML containing escaped, generated SVG. Step zero shows the full graph and steps one onward highlight a stop |
 | `showReviewDiagram [threadId, callId, {title,diagram,step?,theme?,group?}]` | Publishes the same drawing as an inline page |
-| `show_page` | Accepts `{title,group?,html,theme?}` or `{title,group?,dir,pages?}`. The result's `preview.inspected` is false |
+| `show_page` | Accepts `{title,group?,html,theme?}` or `{title,group?,dir,pages?}`. The default reader reports `preview.inspected` as false |
 | `getReviewPreview [threadId, callId, file?]` | Reads `index.html` by default. Returns HTML with sandbox and content policy metadata, or Base64 for other assets |
 | `listReviewPreviewFiles [threadId, callId]` | Returns the immutable file manifest with media types, digests and byte lengths |
 | `listReviewVersions [threadId, group?]` | Returns the thread's artifact metadata newest first |
@@ -94,7 +94,11 @@ Navigation accepts a zero-based index, `{action:"jump",index}`, `{action:"scroll
 
 Diagrams accept Werk's `GuideDiagram` shapes. A `diagram` has unique `nodes`, optional `edges`, `groups`, `steps` and `direction` (`lr` or `tb`). A `sequence` has unique `actors` and ordered `messages`. Node paths are emitted as `data-path` for a host to open. Named themes are `n8n`, `linear`, `github`, `stripe` and `vercel`. A custom theme needs a hex `primary` and may include `surface`, `ink`, `muted`, `hairline`, `danger`, `onPrimary`, `radius`, `font` and a `dark` color set. A successful explicit choice persists by checkout. `project` restores detection from local stylesheets. Detection only considers safe hexadecimal root and Tailwind theme properties, simple variable aliases and radii. It ignores theme-switching scripts, imports, dependencies and symlinks.
 
-Inline HTML has a 200,000-unit limit. Source checks flag app mockups and hold a group once for raw colors. A prototype must already be built under `.n8n-werk/pages/<threadId>/` or the existing legacy `.n8n-loop/pages/<threadId>/`. It may contain at most 5,000 files and 50 MiB. `pages` is one to six `{file,label,width?}` entries, with widths of 160–1,600 CSS pixels. The default is `index.html`. Source links and nonregular entries are skipped. Capturing does not build, execute, inspect or upload a page. There is no bundled browser, Mermaid runtime, ELK engine, screenshot service or cloud blob store. Treat HTML as untrusted and use an opaque sandbox with no network, navigation, forms or script permissions. Built assets retain their original bytes.
+Inline HTML has a 200,000-unit limit. Source checks flag app mockups and hold a group once for raw colors. A prototype must already be built under `.n8n-werk/pages/<threadId>/` or the existing legacy `.n8n-loop/pages/<threadId>/`. It may contain at most 5,000 files and 50 MiB. `pages` is one to six `{file,label,width?}` entries, with widths of 160–1,600 CSS pixels. The default is `index.html`. Source links and nonregular entries are skipped. The ordinary reader performs source checks and preserves the built files as bytes. It never builds, executes or uploads the page. Treat HTML as untrusted and use an opaque sandbox with no network, navigation, forms or script permissions.
+
+The host calls `review.page_context` when a saved local turn can write pages. It creates a self-ignoring pages folder, migrates legacy preview directories when the destination is absent and provides the thread’s relative build path. Read-only and unattended prompts skip this setup.
+
+A trusted embedder can provide a `PageInspector` to `review.inspected_page`. The inspector receives the intended URL, viewport width and exact document before publication. A report can supply errors, layout issues and rendered text. An inline script error always blocks publication. Other reported problems hold the first attempt for a group and accompany a subsequent accepted attempt. The ordinary desktop uses static previews without an injected script reporter.
 
 ## Interactive cards and comments
 

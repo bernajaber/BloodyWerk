@@ -1,0 +1,190 @@
+namespace host
+
+priv fn service_place(s: GitService) -> GitPlace needs { GitTest } fails { Problem } {
+    bound_git(s.home, git_test_place(s.project, "null"))?
+}
+
+priv fn gate_held(key: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let probe = std.sys.Fs.try_lock_path(key)?
+    if move probe is .Some(free) {
+        std.sys.Fs.Lock.release(move free)
+        return false
+    }
+    true
+}
+
+priv fn wait_for_gate(key: str) needs { GitTest } {
+    let until = std.sys.Clock.now() + 4_000_000_000
+    loop {
+        let .Ok(held) = try gate_held(key) else {
+            std.r#test.assert_msg(false, "Cannot check the lock at $key.")
+            return
+        }
+        if held { return }
+        if std.sys.Clock.now() >= until {
+            std.r#test.assert_msg(false, "A waiting Git operation never reached $key.")
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn lock_step(where: GitPlace, hold: WorktreeHold, name: str, log: std.sync.Channel<str>, finish: std.sync.Latch)
+    -> str needs { Services } fails { Problem } {
+    let project = hold_worktree(where, hold)?
+    defer release_worktree(move project)
+    let lock = git_lock(where, 5000)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if log.send("$name start").is_err() { fail problem("Could not record the start of $name.") }
+    if !finish.wait_timeout(std.time.millis(10000)) { fail problem("Timed out waiting to finish $name.") }
+    if log.send("$name end").is_err() { fail problem("Could not record the end of $name.") }
+    name.clone()
+}
+
+priv fn lock_event(log: std.sync.Channel<str>) -> str needs { std.r#test.Asserts } {
+    let .Ok(entry) = log.recv_timeout(5_000_000_000) else {
+        std.r#test.assert_msg(false, "No lock event arrived.")
+        return ""
+    }
+    entry
+}
+
+test "A worktree merge waiting for a commit claims its project and runs before a later commit" {
+    provide { GitTestHost } {
+        git_service { s =>
+            let where = service_place(s)?
+            let log = std.sync.Channel.unbounded<str>()
+            defer log.release()
+            let commit = std.sync.Latch.new(1)
+            let merge = std.sync.Latch.new(1)
+            let later = std.sync.Latch.new(1)
+            scope {
+                let committing = fork { try lock_step(where, .RepoOnly, "commit", log, commit) }
+                assert lock_event(log) == "commit start"
+                let merging = fork { try lock_step(where, .Exclusive, "merge", log, merge) }
+                wait_for_gate("${where.gate}.entry")
+                assert (gate_held(worktree_key(where)) ?? false)
+                assert log.len() == 0
+                let requested = std.sync.Latch.new(1)
+                let last = fork {
+                    requested.count_down()
+                    try lock_step(where, .RepoOnly, "later commit", log, later)
+                }
+                assert requested.wait_timeout(std.time.millis(4000))
+                commit.count_down()
+                assert lock_event(log) == "commit end"
+                assert lock_event(log) == "merge start"
+                assert log.len() == 0
+                merge.count_down()
+                later.count_down()
+                assert committing.join_ok() is .Ok(a) && a == "commit"
+                assert merging.join_ok() is .Ok(b) && b == "merge"
+                assert last.join_ok() is .Ok(c) && c == "later commit"
+                assert lock_event(log) == "merge end"
+                assert lock_event(log) == "later commit start"
+                assert lock_event(log) == "later commit end"
+                assert log.len() == 0
+            }
+            assert !gate_held(worktree_key(where))? && !gate_held(where.gate)?
+        }?
+    }
+}
+
+priv fn project_step(where: GitPlace, placement: str, name: str) -> str needs { Services } fails { Problem } {
+    let hold = hold_worktree(where, .Exclusive, placement)?
+    defer release_worktree(move hold)
+    name.clone()
+}
+
+test "A second worktree operation is refused while a different machine and a different project proceed" {
+    provide { GitTestHost } {
+        git_service { s =>
+            let where = service_place(s)?
+            let path = "${s.base}/other"
+            std.sys.Fs.make_dir_all(path)?
+            let other = status_project(s.home, "Other", [path])
+            let neighbor = bound_git(s.home, git_test_place(other, "null"))?
+            let log = std.sync.Channel.unbounded<str>()
+            defer log.release()
+            let finish = std.sync.Latch.new(1)
+            scope {
+                let running = fork { try lock_step(where, .Exclusive, "first", log, finish) }
+                assert lock_event(log) == "first start"
+                assert (gate_held(worktree_key(where)) ?? false)
+                let error = git_denied(s.home, "checkoutLocal", "[${s.project},\"main\"]")
+                assert error.contains("Another worktree operation")
+                assert (try project_step(where, "cloud", "cloud")) is .Ok(c) && c == "cloud"
+                assert (try project_step(neighbor, "local", "other")) is .Ok(o) && o == "other"
+                assert log.len() == 0
+                finish.count_down()
+                assert running.join_ok() is .Ok(done) && done == "first"
+                assert lock_event(log) == "first end" && log.len() == 0
+            }
+            assert !gate_held(worktree_key(where))?
+        }?
+    }
+}
+
+test "A waiting worktree operation starts only after the previous operation has finished" {
+    provide { GitTestHost } {
+        git_service { s =>
+            let where = service_place(s)?
+            let log = std.sync.Channel.unbounded<str>()
+            defer log.release()
+            let first = std.sync.Latch.new(1)
+            let second = std.sync.Latch.new(1)
+            scope {
+                let running = fork { try lock_step(where, .Exclusive, "first", log, first) }
+                assert lock_event(log) == "first start"
+                let waiting = fork { try lock_step(where, .Wait, "second", log, second) }
+                wait_for_gate("${worktree_key(where)}.entry")
+                assert log.len() == 0
+                first.count_down()
+                second.count_down()
+                assert running.join_ok() is .Ok(a) && a == "first"
+                assert waiting.join_ok() is .Ok(b) && b == "second"
+                assert lock_event(log) == "first end"
+                assert lock_event(log) == "second start"
+                assert lock_event(log) == "second end"
+                assert log.len() == 0
+            }
+        }?
+    }
+}
+
+priv fn fail_under_lock(where: GitPlace) needs { Services } fails { Problem } {
+    let lock = git_lock(where, 1000)?
+    defer std.sys.Fs.Lock.release(move lock)
+    fail problem("boom")
+}
+
+test "A rejected lock holder releases the repository and a symlink shares its gate with the real folder" {
+    provide { GitTestHost } {
+        git_service { s =>
+            let where = service_place(s)?
+            let alias = "${s.base}/alias"
+            std.sys.Fs.symlink(s.home.cwd, alias)?
+            let other = status_project(s.home, "Alias", [alias])
+            let link = bound_git(s.home, git_test_place(other, "null"))?
+            assert link.gate == where.gate
+            assert (try fail_under_lock(link)) is .Err(Problem { message }) && message == "boom"
+            assert !gate_held(where.gate)?
+            let log = std.sync.Channel.unbounded<str>()
+            defer log.release()
+            let finish = std.sync.Latch.new(1)
+            scope {
+                let first = fork { try lock_step(link, .RepoOnly, "a", log, finish) }
+                assert lock_event(log) == "a start"
+                let second = fork { try lock_step(where, .RepoOnly, "b", log, std.sync.Latch.new(0)) }
+                wait_for_gate("${where.gate}.entry")
+                assert log.len() == 0
+                finish.count_down()
+                assert first.join_ok() is .Ok(a) && a == "a"
+                assert second.join_ok() is .Ok(b) && b == "b"
+                assert lock_event(log) == "a end"
+                assert lock_event(log) == "b start"
+                assert lock_event(log) == "b end" && log.len() == 0
+            }
+        }?
+    }
+}

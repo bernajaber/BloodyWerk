@@ -1,0 +1,108 @@
+/// Work after turn.finished owns neither the active-turn marker nor the
+/// conversation lease while calling the model. The observer is scoped to
+/// the request, and a subsequent turn can acquire its own lease meanwhile.
+namespace host
+
+priv layer PostProgress(path: str, ticket: str): models.Cancellation needs { Progress, std.sys.Fs } {
+    fn cancelled() -> bool { Progress.cancelled() || read_private(path,160) != ticket }
+}
+
+priv struct FinalObservation {
+    conn: str
+    job: ObservationJob
+    history: str
+}
+
+/// Only the nonblocking, after-turn observer gets the duplicate-suppression
+/// index. The caller has just checked the committed session under its lock.
+/// The pinned host ignores durable suggestions, so they never enter a
+/// workspace event, checkpoint or automatic memory change.
+priv fn final_observer_memory(home: Home, r: Run, mut job: ObservationJob) needs { Services } {
+    if !keep_observations(r) || job.input.compaction_only || !r.turn.local_message ||
+        bw.flag(r.options,"oneShot") || bw.flag(r.options,"reviewProfile") ||
+        bw.flag(r.options,"unattended") || bw.flag(r.options,"fromBot") ||
+        bw.raw(r.options,"external") != "null" || bw.raw(r.options,"intent") != "null" ||
+        bw.text(r.options,"placement") == "cloud" || home.cwd != r.cwd ||
+        bw.text(bw.raw(r.options,"turnRuntime"),"memoryWatch") != "on" ||
+        is_bot_project(home,r.turn.project) { return }
+    let result = knowledge.long_term_for_observer(home.root,home.cwd,r.turn.id,
+        r.turn.project,bw.text(r.options,"groupId"))
+    if !bw.flag(result,"ok") { return }
+    job.input.long_term = bw.text(result,"value")
+    job.input.skip_durable = false
+}
+
+priv fn wants_final_observation(r: Run, limits: str) -> bool {
+    if !keep_observations(r) || bw.flag(r.options,"oneShot") ||
+        bw.raw(r.options,"observeOnFinish") == "false" { return false }
+    let forced = r.turn.status == "context-full" && r.memory.failures == 0
+    if !forced && r.turn.status != "completed" { return false }
+    let previous = bw.num(r.memory.record,"covers")
+    let window = bw.num(r.options,"contextLimit")
+    if window == 0 || previous >= r.turn.messages.len() { return false }
+    let sent = context.next_request_tokens(active_prompt(r),visible_history(r),r.tools,limits)
+    context.should_observe(r.turn.messages,previous,sent,window,observer_window(r),r.memory.policy,forced)
+}
+
+priv fn start_final_observation(home: Home, mut r: Run, dir: str, marker: str, ticket: str)
+    -> Option<FinalObservation> needs { Runtime } {
+    let lock = lock_thread(home,r.turn.id) catch { Problem { .. } => return .None }
+    defer std.sys.Fs.Lock.release(move lock)
+    if Progress.cancelled() { return .None }
+    let history = committed_history(home,r)
+    if history.is_empty() { return .None }
+    let conn = checked_connection(home,r.options) catch { Problem { .. } => return .None }
+    let limits = models.media_limits(conn,50,20*1024*1024)
+    if !wants_final_observation(r,limits) {
+        // Even when too little text was added to extend a log, its cursor
+        // and an already active resume still belong to the longer history.
+        let _ = save_checkpoint(home,r,dir,history)
+        return .None
+    }
+    let forced = r.turn.status == "context-full"
+    let covers = r.turn.messages.len()
+    if !save_private(marker,ticket) || !begin_observation(home,mut r,covers,forced) { return .None }
+    let snapshot = committed_history(home,r)
+    if snapshot.is_empty() || read_private(marker,160) != ticket { return .None }
+    if bw.num(r.memory.record,"covers") > 0 { let _ = save_checkpoint(home,r,dir,snapshot) }
+    let job = observation_job(r,conn,covers,forced)
+    final_observer_memory(home,r,mut job)
+    .Some(FinalObservation { conn,job,history:snapshot })
+}
+
+priv fn commit_final_observation(home: Home, mut r: Run, dir: str, marker: str, ticket: str,
+    pending: FinalObservation, reply: ObservationReply) needs { Runtime } {
+    // Record actual model usage even for a result that has gone stale.
+    charge_observation(home,mut r,pending.conn,reply)
+    if r.turn.status == "failed" || Progress.cancelled() || read_private(marker,160) != ticket { return }
+    let lock = lock_thread(home,r.turn.id) catch { Problem { .. } => return }
+    defer std.sys.Fs.Lock.release(move lock)
+    if committed_history(home,r) != pending.history || read_private(marker,160) != ticket { return }
+    let current = checked_connection(home,r.options) catch { Problem { .. } => return }
+    if bw.text(current,"baseUrl") != bw.text(pending.conn,"baseUrl") { return }
+    let _ = finish_observation(home,mut r,current,pending.job,reply)
+    if r.turn.status == "failed" || Progress.cancelled() || read_private(marker,160) != ticket { return }
+    let history = committed_history(home,r)
+    let _ = save_checkpoint(home,r,dir,history)
+}
+
+priv fn settle_observation(home: Home, mut r: Run) needs { Runtime } {
+    if !keep_observations(r) || Progress.cancelled() { return }
+    // Most threads are too short to observe. Do not create cache files
+    // or hit storage for them. Media removal can only lower this estimate.
+    if bw.num(r.memory.record,"covers") == 0 && !wants_final_observation(r,"{}") { return }
+    let dir = observation_dir(home.root,true)
+    if dir.is_empty() { return }
+    let id = r.turn.id
+    let lease = std.sys.Fs.lock_path_within(turn_path(home.root,id,"observer"),std.time.millis(25)) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.Lock.release(move lease)
+    let marker = observation_file(dir,id,".watch")
+    let ticket = "${observation_key(r.turn.project)}.${r.token}"
+    defer discard_file(marker)
+    let .Some(pending) = start_final_observation(home,mut r,dir,marker,ticket) else { return }
+    if read_private(marker,160) != ticket || Progress.cancelled() { return }
+    let reply = provide { PostProgress(marker,ticket) } {
+        request_observation(pending.conn,pending.job)
+    }
+    commit_final_observation(home,mut r,dir,marker,ticket,pending,reply)
+}

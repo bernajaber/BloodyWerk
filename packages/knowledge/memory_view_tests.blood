@@ -1,0 +1,201 @@
+namespace knowledge
+
+priv fn chat_call(name: str, id: str, input: str) -> str {
+    "{\"type\":\"tool-call\",\"toolName\":${bw.q(name)},\"toolCallId\":${bw.q(id)},\"input\":$input}"
+}
+
+priv fn tool_message(name: str, id: str, input: str) -> str {
+    chat_parts("assistant", [chat_call(name, id, input)])
+}
+
+priv fn tool_response(name: str, id: str, value: str) -> str {
+    chat_parts("tool", [chat_result(name, id, value)])
+}
+
+priv fn saved_log(text: str, tokens: u64, covers: u64) -> str {
+    "{\"observations\":${bw.q(text)},\"tokens\":$tokens,\"covers\":$covers,\"at\":0,\"files\":{}}"
+}
+
+priv fn partial_thread() -> Vec<str> {
+    let log = saved_log("* 🔴 Agent ran the build", 10, 3)
+    [
+        chat_message("user", "build it"),
+        tool_message("run", "c1", "{}"),
+        with_observation(tool_response("run", "c1", "LOG"), log),
+        chat_message("assistant", "Built."),
+        chat_message("user", "next question")
+    ]
+}
+
+test "A later turn resumes from a marked tool result and carries the final answer without mid-turn instructions" {
+    let messages = partial_thread()
+    assert resume_from(messages, 3) == .Some(3)
+    messages[4] = with_resume(messages[4], r#"{"from":3,"observation":2,"changed":[]}"#)
+    let sent = array(model_view(messages))
+    assert !sent.contains("LOG")
+    assert sent.contains("Agent ran the build") && sent.contains("Built.") && sent.contains("next question")
+    assert !sent.contains("partway through")
+}
+
+test "A resume cannot split a tool step or start after the end of the history" {
+    assert resume_from(partial_thread(), 2) is .None
+    assert resume_from(partial_thread(), 5) is .None
+}
+
+test "Observation replies preserve absent and empty sections separately from current task and suggested response" {
+    let tagged = "<observations>\n* 🔴 a\n</observations>\n\n<current-task>\nfix b\n</current-task>\n<suggested-response>\nask c\n</suggested-response>"
+    assert parse_observer_output(tagged) == r#"{"observations":"* 🔴 a","durable":[],"currentTask":"fix b","suggestedResponse":"ask c"}"#
+    assert parse_observer_output("* 🔴 a") == r#"{"observations":"* 🔴 a","durable":[]}"#
+    let empty = "<observations></observations>\n<current-task>\nkeep going\n</current-task>\n<suggested-response>\nedit the file\n</suggested-response>"
+    assert parse_observer_output(empty) == r#"{"observations":"","durable":[],"currentTask":"keep going","suggestedResponse":"edit the file"}"#
+}
+
+priv layer OpenFiles: ObservationFiles {
+    fn paths(tool: str, input: str) -> Vec<str> {
+        if tool != "open_it" || !is_string(bw.raw(input, "target")) { return [] }
+        [bw.text(input, "target")]
+    }
+    fn read(path: str) -> Option<str> { .None }
+}
+
+test "Observation paths follow validated tool hooks and repeat touches move a file to the end" {
+    provide { OpenFiles } {
+        let messages: Vec<str> = [
+            tool_message("open_it", "1", r#"{"target":"b.ts"}"#),
+            tool_message("run_command", "2", r#"{"command":"cat c.ts"}"#),
+            tool_message("open_it", "3", r#"{"target":"a.ts"}"#),
+            tool_message("open_it", "4", r#"{"target":"b.ts"}"#),
+            tool_message("open_it", "5", r#"{"wrong":1}"#)
+        ]
+        assert touched_files(messages) == ["a.ts", "b.ts"]
+    }
+}
+
+test "A large history tool result can be paged at the advertised offset and refuses past-end reads" {
+    provide { SavedFixture([], "[]") } {
+        let end = "b".repeat(10000)
+        let body = "${"a".repeat(30000)}$end"
+        let messages: Vec<str> = [chat_message("user", "go"), tool_message("x", "c1", "{}"), tool_response("x", "c1", body)]
+        let first = read_history(messages, r#"{"toolCallId":"c1"}"#)
+        assert bw.text(first, "output").ends_with("offset 30000]")
+        let next = read_history(messages, r#"{"toolCallId":"c1","offset":30000}"#)
+        assert bw.text(next, "output").ends_with(end) && !bw.text(next, "output").contains("more characters")
+        assert !bw.flag(read_history(messages, r#"{"toolCallId":"c1","offset":999999}"#), "ok")
+    }
+}
+
+test "A saved log loses leaked hints and stale reflection offsets before loading or resuming" {
+    let old = "* 🟡 earlier\n<working-set>\nCommands\n- pnpm test\n</working-set>\n\n* 🟡 latest\n<current-task>\n- Old task"
+    let observation = bw.put(saved_log(old, 20, 2), "reflecting", "12")
+    let messages: Vec<str> = [
+        chat_message("user", "earlier"), with_observation(chat_message("assistant", "done"), observation),
+        with_resume(chat_message("user", "go on"), r#"{"from":2,"observation":1,"changed":[]}"#)
+    ]
+    let saved = bw.raw(latest_observation(messages), "observation")
+    assert bw.text(saved, "observations") == "* 🟡 earlier\n\n* 🟡 latest" && !has(saved, "reflecting")
+    let sent = array(model_view(messages))
+    assert (sent.find("earlier") ?? sent.len()) < (sent.find("latest") ?? 0)
+    assert !sent.contains("pnpm test") && !sent.contains("Old task")
+}
+
+priv fn append_read(mut messages: Vec<str>, id: str, path: str, result: str, read_only: bool) {
+    messages.push(tool_message("read_file", id, bw.put("{}", "path", bw.q(path))))
+    let part = chat_result("read_file", id, result)
+    if read_only { part = with_mark(part, "readOnly", "true") }
+    messages.push(chat_parts("tool", [part]))
+}
+
+priv fn result_body(message: str) -> str {
+    result_text(bw.raw(bw.at(bw.raw(message, "content"), 0), "output"))
+}
+
+test "Repeated read references point at a full visible result and expire on change or revert" {
+    let a = "first version\n".repeat(300)
+    let b = "new version\n".repeat(300)
+    let messages: Vec<str> = []
+    for id in ["a", "b", "c", "d", "e", "f"] {
+        if id == "d" || id == "e" { append_read(mut messages, id, "a", b, true) }
+        else { append_read(mut messages, id, "a", a, true) }
+    }
+    let before = messages.clone()
+    let view = model_view(messages)
+    assert before == messages && view.slice(0, 6) == model_view(messages.slice(0, 6))
+    assert view[1] == messages[1] && view[7] == messages[7] && view[11] == messages[11]
+    assert result_body(view[3]).contains("toolCallId=\"a\"") && result_body(view[5]).contains("toolCallId=\"a\"")
+    assert result_body(view[9]).contains("toolCallId=\"d\"")
+}
+
+test "Errors, reminders, unmarked calls and different inputs cannot substitute for a full result" {
+    let a = "first version\n".repeat(300)
+    for value in ["short", "Error: $a", "$a<system_reminder>Refresh.</system_reminder>"] {
+        let rows: Vec<str> = []
+        for id in ["a", "b"] { append_read(mut rows, id, "a", value, true) }
+        assert model_view(rows) == rows
+    }
+    let rows: Vec<str> = []
+    append_read(mut rows, "a", "one", a, true)
+    append_read(mut rows, "b", "two", a, true)
+    append_read(mut rows, "c", "one", a, false)
+    append_read(mut rows, "d", "one", a, true)
+    assert model_view(rows) == rows
+    let first = r#"{"path":"one","opts":{"offset":1,"length":2}}"#
+    let second = r#"{"opts":{"length":2,"offset":1},"path":"one"}"#
+    assert canonical_input(first, 0) == canonical_input(second, 0)
+}
+
+test "A resumed read points to the first visible copy and the transcript keeps its full output" {
+    let text = "first version\n".repeat(300)
+    let rows: Vec<str> = [chat_message("user", "Inspect.")]
+    append_read(mut rows, "old", "a", text, true)
+    rows.push(with_observation(chat_message("assistant", "Ready."), saved_log("Checked.", 3, 4)))
+    rows.push(with_resume(chat_message("user", "Verify."), r#"{"observation":3,"from":4,"changed":[]}"#))
+    append_read(mut rows, "new", "a", text, true)
+    append_read(mut rows, "repeat", "a", text, true)
+    let view = model_view(rows)
+    assert result_body(view[2]) == text
+    assert result_body(view[4]).contains("toolCallId=\"new\"")
+    assert !result_body(view[4]).contains("toolCallId=\"old\"")
+    assert result_body(rows[8]) == text
+}
+
+test "Mid-turn resume includes tracked context only once and child messages lose private compaction marks" {
+    let rows = partial_thread()
+    rows = rows.slice(0, 3)
+    rows[0] = with_mark(rows[0], "context", r#"{"Workspace":"app","Tools":"local"}"#)
+    rows[2] = with_resume(rows[2], r#"{"from":3,"observation":2,"changed":["changed.ts"]}"#)
+    let view = model_view(rows)
+    let content = message_parts(view[0])
+    assert view.len() == 1 && content.len() == 3
+    assert bw.text(content[0], "text").contains("partway through") && bw.text(content[0], "text").contains("changed.ts")
+    assert bw.text(content[1], "text") == "<context>\n# Workspace\napp\n\n# Tools\nlocal\n</context>"
+    assert bw.text(content[2], "text") == "build it"
+    rows[0] = with_mark(rows[0], "contextFull", "true")
+    assert message_parts(model_view(rows)[0]).len() == 2
+    let child = without_compaction(with_mark(rows[2], "at", "25"))
+    assert marks_of(child) == r#"{"at":25}"# && result_body(child) == "LOG"
+}
+
+test "Observation fingerprints keep the forty newest files and distinguish edits, additions and missing paths" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("file-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let dir = std.path.join(root, "project")
+        assert bw.save(std.path.join(dir, "read.txt"), "before")
+        assert bw.save(std.path.join(root, "outside"), "secret")
+        assert fixture_link(std.path.join(root, "outside"), std.path.join(dir, "linked"))
+        provide { WorkspaceFiles(dir.clone()) } {
+            let paths: Vec<str> = ["read.txt", "new", "../outside", "linked"]
+            let hashes = hash_files(paths)
+            assert bw.text(hashes, "read.txt") == cut(digest("before"), 16)
+            for path in paths.slice(1, 4) { assert bw.text(hashes, path) == "missing" }
+            assert bw.save(std.path.join(dir, "read.txt"), "after")
+            assert bw.save(std.path.join(dir, "new"), "new")
+            assert changed_files(hashes) == ["read.txt", "new"]
+            let rows: Vec<str> = []
+            for i in 0..45 { rows.push(tool_message("read_file", "c$i", bw.put("{}", "path", bw.q("file-$i")))) }
+            let touched = touched_files(rows)
+            assert touched.len() == 40 && touched[0] == "file-5" && touched[39] == "file-44"
+        }
+    }
+}

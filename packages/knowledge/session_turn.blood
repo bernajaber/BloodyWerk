@@ -1,0 +1,181 @@
+namespace knowledge
+
+priv struct SessionProgress {
+    status: str = "completed"
+    text: str = ""
+    error: str = ""
+    usage: str = r#"{"inputTokens":0,"outputTokens":0}"#
+    condense_failed: bool = false
+    withdrawn: bool = false
+}
+
+priv fn finish_session_turn(mut session: MemorySession, progress: SessionProgress, observe: bool, started: u64) -> str
+    needs { SessionDriver, SessionObserver, ObservationFiles } {
+    let child = session.settings.observer.compaction_only
+    let status = progress.status.clone()
+    if !observe && !child && status != "failed" && !SessionDriver.cancelled() { drain_observation(mut session, true, true) }
+    if !observe && SessionDriver.cancelled() && status != "failed" { status = "cancelled" }
+    let ms = std.u64.saturating_sub(SessionDriver.now_ms(), started)
+    let result = "{\"status\":${bw.q(status)},\"text\":${bw.q(progress.text)},\"durationMs\":$ms,\"usage\":${progress.usage}}"
+    if progress.error != "" { result = bw.put(result, "error", bw.q(progress.error)) }
+    let finished = bw.put(result, "type", bw.q("turn.finished"))
+    if progress.withdrawn { finished = bw.put(finished, "withdrawn", "true") }
+    if session.measured.tokens > 0 && session.measured.messages > 0 {
+        let measured = "{\"tokens\":${session.measured.tokens},\"messages\":${session.measured.messages}}"
+        finished = bw.put(finished, "measuredContext", measured)
+    }
+    SessionDriver.event(finished)
+    if observe && (status == "completed" || (status == "context-full" && !progress.condense_failed)) {
+        let end = session.messages.len()
+        let _ = start_observation(mut session, end, status == "context-full", false, false)
+    }
+    if child && session.pending is .Some(job) {
+        SessionObserver.discard(job.ticket)
+        session.pending = .None
+    }
+    session.running = false
+    result
+}
+
+priv fn truncated_context(session: MemorySession, over: u64) -> str {
+    let window = session.settings.window
+    "The conversation no longer fits this thread's context window: the next request needs about ${window + over} tokens, and the window is $window."
+}
+
+priv fn measured_step(mut session: MemorySession, response: str, empty: bool) {
+    let usage = bw.raw(response, "usage")
+    let input = reported_tokens(bw.raw(usage, "inputTokens"))
+    if input == 0 { return }
+    let output = if empty { 0 } else { reported_tokens(bw.raw(usage, "outputTokens")) }
+    let images: Option<u64> = if has(response, "sentImages") { .Some(bw.num(response, "sentImages")) } else { .None }
+    let count = session.messages.len()
+    measure_context(mut session, input + output, count, images)
+}
+
+priv fn empty_hint(reason: str, retries: u64) -> str {
+    if reason == "MALFORMED_FUNCTION_CALL" {
+        let action = if retries > 1 { "Use a much smaller tool call, or answer in plain text." } else { "Retry with valid JSON arguments." }
+        return "The provider rejected the tool call as malformed (MALFORMED_FUNCTION_CALL). Nothing was executed. $action"
+    }
+    if reason == "TOOL_IN_TEXT" { return "Your previous tool call appeared as text. Use a structured call or answer in plain text." }
+    "Your previous reply ended with no text and no tool calls. Write your answer or issue the next tool call."
+}
+
+priv fn session_steps(mut session: MemorySession, turn: MemoryTurn, start: u64, mut progress: SessionProgress)
+    needs { SessionDriver, SessionObserver, ObservationFiles } fails { Problem } {
+    let retries: u64 = 0
+    let hint = ""
+    let recovered = false
+    let step: u64 = 0
+    while step < turn.max_steps {
+        if step > 0 { keep_fitting(mut session, start) }
+        if SessionDriver.cancelled() { progress.status = "cancelled"; return }
+        let over = context_over(session)
+        if over > 0 {
+            progress.status = "context-full"
+            progress.error = truncated_context(session, over)
+            if step == 0 && turn.intent == "resume" {
+                take_back(mut session, start)
+                progress.withdrawn = true
+            }
+            return
+        }
+        let response = SessionDriver.respond(session_request(session, step, hint))
+        if SessionDriver.cancelled() { progress.status = "cancelled"; return }
+        require(object(response) && bw.unique_json(response), "Invalid session model reply.")?
+        if has(response, "error") {
+            if provider_overflow(response) {
+                session.measured = ContextMeasurement {}
+                if !recovered && recover_overflow(mut session, start) { recovered = true; continue }
+                if SessionDriver.cancelled() { progress.status = "cancelled"; return }
+                session.overflowed = true
+                progress.status = "context-full"
+            } else { progress.status = "failed" }
+            progress.error = bw.text(response, "error")
+            return
+        }
+        session.last_call_at = SessionDriver.now_ms()
+        recovered = false
+        progress.usage = observer_usage(progress.usage, response)
+        let text = bw.text(response, "text")
+        let calls = if has(response, "calls") { elements(bw.raw(response, "calls"), 0, 1000)? } else { [] }
+        validate_memory_calls(calls)?
+        let reason = bw.text(response, "finishReason")
+        if calls.is_empty() && text.trim() == "" {
+            // Discarded thinking is not in the transcript. Only the measured input carries forward.
+            measured_step(mut session, response, true)
+            if retries >= 2 || one_of(reason.lower(), ["safety", "content-filter", "content_filter", "blocked"]) {
+                progress.status = "failed"
+                progress.error = "The model returned no text or tool calls (finish reason: $reason)."
+                return
+            }
+            retries += 1
+            step += 1
+            hint = empty_hint(reason, retries)
+            continue
+        }
+        retries = 0
+        hint = ""
+        let index = session.messages.len()
+        session.messages.push(model_assistant(text, calls))
+        if text != "" { SessionDriver.event("{\"type\":\"assistant.delta\",\"text\":${bw.q(text)}}") }
+        progress.text = text.clone()
+        measured_step(mut session, response, false)
+        save_session(session, index)
+        if calls.is_empty() {
+            if one_of(reason.lower(), ["length", "max_tokens", "error", "safety", "content-filter"]) {
+                progress.status = "failed"
+                progress.error = "The reply was cut off (finish reason: $reason)."
+            }
+            return
+        }
+        let results: Vec<str> = []
+        for call in calls { results.push(invoke_session_tool(session, call)) }
+        session.messages.push("{\"role\":\"tool\",\"content\":${array(results)}}")
+        save_session(session, index + 1)
+        step += 1
+    }
+    progress.status = "step-limit"
+}
+
+/// Run one model/tool loop. Operational turn statuses are carried inside the success envelope.
+pub fn run_memory_turn(mut session: MemorySession, turn: MemoryTurn) -> str
+    needs { SessionDriver, SessionObserver, ObservationFiles } {
+    if session.running { return bw.err("A memory turn is already running.") }
+    if turn.max_steps == 0 || turn.max_steps > 10000 { return bw.err("Invalid step budget.") }
+    if !object(turn.context) || !bw.unique_json(turn.context) { return bw.err("Invalid session context.") }
+    let started = SessionDriver.now_ms()
+    let start = session.messages.len()
+    let observe = !session.settings.observer.compaction_only && (turn.observe_on_finish ?? session.settings.observe_on_finish)
+    session.running = true
+    let progress = SessionProgress {}
+    let event = "{\"type\":\"turn.started\",\"text\":${bw.q(turn.text)},\"at\":$started}"
+    let message = with_mark("{\"role\":\"user\",\"content\":${bw.q(turn.text)}}", "at", "$started")
+    if turn.intent != "" {
+        message = with_mark(message, "app", bw.q(turn.intent))
+        event = bw.put(event, "intent", bw.put("{}", "kind", bw.q(turn.intent)))
+    }
+    SessionDriver.event(event)
+    session.messages.push(message)
+    save_session(session, start)
+    let over = context_over(session) > 0 || session.overflowed ||
+        (start > 0 && session.settings.observer.compaction_only && window_near(session, session.settings.wait_at))
+    session.overflowed = false
+    if over { progress.condense_failed = !condense_session(mut session, start) }
+    if !SessionDriver.cancelled() {
+        let crowded = window_near(session, session.settings.observe_mid_turn_at)
+        let fresh = resume_session(mut session, start, over, crowded)
+        add_session_context(mut session, start, turn.context, fresh)
+        session_steps(mut session, turn, start, mut progress) catch {
+            err => { progress.status = "failed"; progress.error = err.message.clone() }
+        }
+    }
+    if SessionDriver.cancelled() {
+        progress.status = "cancelled"
+        if turn.intent == "" && !turn.external && session.messages.len() == start + 1 {
+            take_back(mut session, start)
+            progress.withdrawn = true
+        }
+    }
+    bw.ok(finish_session_turn(mut session, progress, observe, started))
+}

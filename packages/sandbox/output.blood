@@ -1,0 +1,225 @@
+/// Output files are opt-in. The host lends an existing private, disposable
+/// directory outside the workspace. Keep its descriptor and the exact set
+/// of completed writes together until the host closes the scope.
+namespace sandbox
+
+priv const INLINE_CHARS: u64 = 40_000
+priv const PREVIEW_CHARS: u64 = 36_000
+priv const MAX_SAVED_OUTPUTS: u64 = 256
+priv const MAX_SAVED_BYTES: u64 = 32 * 1024 * 1024
+
+@derive(Copy)
+pub enum OutputPreview { Start, Ends }
+
+pub struct OutputOptions {
+    pub id: str = ""
+    pub preview: OutputPreview = .Start
+    pub max_chars: u64 = INLINE_CHARS
+    pub force: bool = false
+}
+
+priv struct SavedOutput {
+    path: str
+    leaf: str
+    snapshot: std.sys.Stat
+}
+
+priv struct OutputIndex {
+    files: Vec<SavedOutput> = []
+    bytes: u64 = 0
+}
+
+pub struct OutputFiles {
+    priv cwd: str
+    priv folders: Option<Vec<str>>
+    priv base: str
+    priv root: std.os.DirFd
+    priv saved: std.sync.Mutex<OutputIndex>
+}
+
+priv fn prepare_outputs(ctx: FileContext, directory: str) -> OutputFiles
+    needs { std.os.Libc } fails { Refusal, std.os.Errno } {
+    let cwd = workspace(ctx.cwd)?
+    let base = workspace(directory)?
+    if ctx.folders is .Some(names) { validate_folders(names)? }
+    let work = workspace_key(cwd, ".")
+    let output = workspace_key(base, ".")
+    if base.len() > 1024 || work == output || output.starts_with("$work/") || work.starts_with("$output/") {
+        fail refused("Choose a separate private output folder")
+    }
+    let root = open_workspace(base)?
+    errdefer std.os.DirFd.close_quiet(move root)
+    if !std.os.windows() {
+        let snapshot = root.borrow().fstat()?
+        if (std.sys.stat_meta(snapshot).mode & 63) != 0 || std.os.current_euid() != .Some(std.sys.stat_uid(snapshot)) {
+            fail refused("Output folder must be private")
+        }
+    }
+    OutputFiles { cwd, folders: ctx.folders.clone(), base, root: move root, saved: std.sync.Mutex.new<OutputIndex>(OutputIndex {}) }
+}
+
+/// A missing or unsuitable output directory leaves inline results available.
+pub fn open_outputs(ctx: FileContext, directory: str) -> Option<OutputFiles> needs { std.os.Libc } {
+    let files: Option<OutputFiles> = try prepare_outputs(ctx, directory)
+    move files
+}
+
+/// Close the descriptor and drop all registrations. The host owns cleanup of
+/// its disposable directory, including any files still in use by other tools.
+pub fn close_outputs(move files: OutputFiles) needs { std.os.Libc } {
+    let OutputFiles { root, saved, .. } = move files
+    let _ = std.sync.Mutex.into_inner(move saved)
+    std.os.DirFd.close_quiet(move root)
+}
+
+priv fn lookup_output(scope: OutputFiles, path: str) -> Option<SavedOutput> {
+    scope.saved.with { index =>
+        for row in index.files {
+            if row.path == path { break .Some(row.clone()) }
+        } else { .None }
+    }
+}
+
+pub fn is_tool_output(files: OutputFiles, path: str) -> bool needs { std.os.Libc } {
+    let .Some(row) = lookup_output(files, path) else { return false }
+    let saved = entry(files.root, row.leaf) ?? return false
+    saved == .Some(row.snapshot)
+}
+
+priv fn save_output(scope: OutputFiles, name: str, text: str) -> str
+    needs { std.os.Libc, Edits } fails { Refusal, std.os.Errno } {
+    let path = "${scope.base}/$name"
+    let guard = Edits.lock(scope.root)?
+    defer Edits.unlock(move guard)
+    scope.saved.with { mut index =>
+        if index.files.len() >= MAX_SAVED_OUTPUTS || index.bytes + text.len() > MAX_SAVED_BYTES {
+            fail refused("Output file budget exceeded")
+        }
+        // Create only. Repeated call IDs cannot replace an earlier result.
+        commit_file(guard, scope.root, name, .None, text)?
+        let .Some(snapshot) = entry(scope.root, name)? else { fail refused("Output file disappeared") }
+        regular(scope.root, snapshot)?
+        if snapshot.len != text.len() { fail refused("Output file changed") }
+        index.files.push(SavedOutput { path: path.clone(), leaf: name.clone(), snapshot })
+        index.bytes += text.len()
+    }
+    path
+}
+
+priv fn output_name(id: str) -> str needs { std.sys.Random } {
+    let source = if id == "" { bw.id() } else { id.clone() }
+    if source == "" { return "" }
+    let stem = ""
+    for c: u32 in source.chars() {
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_') {
+            stem.push_byte(c.to_u8())
+        } else {
+            stem.push(if c > 65535 { "__" } else { "_" })
+        }
+        if stem.len() > 80 {
+            let hash = std.enc.hex_32(std.crypto.sha256(source))
+            return "${stem[0..48]}_${hash[0..16]}.txt"
+        }
+    }
+    "$stem.txt"
+}
+
+priv fn json_container(text: str) -> bool {
+    let value = text.trim()
+    (value.starts_with("{") && value.ends_with("}")) || (value.starts_with("[") && value.ends_with("]"))
+}
+
+priv fn inline_output(text: str) -> str {
+    if json_container(text) {
+        let value = std.json.Value.parse(text) ?? return text.clone()
+        let compact = value.encode()
+        if compact.len() < text.len() { return compact }
+    }
+    text.clone()
+}
+
+priv fn pretty_output(text: str) -> str {
+    if !json_container(text) { return text.clone() }
+    std.json.format_pretty_with(text, std.json.PrettyOptions { indent: 2, max_output: MAX_FILE }) ?? text.clone()
+}
+
+// The upstream output budget counts UTF-16 units. A cut in the middle of a
+// supplementary character moves back to its first byte.
+priv fn output_cut(text: str, limit: u64) -> (u64, u64) {
+    let bytes: u64 = 0
+    let units: u64 = 0
+    while bytes < text.len() && units < limit {
+        let width = std.text.scalar_len(text.byte(bytes))
+        let step: u64 = if width == 4 { 2 } else { 1 }
+        if units + step > limit { break }
+        bytes += width
+        units += step
+    }
+    (bytes, units)
+}
+
+priv fn clip_output(text: str, limit: u64) -> str {
+    let (end, _) = output_cut(text, limit)
+    if end == text.len() { return text.clone() }
+    "${text[0..end]}\n…"
+}
+
+priv fn preview_output(text: str, file: str, preview: OutputPreview) -> str {
+    let (_, chars) = output_cut(text, text.len())
+    let lines = text.count("\n") + 1
+    let where = "All of it is saved at $file: page through it with read_file using offset and limit, or search it with search."
+    if chars <= PREVIEW_CHARS { return "$text\n\n[$where]" }
+    let size = "The output is $chars characters ($lines lines)"
+    if preview is .Ends {
+        let (head, shown) = output_cut(text, PREVIEW_CHARS / 4)
+        let (tail, start) = output_cut(text, chars - PREVIEW_CHARS * 3 / 4)
+        let omitted = start - shown
+        return "${text[0..head]}\n[... $omitted characters omitted. $size; its start and end are shown. $where]\n${text[tail..]}"
+    }
+    "${clip_output(text, PREVIEW_CHARS)}\n\n[$size; the start is above. $where]"
+}
+
+/// Return the inline text or its preview. A failed exclusive save always
+/// falls back to bounded inline text without advertising a file.
+pub fn spill_large_output(files: OutputFiles, text: str, options: OutputOptions = OutputOptions {}) -> str
+    needs { std.os.Libc, std.sys.Random, FileSession } {
+    let limit = std.num.min<u64>(INLINE_CHARS, options.max_chars)
+    let (end, _) = output_cut(text, limit)
+    if !options.force && end == text.len() { return inline_output(text) }
+    if text.len() > MAX_FILE || options.id.len() > 65536 || text.contains("\0") { return clip_output(text, limit) }
+    let name = output_name(options.id)
+    if name == "" { return clip_output(text, limit) }
+    let payload = pretty_output(text)
+    let path = save_output(files, name, payload) ?? return clip_output(text, limit)
+    preview_output(payload, path, options.preview)
+}
+
+priv fn inspect_output(root: std.os.DirFd, row: SavedOutput, req: Request, name: str, review: bool) -> str
+    needs { std.os.Libc, std.sys.Clock } fails { Refusal, std.os.Errno } {
+    if name == "read_file" {
+        let bytes = read_bytes(root, row.leaf, row.snapshot, MAX_FILE)?
+        return text_result(as_text(bytes)?, row.path, req, review)
+    }
+    let state = start_search(req, review)?
+    if req.glob != "" {
+        let glob = glob_pattern(req.glob, false)?
+        if !accepts(mut glob, row.leaf, mut state.budget)? { return search_result(state, req, review) }
+    }
+    scan_file(mut state, root, row.leaf, row.path, row.snapshot, true)?
+    search_result(state, req, review)
+}
+
+priv fn output_reply(name: str, req: Request, ctx: FileContext, files: OutputFiles) -> Option<str>
+    needs { std.os.Libc, std.sys.Clock } {
+    if name != "read_file" && name != "search" { return .None }
+    let .Some(row) = lookup_output(files, req.path) else { return .None }
+    let cwd = workspace(ctx.cwd) ?? return .None
+    if files.cwd != cwd || files.folders != ctx.folders { return .None }
+    let reply = try {
+        bw.ok(inspect_output(files.root, row, req, name, ctx.review)?)
+    } catch {
+        Refusal { message } => bw.err(message),
+        std.os.Errno { code } => workspace_error(code),
+    }
+    .Some(reply)
+}

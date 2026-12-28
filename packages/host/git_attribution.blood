@@ -1,0 +1,212 @@
+/// A staged commit belongs either to one thread or to the checkout itself.
+/// Only a thread can carry opt-in model attribution.
+namespace host
+
+@derive(std.Json)
+priv struct GitAssistance {
+    through: u64 = 0
+    labels: Vec<str> = []
+}
+
+priv struct GitTrailers {
+    author: str = ""
+    helpers: Vec<str> = []
+}
+
+priv fn assistance_path(home: Home, thread: str) -> str {
+    let id = std.enc.hex_32(std.crypto.sha256(thread))
+    std.path.join(home.root, "workspace/git-assistance-$id.json")
+}
+
+priv fn assistance_lock(path: str) -> std.sys.Fs.Lock needs { Services } fails { Problem } {
+    std.sys.Fs.lock_path_within(path, std.time.millis(5000)) catch {
+        std.sys.IoError { .. } => fail problem("The thread's Git attribution is busy.")
+    }
+}
+
+priv fn load_assistance(path: str) -> GitAssistance needs { std.sys.Fs } fails { Problem } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return GitAssistance {},
+        std.sys.IoError { .. } => fail problem("Cannot read the thread's Git attribution."),
+    }
+    std.json.decode<GitAssistance>(data.to_str() ?? "") catch {
+        std.json.Bad { .. } => fail problem("Invalid Git attribution for this thread.")
+    }
+}
+
+priv fn save_assistance(path: str, state: GitAssistance) needs { std.sys.Fs } fails { Problem } {
+    let data = std.json.encode(state)
+    if data.len() > 65_536 || !bw.save(path, data) { fail problem("Cannot save the thread's Git attribution.") }
+}
+
+priv fn attribution_settings(home: Home) -> str needs { Services } fails { Problem } {
+    unwrap(settings.call("getSettings", "[]", home.root, home.cwd))?
+}
+
+priv fn attribution_model(config: str, spec: str) -> str {
+    if spec == "" { return "null" }
+    let models = bw.items(bw.raw(config, "models"))
+    for model in models { if bw.text(model, "id") == spec { return model.clone() } }
+    for model in models {
+        let provider = bw.text(model, "providerId")
+        let name = bw.text(model, "modelId")
+        if spec == "$provider/$name" || spec == name { return model.clone() }
+    }
+    "null"
+}
+
+// Match the host's thread picker. Only a subscription unavailable on this
+// host changes the order. A model allowed to run without a key is eligible.
+priv fn attribution_author(config: str, info: str) -> str {
+    let requested = bw.text(info, "modelId")
+    let preferred = bw.text(config, "defaultModelId")
+    let unavailable: Set<str> = Set.new()
+    for c in bw.items(bw.raw(config, "credentials")) {
+        if one_of(["claude-subscription", "chatgpt-subscription"], bw.text(c, "authKind")) && !bw.flag(c, "hasKey") {
+            let _ = unavailable.insert(bw.text(c, "id"))
+        }
+    }
+    let best = "null"
+    // Each group has the three choices in order: thread, default, first.
+    let priority: u64 = 6
+    for model in bw.items(bw.raw(config, "models")) {
+        let id = bw.text(model, "id")
+        let rank: u64 = if id == requested { 0 } else if id == preferred { 1 } else { 2 }
+        if unavailable.contains(bw.text(model, "credentialId")) { rank += 3 }
+        if rank < priority { best = model.clone(); priority = rank }
+        if rank == 0 { break }
+    }
+    best
+}
+
+priv fn attribution_effort(model: str, override: str) -> str {
+    let levels = bw.items(bw.raw(bw.raw(model, "reasoning"), "levels"))
+    if override != "" && levels.contains(bw.q(override)) { override.clone() }
+        else { bw.text(model, "effort") }
+}
+
+priv fn thread_credit(config: str, info: str, credit: GitAssistance) -> context.CommitAttribution {
+    if !bw.flag(config, "commitAttribution") { return context.CommitAttribution {} }
+    let model = attribution_author(config, info)
+    let effort = attribution_effort(model, bw.text(info, "threadEffort"))
+    let own = context.attribution_label(bw.text(model,"name"),effort)
+    context.CommitAttribution { enabled:true, self_label:own, labels:credit.labels.clone() }
+}
+
+priv fn git_trailers(config: str, info: str, credit: GitAssistance) -> GitTrailers {
+    let .Some(lines) = context.commit_trailers(thread_credit(config, info, credit)) else { return GitTrailers {} }
+    GitTrailers { author: lines.author.clone(), helpers: lines.helpers.clone() }
+}
+
+// Capture the labels used during this turn, before model settings can
+// change. The saved sequence keeps a repeated completion from adding a
+// helper again after a successful commit has consumed its credit.
+priv fn remember_git_assistance(home: Home, thread: str) needs { Services } fails { Problem } {
+    let info = selected_session(home, thread)?
+    let events = bw.items(bw.raw(info, "events"))
+    let has_start = for row in events { if bw.text(row, "type") == "turn.started" { break true } } else { false }
+    if !has_start && bw.flag(info, "hasEarlierEvents") { events = bw.items(session_events(home, thread, info)?) }
+    let start = events.len()
+    while start > 0 {
+        start -= 1
+        if bw.text(events[start], "type") == "turn.started" { break }
+    }
+    if start == events.len() || bw.text(events[start], "type") != "turn.started" { return }
+    let assisted = for i in start..events.len() {
+        if bw.text(events[i], "type") == "agent.started" { break true }
+    } else { false }
+    if !assisted { return }
+    let config = attribution_settings(home)?
+    let enabled = bw.flag(config, "commitAttribution")
+    let own = if enabled { bw.text(attribution_author(config, info), "id") } else { "" }
+    let helper = first(bw.text(info, "threadSubagentModelId"), bw.text(config, "subagentModelId"))
+    let path = assistance_path(home, thread)
+    let lock = assistance_lock(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let credit = load_assistance(path)?
+    let before = credit.through
+    let tracker = context.CommitAttribution { enabled,labels:credit.labels.clone() }
+    for i in start..events.len() {
+        let row = events[i]
+        if bw.text(row, "type") != "agent.started" { continue }
+        let seq = bw.num(row, "seq")
+        if seq < credit.through { continue }
+        // A disabled turn still advances the cursor. Repeated notifications
+        // after opt-in must never recover those helpers' names.
+        credit.through = seq + 1
+        if !enabled { continue }
+        let model = attribution_model(config, bw.text(row, "model"))
+        if model == "null" { continue }
+        let model_id = bw.text(model, "id")
+        let effort = if helper == model_id { bw.text(info, "threadSubagentEffort") }
+            else if helper == "" && model_id == own { first(bw.text(info, "threadSubagentEffort"), bw.text(info, "threadEffort")) }
+            else if model_id == own { bw.text(info, "threadEffort") }
+            else { "" }
+        context.record_subagent(mut tracker, bw.text(model,"name"), attribution_effort(model,effort))
+    }
+    credit.labels = tracker.labels.clone()
+    if before != credit.through { save_assistance(path, credit)? }
+}
+
+priv fn attributed_message(message: str, trailers: GitTrailers) -> str {
+    if trailers.author == "" { return message.clone() }
+    context.append_commit_trailers(message, trailers.author, std.json.encode(trailers.helpers))
+}
+
+/// Trusted host callers can obtain a turn reminder without invoking a model.
+pub fn git_commit_note(location: gitops.Location, thread: str) -> str needs { Services } {
+    if !identifier(thread) { return bw.err("Invalid Git thread.") }
+    let home = at_home(location.root, location.cwd)
+    let config = attribution_settings(home) catch { Problem { message } => return bw.err(message) }
+    if !bw.flag(config, "commitAttribution") { return bw.ok("null") }
+    let info = selected_session(home, thread) catch { Problem { message } => return bw.err(message) }
+    let credit = load_assistance(assistance_path(home, thread)) catch { Problem { message } => return bw.err(message) }
+    let tracker = thread_credit(config, info, credit)
+    let .Some(note) = context.commit_note(mut tracker,"turn") else { return bw.ok("null") }
+    bw.ok(bw.q(note.text))
+}
+
+// Clear any saved credit after an opted-out commit without requiring the
+// tracker to decode successfully, or affecting the outcome of Git itself.
+priv fn clear_git_assistance(home: Home, thread: str, path: str) needs { Services } fails { Problem } {
+    if !(std.sys.Fs.exists(path) ?? true) { return }
+    let lock = assistance_lock(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let through = bw.num(selected_session(home, thread)?, "nextSeq")
+    save_assistance(path, GitAssistance { through })?
+}
+
+priv fn staged_action(home: Home, name: str, args: str) -> str needs { Services } fails { Problem } {
+    let at = bw.at(args, 0)
+    let thread = bw.unquote(at)
+    if thread == "" { return git_value(home, name, args)? }
+    let config = attribution_settings(home)?
+    let path = assistance_path(home, thread)
+    if !bw.flag(config, "commitAttribution") {
+        let result = git_value(home, name, args)?
+        if name == "commitStaged" {
+            clear_git_assistance(home, thread, path) catch {
+                Problem { message } => git_notice(home, name, "Git committed the changes. $message")
+            }
+        }
+        return result
+    }
+    let info = selected_session(home, thread)?
+    let lock = assistance_lock(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let credit = load_assistance(path)?
+    let trailers = git_trailers(config, info, credit)
+    if name == "suggestCommitMessage" {
+        let suggested = bw.unquote(git_value(home, name, args)?)
+        return bw.q(attributed_message(suggested, trailers))
+    }
+    let message = attributed_message(bw.unquote(bw.at(args, 1)), trailers)
+    let result = git_value(home, "commitStaged", "[$at,${bw.q(message)}]")?
+    if !credit.labels.is_empty() {
+        credit.labels = []
+        save_assistance(path, credit) catch {
+            Problem { message: error } => git_notice(home, "commitStaged", "Git committed the changes. $error")
+        }
+    }
+    result
+}

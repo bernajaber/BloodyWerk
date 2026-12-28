@@ -29,6 +29,9 @@ pub struct Turn {
     pub error: str = ""
     pub text: str = ""
     pub messages: Vec<str> = []
+    pub turn_at: u64 = 0
+    pub local_message: bool = false
+    pub history: CheckpointCursor = CheckpointCursor {}
     pub events: Vec<str> = []
     pub rows: Vec<str> = []
     pub calls: Vec<Call> = []
@@ -41,6 +44,7 @@ pub struct Turn {
     pub call_started: u64 = 0
     pub execution_started: u64 = 0
     pub guard: Guard = Guard {}
+    pub guard_options: str = "{}"
     pub tokens: u64 = 0
     pub persistence_offset: u64 = 0
 }
@@ -52,6 +56,7 @@ pub struct Call {
     pub input: str
     pub invalid: bool = false
     pub omitted: u64 = 0
+    pub guard_meta: str = "null"
 }
 
 pub fn array(values: Vec<str>) -> str { "[${std.text.join(values, ",")}]" }
@@ -94,7 +99,9 @@ priv fn runtime(t: Turn, options: str) -> str {
     rec
 }
 
-pub fn start(id: str, project: str, options: str, history: str, user_message: str, seq: u64, now: u64) -> Turn {
+/// Standalone callers use the local runtime. Hosts with a thread history
+/// provide a projected stamp or JSON null for an unchanged runtime.
+pub fn start(id: str, project: str, options: str, history: str, user_message: str, seq: u64, now: u64, stamp: str = "") -> Turn {
     let configured = bw.num(options, "maxSteps")
     let max_steps = if configured == 0 { DEFAULT_STEPS } else { std.num.min(configured, MAX_STEPS) }
     let t = Turn {
@@ -102,14 +109,23 @@ pub fn start(id: str, project: str, options: str, history: str, user_message: st
         policy: bw.text(options, "policy"), start: now, sequence: seq, max_steps,
         messages: bw.items(history)
     }
+    let repaired = close_unanswered_calls(mut t.messages) { _id => "interrupted" }
+    t.turn_at = t.messages.len()
+    t.history.from = repaired ?? t.turn_at
+    t.local_message = bw.raw(options,"external") == "null" && bw.text(options,"queueId").is_empty() &&
+        bw.text(options,"dispatchId").is_empty() && bw.text(options,"botId").is_empty() &&
+        bw.text(options,"parentId").is_empty() && !bw.flag(options,"serverTurn")
     t.messages.push(user_message.clone())
     let prompt = bw.q(bw.text(options, "prompt"))
-    let info = runtime(t, options)
-    let fields = "\"text\":$prompt,\"at\":$now,\"projectId\":${bw.q(project)},\"runtime\":$info"
+    let fields = "\"text\":$prompt,\"at\":$now,\"projectId\":${bw.q(project)}"
+    if stamp != "null" {
+        let info = if stamp.is_empty() { runtime(t,options) } else { stamp.clone() }
+        fields.push(",\"runtime\":$info")
+    }
     let attachments = bw.raw(options, "attachments")
     if attachments.starts_with("[") && attachments != "[]" { fields.push(",\"attachments\":$attachments") }
     if bw.flag(options, "typed") { fields.push(",\"typed\":true") }
-    for key in ["intent","queueId","groupId","threadTitle"] {
+    for key in ["intent","queueId","groupId","threadTitle","external"] {
         let value = bw.raw(options,key)
         if value != "null" { fields.push(",\"$key\":$value") }
     }
@@ -119,17 +135,45 @@ pub fn start(id: str, project: str, options: str, history: str, user_message: st
 
 pub fn terminate(mut t: Turn, status: str, error: str) {
     if status != "completed" { save_partial(mut t) }
+    t.guard.stopped = false
     t.status = status.clone()
     t.error = error.clone()
     t.hint = ""
     t.delay_ms = 0
 }
 
+/// The turn can still take a message at the end of a step, including
+/// one that tripped the repeated-read or malformed-call guard. Neither an
+/// outstanding approval nor a provider failure is such a boundary.
+pub fn accepts_steer(t: Turn) -> bool {
+    if t.step_open || t.cursor < t.calls.len() || !t.pending.is_empty() || t.steps >= t.max_steps { return false }
+    if t.events.is_empty() || bw.text(t.events[t.events.len()-1],"type") == "turn.finished" { return false }
+    t.status == "running" || t.status == "completed" || t.guard.stopped
+}
+
+/// The host first commits the queue receipt. Only the model receives
+/// the steering marker and any reply reminder in the prepared message.
+pub fn record_steer(mut t: Turn, event: str, message: str) -> bool {
+    if !accepts_steer(t) || bw.text(event,"type") != "turn.steered" || bw.text(event,"sessionId") != t.id ||
+        bw.raw(event,"seq") != "${t.sequence}" || bw.text(message,"role") != "user" { return false }
+    t.events.push(event.clone())
+    t.sequence += 1
+    t.messages.push(bw.put(message,"steered","true"))
+    t.invalid_steps = 0
+    t.guard = Guard {}
+    t.status = "running"
+    t.error = ""
+    t.text = ""
+    true
+}
+
 /// Complete the transcript only once. Paused turns have no terminal event.
 pub fn finish(mut t: Turn, usage: str, elapsed: u64) {
     if t.status == "running" || t.status == "awaiting-approval" { return }
     if !t.events.is_empty() && bw.text(t.events[t.events.len() - 1], "type") == "turn.finished" { return }
+    let withdrawn = settle_history(mut t)
     let reason = if t.error == "" { "" } else { ",\"error\":${bw.q(t.error)}" }
+    if withdrawn { reason.push(",\"withdrawn\":true") }
     if !t.error_source.is_empty() { reason.push(",\"errorSource\":${bw.q(t.error_source)}") }
     let status = bw.q(t.status)
     let cost = "{\"inputTokens\":${bw.num(usage,"inputTokens")},\"outputTokens\":${bw.num(usage,"outputTokens")}}"
@@ -160,6 +204,7 @@ pub fn result(t: Turn, usage: str, duration: u64, artifacts: str) -> str {
 
 pub fn may_call_model(mut t: Turn) -> bool {
     if t.status != "running" || t.cursor < t.calls.len() { return false }
+    history_change(mut t)
     if t.steps >= t.max_steps && !t.step_open {
         terminate(mut t, "step-limit", "The turn reached the configured limit of ${t.max_steps} model steps.")
         return false
@@ -169,9 +214,11 @@ pub fn may_call_model(mut t: Turn) -> bool {
 
 /// Retry advice and partially written output are only for the next request.
 /// History receives one assistant message when a step is finally accepted.
-pub fn prompt_messages(t: Turn) -> str {
-    if t.hint.is_empty() && t.prior_text.is_empty() { return array(t.messages) }
-    let request = t.messages.clone()
+pub fn prompt_messages(t: Turn, visible: str = "") -> str {
+    if t.hint.is_empty() && t.prior_text.is_empty() {
+        return if visible.is_empty() { array(t.messages) } else { visible.clone() }
+    }
+    let request = if visible.is_empty() { t.messages.clone() } else { bw.items(visible) }
     if !t.prior_text.is_empty() { request.push(role_message("assistant", t.prior_text)) }
     if !t.hint.is_empty() { request.push(role_message("user", t.hint)) }
     array(request)

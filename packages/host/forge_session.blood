@@ -1,0 +1,126 @@
+/// Bind Forge to the host's committed sessions. Ordinary desktop and CLI
+/// calls have no ambient permission to write Linear or run a queued ticket.
+namespace host
+
+priv fn forge_host(home: Home) -> forge.SessionHost {
+    forge.SessionHost { root: home.root.clone(), cwd: home.cwd.clone() }
+}
+
+priv layer SessionPrivacy: forge.ProjectPrivacy {
+    fn sensitive(text: str) -> bool {
+        knowledge.clean_text(text) != text || ledger.scrub_string(text) != text
+    }
+}
+
+priv fn project_turn(options: str) -> bool {
+    !std.os.windows() && app_eligible(options) && bw.flag(options,"appProjects") &&
+        !app_bot_turn(options) && !bw.flag(options,"unattended") && !bw.flag(options,"oneShot") &&
+        !bw.flag(options,"appMoved") && bw.text(options,"dispatchId").is_empty() &&
+        !one_of(["routine","thread"],bw.text(bw.raw(options,"intent"),"kind"))
+}
+
+priv struct ProjectProfile {
+    route: str = ""
+    summary: str = ""
+    model: str = ""
+}
+
+// The model sees no connection identifiers. Only compare the nonsecret
+// route stamps retained by the host from the beginning of this turn.
+priv fn project_profile(home: Home, r: Run) -> ProjectProfile needs { Services } fails { Problem } {
+    if !persistent(r) || !project_turn(r.options) || !bw.text(r.options,"baseUrl").is_empty() ||
+        r.cwd != home.cwd || folder_for(home,bw.q(r.turn.id))? != home.cwd { return ProjectProfile {} }
+    let info = selected_session(home,r.turn.id)?
+    let id = bw.text(info,"modelId")
+    if bw.text(info,"threadId") != r.turn.id || bw.text(info,"projectId") != r.turn.project ||
+        bw.text(info,"placement") != "local" || bw.raw(info,"archivedAt") != "null" ||
+        bw.text(info,"worktreeId") != bw.text(r.options,"worktreeId") ||
+        first(bw.text(info,"workspaceGroupId"),"default") != first(bw.text(r.options,"groupId"),"default") ||
+        bw.flag(info,"memoryOff") != bw.flag(r.options,"memoryOff") || bw.num(info,"nextSeq") != r.turn.sequence ||
+        id != bw.text(r.options,"modelSpec") || is_bot_project(home,r.turn.project) { return ProjectProfile {} }
+    let prefs = unwrap(settings.call("getSettings","[]",home.root,home.cwd))?
+    if !bw.flag(bw.raw(prefs,"featureFlags"),"projects") ||
+        first(bw.text(info,"threadPolicy"),first(bw.text(prefs,"policy"),"ask")) != r.turn.policy {
+        return ProjectProfile {}
+    }
+    let account = bw.text(r.options,"connectionId")
+    let .Some(main) = bw.prompt_route(bw.put(prefs,"smallModelId","null"),id,account) else { return ProjectProfile {} }
+    if account.is_empty() || main.credential != account { return ProjectProfile {} }
+    let profile = ProjectProfile { route: main.stamp.clone() }
+    if !bw.flag(prefs,"promptSuggestions") || bw.flag(info,"memoryOff") { return profile }
+    let approved = std.sys.Env.var("BLOODYWERK_FORGE_SUMMARY_MODEL") ?? ""
+    if approved.is_empty() { return profile }
+    // A prompt preference by itself is insufficient permission to bill
+    // another model call. No subscription is selected implicitly.
+    let .Some(helper) = bw.prompt_route(prefs,id,"") else { return profile }
+    if helper.id != approved || helper.credential.is_empty() { return profile }
+    let view = workspace_value(home,"getViewState","[]")?
+    if bw.text(view,bw.PROMPT_VIEW) == helper.stamp {
+        profile.summary = helper.stamp.clone()
+        profile.model = helper.id.clone()
+    }
+    profile
+}
+
+priv fn drain_outcomes(h: forge.SessionHost, access: forge.SummaryAccess) -> bool
+    needs { Services, forge.ProjectJobs, forge.IssueHost } {
+    provide { SessionPrivacy } {
+        provide { forge.WorkspaceSummaries(access) } {
+            let completed = false
+            while forge.run_project_job(h) { completed = true }
+            completed
+        }
+    }
+}
+
+priv fn forge_committed(home: Home, mut r: Run, delta: Vec<str>) needs { Services } {
+    if !project_turn(r.options) { return }
+    let h = forge_host(home)
+    provide { forge.StatelessIssues, forge.ProjectQueue, forge.ManualLinear } {
+        for event in delta {
+            let kind = bw.text(event,"type")
+            if kind != "turn.started" && kind != "turn.finished" { continue }
+            let receipt = forge.session_event(h,r.turn.id,event)
+            if !receipt.outcome { continue }
+            if kind == "turn.started" {
+                let profile = project_profile(home,r) ?? ProjectProfile {}
+                r.project_route = profile.route.clone()
+                r.summary_route = profile.summary.clone()
+                continue
+            }
+            if bw.flag(event,"withdrawn") { continue }
+            let access = forge.SummaryAccess { root: home.root.clone(), cwd: home.cwd.clone() }
+            if !r.summary_route.is_empty() && !r.project_route.is_empty() {
+                let now = project_profile(home,r) ?? ProjectProfile {}
+                if now.route == r.project_route && now.summary == r.summary_route {
+                    access.models = [now.model.clone()]
+                    access.approval = .Some(forge.SummaryApproval {
+                        thread: r.turn.id.clone(), project: r.turn.project.clone(),
+                        group: first(bw.text(r.options,"groupId"),"default"),
+                        next_seq: r.turn.sequence, stamp: now.summary.clone(), primary: now.route.clone(),
+                        account: bw.text(r.options,"connectionId"), policy: r.turn.policy.clone()
+                    })
+                }
+            }
+            let _ = drain_outcomes(h,access)
+        }
+    }
+}
+
+priv fn forge_rpc(home: Home, name: str, args: str) -> str needs { Runtime } {
+    let h = forge_host(home)
+    let questions = QuestionScope { home: home.clone(), project: bw.unquote(bw.at(args,0)), group: bw.unquote(bw.at(args,1)) }
+    provide { forge.SavedIssueTasks(home.root.clone(), home.cwd.clone()), forge.QueueOnly, forge.ManualLinear, forge.ProjectQueue, HostQuestions(questions) } {
+        // One invocation owns one queue. Never leave an orphaned plan job
+        // or submit old unread transcripts to a model during a drawer read.
+        provide { forge.SynchronousPlans } {
+            let reply = forge.session_call(h,name,args)
+            if name == "replyProjectQuestions" && bw.flag(reply,"ok") { return deliver_questions(questions,reply) }
+            if name == "projectCatchUp" && bw.flag(reply,"ok") &&
+                drain_outcomes(h,forge.SummaryAccess { root: home.root.clone(), cwd: home.cwd.clone() }) {
+                return forge.session_call(h,name,args)
+            }
+            reply
+        }
+    }
+}

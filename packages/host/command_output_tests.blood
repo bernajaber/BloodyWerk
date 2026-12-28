@@ -1,0 +1,124 @@
+namespace host
+
+/// The loopback model knows the fresh random path only after receiving the
+/// command result. Page a line omitted from both ends of the inline report.
+priv fn serve_command_pages(listener: std.os.Fd, done: std.sync.Atomic<u32>, pause: bool) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Net } {
+    let seen: Vec<str> = []
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while done.load(std.sync.Ordering.Acquire) == 0 && std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let request = read_fixture(fd, deadline)
+        if request.is_empty() { break }
+        let reply = text_reply("done")
+        if seen.is_empty() { reply = tool_reply("run_command", r#"{"command":"cat report.txt"}"#, "print") }
+        else if seen.len() == 1 {
+            for message in bw.items(bw.raw(request_body(request), "messages")) {
+                if bw.text(message, "role") != "tool" || bw.text(message, "tool_call_id") != "print" { continue }
+                let body = bw.text(message, "content")
+                let parts = body.split("All of it is saved at ")
+                if parts.len() != 2 { break }
+                let path = parts[1].split(": page through it")[0].clone()
+                reply = tool_reply("read_file", "{\"path\":${bw.q(path)},\"offset\":3,\"limit\":1}", "page")
+                break
+            }
+        } else if seen.len() == 2 && pause { reply = loop_write() }
+        std.sys.Net.set_nonblocking(fd, false) catch { std.sys.IoError { .. } => break }
+        std.sys.Net.send(fd, reply) catch { std.sys.IoError { .. } => break }
+        seen.push(request)
+    }
+    seen
+}
+
+priv fn command_report(h: Home, listener: std.os.Fd, pause: bool)
+    -> (str, str) needs { Runtime, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let text = "top\n${std.text.repeat("A", 20_000)}\nPAGE_ONLY\n${std.text.repeat("B", 34_000)}\nend"
+    assert bw.save("${h.cwd}/report.txt", text)
+    let opts = loop_prompt(std.sys.Net.local_port(listener)?, "Inspect report.txt")
+    let done = std.sync.Atomic.new<u32>(0)
+    let (reply, seen) = scope {
+        let server = fork { serve_command_pages(listener, done, pause) }
+        let result = stream_turn("[$opts]", h.root, h.cwd)
+        done.store(1, std.sync.Ordering.Release)
+        (result, server.join_ok())
+    }
+    let turn = verified(reply)
+    let rows = repaired_events(turn, "tool.finished")
+    assert !rows.is_empty()
+    let preview = bw.text(rows[0], "output")
+    if !bw.flag(rows[0], "ok") {
+        // Some Linux builders disable user namespaces. Production must
+        // refuse the operation without retrying it outside the sandbox.
+        assert std.os.target() is .Linux && preview.contains("sandbox") && preview.contains("unsandboxed retry")
+        assert seen.len() == 2 && rows.len() == 1 && !preview.contains("saved at ")
+        return (turn, "")
+    }
+    assert seen.len() == 3 && rows.len() == 2 && bw.text(rows[0], "callId") == "print"
+    assert bw.raw(rows[0], "exitCode") == "0" && bw.text(rows[0], "summary") == "cat → exit code 0"
+    assert preview.starts_with("top\nA") && preview.ends_with("B\nend\n\n[exit code 0]")
+    assert preview.contains("characters omitted") && !preview.contains("PAGE_ONLY")
+    let path = output_path(preview)
+    assert request_body(seen[1]).contains(path) && !request_body(seen[1]).contains("PAGE_ONLY")
+    assert bw.flag(rows[1], "ok") && bw.text(rows[1], "callId") == "page"
+    assert bw.text(rows[1], "output").starts_with("3|PAGE_ONLY")
+    assert request_body(seen[2]).contains("3|PAGE_ONLY")
+    assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists(std.path.parent(path) ?? "")?
+    assert std.sys.Fs.read_text("${h.cwd}/report.txt")? == text
+    (turn, path)
+}
+
+test "The foreground pages real command output, cleans up on success and denies the same path next turn" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let (turn, path) = command_report(h, listener, false)?
+            assert bw.text(turn, "status") == "completed"
+            if !path.is_empty() {
+                let next = bw.put(loop_prompt(std.sys.Net.local_port(listener)?, "read again"), "threadId", bw.raw(turn, "threadId"))
+                let (reply, seen) = model_fixture(h, listener, next, [tool_reply("read_file", output_read(path).input, "again"), text_reply("closed")])
+                let rows = repaired_events(verified(reply), "tool.finished")
+                assert seen.len() == 2 && !rows.is_empty()
+                let last = rows[rows.len() - 1]
+                assert bw.text(last, "callId") == "again" && bw.flag(last, "denied")
+                assert !bw.flag(last, "ok") && !bw.keys(last).contains("startedAt")
+                assert !std.sys.Fs.exists(path)?
+            }
+        }
+    }
+}
+
+test "An approval boundary also disposes command output and the resumed owner cannot reuse it" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let (paused, path) = command_report(h, listener, true)?
+            if !path.is_empty() {
+                let id = bw.text(paused, "threadId")
+                assert bw.text(paused, "status") == "awaiting-approval" && !std.sys.Fs.exists("${h.cwd}/hello.txt")?
+                let pending = load_pending(h, id)?
+                assert pending.turn.status == "awaiting-approval" && !std.json.encode(pending).contains("output_identity")
+                let replies: Vec<str> = [tool_reply("read_file", output_read(path).input, "after"), text_reply("closed")]
+                let (reply, seen) = model_fixture(h, listener, loop_answer(paused, "deny", ""), replies)
+                let result = verified(reply)
+                assert bw.text(result, "status") == "completed" && seen.len() == 2
+                let rows = repaired_events(result, "tool.finished")
+                assert !rows.is_empty()
+                let last = rows[rows.len() - 1]
+                assert bw.text(last, "callId") == "after" && bw.flag(last, "denied")
+                assert !bw.flag(last, "ok") && !bw.keys(last).contains("finishedAt")
+                assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists(pause_file(h, id))?
+            }
+        }
+    }
+}

@@ -1,0 +1,191 @@
+namespace knowledge
+
+priv service QueryStats {
+    fn events() -> Vec<str>
+}
+
+priv layer RecordQueries: MemorySqlTelemetry, QueryStats {
+    let trace: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn on_query(stats: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(trace, |mut rows: Vec<str>| { rows.push(stats.clone()) })
+    }
+    fn events() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(trace, |mut rows: Vec<str>| { rows.clone() })
+    }
+}
+
+priv fn sql_rows(archive: MemoryArchive, text: str) -> Vec<str> needs { std.sys.Clock } {
+    let result = succeeded(run_memory_sql(archive, text))
+    bw.items(bw.raw(result, "rows"))
+}
+
+priv fn script_memory_query(archive: MemoryArchive, sql: str) -> str needs { std.sys.Clock, MemorySqlTelemetry } {
+    memory_script_tool(archive, "query", bw.put("{}", "sql", bw.q(sql)))
+}
+
+test "Memory SQL validation distinguishes comments and strings from commands" {
+    for query in [
+        "SELECT id FROM memories LIMIT 5;",
+        "select title /* one /* two */ three */ from events -- trailing comment",
+        "SELECT 'text; with ''quoted'' words' AS label;",
+        r#"SELECT $$example; two$$ AS label"#,
+        r#"SELECT $item$quoted string$item$ AS label"#,
+        r#"SELECT E'can\'t' AS label"#,
+        "WITH recent AS (SELECT title FROM events) SELECT * FROM recent"
+    ] { assert validate_memory_sql(query) is .None }
+    for query in [
+        " ", "-- comment only", "select 1; select 2", "select 'unfinished", "select /* unfinished", "show tables",
+        "select * from pg_catalog", "UPDATE memories", "select \"delete\" from events"
+    ] { assert validate_memory_sql(query) is .Some(_) }
+}
+
+test "Memory query expressions and statement errors stay inside the authorized snapshot" {
+    provide { std.sys.Host } {
+        let archive = MemoryArchive { denied: false }
+        let rows = sql_rows(archive, r#"select lower('HELLO') as greeting, upper('world') as place, coalesce(null,'yes') as flag, length('hé😊') as size, 'a' || 'b' as joined"#)
+        assert rows.len() == 1 && bw.text(rows[0], "greeting") == "hello" && bw.text(rows[0], "place") == "WORLD"
+        assert bw.text(rows[0], "flag") == "yes" && bw.num(rows[0], "size") == 3 && bw.text(rows[0], "joined") == "ab"
+        assert sql_rows(archive, "select 1 as n where null is null and not false").len() == 1
+        assert sql_rows(archive, "select 1 as n where null = null").is_empty()
+        assert sql_rows(archive, r#"SELECT E'can\'t' AS word"#) == [r#"{"word":"can't"}"#]
+        assert sql_rows(archive, r#"SELECT $item$🐈; TEXT$item$ AS word"#) == [r#"{"word":"🐈; TEXT"}"#]
+        assert sql_rows(archive, "select count(*)::int as n from memories") == [r#"{"n":0}"#]
+        for query in [
+            "SELECT * FROM records", "select * from documents", "select * from public.memories",
+            "select * from org_events", "select * from thread_messages", "select nowhere from events",
+            "select * from events where", "select id from events order by 0", "select (",
+            "select repeat('long', 1048577)", "SELECT title FROM events LIMIT 3 extra"
+        ] { assert refused(run_memory_sql(archive, query)) != "" }
+        let timeout = MemorySqlOptions { timeout_ms: 0 }
+        assert refused(run_memory_sql_with_options(archive, "select 1", timeout)).contains("timed out")
+        let denied = MemoryArchive {}
+        assert sql_rows(denied, "select 1").is_empty()
+        assert refused(run_memory_sql(denied, "select 1; select 2")).contains("single")
+    }
+}
+
+test "A common table query groups visible sources filters text and sorts aliases" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let account = ArchiveAccount { root: root.clone() }
+        let _ = write_threads(account, [], [
+            org_event("issue", "z1", "Review one", "First", "org", 1200),
+            org_event("issue", "z2", "REVIEW two", "Second", "org", 2100),
+            org_event("issue", "z3", "Review three", "Other", "private", 1100),
+            org_event("doc", "z4", "Old", "No longer relevant", "org", 500),
+            org_event("doc", "z5", "Review now", "Published", "org", 2350)
+        ])
+        let archive = archive_snapshot(account, ArchiveAccess { visibilities: .Some(["org"]) })
+        let grouped = sql_rows(archive, "WITH subset AS (SELECT source_type, title FROM events WHERE title ILIKE 'review%') SELECT source_type as source, count(*) AS n FROM subset GROUP BY source_type ORDER BY n DESC")
+        assert grouped == [r#"{"source":"issue","n":2}"#,r#"{"source":"doc","n":1}"#]
+        let distinct = sql_rows(archive, "SELECT DISTINCT source_type FROM events ORDER BY 1 ASC OFFSET 1")
+        assert distinct == [r#"{"source_type":"issue"}"#]
+        let ordered = sql_rows(archive, "select title from events where occurred_at >= 1200 and (source_type = 'doc' or title like 'REVIEW%') order by occurred_at desc")
+        assert ordered.len() == 2 && bw.text(ordered[0], "title") == "Review now"
+        assert bw.text(ordered[1], "title") == "REVIEW two"
+        assert sql_rows(archive, "select * from events where title like 'Review ___'").len() == 2
+    }
+}
+
+test "Read only memory queries cap at one hundred rows and report complete wide values and failure telemetry" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let account = ArchiveAccount { root: root.clone() }
+        let history: Vec<str> = []
+        for n in 0..104 { history.push(chat_message("user", "Transcript row $n")) }
+        let _ = write_threads(account, [ArchiveThreadWrite { meta: archive_meta("transcript", "Text", "org", 500), history }], [])
+        let archive = archive_snapshot(account, ArchiveAccess {})
+        provide { RecordQueries } {
+            let result = script_memory_query(archive, "select seq from events order by seq desc")
+            let payload = bw.text(result, "output")
+            let rows = bw.items(bw.raw(payload, "rows"))
+            assert bw.flag(result, "ok") && bw.flag(payload, "truncated") && rows.len() == 100
+            assert bw.num(rows[0], "seq") == 103 && bw.num(rows[99], "seq") == 4
+            let exact = script_memory_query(archive, "select seq from events limit 100")
+            assert bw.flag(exact, "ok") && !bw.flag(bw.text(exact, "output"), "truncated")
+            let wide = script_memory_query(archive, "select repeat('x', 32000) as big from events limit 1")
+            assert bw.flag(wide, "ok")
+            assert bw.text(bw.at(bw.raw(bw.text(wide, "output"), "rows"), 0), "big") == "x".repeat(32000)
+            let missing = script_memory_query(archive, "select * from unknown")
+            assert !bw.flag(missing, "ok") && bw.text(missing, "output").contains("SQL error")
+            let events = QueryStats.events()
+            assert events.len() == 4 && bw.num(events[0], "rows") == 100 && bw.flag(events[0], "truncated")
+            assert !bw.flag(events[3], "ok") && bw.num(events[3], "rows") == 0 && has(events[3], "error")
+        }
+    }
+}
+
+priv fn query_sample() -> MemoryArchive {
+    MemoryArchive {
+        denied: false,
+        memories: [
+            r#"{"id":"a","scope_key":"user","text":"first","topic":"theme","updated_at":5}"#,
+            r#"{"id":"b","scope_key":"project:p","text":"12","topic":"billing","updated_at":20}"#,
+            r#"{"id":"c","scope_key":"user","text":"42","topic":"theme","updated_at":40}"#,
+            r#"{"id":"d","scope_key":"user","text":"last","topic":"theme","updated_at":1}"#
+        ]
+    }
+}
+
+test "Memory SQL projects only the requested rows after ordering and offset" {
+    provide { std.sys.Host } {
+        let archive = query_sample()
+        let page = sql_rows(archive, "SELECT text::int AS n FROM memories OFFSET 1 LIMIT 2")
+        assert page == [r#"{"n":12}"#, r#"{"n":42}"#]
+        let sorted = sql_rows(archive, "SELECT text::int AS n FROM memories ORDER BY updated_at DESC LIMIT 2")
+        assert sorted == [r#"{"n":42}"#, r#"{"n":12}"#]
+        let inner = sql_rows(archive, "SELECT * FROM (SELECT text::int AS n FROM memories ORDER BY updated_at DESC LIMIT 1 OFFSET 1) page")
+        assert inner == [r#"{"n":12}"#]
+        assert sql_rows(archive, "SELECT text::int AS n FROM memories LIMIT 0").is_empty()
+        assert sql_rows(archive, "SELECT id FROM memories OFFSET 18446744073709551615").is_empty()
+        assert refused(run_memory_sql(archive, "SELECT text::int FROM memories LIMIT 1")).contains("integer")
+        assert refused(run_memory_sql(archive, "SELECT text FROM memories ORDER BY 2 LIMIT 0")).contains("position")
+    }
+}
+
+test "Memory SQL group validation checks output and ordering keys even for empty input" {
+    provide { std.sys.Host } {
+        let archive = query_sample()
+        let grouped = sql_rows(archive, "SELECT upper(topic) AS label, count(*) AS n FROM memories GROUP BY topic ORDER BY n DESC LIMIT 1")
+        assert grouped == [r#"{"label":"THEME","n":3}"#]
+        assert sql_rows(archive, "SELECT count(*) AS n FROM memories WHERE id='missing'") == [r#"{"n":0}"#]
+        assert sql_rows(archive, "SELECT topic FROM memories WHERE id='missing' GROUP BY topic").is_empty()
+        for query in [
+            "SELECT id, count(*) FROM memories",
+            "SELECT text FROM memories GROUP BY scope_key",
+            "SELECT id FROM memories WHERE id='missing' GROUP BY topic LIMIT 0",
+            "SELECT topic FROM memories GROUP BY topic ORDER BY updated_at",
+            "SELECT count(*) || text FROM memories"
+        ] { assert refused(run_memory_sql(archive, query)).contains("GROUP BY") }
+    }
+}
+
+test "Memory SQL distinctness and union ordering precede pagination" {
+    provide { std.sys.Host } {
+        let archive = query_sample()
+        let distinct = sql_rows(archive, "SELECT DISTINCT topic AS label FROM memories ORDER BY topic ASC OFFSET 1 LIMIT 1")
+        assert distinct == [r#"{"label":"theme"}"#]
+        let union = sql_rows(archive, "SELECT id FROM memories UNION ALL SELECT 'x' AS id ORDER BY id DESC OFFSET 1 LIMIT 2")
+        assert union == [r#"{"id":"d"}"#, r#"{"id":"c"}"#]
+        assert refused(run_memory_sql(archive, "SELECT DISTINCT topic FROM memories ORDER BY updated_at")).contains("DISTINCT")
+        assert refused(run_memory_sql(archive, "SELECT id FROM memories LIMIT 1 LIMIT 2")).contains("Unexpected input")
+        assert refused(run_memory_sql(archive, "SELECT id FROM memories OFFSET 1 OFFSET 2")).contains("Unexpected input")
+    }
+}
+
+test "A limited memory query can return a wide projection from a long history" {
+    provide { std.sys.Host } {
+        let archive = MemoryArchive { denied: false }
+        for i in 0..512 { archive.memories.push("{\"updated_at\":$i}") }
+        let query = "SELECT updated_at, repeat('w', 70000) AS value FROM memories ORDER BY updated_at DESC LIMIT 1 OFFSET 10"
+        let rows = sql_rows(archive, query)
+        assert rows.len() == 1 && bw.num(rows[0], "updated_at") == 501
+        assert bw.text(rows[0], "value") == "w".repeat(70000)
+        let unpaged = sql_rows(archive, "SELECT count(*) AS n FROM (SELECT updated_at FROM memories) AS all_rows")
+        assert unpaged == [r#"{"n":512}"#]
+    }
+}

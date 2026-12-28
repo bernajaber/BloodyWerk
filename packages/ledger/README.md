@@ -21,9 +21,10 @@ A single such attempt costs $4.50. Check `saved` before assuming it reached disk
 | --- | --- | --- |
 | `row(thread_id, model, feature, usage, price, duration_ms)` | One v1 `UsageRecord` with captured rates, cost, start and end times | Clock |
 | `record(root, row)` | Boolean indicating successful validation and append | Fs, Clock |
+| `record_with_spend(root, row, listener)` | Same append, with a local callback receiving the thread spend and canonical call after a successful owned write | Fs, Clock |
 | `rows(root, thread_id)` | Array of v1 records for that thread, in month and append order. An empty ID selects unowned calls | Fs |
 | `total(rows_json)` | CLI result v1 usage object | None |
-| `spend(root, thread_id)` | Host `ThreadSpend` or JSON `null` | Fs |
+| `spend(root, thread_id)` | Host `ThreadSpend` or JSON `null` | Fs, Clock |
 | `call_usage(report)` | AI SDK v4 token report converted to `CallUsage` or `null` | None |
 | `model_price(catalog, config)` | Validated current `ModelPrice` or `null` | None |
 
@@ -50,10 +51,11 @@ Both reports separate thread, project, bot, feature, model, subscription and app
 ### Storage and migration
 
 - `usage/YYYY-MM.jsonl` holds canonical, single-line records. Writers take an exclusive file lock, append without truncating, and flush the descriptor. Readers take a shared lock and scan in 64 KiB blocks. Invalid, unsupported or oversized lines are skipped independently. An interrupted final line is separated before the next append. Rows are limited to 1 MiB. Reader APIs return readable history if an individual file cannot be opened.
-- `usage-cache/YYYY-MM.json` is a disposable monthly summary. It is written atomically with `bw.save` and invalidated by stream metadata changes, local offset changes or a backwards clock jump beyond its retained hours. The historical source remains the JSONL file. A thread's detailed spend is computed directly from matching records.
+- `usage-cache/YYYY-MM.json` is a disposable monthly summary of daily and hourly buckets and per-thread spend. It is written atomically with `bw.save` and invalidated by stream metadata changes, local offset changes or a backwards clock jump beyond its retained hours. Missing hourly or spend data triggers a rebuild. Detailed `rows` still come from the JSONL file.
 - Dates use the supplied clock's historical zone offset, with UTC as fallback when the clock cannot resolve a zone. Millisecond timestamps must fit Blood's nonnegative signed-nanosecond range. Counters saturate at `u64` limits. Costs use IEEE-754 doubles, as in Werk.
 - `thread_usage(meta, events)` reconstructs turn-day groups from supplied snapshots, excluding inherited turns. `legacy_rows(meta, events, models)` and `dream_rows(dreams, models)` produce approximate v1 rows at base rates. The models object maps each settings ID to `{modelId, modelName, apiModel, providerId, price}`. Missing descriptors keep the original IDs and unknown rates. The host supplies these snapshots explicitly.
-- Pass the combined array once to `import_legacy(root, records_json)`. It groups writes by month and publishes `usage/imported.json` after success. A retry with the same snapshot subtracts already persisted occurrences and preserves legitimate duplicates. `stamp_bot(row, bots, thread)` optionally applies project, conversation or `privateTo` ownership before recording. The host controls migration, bot lookup and live event delivery.
+- `import_legacy(root, records_json)` accepts an explicit batch. The host uses `import_once(root, snapshot)` to read historical workspace steps and legacy dreaming only on first access, under a profile import lock. Threads already metered by a native agent or memory call are excluded from transcript reconstruction. The importer groups writes by month and publishes `usage/imported.json` after success. A retry with the same snapshot subtracts already persisted occurrences and preserves legitimate duplicates.
+- Host calls retain their selected model name and known bot owner at write time. `ownership(bots, threads)` builds an accounting lookup for older rows from local project, conversation and `privateTo` bindings. This fallback is applied when reading a report and never overwrites a stamped owner or grants access. The optional spend listener is scoped to a recording call. The desktop refreshes its own reports through the two RPCs.
 
 ## Privacy boundaries
 
@@ -64,6 +66,8 @@ Local telemetry starts **off**. The host applies an explicit `updateSettings` ch
 `telemetry_enabled(root)` and `telemetry_counts(root)` inspect this state. `track(root, event, properties)` accepts the upstream event catalogue. `capture_error(root, error, context)` and `observe_model(root, observation)` count unexpected errors by source, filtering expected provider, network, authentication, cancellation and quota failures. Only recognized counter names and integer totals are retained in `telemetry/local.json`, with an optional consent flag. No free text, event times, IDs, paths, prompts, arguments, replies or stack traces are stored. Disabled or rejected events return false.
 
 After a saved turn appends its events, the host counts new tool completions and consumed approval responses. A denial before execution has no execution time. A remembered permission counts only after the host saves the reviewed rule. Wrapped app tools and granted MCP calls retain their original provider arguments in conversation history. The local counters accept canonical built-in names and fixed categories, outcomes and invocation types. Custom servers, model routes and individual MCP or mod tool names never become counter keys. `track_batch` validates a whole batch before replacing the totals once under the profile lock.
+
+The host also counts successful task, mod, page comment, script, scratchpad and bot actions. It skips polling and rejected operations. Thread and worktree creation totals distinguish user, agent, bot and import sources. A new board conversation has its own source. Moving an existing thread onto a board or editing a bot adds no creation count. The only placement counters describe a thread with a worktree and a local worktree. Import batches count each newly registered checkout once. Branch names, locations, titles, provider IDs and action payloads stay out of the counter file.
 
 `scrub_string`, `scrub_properties`, `scrub_error` and `unlink_properties` are pure inspection helpers. They redact recognizable secrets and addresses, filter sensitive keys recursively, and restrict anonymous interview properties. String matching is best effort. The counter store and feedback preview independently restrict what can be retained. `linux_release` and `os_info` derive coarse OS and distribution hints from supplied data without reading system configuration.
 

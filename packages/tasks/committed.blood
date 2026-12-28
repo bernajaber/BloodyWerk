@@ -1,0 +1,117 @@
+/// The workspace owns conversation history. An ordinary host turn supplies
+/// just its committed sequence, event types, status and optional handing bot.
+/// Store the delivery cursor and resulting trigger work in one transaction.
+namespace tasks
+
+priv fn workspace_cursor(input: str) -> str fails { Error } {
+    let cursor = bw.raw(input,"workspaceCursor")
+    if cursor == "null" { return "null" }
+    let _ = id_arg(bw.raw(cursor,"epoch"))?
+    let _ = number(bw.raw(cursor,"seq"),"workspace revision",1,9_007_199_254_740_991)?
+    copy_fields("{}",cursor,["epoch","seq"])
+}
+
+priv fn older_cursor(incoming: str, saved: str) -> bool {
+    let epoch = bw.text(incoming,"epoch")
+    !epoch.is_empty() && epoch == bw.text(saved,"epoch") && bw.num(incoming,"seq") < bw.num(saved,"seq")
+}
+
+priv fn ordinary_thread(db: State, row: str) -> bool {
+    if bw.flag(row,"deleted") || bw.flag(row,"review") || bw.flag(row,"botProject") || bw.text(row,"origin") == "bot" ||
+        bw.raw(row,"reviewOf") != "null" || bw.raw(row,"privateTo") != "null" || bw.raw(row,"automationId") != "null" ||
+        bw.text(row,"placement") == "cloud" { return false }
+    let project = bw.text(row,"projectId")
+    let id = bw.text(row,"id")
+    for bot in db.bots {
+        if (!id.is_empty() && bw.text(bot,"threadId") == id) ||
+            (!project.is_empty() && bw.text(bot,"projectId") == project) { return false }
+    }
+    true
+}
+
+/// A concurrent catalog refresh can observe the archive before the host
+/// delivers its receipt. Either path may win, but both use this same marker.
+priv fn notify_archive(mut db: State, key: str, now: u64) needs { std.sys.Random } fails { Error } {
+    let meta = thread_meta(db,key)
+    if !archived(meta) || !ordinary_thread(db,meta) || bw.flag(meta,"archiveNotified") { return }
+    upsert(mut db.threads,bw.put(meta,"archiveNotified","true"))
+    thread_event(mut db,key,"thread.archived","","",now)?
+}
+
+priv fn turn_change(mut db: State, key: str, change: str, now: u64) needs { std.sys.Random } fails { Error } {
+    let meta = thread_meta(db,key)
+    let kind = one_of(change,"type",["turn.started","approval.request","turn.finished"])?
+    let seq = number(bw.raw(change,"seq"),"event sequence",0,9_007_199_254_740_991)?
+    if seq < bw.num(meta,"deliveredNext") { return }
+    // Do not include a previous dispatch's answer in a foreground notice.
+    meta = bw.put(without(meta,["last","summary"]),"deliveredNext","${seq+1}")
+    if kind == "turn.started" {
+        let first = bw.flag(change,"first") && !bw.flag(meta,"started")
+        meta = bw.put(meta,"started","true")
+        if !bw.flag(change,"resume") {
+            optional_string(change,"fromId",1,200)?
+            meta = bw.put(meta,"foregroundAsker",bw.q(bw.text(change,"fromId")))
+        }
+        upsert(mut db.threads,meta)
+        if first { thread_event(mut db,key,"thread.created","","",now)? }
+        return
+    }
+    upsert(mut db.threads,meta)
+    if kind == "approval.request" {
+        let action = if bw.flag(change,"question") { "question" } else { "approval" }
+        thread_event(mut db,key,"thread.needs-you",action,"",now)?
+        return
+    }
+    let status = one_of(change,"status",["completed","cancelled","failed","interrupted","step-limit","context-full"])?
+    thread_event(mut db,key,"thread.finished",status,"",now)?
+    if status == "completed" && find_row(db.cards,"threadId",key) != "null" {
+        // The round is scoped to this card and this committed turn. The
+        // regular board path holds active rounds and queues one check-in.
+        let turn = "{\"id\":\"turn-$seq\",\"taskThreadId\":${bw.q(key)}}"
+        start_review(mut db,turn,now)?
+    }
+}
+
+priv fn committed_action(mut db: State, input: str, now: u64) -> str needs { std.sys.Random } fails { Error } {
+    let action = one_of(input,"action",["turn","archive","restore"])?
+    let cursor = workspace_cursor(input)?
+    if cursor == "null" { fail bad("Missing workspace revision.") }
+    let rows = list(bw.raw(input,"threads"),"threads",10000)?
+    let changes = list(get_or(input,"changes","[]"),"changes",100)?
+    if action == "turn" && (rows.len() != 1 || changes.is_empty()) { fail bad("Expected a committed turn.") }
+    let catalog = bw.raw(db.config,"workspaceCursor")
+    let refreshed = older_cursor(cursor,catalog)
+    let latest = if refreshed { catalog } else { cursor.clone() }
+    for source in rows {
+        let id = id_arg(bw.raw(source,"id"))?
+        let _ = id_arg(bw.raw(source,"projectId"))?
+        let prior = thread_meta(db,id)
+        if bw.flag(prior,"deleted") || older_cursor(cursor,bw.raw(prior,"workspaceCursor")) { continue }
+        let fields = copy_fields("{}",source,["id","projectId","title","worktreeId","status","placement","updatedAt","nextSeq",
+            "archivedAt","lastTurnStatus","startedBy","review","reviewOf","privateTo","automationId","botProject","unread","failed"])
+        if bw.text(fields,"placement") != "local" || !ordinary_thread(db,fields) || !ordinary_thread(db,prior) { continue }
+        let next = number(bw.raw(fields,"nextSeq"),"thread sequence",0,9_007_199_254_740_992)?
+        // A refresh can win the task lock after another thread advances the
+        // workspace. Keep the newer metadata and deliver the original event
+        // only if its conversation still has the same committed sequence.
+        if refreshed && (bw.raw(prior,"workspaceNext") != bw.raw(fields,"nextSeq") ||
+            bw.text(prior,"projectId") != bw.text(fields,"projectId") ||
+            bw.raw(prior,"archivedAt") != bw.raw(fields,"archivedAt")) { continue }
+        if action == "turn" {
+            if bw.text(input,"threadId") != id || bw.text(input,"projectId") != bw.text(fields,"projectId") ||
+                bw.num(input,"nextSeq") != next || next <= bw.num(prior,"deliveredNext") { continue }
+        } else if (action == "archive") != archived(fields) { continue }
+        let key = remember_thread(mut db,id,bw.text(fields,"projectId"),now)
+        let row = if refreshed { prior } else { context_thread(fields,thread_meta(db,key))? }
+        row = bw.put(row,"workspaceCursor",latest)
+        row = bw.put(row,"workspaceThreadId",bw.q(id))
+        upsert(mut db.threads,row)
+        if action == "archive" { notify_archive(mut db,key,now)? }
+        if action != "turn" { continue }
+        for change in changes {
+            if bw.num(change,"seq") >= next { fail bad("The event is outside the committed turn.") }
+            turn_change(mut db,key,change,now)?
+        }
+    }
+    "null"
+}

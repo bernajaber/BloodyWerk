@@ -1,7 +1,7 @@
 #Requires -Version 7.4
 [CmdletBinding()]
 param(
-    [ValidateSet('all', 'cli', 'desktop', 'web')][string]$Target = 'all',
+    [ValidateSet('all', 'cli', 'desktop', 'web', 'parity')][string]$Target = 'all',
     [switch]$Dev,
     [switch]$Offline,
     [switch]$Regression
@@ -27,10 +27,10 @@ function Enable-WindowsBuildTools {
     if (!$clang) {
         $clang = Join-Path $env:ProgramFiles 'LLVM/bin/clang.exe'
         if (!(Test-Path -LiteralPath $clang -PathType Leaf)) {
-            $clang = (Get-Command clang.exe -CommandType Application -ErrorAction Stop).Source
+            $clang = (Get-Command clang.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         }
     }
-    $env:BLOOD_CC = (Get-Command $clang -CommandType Application -ErrorAction Stop).Source
+    $env:BLOOD_CC = (Get-Command $clang -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $llvm = Split-Path -Parent $env:BLOOD_CC
     $lld = Join-Path $llvm 'lld-link.exe'
     if (!(Test-Path -LiteralPath $lld -PathType Leaf)) { throw "Missing $lld. Install Clang and LLD together." }
@@ -44,7 +44,7 @@ function Enable-WindowsBuildTools {
 
 # Blood 0.0.25 scans all preprocessed external headers for inline assembly.
 # Clang's Windows SDK headers include __asm__ even for the stock UI packages.
-# Use the official --emit ir bootstrap for the two targets that link Blood UI.
+# Use the official --emit ir bootstrap for targets that link Blood UI.
 function New-DesktopBootstrap([string]$Directory) {
     $seed = Join-Path $Directory 'bootstrap.ps1'
     Assert-FileHash $seed '5884f851dd646af4ac18c16d29f98e06629b3a32876b9828eea95c5d7b59cab9'
@@ -117,7 +117,7 @@ try {
     [void][IO.Directory]::CreateDirectory($Bin)
     if ($Regression) {
         $env:BLOOD_NO_VERDICT_CACHE = '1'
-        & $Blood --frozen check werkcli.main desktop.main desktop.verify.main web.main
+        & $Blood --frozen check werkcli.main desktop.main desktop.verify.main desktop.ui_evidence.main web.main
         & $Blood --frozen test --engine native packages/bw packages/protocol packages/winfiles @(
             'packages/sandbox/host_paths_tests.blood', 'packages/files/host_paths_tests.blood',
             'apps/web/boundary_tests.blood', 'apps/web/views_tests.blood', 'apps/web/http_tests.blood',
@@ -127,6 +127,13 @@ try {
     if ($Target -in 'all', 'cli', 'desktop') { Build-Werk 'werkcli.main' (Join-Path $Bin 'werk.exe') }
     if ($Target -in 'all', 'desktop') { Build-Werk 'desktop.main' (Join-Path $Bin 'BloodyWerk.exe') }
     if ($Target -in 'all', 'web') { Build-Werk 'web.main' (Join-Path $Bin 'bloodywerk-web.exe') }
-    if ($Regression) { Build-Werk 'desktop.verify.main' (Join-Path $Repo 'build/windows/verify-desktop.exe') }
+    if ($Regression) {
+        Build-Werk 'desktop.verify.main' (Join-Path $Repo 'build/windows/verify-desktop.exe')
+        Build-Werk 'desktop.ui_evidence.main' (Join-Path $Repo 'build/windows/verify-ui.exe')
+    }
+    if ($Target -eq 'parity') {
+        Build-Werk 'pairwerk.windows.main' (Join-Path $Repo 'build/windows/pairwerk-windows.exe')
+        Build-Werk 'parityreport.main' (Join-Path $Repo 'build/windows/parityreport.exe')
+    }
     Assert-FileHash $lock $digest
 } finally { Pop-Location }

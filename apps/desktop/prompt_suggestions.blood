@@ -1,0 +1,147 @@
+/// The graphical process outlives its CLI workers. Keep one volatile result
+/// per thread, and fence every reply by both turn sequence and request serial.
+namespace desktop
+
+@derive(Copy, Eq)
+priv enum SuggestionPhase { Unseen, Pending, Shown }
+
+priv struct PromptGuess {
+    phase: SuggestionPhase
+    next: u64
+    serial: u64
+    model: str = ""
+    stamp: str = ""
+    deadline: u64 = 0
+    text: str = ""
+    sent_past: str = ""
+}
+
+priv struct PromptSuggestions {
+    rows: Map<str,PromptGuess> = Map.new()
+    serial: u64 = 0
+    consent: str = ""
+    changed: bool = false
+    saving: bool = false
+    composing: bool = false
+    transient: bool = false
+}
+
+priv fn prompt_target(s: State, model: str) -> Option<bw.PromptRoute> {
+    if s.startup.smoke || s.waiting_settings || !bw.flag(s.settings,"promptSuggestions") { return .None }
+    bw.prompt_route(s.settings,model,if s.eligible { s.confirmed_plan.clone() } else { "" })
+}
+
+priv fn prompt_approved(s: State, model: str) -> Option<bw.PromptRoute> {
+    if s.composer.suggestions.consent.is_empty() || s.composer.suggestions.saving { return .None }
+    let .Some(target) = prompt_target(s,model) else { return .None }
+    if target.stamp == s.composer.suggestions.consent { .Some(target) } else { .None }
+}
+
+priv fn forget_suggestion(mut s: State, thread: str) {
+    let _ = s.composer.suggestions.rows.remove(thread)
+    s.queue.retain { req => req.purpose != .Suggestion || req.context != thread }
+}
+
+priv fn suggestion_sent(mut s: State) {
+    let thread = s.thread_id.clone()
+    let old = s.composer.suggestions.rows.lookup(thread)
+    forget_suggestion(mut s,thread)
+    if old is .Some(item) && !item.text.is_empty() {
+        item.sent_past = item.text.clone()
+        s.composer.suggestions.rows.insert(thread,move item)
+    }
+    s.composer.suggestions.transient = !s.base_url.is_empty()
+}
+
+priv fn suggestion_finished(mut s: State, thread: str, data: str) {
+    if thread.is_empty() { return }
+    forget_suggestion(mut s,thread)
+    if bw.text(data,"status") != "completed" || s.composer.suggestions.transient { return }
+    let .Some(target) = prompt_approved(s,s.run_model) else { return }
+    let events = bw.items(bw.raw(data,"events"))
+    if events.is_empty() { return }
+    let row = events[events.len()-1]
+    if bw.text(row,"type") != "turn.finished" || bw.text(row,"status") != "completed" || bw.flag(row,"withdrawn") { return }
+    let .Ok(seq) = (try std.json.decode<u64>(bw.raw(row,"seq"))) else { return }
+    s.composer.suggestions.serial += 1
+    s.composer.suggestions.rows.insert(thread.clone(),PromptGuess {
+        phase: .Unseen, next: seq.saturating_add(1), serial: s.composer.suggestions.serial,
+        model: s.run_model.clone(), stamp: target.stamp
+    })
+}
+
+priv fn suggestion_live(s: State, req: Request) -> bool {
+    let .Some(item) = s.composer.suggestions.rows.get_view(req.context) else { return false }
+    item.phase == .Pending && item.serial == req.run && item.deadline > s.now &&
+        bw.flag(s.settings,"promptSuggestions") && item.stamp == s.composer.suggestions.consent
+}
+
+priv fn suggestion_pulse(mut s: State) -> bool {
+    if s.composer.suggestions.rows.is_empty() { return false }
+    if !bw.flag(s.settings,"promptSuggestions") {
+        s.composer.suggestions.rows.clear()
+        s.queue.retain { req => req.purpose != .Suggestion }
+        return true
+    }
+    let stale: Vec<str> = []
+    s.composer.suggestions.rows.for_each { thread, item =>
+        if item.phase == .Pending && s.now >= item.deadline { stale.push(thread.clone()) }
+    }
+    for id in stale { forget_suggestion(mut s,id) }
+    let changed = !stale.is_empty()
+    if !has_chat(s) || s.waiting_session || s.cwd.is_empty() || s.dialog != .Closed || pending_approval(s) ||
+        (s.running && in_run(s)) { return changed }
+    let .Some(item) = s.composer.suggestions.rows.lookup(s.thread_id) else { return changed }
+    if item.phase != .Unseen { return changed }
+    let .Some(target) = prompt_approved(s,item.model) else { return changed }
+    if target.stamp != item.stamp { return changed }
+    item.phase = .Pending
+    item.deadline = s.now.saturating_add(30000)
+    let args = "[${bw.q(s.thread_id)},${item.next},${bw.q(item.stamp)},${bw.q(target.plan)}]"
+    s.queue.push(Request {
+        purpose: .Suggestion, method: "suggestNextPrompt", args, context: s.thread_id.clone(),
+        run: item.serial, cwd: s.cwd.clone(), revision: s.revision, optional: true
+    })
+    s.composer.suggestions.rows.insert(s.thread_id.clone(),move item)
+    true
+}
+
+priv fn suggestion_text(body: str) -> str {
+    let text = bw.text(body,"promptSuggestion")
+    if text.trim_view().is_empty() || text.contains("\0") || attachments_units(text) > 1000 { return "" }
+    text
+}
+
+priv fn suggestion_reply(mut s: State, req: Request, envelope: str) {
+    if !suggestion_live(s,req) { return }
+    let .Some(item) = s.composer.suggestions.rows.remove(req.context) else { return }
+    if !bw.flag(envelope,"ok") || prompt_approved(s,item.model).is_none() { return }
+    let body = bw.raw(envelope,"value")
+    if bw.text(body,"threadId") != req.context || bw.num(body,"nextSeq") != item.next { return }
+    item.text = suggestion_text(body)
+    if item.text.is_empty() { return }
+    item.phase = .Shown
+    s.composer.suggestions.rows.insert(req.context.clone(),move item)
+}
+
+/// A fresh one-shot getSession returns null, even if a local CLI suggestion
+/// for this exact sequence is waiting. Only a newer session supersedes it.
+priv fn suggestion_session(mut s: State, body: str) {
+    let thread = s.thread_id.clone()
+    if thread.is_empty() || bw.text(body,"threadId") != thread || !bw.keys(body).contains("promptSuggestion") { return }
+    let next = bw.num(body,"nextSeq")
+    let text = suggestion_text(body)
+    let sent_past = ""
+    if s.composer.suggestions.rows.get_view(thread) is .Some(old) {
+        if next < old.next { return }
+        if next == old.next && !old.stamp.is_empty() && text.is_empty() && bw.text(body,"status") == "idle" { return }
+        if !text.is_empty() && old.sent_past == text && next == old.next { sent_past = text.clone() }
+    }
+    forget_suggestion(mut s,thread)
+    if text.is_empty() || !bw.flag(s.settings,"promptSuggestions") || bw.text(body,"status") != "idle" ||
+        (s.running && in_run(s)) { return }
+    s.composer.suggestions.serial += 1
+    s.composer.suggestions.rows.insert(thread,PromptGuess {
+        phase: .Shown, serial: s.composer.suggestions.serial, text, next, sent_past
+    })
+}

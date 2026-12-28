@@ -1,0 +1,144 @@
+/// Worktree copy patterns apply only to paths that Git lists as ignored files.
+/// A directory collapsed by ls-files --directory is never walked.
+namespace gitops
+
+priv struct CopyRule {
+    include: bool
+    anchored: bool
+    directory: bool
+    glob: Vec<u16>
+}
+
+priv fn copy_rules(patterns: Vec<str>) -> Vec<CopyRule> {
+    let rules: Vec<CopyRule> = []
+    for raw in patterns {
+        let p = raw.trim()
+        if p == "" || p.starts_with("#") { continue }
+        let include = !p.starts_with("!")
+        let directory = p.ends_with("/")
+        let end = p.len()
+        while end > 0 && p.byte(end - 1) == '/' { end -= 1 }
+        let start: u64 = if include { 0 } else { 1 }
+        if end <= start { continue }
+        let body = p[start..end]
+        let anchored = body.contains("/")
+        let glob = if body.starts_with("/") { body[1..] } else { body }
+        rules.push(CopyRule { include, anchored, directory, glob: std.utf16.utf8_to_utf16(glob) })
+    }
+    rules
+}
+
+// Each bit marks an offset reached after the pattern so far. Single stars
+// stop at a slash. Double stars cross folders, and **/ can match no folder.
+// UTF-16 makes '?' consume the same single unit as the pinned renderer.
+priv fn copy_match(rule: CopyRule, path: Vec<u16>) -> bool {
+    let n = path.len()
+    let reached = Vec.filled<bool>(n + 1, false)
+    reached[0] = true
+    if !rule.anchored {
+        for j in 0..n { if path[j] == '/' { reached[j + 1] = true } }
+    }
+    let i: u64 = 0
+    while i < rule.glob.len() {
+        let c = rule.glob[i]
+        i += 1
+        if c == '*' {
+            let deep = i < rule.glob.len() && rule.glob[i] == '*'
+            if deep { i += 1 }
+            let folders = deep && i < rule.glob.len() && rule.glob[i] == '/'
+            if folders { i += 1 }
+            let possible = false
+            for j in 0..n {
+                let unit = path[j]
+                possible = possible || reached[j]
+                if (unit == '/' && !(deep && rule.anchored))
+                    || (deep && (unit == 10 || unit == 13 || unit == 0x2028 || unit == 0x2029)) {
+                    possible = false
+                }
+                if possible && (!folders || unit == '/') { reached[j + 1] = true }
+            }
+        } else {
+            let j = n
+            while j > 0 {
+                let unit = path[j - 1]
+                reached[j] = reached[j - 1] && (if c == '?' { unit != '/' } else { unit == c })
+                j -= 1
+            }
+            reached[0] = false
+        }
+    }
+    for j in 0..n { if path[j] == '/' && reached[j] { return true } }
+    !rule.directory && reached[n]
+}
+
+priv fn include_ignored(rules: Vec<CopyRule>, path: str) -> bool {
+    let units = std.utf16.utf8_to_utf16(path)
+    let i = rules.len()
+    while i > 0 {
+        i -= 1
+        if copy_match(rules[i], units) { return rules[i].include }
+    }
+    false
+}
+
+// Keep a partial copy private and never replace a file that arrived with
+// the target branch. The source and destination must be independent files.
+priv fn publish_copy(source: str, target: str, tmp: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let input = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move input)
+    let before = std.sys.Fs.stat_fd(input)?
+    if !(before.kind is .File) || before.nlink > 1 { fail problem("Expected an ordinary ignored file.") }
+    let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600)?
+    defer { std.sys.Fs.remove(tmp) ?? () }
+    defer std.sys.Fs.close_quiet(move output)
+    let buffer = std.bytes.Bytes.with_capacity(65536)
+    let offset: u64 = 0
+    while offset < before.len {
+        buffer.clear()
+        let size = std.sys.Fs.read_at(input, offset, std.num.min(before.len - offset, 65536), mut buffer)?
+        if size == 0 { fail problem("The source changed while copying.") }
+        std.sys.Fs.write_all(output, buffer.view_of())?
+        offset += size
+    }
+    let after = std.sys.Fs.stat_fd(input)?
+    if after.len != before.len || after.changed.ns != before.changed.ns { fail problem("The source changed while copying.") }
+    std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(target)) catch {
+        std.sys.IoError { kind: .Exists, .. } => return,
+        e => fail e,
+    }
+}
+
+priv fn copy_one(here: Repo, dest: Repo, rel: str, pre: str)
+    needs { std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+    let path = "$pre$rel"
+    guard_path(here, rel)?
+    guard_path(dest, path)?
+    let source = "${here.dir}/$rel"
+    let target = "${dest.dir}/$path"
+    if exists(target) { return }
+    if !(std.sys.Fs.stat(source)?.kind is .File) { fail problem("Expected an ordinary ignored file.") }
+    let parent = std.path.parent(target) catch { NotFound => fail problem("Missing worktree folder.") }
+    std.sys.Fs.make_dir_all(parent)?
+    guard_path(dest, path)?
+    publish_copy(source, target, "$parent/.werk-copy-${fresh_id()?}")?
+}
+
+priv fn copy_ignored(here: Repo, tree: Tree, patterns: Vec<str>) needs { Access } fails { Problem } {
+    let rules = copy_rules(patterns)
+    let enabled = for rule in rules { if rule.include { break true } } else { false }
+    if !enabled { return }
+    let paths = records(git(here, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?)
+    let selected = paths.filter { rel => !rel.ends_with("/") && include_ignored(rules, rel) }
+    if selected.is_empty() { return }
+    let _ = verify_tree(checkouts(here)?, tree)?
+    let pre = prefix(here)?
+    let dest = repo(tree.path)
+    let failed: u64 = 0
+    for rel in selected {
+        copy_one(here, dest, rel, pre) catch {
+            Problem { .. } => { failed += 1 }
+            std.sys.IoError { .. } => { failed += 1 }
+        }
+    }
+    if failed > 0 { fail problem("Could not safely copy $failed ignored file(s).") }
+}

@@ -12,6 +12,7 @@ priv const TIMEOUT_MS: u64 = 30000
 priv struct Peer {
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
     tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    batch: EventBatch = EventBatch {}
     frame: Frame = Frame {}
     sent: u64 = 0
     deadline: u64 = 0
@@ -78,6 +79,13 @@ priv fn response_ready(mut peer: Peer, move reply: Response, now: u64, mut pushe
     serialize(mut peer.tx, peer.frame.request, move reply)
 }
 
+/// Count only unexpected route failures. No error strings, request data,
+/// paths or account identifiers are retained, logged or exported.
+priv fn http_failure(mut state: State, err: Problem) -> Response {
+    if err.status == 500 && state.http_failures < MAX_SAFE_INTEGER { state.http_failures += 1 }
+    answer_error(err)
+}
+
 priv fn receive(config: Config, mut state: State, fd: std.os.Fd, mut peer: Peer, now: u64, mut pushes: Vec<Push>)
     needs { DataIO, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc, Dispatch, OAuthTransport }
 {
@@ -89,23 +97,24 @@ priv fn receive(config: Config, mut state: State, fd: std.os.Fd, mut peer: Peer,
         }
     }
     if n == 0 || peer.stream || peer.turn_ticket != "" { peer.closing = true; return }
-    let answer = read_frame(config, mut state, mut peer, now) catch { e => .Some(answer_error(e)) }
+    let answer = read_frame(config, mut state, mut peer, now) catch { e => .Some(http_failure(mut state, e)) }
     if move answer is .Some(reply) { response_ready(mut peer, move reply, now, mut pushes) }
 }
 
 priv fn deliver(config: Config, registry: Registry, mut peer: Peer, pushes: Vec<Push>, now: u64) {
-    let req = peer.frame.request
-    let .Some(who) = usable(config, registry, req.bearer_hash) else { peer.closing = true; return }
-    let sync_stream = req.path == "/api/sync/events"
+    if peer.closing { stop_stream(mut peer); return }
+    let .Some(who) = usable(config, registry, peer.frame.request.bearer_hash) else { stop_stream(mut peer); return }
+    let sync_stream = peer.frame.request.path == "/api/sync/events"
+    let open = param(peer.frame.request.query, "threadId")
+    if !peer.batch.rows.is_empty() {
+        if peer.batch.account != who.account || sync_stream { stop_stream(mut peer); return }
+        if batch_delay(peer.batch, now) == 0 { flush_batch(mut peer) }
+    }
     for event in pushes {
         if event.sync != sync_stream || event.account != who.account { continue }
-        if sync_stream && req.origin != "" && event.origin == req.origin { continue }
-        if peer.tx.len() + event.payload.len() + 8 > STREAM_LIMIT {
-            // A reconnecting client asks for its missed changes with the last applied cursor.
-            peer.closing = true
-            return
-        }
-        peer.tx.push_str("data: ${event.payload}\n\n")
+        if sync_stream && peer.frame.request.origin != "" && event.origin == peer.frame.request.origin { continue }
+        queue_notice(mut peer, event, open, now)
+        if peer.closing { return }
     }
     if now >= peer.deadline {
         if peer.blocked { peer.closing = true; return }
@@ -182,7 +191,7 @@ priv fn accept_peers(listener: std.os.Fd, mut sockets: Vec<Option<std.os.Fd>>, m
 
 priv fn buffered(peers: Vec<Peer>) -> u64 {
     let total: u64 = 0
-    for peer in peers { total += peer.rx.len() + peer.frame.decoded.len() + peer.tx.len() }
+    for peer in peers { total += peer.rx.len() + peer.frame.decoded.len() + peer.tx.len() + peer.batch.rows.len() }
     total
 }
 
@@ -193,10 +202,12 @@ priv fn poll_once(
     fails { std.sys.IoError }
 {
     let events: Vec<std.sys.PollEvent> = []
-    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
+    let wait = if state.notices.is_empty() { batch_wait(peers, bw.now(), timeout_ns) } else { 0 }
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait)) catch {
         e => { if e.is_interrupted() { return }; fail e }
     }
     let now = bw.now()
+    expire_notices(mut state.recent, now)
     let rechecked = false
     if config.storage != "local" && (now < state.checked_registry || now - state.checked_registry >= 5000) {
         let live = for peer in peers { if peer.stream || peer.turn_ticket != "" { break true } } else { false }
@@ -223,7 +234,7 @@ priv fn poll_once(
     for i in 0..peers.len() {
         if sockets[i] is .None { continue }
         if peers[i].stream {
-            if rechecked || !pushes.is_empty() || now >= peers[i].deadline || !events.is_empty() {
+            if rechecked || !pushes.is_empty() || now >= peers[i].deadline || !events.is_empty() || !peers[i].batch.rows.is_empty() {
                 deliver(config, state.registry, mut peers[i], pushes, now)
             }
         } else if now >= peers[i].deadline { peers[i].closing = true }
@@ -263,16 +274,18 @@ priv fn serve(config: Config, mut state: State)
     let poller = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poller) }
     register_listener(listener, mut poller)?
+    let listings = open_listings()
+    defer close_listings(move listings)
     let sockets = Vec.new_linear<Option<std.os.Fd>>()
     defer close_peers(move sockets)
     let peers: Vec<Peer> = []
     let port = std.sys.Net.local_port(listener)?
     std.sys.Stdio.write_out("Bloodywerk listening on ${config.bind}:$port\n")?
     while std.sys.Signals.try_recv(signals)?.is_none() {
-        let timeout: u64 = if state.notices.is_empty() { 250000000 } else { 0 }
+        let timeout: u64 = if state.notices.is_empty() && state.active.cloud.is_none() { 250000000 } else { 0 }
         poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, timeout)?
         if state.active.cloud.is_some() {
-            if run_queued_cloud(config, mut state, listener, mut poller, mut sockets, mut peers, signals)? { return }
+            if run_queued_cloud(config, mut state, listener, mut poller, mut sockets, mut peers, signals, listings)? { return }
         } else if state.active.queued.is_some() {
             if run_queued_turn(config, mut state, listener, mut poller, mut sockets, mut peers, signals)? { return }
         }

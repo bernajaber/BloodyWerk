@@ -1,0 +1,245 @@
+namespace host
+
+priv struct AbandonedTurn {
+    id: str,
+    token: str,
+    stamp: str,
+    first: str,
+}
+
+/// Exercise the same preparation, proof, publication and lock as run_locked,
+/// but deliberately omit its process-exit cleanup and final turn.finished.
+priv fn abandon_local(h: Home, prompt: str) -> AbandonedTurn needs { Runtime } fails { Problem } {
+    let options = turn_options(1, prompt)
+    let id = new_thread(h, options)?
+    let lock = lock_thread(h, id)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let token = bw.id()
+    if token.is_empty() || !bw.save(turn_path(h.root, id, "active"), token) { fail problem("Missing test owner.") }
+    let run = prepare(h, id, bw.put(options, "threadId", bw.q(id)), token)?
+    let stamp = remember_local_run(h, run)
+    if stamp.is_empty() { fail problem("Missing recovery record.") }
+    let first = run.turn.events[0].clone()
+    publish(h, mut run)?
+    core.emit(mut run.turn, "assistant.delta", r#""text":"Starting migration step 1...""#)
+    core.emit(mut run.turn, "context.updated", r#""contextTokens":10,"step":{"inputTokens":8,"outputTokens":4}"#)
+    core.emit(mut run.turn, "agent.step", r#""agentId":"sub","callId":"step","step":{"inputTokens":2,"outputTokens":1}"#)
+    publish(h, mut run)?
+    AbandonedTurn { id, token, stamp, first }
+}
+
+priv fn run_summary(h: Home, id: str) -> str needs { Services } fails { Problem } {
+    bw.at(workspace_value(h, "searchThreads", "[${bw.q(id)}]")?, 0)
+}
+
+/// The test has just received the committed opening event. Emulate another
+/// writer setting a stale badge during the provider request.
+priv fn flag_current(h: Home, id: str) -> bool needs { std.sys.Fs } {
+    let path = "${h.root}/workspace/index.json"
+    let fd = std.sys.Fs.open("${h.root}/workspace/lock", .ReadWriteCreateNoFollow) catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive) catch { _ => return false }
+    let db = bw.load(path, "")
+    let rows = bw.items(bw.raw(db, "threads"))
+    if rows.len() != 1 { return false }
+    let meta = bw.raw(rows[0], "meta")
+    if bw.text(meta, "id") != id || bw.text(meta, "status") != "running" { return false }
+    let row = bw.put(rows[0], "meta", bw.put(meta, "interrupted", "true"))
+    bw.save(path, bw.put(db, "threads", "[$row]"))
+}
+
+priv layer BadgeDuringTurn(h: Home, seen: std.sync.Mutex<Vec<str>>): Progress needs { Services } {
+    fn cancelled() -> bool { false }
+    fn event(row: str) {
+        if bw.text(row, "type") != "turn.started" { return }
+        let id = bw.text(row, "sessionId")
+        let owner = settings.local_run_owner(h.root)
+        let token = local_marker(turn_path(h.root, id, "active"), 36)
+        let wanted = local_run_stamp(owner, id, token, std.enc.hex_32(std.crypto.sha256(row)))
+        if owner.is_empty() || token.is_empty() || local_marker(turn_path(h.root, id, "recovery"), 129) != wanted { return }
+        if !flag_current(h, id) || recover_profile(h) != 0 { return }
+        let active = run_summary(h, id) ?? return
+        if bw.text(active, "status") == "running" && bw.flag(active, "interrupted") {
+            seen.with { rows => rows.push(id.clone()) }
+        }
+    }
+}
+
+priv fn observe_badge(h: Home, listener: std.os.Fd, opts: str, seen: std.sync.Mutex<Vec<str>>)
+    -> str needs { Services, std.r#test.Asserts } {
+    provide { BadgeDuringTurn(h, seen) } {
+        let (reply, sent) = model_fixture(h, listener, opts, [text_reply("done")])
+        assert sent.len() == 1
+        verified(reply)
+    }
+}
+
+test "Local startup recovers the matching abandoned turn once and keeps its partial text and both token sources" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let crash = abandon_local(h, "run long migration")?
+            let id = crash.id
+            let before = selected_session(h, id)?
+            assert bw.text(before, "status") == "running" && bw.num(before, "nextSeq") == 4
+            assert !bw.flag(run_summary(h, id)?, "interrupted") && !methods().contains("recoverLocalWorkspace")
+            assert !bw.flag(call("recoverLocalWorkspace", "[]", h.root, h.cwd), "ok")
+            assert bw.save(turn_path(h.root, id, "cancel"), crash.token)
+            let workspace = verified(recover_local_workspace(h.root, h.cwd))
+            let summary = bw.at(bw.raw(workspace, "threads"), 0)
+            assert bw.text(summary, "id") == id && bw.flag(summary, "interrupted")
+            assert bw.text(summary, "lastTurnStatus") == "interrupted" && bw.text(summary, "status") == "idle"
+            let restored = selected_session(h, id)?
+            let events = bw.items(bw.raw(restored, "events"))
+            assert events.len() == 5 && events[0] == crash.first
+            assert bw.text(events[1], "text") == "Starting migration step 1..."
+            assert bw.text(events[4], "type") == "turn.finished" && bw.text(events[4], "status") == "interrupted"
+            assert bw.raw(events[4], "usage") == r#"{"inputTokens":10,"outputTokens":5}"#
+            assert bw.raw(events[4], "seq") == "4" && bw.raw(events[4], "durationMs") == "null"
+            for suffix in ["active", "cancel", "recovery"] { assert !std.sys.Fs.exists(turn_path(h.root, id, suffix))? }
+            assert recover_profile(h) == 0 && selected_session(h, id)? == restored
+            assert verified(recover_local_workspace(h.root, h.cwd)) == workspace
+        }
+    }
+}
+
+test "Recovery requires the original host token and exact opening event even when the current run lock is free" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let crash = abandon_local(h, "original")?
+            let id = crash.id
+            let active = turn_path(h.root, id, "active")
+            let proof = turn_path(h.root, id, "recovery")
+            let before = selected_session(h, id)?
+            let owner = settings.local_run_owner(h.root)
+            assert !owner.is_empty() && !crash.stamp.contains(crash.token) && !crash.stamp.contains("original")
+            for wrong in ["", "garbage", bw.id()] {
+                assert bw.save(active, wrong) && recover_profile(h) == 0
+                assert selected_session(h, id)? == before && bw.load(active, "") == wrong && bw.load(proof, "") == crash.stamp
+            }
+            assert bw.save(active, crash.token)
+            let opening = std.enc.hex_32(std.crypto.sha256(crash.first))
+            for wrong in ["?", "x".repeat(129), local_run_stamp("other-host", id, crash.token, opening),
+                local_run_stamp(owner, "different", crash.token, opening)] {
+                assert bw.save(proof, wrong) && recover_profile(h) == 0
+                assert selected_session(h, id)? == before && bw.load(proof, "") == wrong
+            }
+            std.sys.Fs.remove(proof)?
+            assert recover_profile(h) == 0 && selected_session(h, id)? == before
+            assert bw.save(proof, crash.stamp)
+            let close = r#"[{"type":"turn.finished","status":"completed"}]"#
+            let _ = workspace_value(h, "appendEvents", "[${bw.q(id)},$close]")?
+            assert recover_profile(h) == 0 && !bw.flag(run_summary(h, id)?, "interrupted")
+            let newer = bw.put(bw.put(crash.first, "seq", "5"), "text", bw.q("new run"))
+            let _ = workspace_value(h, "appendEvents", "[${bw.q(id)},[$newer]]")?
+            let current = selected_session(h, id)?
+            assert bw.text(current, "status") == "running" && bw.raw(current, "nextSeq") == "6"
+            assert recover_profile(h) == 0 && selected_session(h, id)? == current
+            assert bw.load(active, "") == crash.token && bw.load(proof, "") == crash.stamp
+        }
+    }
+}
+
+test "Live run and sync locks, saved approvals and dispatch records exclude startup interruption" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let crash = abandon_local(h, "protected")?
+            let id = crash.id
+            let original = selected_session(h, id)?
+            let run = lock_thread(h, id)?
+            let while_live = recover_profile(h)
+            std.sys.Fs.Lock.release(move run)
+            assert while_live == 0 && selected_session(h, id)? == original
+            let .Some(sync) = remote.try_archive_lock(h.root)? else { fail problem("Expected the sync lock.") }
+            let while_sync = recover_profile(h)
+            std.sys.Fs.Lock.release(move sync)
+            assert while_sync == 0 && selected_session(h, id)? == original
+            for name in ["pending", "dispatch"] {
+                let file = turn_path(h.root, id, name)
+                assert bw.save(file, "existing work")
+                assert recover_profile(h) == 0 && selected_session(h, id)? == original
+                assert std.sys.Fs.read_text(file)? == "existing work"
+                std.sys.Fs.remove(file)?
+            }
+            let batch = r#"[{"type":"approval.request","requestId":"awaiting"}]"#
+            let _ = workspace_value(h, "appendEvents", "[${bw.q(id)},$batch]")?
+            assert recover_profile(h) == 0 && bw.text(selected_session(h, id)?, "status") == "waiting"
+            assert !bw.flag(run_summary(h, id)?, "interrupted") && bw.load(turn_path(h.root, id, "active"), "") == crash.token
+        }
+    }
+}
+
+test "A clean provider reply clears a flag set after turn start and concurrent startup leaves the live owner untouched" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let opts = turn_options(std.sys.Net.local_port(listener)?, "say done")
+            let seen = std.sync.Mutex.new<Vec<str>>([])
+            let result = observe_badge(h, listener, opts, seen)
+            let id = bw.text(result, "threadId")
+            assert bw.text(result, "status") == "completed" && bw.text(result, "text") == "done"
+            assert std.sync.Mutex.into_inner(move seen) == [id.clone()]
+            let summary = run_summary(h, id)?
+            assert !bw.flag(summary, "interrupted") && bw.text(summary, "lastTurnStatus") == "completed"
+            assert !std.sys.Fs.exists(turn_path(h.root, id, "active"))? && !std.sys.Fs.exists(turn_path(h.root, id, "recovery"))?
+            assert recover_profile(h) == 0 && run_summary(h, id)? == summary
+        }
+    }
+}
+
+test "An open question stays waiting across background output and startup until its approved answer completes" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let options = bw.put(loop_prompt(port, "ask me"), "policy", bw.q("auto"))
+            let question = r#"{"type":"confirm","prompt":"Go on?"}"#
+            let request = bw.put(loop_call("ask_user", "{\"questions\":[$question]}"), "id", bw.q("q1"))
+            let ask = loop_model_reply(request, "", 10, 5, 0)
+            let (reply, initial) = model_fixture(h, listener, options, [ask])
+            let waiting = verified(reply)
+            let id = bw.text(waiting, "threadId")
+            let pending = bw.raw(waiting, "pending")
+            assert initial.len() == 1 && bw.text(waiting, "status") == "awaiting-approval"
+            assert bw.text(selected_session(h, id)?, "status") == "waiting" && !bw.text(pending, "requestId").is_empty()
+            let before = std.sys.Fs.read_text(pause_file(h, id))?
+            let _ = verified(recover_local_workspace(h.root, h.cwd))
+            assert std.sys.Fs.read_text(pause_file(h, id))? == before && !bw.flag(run_summary(h, id)?, "interrupted")
+            {
+                let lock = lock_thread(h, id)?
+                defer std.sys.Fs.Lock.release(move lock)
+                let run = load_pending(h, id)?
+                core.emit(mut run.turn, "tool.output", r#""callId":"bg","chunk":"listening\n""#)
+                let _ = finalize_run(h, mut run)?
+            }
+            let after = selected_session(h, id)?
+            let events = bw.items(bw.raw(after, "events"))
+            let last = events[events.len() - 1]
+            assert bw.text(last, "type") == "tool.output" && bw.text(last, "callId") == "bg" && bw.text(last, "chunk") == "listening\n"
+            assert bw.text(after, "status") == "waiting" && load_pending(h, id)?.turn.pending == bw.text(pending, "requestId")
+            let revised = "{\"kind\":\"question\",\"questions\":[$question],\"answers\":[{\"yes\":true}]}"
+            let answer = loop_answer(waiting, "approve", ",\"revised\":$revised")
+            let (done, requests) = model_fixture(h, listener, answer, [text_reply("Thanks.")])
+            assert bw.text(verified(done), "status") == "completed" && requests.len() == 1
+            let saved = selected_session(h, id)?
+            assert bw.text(saved, "status") == "idle" && !std.sys.Fs.exists(pause_file(h, id))?
+            assert bw.raw(saved, "events").contains("listening") && bw.raw(saved, "events").contains("approval.resolved")
+        }
+    }
+}

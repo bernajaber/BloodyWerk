@@ -5,6 +5,9 @@ The host supplies the workspace, policy, review mode and approval decision.
 Desktop file RPC, connector permissions, history, background jobs and the script
 interpreter belong to their respective host packages.
 
+See [sandbox providers](PROVIDERS.md) for host-selected mount aliases,
+retargeting and private OS profile planning.
+
 ## Calling the package
 
 The package depends on `bw` and `winfiles`. Blood 0.0.25 needs `ffi: Ffi {}`
@@ -19,6 +22,9 @@ pub fn definitions(policy: str, review: bool) -> str
 pub fn requires_approval(name: str, input: str, policy: str) -> bool
 pub fn execute(name: str, input: str, cwd: str, policy: str, approved: bool, review: bool) -> str
     needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, sandbox.FileSystem }
+pub fn execute_in_session(name: str, input: str, ctx: sandbox.FileContext) -> str
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, sandbox.FileSession }
+pub fn file_key(name: str, input: str, cwd: str) -> Option<str>
 
 pub fn match_lines(pattern: str, ignore_case: bool, lines: Vec<str>, limit: u64) -> str
 pub fn read_text(path: str, cwd: str, policy: str, review: bool, offset: u64, limit: u64) -> str
@@ -69,7 +75,7 @@ prompt UI or reusable approval tokens. The same public API covers all commands.
 
 | Name | JSON arguments | Result details |
 | --- | --- | --- |
-| `read_file` | `path`, optional `offset` and `limit` | Numbered UTF-8 lines, one-based offset, default and maximum 2,000 lines. `meta` includes `total`, `finalNewline`, `lineClipped`, `truncated` and, for a nonempty page, `readRange.{path,startLine,endLine}`. |
+| `read_file` | `path`, optional `offset` and `limit` | A supported image or numbered UTF-8 lines with one-based offset. Text defaults to 2,000 lines at most. Text `meta` includes `total`, `finalNewline`, `lineClipped`, `truncated` and, for a nonempty page, `readRange.{path,startLine,endLine}`. |
 | `list_files` | Optional `path`, `glob`, `offset`, `limit` | Recursive, sorted paths relative to the selected directory. Offset is zero-based. Default 500, maximum 2,000. `meta` reports `total`, `offset`, `shown` and `truncated`. |
 | `search` | `pattern` and optional `path`, `glob`, `ignore_case`, `literal`, `files_only`, `context`, `max_results` | Search one file or a directory. Context clamps to 20. Default and maximum 2,000 matches. `meta.matches` contains workspace-relative `{path,line,text}` rows with one-based lines. `files_only` gives `meta.files` instead. `count`, `skipped`, `truncated` and `lineClipped` describe the result. |
 | `write_file` | `path` and `content` | Create missing parent directories and create or replace a regular file. `meta.bytes` counts UTF-8 bytes. |
@@ -83,6 +89,68 @@ existing regular file without first decoding its previous contents. Read lines
 clip at 2,000 bytes, keeping valid UTF-8 boundaries. Read and list pages reserve
 39,872 bytes for their rows and give continuation offsets when needed. Limits
 refer to decoded text before JSON escaping.
+
+For a selection of project folders the host can pass
+`FileContext { cwd, policy, folders: .Some(["api", "web"]) }` to
+`execute_in_session`. Select one to 32 existing, distinct child directories.
+One child becomes the file root. With multiple children, prefix file paths
+with a folder name. A root listing or search then visits the selected folders
+in host order, sorting within each one. All selections share the ordinary
+traversal and result limits. A listing under `web` omits the `web/` prefix.
+An empty selection fails. The default `.None` keeps the original workspace.
+This selection is for file tools only. The host must bind approval to the
+selection and use the effective single root when asking for a scheduling key.
+
+`read_file` recognizes PNG, JPEG, GIF and WebP by their leading bytes. It
+returns the description in `value.output` and one entry in `value.images` with
+`mediaType` and standard base64 `data`. The image limit of 3,750,000 bytes
+keeps the encoded data within 5,000,000 characters. The package does not
+decode pixels or validate the entire image. Text-only callers should check
+for `images` before reading line metadata. Other binary files with NULs
+produce a refusal with the file size. Raw text reads and edits still require
+valid UTF-8 without NULs.
+
+An unchanged single edit fails before it queues or reads the file. A failed
+literal match may include a nearby line to help locate stale text. The hint
+uses the first nonblank line of the old text and up to five following lines.
+It considers at most 4,096 candidate lines starting in the first 512 KiB of
+the file. Matching and replacement still use the complete original strings.
+
+### Large non-script output
+
+The host can opt into saved output for one file session. Supply an existing,
+private disposable directory outside the workspace. On macOS and Linux the
+current user must own it and group and other access must be disabled. The
+host owns cleanup of its directory. Keep the returned handle for exactly
+the session that created it.
+
+```blood
+let ctx = sandbox.FileContext { cwd, policy: "ask" }
+if sandbox.open_outputs(ctx, disposable_directory) is .Some(files) {
+    defer sandbox.close_outputs(move files)
+    let preview = sandbox.spill_large_output(files, text,
+        sandbox.OutputOptions { id: "call/1", preview: .Ends })
+    let result = sandbox.execute_with_outputs("read_file", page_request, ctx, files)
+}
+```
+
+`open_outputs` returns `.None` if the directory cannot be used. For ordinary
+calls without a handle, continue to use `execute_in_session`. Only
+`read_file` and `search` via `execute_with_outputs` may follow an exact
+registered path with the same workspace and folder selection. A directory
+descriptor anchors each lookup. The saved file's identity and metadata
+must still match. Listing, writing and command execution get no additional
+paths.
+
+`spill_large_output` keeps up to 40,000 UTF-16 units inline, minifying
+valid JSON objects and arrays when that saves space. Set `max_chars` for a
+smaller threshold or `force` to save short output. The default `.Start`
+preview keeps the first 36,000 units. `.Ends` keeps the first 9,000 and
+last 27,000. Both cuts preserve complete Unicode characters. Saved JSON is
+pretty printed when it fits. The scope allows up to 256 files, 4 MiB each,
+and 32 MiB total. A duplicate name, exhausted budget or failed save returns
+bounded text without a file reference. The API leaves existing model calls
+unchanged unless the host opts in.
 
 ### Script helpers
 
@@ -152,9 +220,25 @@ On macOS and Linux, file tools walk from directory descriptors one component
 at a time with `O_NOFOLLOW`. They reject cross-device traversal, links (including hardlinked
 files), directories as file operands, FIFOs and other special files. Directory
 discovery skips links. Reads check identity and metadata before and after I/O.
-Writing locks the containing directory without waiting, stages an exclusive
-random sibling, checks for changes and publishes via rename or a no-clobber
-link. A contended caller gets an error and can re-read before retrying. New
+For concurrent calls provide `sandbox.FileSession` once and use
+`execute_in_session` with a `FileContext` containing the same host-supplied
+`cwd`, `policy`, `approved` and `review` fields. The last two default to
+false. The six-argument `execute` shares the same queue within the supplied `FileSystem` scope.
+`file_key` returns the normalized absolute lexical key for a valid file
+tool input, folding case on macOS and Windows. A missing key means the
+host cannot assume independence. Keys neither access nor authorize files.
+
+Each `sandbox.FileSession` provider orders writes and edits to the same
+normalized file. It holds up to 256 active or waiting calls. A wait times
+out after 15 seconds. A cancelled native task leaves the queue before it
+reads. A call that has begun editing finishes its own publication or cleanup.
+Provide one instance across calls that should share this ordering.
+
+Writers in the same provider share a nonblocking lock on the containing
+directory. They can read and prepare edits to different files concurrently.
+Publication serializes staging, snapshot checks and rename or no-clobber
+link in that directory. A caller contending with another provider or process
+gets an error and can re-read before retrying. New
 files and directories start with at most `0600` and `0700` permissions.
 Replacement preserves ordinary permission bits and drops set-ID bits. Ownership,
 ACLs, extended attributes and other inode metadata can change.
@@ -215,7 +299,9 @@ disk quota. Keep unrelated host descriptors close-on-exec.
 
 The default command timeout is 120,000 ms, configurable from 1 through 600,000.
 Blood terminates the process group at the deadline or the 1 MiB combined
-capture ceiling. The preview retains the beginning and end of captured output
+capture ceiling. The model preview strips complete ANSI CSI and OSC sequences
+and keeps the last redraw of each progress line. CRLF counts as one newline.
+The preview retains the beginning and end of captured output
 when it exceeds 39,872 bytes. A missing or rejected launcher never triggers a
 direct retry. The compatibility fields `outside_sandbox=false` and
 `justification` grant no permissions. `outside_sandbox=true` always fails.
@@ -358,12 +444,12 @@ cannot run after a host crash or an external kill.
 | `packages/sandbox/src/{local-sandbox,env,seatbelt,bubblewrap,capped-buffer}.ts` | `paths.blood`, `files.blood`, `command.blood`, `snapshot.blood`, `launch.blood`, `linux_filter.blood` and `run_development.blood` |
 | `packages/core/src/control/policy/{approval-policy,shell-scan,approval-flow}.ts` | `policy.blood`, `development.blood`, `git_inspect.blood`, `recipes.blood` and `execute.blood` implement decisions and enforcement. The host owns consent prompts and persistence. |
 | `packages/core/src/control/capabilities/tools` | `tools.blood`, `files.blood`, `edits.blood`, `walk.blood`, `glob.blood`, `pattern.blood`, `match.blood`, `search.blood` and `script.blood` |
-| `packages/core/src/execution/{sandbox,tool-output,jobs}.ts` | Bounded synchronous calls, paginated reads and command previews. The package keeps no background job registry or spill directory. |
+| `packages/core/src/execution/{sandbox,tool-output,jobs}.ts` | `command.blood` and `progress.blood` provide synchronous calls and command previews. `output.blood` saves non-script output in a host-provided directory. The host owns background jobs and directory cleanup. |
 
-The local port deliberately has one selected root, UTF-8 text reads, a
+The local port deliberately has one selected root, bounded text and image reads, a
 restricted command language and no elevation or unsandboxed execution.
-Images, cloud providers, Windows isolation, PTYs, cancellation handles, saved
-permission rules, extra mounts and network-enabled modes are outside this
+Cloud providers, Windows isolation, PTYs, cancellation handles, persistent
+rule storage, extra mounts and network-enabled modes are outside this
 package. The separate script interpreter can call the host-only helpers.
 
 From the workspace root with Blood 0.0.25 installed, run the package tests

@@ -1,0 +1,201 @@
+namespace knowledge
+
+priv service ObservationGate {
+    fn started() -> bool
+    fn release()
+}
+
+priv layer HeldObservation(reply: str): MemoryModel, ObservationGate {
+    let called: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let gate: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn started() -> bool { called.acquire_timeout(1, std.time.millis(5000)) }
+    fn release() { gate.release(1) }
+    fn generate(request: str) -> str {
+        called.release(1)
+        if !gate.acquire_timeout(1, std.time.millis(5000)) { return r#"{"error":"Timed out waiting for test release."}"# }
+        reply.clone()
+    }
+    fn cancelled() -> bool { false }
+    fn on_call(record: str) {}
+}
+
+test "Replacing a message with a copy during observation keeps the worker result" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NoObservationFiles, SavedFixture([], "[]") } {
+        provide { ScriptedSession([answer_step("Hi.")], []), HeldObservation(observed_reply("* 🔴 User said hello", 5)), QueuedObserver } {
+            let settings = turn_settings(1000000)
+            settings.observe_at = 0.0
+            let session = new_memory_session(settings, [], 0)
+            let (result, started) = scope {
+                let worker = fork { serve_observations() }
+                let result = run_memory_turn(mut session, MemoryTurn { text: "hello" })
+                let started = ObservationGate.started()
+                let end = session.messages.len() - 1
+                session.messages[end] = session.messages[end].clone()
+                ObservationGate.release()
+                poll_observations(mut session, true)
+                ObserverQueue.stop()
+                worker.join_ok()
+                (result, started)
+            }
+            assert started && bw.text(succeeded(result), "status") == "completed"
+            assert bw.num(current_log(session.messages), "covers") == session.messages.len()
+            assert TurnTrace.log().snapshot == session.messages
+        }
+    }
+}
+
+test "A file changed while the worker is still observing is called out on resume" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("observe-live")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let path = std.path.join(root, "live.txt")
+        assert bw.save(path, "before-observe\n")
+        let steps: Vec<str> = [script_read("live.txt", "c1"), answer_step("Read it."), answer_step("Checked after edit.")]
+        provide { WorkspaceFiles(root), SavedFixture([], "[]"), ScriptedSession(steps, ["read:live.txt"]),
+            HeldObservation(observed_reply("* 🔴 Read live.txt.", 200)), QueuedObserver } {
+            let settings = turn_settings(10000)
+            settings.observer.context_window = 10000
+            settings.observe_at = 0.0
+            settings.cache_ttl_ms = -1
+            let session = new_memory_session(settings, [], 0)
+            let (first, started, edited, second) = scope {
+                let worker = fork { serve_observations() }
+                let first = run_memory_turn(mut session, MemoryTurn { text: "read live.txt" })
+                let started = ObservationGate.started()
+                let edited = bw.save(path, "edited-during-observe\n")
+                ObservationGate.release()
+                poll_observations(mut session, true)
+                let second = run_memory_turn(mut session, MemoryTurn { text: "check again" })
+                ObserverQueue.stop()
+                worker.join_ok()
+                (first, started, edited, second)
+            }
+            assert started && edited && bw.text(succeeded(first), "status") == "completed"
+            assert bw.text(succeeded(second), "status") == "completed"
+            let prompt = visible_step(2)
+            assert prompt.contains("changed since the observations were written") && prompt.contains("live.txt")
+            assert bw.raw(TurnTrace.log().notices[1], "changed") == r#"["live.txt"]"#
+        }
+    }
+}
+
+priv service CancellationCount {
+    fn calls() -> u64
+}
+
+priv layer AbortFirstBatch: MemoryModel, CancellationCount needs { TurnTrace } {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn calls() -> u64 { std.sync.Shared.with_mutex<u64, u64>(counter, |mut n: u64| { n }) }
+    fn generate(request: str) -> str {
+        let index = std.sync.Shared.with_mutex<u64, u64>(counter, |mut n: u64| { n += 1; n })
+        if index == 1 { TurnTrace.cancel() }
+        observed_reply("* 🔴 Batch $index", 50)
+    }
+    fn cancelled() -> bool { false }
+    fn on_call(record: str) {}
+}
+
+test "Cancellation during the first condense chunk prevents both a second chunk and the turn request" {
+    provide { std.sys.Host, NoObservationFiles, SavedFixture([], "[]"), ScriptedSession([answer_step("Should never be called")], []), AbortFirstBatch, InlineObserver } {
+        let session = new_memory_session(full_history_settings(), recovery_seed(16), 0)
+        let result = succeeded(run_memory_turn(mut session, MemoryTurn { text: "trigger condense" }))
+        poll_observations(mut session, true)
+        assert bw.text(result, "status") == "cancelled"
+        assert TurnTrace.log().requests.is_empty()
+        assert CancellationCount.calls() > 0 && CancellationCount.calls() <= 5
+        assert session.messages.len() == 32
+    }
+}
+
+priv fn run_held_turn() -> (str, MemorySession)
+    needs { SessionDriver, SessionObserver, ObservationFiles } {
+    let settings = turn_settings(10000)
+    let session = new_memory_session(settings, [], 0)
+    let result = run_memory_turn(mut session, MemoryTurn { text: "go", observe_on_finish: .Some(false) })
+    (result, session)
+}
+
+priv fn await_final_delta() -> bool needs { TurnTrace } {
+    while TurnTrace.wait_for_delta() {
+        for event in TurnTrace.log().events {
+            if bw.text(event, "type") == "assistant.delta" && bw.text(event, "text") == "Done." { return true }
+        }
+    }
+    false
+}
+
+test "A failed or cancelled one-shot stops waiting while its unused observation is blocked" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("one-shot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        assert bw.save("$root/a.txt", "alpha\n")
+        for status in ["failed", "cancelled"] {
+            let second = if status == "failed" { r#"{"error":"provider boom"}"# } else { answer_step("Done.") }
+            let steps: Vec<str> = [action_step("read_file", r#"{"path":"a.txt"}"#, "c1", 6500), second]
+            provide { WorkspaceFiles(root), SavedFixture([], "[]"), ScriptedSession(steps, []), HeldObservation(observed_reply("Late.", 5)), QueuedObserver } {
+                let (started, delta, result, session) = scope {
+                    let worker = fork { serve_observations() }
+                    let turn = fork { run_held_turn() }
+                    let started = ObservationGate.started()
+                    let delta = status == "failed" || await_final_delta()
+                    if status == "cancelled" { TurnTrace.cancel() }
+                    let (result, session) = turn.join_ok()
+                    ObservationGate.release()
+                    poll_observations(mut session, true)
+                    ObserverQueue.stop()
+                    worker.join_ok()
+                    (started, delta, result, session)
+                }
+                assert started && delta && bw.text(succeeded(result), "status") == status
+                let events = TurnTrace.log().events.filter { row => bw.text(row, "type") == "turn.finished" }
+                assert events.len() == 1 && bw.text(events[0], "status") == status
+                assert bw.text(current_log(session.messages), "observations") == "Late."
+            }
+        }
+    }
+}
+
+test "Taking back and replacing the same number of messages invalidates an old worker ticket" {
+    provide { std.sys.Host, NoObservationFiles, SavedFixture([], "[]"), ScriptedSession([answer_step("Hi.")], []), MemoryReplies([observed_reply("Dropped log.", 5)], std.u64.MAX, false), InlineObserver } {
+        let session = new_memory_session(observe_every_turn(), [], 0)
+        let _ = succeeded(run_memory_turn(mut session, MemoryTurn { text: "hello" }))
+        assert session.pending is .Some(_)
+        take_back(mut session, 0)
+        session.messages = [chat_message("user", "hello"), chat_message("assistant", "Hi.")]
+        poll_observations(mut session, true)
+        assert current_log(session.messages) == "null"
+        assert session.failures == 0 && session.retry_at == 0
+        let updates = recorded_updates("failed")
+        assert updates.len() == 1 && bw.text(updates[0], "error").contains("taken back")
+    }
+}
+
+test "Child compaction keeps summaries and diagnostics private and disables durable writes" {
+    provide { std.sys.Host, NoObservationFiles, SavedFixture([], "[]"), ScriptedSession([ping_step("c1", 8500), answer_step("Done.")], []), MemoryReplies([metered_reply()], std.u64.MAX, false), InlineObserver } {
+        let settings = turn_settings(10000)
+        settings.observer.compaction_only = true
+        settings.observer.long_term = "Never expose this."
+        let session = new_memory_session(settings, [], 0)
+        completed_turn(mut session, "do work")
+        assert observation_roles() == ["observer"] && !model_prompt(0).contains("Never expose this.")
+        assert !bw.text(ModelTrace.requests()[0], "system").contains("history.read")
+        assert visible_step(1).contains("Done.") && !visible_step(1).contains("history.*")
+        assert bw.flag(TurnTrace.log().requests[1], "privateContent")
+        assert current_log(session.messages) != "null"
+        assert TurnTrace.log().notices.is_empty()
+        assert current_log(TurnTrace.log().snapshot) == "null" && current_log(session_history(session)) == "null"
+        assert !array(session_history(session)).contains("resume")
+    }
+}
+
+test "Unavailable tools cannot reach the host despite a well formed model call" {
+    provide { std.sys.Host, NoObservationFiles, SavedFixture([], "[]"), ScriptedSession([ping_step("c1", 5), answer_step("Done.")], []), MemoryReplies([], std.u64.MAX, false), InlineObserver } {
+        let session = new_memory_session(MemorySettings { enabled: false }, [], 0)
+        completed_turn(mut session, "ping the service")
+        assert TurnTrace.log().calls.is_empty()
+        assert visible_step(1).contains("Tool is unavailable.") && visible_step(1).contains("error-text")
+        assert ModelTrace.requests().is_empty()
+    }
+}

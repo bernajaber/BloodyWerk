@@ -1,0 +1,164 @@
+/// Background scripts have an explicit statement cursor. A suspended wait
+/// resumes at that cursor, without replaying prior expressions or effects.
+namespace scriptkit
+
+priv struct AsyncScript {
+    id: str
+    call_id: str
+    title: str
+    source: str
+    program: Program
+    runtime: Runtime
+    statements: Vec<u64> = []
+    cursor: u64 = 0
+    waiting: str = ""
+    target: str = ""
+    wake_ns: u64 = 0
+    status: str = "running"
+    result: str = ""
+    error: str = ""
+    duration: u64 = 0
+}
+
+priv fn statement_operation(program: Program, statement: Node) -> Option<u64> {
+    if !(statement.kind is .Expression | .Bind | .Return) || statement.kids.is_empty() { return .None }
+    let id = statement.kids[statement.kids.len()-1]
+    let node = program.nodes[id]
+    if node.kind is .Unary && node.word == "await" { id = node.kids[0] }
+    let call = program.nodes[id]
+    if !(call.kind is .Call) { return .None }
+    let target = program.nodes[call.kids[0]]
+    if target.kind is .Name && (target.word == "sh" || target.word == "new Promise") { return .Some(id) }
+    if target.kind is .Field && target.word == "wait" {
+        let owner = program.nodes[target.kids[0]]
+        if owner.kind is .Name && owner.word == "bg" { return .Some(id) }
+    }
+    .None
+}
+
+// Inspect the complete program before starting anything. Ordinary expressions
+// run with the file and catalog namespaces disabled. Only the direct operations
+// listed here can suspend. Nested command requests are rejected up front.
+priv fn background_statements(program: Program) -> Vec<u64> fails { Fault } {
+    let ids: Vec<u64> = []
+    let operations = Set.new<u64>()
+    let locals = Set.new<str>()
+    let timers = Set.new<u64>()
+    let root = program.nodes[program.nodes.len()-1]
+    for id in root.kids {
+        let node = program.nodes[id]
+        if node.kind is .Declare { for kid in node.kids { ids.push(kid) } }
+        else if node.kind is .Expression | .Return | .Throw | .Empty { ids.push(id) }
+        else { fail stopped("Background scripts support only top-level declarations, expressions, return and throw.") }
+    }
+    for id in ids {
+        let node = program.nodes[id]
+        if node.kind is .Bind {
+            let target = program.nodes[node.kids[0]]
+            if !(target.kind is .Name) || reserved(target.word) {
+                fail stopped("Use a simple local declaration in a background script.")
+            }
+            let _ = locals.insert(target.word.clone())
+        }
+        if statement_operation(program,node) is .Some(op) {
+            let _ = operations.insert(op)
+            let call = program.nodes[op]
+            let target = program.nodes[call.kids[0]]
+            if target.kind is .Name && target.word == "new Promise" {
+                let _ = timer_ms(program,call)?
+                let arrow = program.nodes[call.kids[1]]
+                let _ = timers.insert(arrow.kids[1])
+            }
+        }
+    }
+    for i in 0..program.nodes.len() {
+        let node = program.nodes[i]
+        if node.kind is .Name && (node.word == "fs" || node.word == "history" || node.word == "state" || node.word == "call") {
+            fail stopped("Background scripts cannot use files, history, session state or catalog calls.")
+        }
+        if !(node.kind is .Call) { continue }
+        let callee = program.nodes[node.kids[0]]
+        if callee.kind is .Name && (callee.word == "sh" || callee.word == "new Promise") {
+            if !operations.contains(i) { fail stopped("A background command or delay must be a complete top-level expression.") }
+        }
+        if callee.kind is .Name && callee.word == "setTimeout" && !timers.contains(i) {
+            fail stopped("Only a literal promise timer is supported.")
+        }
+        if callee.kind is .Field | .Optional {
+            let owner = program.nodes[callee.kids[0]]
+            if owner.kind is .Name && !reserved(owner.word) && !locals.contains(owner.word) {
+                fail stopped("Background scripts cannot call a tool namespace.")
+            }
+            if owner.kind is .Name && owner.word == "bg" && !operations.contains(i) {
+                fail stopped("Only top-level bg.wait is available in background scripts.")
+            }
+        } else if !(callee.kind is .Name) {
+            fail stopped("Dynamic calls are unavailable in background scripts.")
+        }
+    }
+    ids
+}
+
+pub fn start_background(session: SessionState, input: str, root: str, cwd: str, thread: str, policy: str,
+    call_id: str) -> str needs { std.sys.Clock, std.sys.Process, std.sys.Random } {
+    if input.len() > 524288 || !bw.flag(input,"background") || !known_policy(policy) ||
+        policy == "read-only" || thread.is_empty() || call_id.is_empty() || std.os.windows() {
+        return bw.err("Background scripts are unavailable in this turn.")
+    }
+    let req = request(input.trim(),true) catch { Fault { message, .. } => return bw.err(message) }
+    let nodes = parse(req.source) catch { Fault { message,at,.. } => return bw.err("$message${location(req.source,at)}") }
+    let program = Program { nodes:move nodes,review:true }
+    let statements = background_statements(program) catch { Fault { message,.. } => return bw.err(message) }
+    let key = bw.id().replace("-","")
+    if key.is_empty() { return bw.err("Could not allocate a background script identifier.") }
+    if begin_state(session,root,cwd,thread,policy,false).is_none() { return bw.err("Another script is using this session.") }
+    defer end_state(session,"")
+    let id = "scr_$key"
+    let runtime = Runtime { started:std.sys.Clock.now(),timeout_ms:req.timeout,data_budget:8_388_608 }
+    let record = AsyncScript { id:id.clone(),call_id:call_id.clone(),title:req.title.clone(),source:req.source.clone(),
+        program:move program,runtime:move runtime,statements:move statements }
+    let saved = session.scripts.with { rows =>
+        let active: u64 = 0
+        for row in rows { if row.status == "running" { active += 1 } }
+        if active >= 4 { false } else {
+            if rows.len() >= 12 {
+                for i in 0..rows.len() {
+                    if rows[i].status == "running" { continue }
+                    let _ = rows.remove(i) catch { std.NotFound {} => continue }
+                    break
+                }
+            }
+            rows.push(record.clone())
+            true
+        }
+    }
+    if !saved { return bw.err("Four background scripts are already running. Use bg.stop(id) first.") }
+    let output = "{\"background\":true,\"scriptId\":${bw.q(id)},\"status\":\"running\"}"
+    bw.ok("{\"summary\":${bw.q("Started background script: ${req.title}")},\"output\":${bw.q(output)},\"meta\":{\"scriptSteps\":[]}}")
+}
+
+priv fn script_summary(job: AsyncScript) -> str needs { std.sys.Clock } {
+    let duration = if job.status == "running" { elapsed(job.runtime) } else { job.duration }
+    let logs = job.runtime.logs
+    let offset = logs.len() - std.num.min<u64>(50,logs.len())
+    let value = "{\"id\":${bw.q(job.id)},\"title\":${bw.q(job.title)},\"status\":${bw.q(job.status)},\"calls\":${job.runtime.calls},\"elapsedMs\":$duration,\"logs\":${std.json.encode(logs.slice(offset,logs.len()))}}"
+    if !job.error.is_empty() { value = bw.put(value,"error",bw.q(job.error)) }
+    if job.status == "completed" && !job.result.is_empty() { value = bw.put(value,"result",job.result) }
+    if !job.runtime.background_jobs.is_empty() {
+        value = bw.put(value,"backgroundJobs","[${std.text.join(job.runtime.background_jobs,",")}]")
+    }
+    value
+}
+
+priv fn finish_background(mut job: AsyncScript, status: str, value: str) needs { std.sys.Clock } {
+    job.duration = elapsed(job.runtime)
+    job.status = status.clone()
+    if status == "completed" { job.result = value.clone() }
+    else if status == "failed" { job.error = clip(value,4000) }
+    job.waiting = ""
+    job.target = ""
+    job.source = ""
+    job.program.nodes.clear()
+    job.runtime.locals.clear()
+    job.statements.clear()
+}

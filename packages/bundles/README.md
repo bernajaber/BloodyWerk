@@ -54,6 +54,8 @@ The workspace aliases `threadId` and `modelId` also work. The exporter accepts o
 - A private cross-process cache holds up to four imports and four exports. Tokens expire after 30 minutes. Bundle calls prune stale entries under an exclusive lock. A SHA-256 digest detects changed cached bytes. Reading, saving, confirming or discarding consumes that token. A failed project selection leaves the import available for retry.
 - RPC export uses `workspace.call` with `getSession`, `getWorkspace`, `resolveCwd` and `threadEventsSince [id,-1]` to obtain the complete compacted log. Import uses `newThread`, `appendEvents`, `renameThread` and `workspace.change_settings`. It allocates a fresh ID, restores placeholders and retags events. Failed imports attempt to roll back the thread and newly created files. The local model is the matching enabled model or a local fallback. With no enabled model a thread can still be opened for offline review. Its model selection stays empty.
 - `root/bundles/threads/<id>` holds imported history, original bundle bytes, projected manifest and import metadata, including inherited turn count. Pages, legacy previews, subagents and turn files stay inert in this private area. Imported pages never write into the checkout. The workspace has no public setter for inherited usage or bundle provenance, so those remain in the sidecar for re-export. Sequence numbers track the original boundary across compaction. Rewinding into those inherited turns detaches the old history and archive files from future exports.
+- When packing saves space, local `history.json` stores repeated context sections and observation text using `contextSame` and `observationsDelta`. The local `import.json` records `historyPacking` version 1. Re-export restores the complete messages before building the archive. Older histories and provider data that already uses these field names remain readable as written.
+- For a local Claude import, `import.json` keeps the original session file path and working directory. The portable manifest uses `$project` for that directory and omits the session file path. Re-export reads the portable manifest.
 - The shared `files` and `context` attachment contract is `root/threads/<threadId>/<attachmentId>`. Only attachment IDs referenced by user events are eligible for reading or publishing, with a 20 MiB per-file limit. A fresh directory is published by rename. Arbitrary attachment `path` fields and neighboring thread directories are never followed. Other archive attachments remain private to the bundle.
 
 ## Format, privacy and limits
@@ -68,15 +70,27 @@ The host exports the available event log, settings display metadata and referenc
 
 ## Local session and setup sources
 
+To convert a single Claude Code transcript without creating a workspace, run this command from the repository root.
+
+```sh
+blood --frozen run claudeloop.main -- session.jsonl -o converted.loopthread
+```
+
+The converter reads the supplied file only. It omits sidechains and injected instructions, scrubs paths and sensitive text, and writes a private archive. `--no-tools` leaves only tool summaries in the message history. `--max-tool-output N` caps each result at N UTF-16 code units, with a default of 8,000. If the output is a directory or omitted, the converter derives a filename from the title and session ID.
+
+The conversion test calls the command directly by default. Set `BLOODYWERK_CLAUDELOOP_BIN` to the absolute path of a built `claudeloop` executable to run the same case as a child process with a temporary home.
+
 The default source is `root/bundles/home`. The host can explicitly select another absolute directory with `BLOODYWERK_IMPORT_HOME`. Discovery never defaults to the ambient user home. `HOME` is used for path placeholders during export and restoration. The selected root and application state should be trusted local directories. Paths are checked for normalization, containment and links. Keep these directories private and stable during an operation, since path checks do not lock out another process changing parent directories.
 
 Claude Code files live under `.claude/projects/<bucket>/<id>.jsonl` and Codex files under `.codex/sessions/**/rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl`. Discovery lists up to 300 sessions. Search returns up to 50 body matches for queries up to 500 UTF-16 units. Transcript reading stops at 500 entries, 5,000 lines or 16 MiB. Claude conversion requires a full bounded read of at most 32 MiB. Tool calls become historical events. Reasoning and tool payloads are excluded from display transcripts. Reveal invokes `/usr/bin/open -R` on macOS or `/usr/bin/xdg-open` on the containing directory on Linux, using structured arguments.
 
 Setup discovery recognizes Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Kiro, Gemini CLI, opencode, Orca and T3 Code. It handles JSON with comments, the relevant subset of Codex TOML, local workspace records, linked worktree markers and skill frontmatter. Project candidates must exist under the selected source home. The scanner filters hidden paths and dependency directories and coalesces duplicate targets. Skills are copied into `.agents/skills` inside this home, with a 16 MiB total, 4 MiB per file, 2,048 entries and a depth limit of 32. Copying stages the complete tree and skips existing skills. Scripts are never run.
 
-The optional system `/usr/bin/sqlite3` must support read-only, safe, no-follow and JSON modes for opencode, Orca and T3 Code project metadata. Use a clean staged database snapshot. A missing CLI, an unsupported schema or a nonempty WAL or rollback journal marks that source unreadable. The scanner uses immutable reads and fixed queries. It does not alter databases.
+The optional system `/usr/bin/sqlite3` must support read-only, safe, no-follow and JSON modes for opencode, Orca and T3 Code project metadata. Use a clean staged database snapshot. A missing CLI, an unsupported schema or a nonempty WAL or rollback journal marks that source unreadable. The scanner uses fixed queries and reads ordinary databases with SQLite locking so an exclusive writer blocks discovery. Clean WAL snapshots use immutable reads to avoid creating sidecars. The scanner distinguishes missing schema and unreadable databases and keeps the remaining sources available.
 
-Connections go through `connectors.call("mcp", ...)` for list and save only. The scan reports metadata and omits configuration. Recognized inline credentials in headers or environment values become variable references. Credential-bearing arguments and URLs that cannot be stored safely cause a per-item problem. No credentials are fetched, tested or transferred to a secret store. Projects go through `workspace.call("createProject", ...)`.
+By default connections go through `connectors.call("mcp", ...)` for list and save only. The scan reports metadata and omits configuration. Recognized inline credentials in headers or environment values become variable references. Credential-bearing arguments and URLs that cannot be stored safely cause a per-item problem. The default path has no access to a secret store. Projects go through `workspace.call("createProject", ...)`.
+
+A host with a private offline profile can instead call `profile_import(site, name, args)` for `scanImports` and `runImport`. It supplies `ImportProfile`, passes an `ImportSite` with `root` and `cwd`, and selects the source home as above. `report` receives deduplicated app and problem categories without file paths or raw errors. `document` returns the current `mcp/servers.json` text, `{}` for an empty store, or `None` if the store cannot be read. `authorized` approves selected server names and origins. `conflicts` compares a proposed value without exposing saved values. When a name is occupied, the importer tries a server prefix followed by numeric suffixes. `save` must commit the validated placeholder document and private additions together, rejecting stale documents and conflicting values. The service has no default binding. Tests provide a disposable document directory and an in-memory variable map. Neither path starts an imported server or signs in.
 
 ## Upstream mapping and verification
 
@@ -84,6 +98,7 @@ Connections go through `connectors.call("mcp", ...)` for list and save only. The
 | --- | --- |
 | `host/src/thread-bundle/{zip,export,import,runtime,scrub}.ts` and `host/src/secret-scan.ts` | `archive`, `manifest`, `export`, `import`, `runtime`, `privacy` and `secrets` |
 | `host/src/threads/thread-recovery.ts` and the thread export/import handlers | `conversation`, `attachments`, `held`, `workspace` and `rpc` |
+| `host/src/stores/thread-packing.ts` | `thread_packing` for local imported histories |
 | `host/src/handlers/agent-sessions-{handlers,scan,import}.ts` | `sessions`, `transcript`, `agent_import` and `rpc` |
 | `host/src/import-sources.ts` and `host/src/handlers/import-handlers.ts` | `setup_*` |
 | `protocol/src/host-api/{ipc,thread-bundle,agent-sessions,imports}.ts` | Method shapes, v1 wire fields, scan and selection projections |

@@ -19,6 +19,8 @@ Send UTF-8 JSON objects with distinct keys unless a route specifies a form or bi
 
 Times are Unix milliseconds. Last-seen updates are throttled to about once per minute. Only the pairing and sign-in responses return a new bearer. Neither device nor session listings include token digests.
 
+After an unexpected request failure, an operator's verbose health response includes `errors` with `error_source: "cloud_http"`, `handled: true` and a process-local `count`. The counter resets at restart. It never contains messages, request paths, headers or account IDs. Devices and account sessions do not see this counter. HTTP 500 responses use a fixed error message.
+
 ## Account login
 
 Use the operator bearer on the auth routes or the Google-only login bearer described in [README.md](README.md). Account sessions and paired devices cannot authorize new logins.
@@ -35,11 +37,19 @@ Use the operator bearer on the auth routes or the Google-only login bearer descr
 {"name":"getWorkspace","args":[]}
 ```
 
+With neither `FOLDERS` nor a text model configured, a workspace has `local: false`, an empty `placements` array and the default draft target `activePlacement: "cloud"`. Full workspace updates carry the same fields. An empty list means there is no available runner. Repository metadata can be organized before configuring a provider. Always check `serverTurns` and `cloudProjects` independently before requesting either feature.
+
 For ordinary host calls the server checks `protocol.names()`, rejects `protocol.local_only(name)`, enforces the per-mode method policy, validates `protocol.parse_args` and passes the encoded argument array to `host.call(name,args,root,cwd)`. A successful call returns `{"ok":true,"value":…}`. A binary value uses `{"$bytes":"AQID"}` with standard base64. Clients cannot set `root` or `cwd`. The account or owner determines both paths. In cloud modes the same public scratchpad calls use the account storage adapter after the same method and argument checks.
 
 See `portable` and `workspace_mutation` in [rpc.blood](rpc.blood) and `scratchpad_rpc` in [scratchpad.blood](scratchpad.blood) for the default method list. It covers workspace and thread management, settings and catalog reads, local file and preview operations, scratchpad, reviews and selected knowledge operations. Upstream desktop-only calls and private host operations such as `appendEvents`, `runTurn` and automatic dispatch are inaccessible even through `EXTRA_METHODS`. Desktop model entry points such as `send`, `sendMessage`, `sendToThread`, `messageThread`, `startThread` and `askBtw` are always blocked. Use the opt-in text-only turn route. Process launch is outside the default list. The operator can explicitly extend the list in pairing mode. An `mcp` grant allows global list, remove, disable and save operations only. A saved server must use a plain HTTPS URL without credentials, query, fragment, headers or templates. Local commands, project configuration and browser login are excluded. Folder sources and custom worktree locations must stay within `FOLDERS`. Repository sources must be HTTPS URLs without inline credentials.
 
 Subscribe to `GET /api/events` using a client that supports bearer headers. The server starts a `text/event-stream` with `: connected` and sends `data: {"name":"workspaceChanged","payload":…}` frames for native workspace changes. Other names include `sessionChanged`, `settingsChanged` and `scratchpadChanged`. A scratchpad change identifies the affected `padId` or sends an empty object after expiry cleanup. Refresh the entries after receiving the notice. A nonempty session event history is replaced with `events:[]` and `eventsOmitted:true`. Use `threadEventsSince` or `getSession` to refresh it.
+
+Core events arrive as `{"name":"event","payload":[…]}` in sequence order. Streamed text and tool output wait up to a 16 ms frame, and a turn boundary flushes the pending events. Connections receive every thread in their account by default. With `GET /api/events?threadId=t`, only thread `t` sends streamed chunks. Other threads still send their status changes.
+
+After a disconnect, request `threadEventsSince` with the last received sequence. The server keeps the latest turn in memory for up to ten minutes, 16,384 events or 4 MiB. It checks the account and stored transcript before replaying individual chunks. An expired, replaced or restarted stream uses the compacted log. Replace the local transcript when the response has `resumed:false`.
+
+When `setViewState` commits a change, subscribers on the same account receive `viewStateChanged` with `{key,value}`. A null value means the key was removed. Identical writes and failed requests send no notice. Reconnect with `getViewState` to read the complete map.
 
 In account modes, `GET /api/sync/events` carries change notices such as `data: {"scope":"thread","threadId":"t1","origin":"laptop"}`. Scopes include `workspace`, `thread`, `documents` and `all`. Send the same non-secret `X-Werk-Origin` on the stream and writes to suppress the writer’s own notices. The server also accepts `X-Loop-Origin`. Both headers must agree when present. Each account sees only its own changes. Streams emit comment heartbeats about every 25 seconds. Reconnect and refresh state or the manifest after a disconnect. There is no event replay cursor.
 
@@ -103,9 +113,11 @@ When a host already has the latest account revision, a thread upload refreshes o
 
 Deleting a synced row or replacing a collection does not command the native host to delete its own workspace or files. A failed local refresh leaves a durable pending marker for the next workspace request. `X-Bloodywerk-Workspace: pending` on a successful upload means the transport commit succeeded. On incompatible records or divergent histories, reads show the existing workspace with `X-Bloodywerk-Workspace: conflict`. Workspace mutations are blocked until the uploaded data is reconciled. Inspect and preserve both histories before replacing any conflicting entry.
 
-Successful native workspace mutations export only changed rows and event histories to sync, retaining existing model history. The native workspace and the account index are separate commits. A storage failure after a native mutation can require reconciliation. Re-read the workspace and manifest before retrying a write.
+Successful native workspace mutations export only changed rows and event histories to sync. A fork copies the matching provider history prefix. Editing an earlier message removes the superseded suffix, including all provider messages when editing the first turn. Steered input stays with its original turn. Active writer leases, unflushed journals and unmatchable histories block these edits before the native host changes state. Other updates retain existing model history. The native workspace and the account index are separate commits. A storage failure after a native mutation can require reconciliation. Re-read the workspace and manifest before retrying a write.
 
 ## Storage RPC
+
+The account store can pack repeated context sections and observation prefixes and suffixes inside a private `packedHistoryV1` object. Every API returns expanded provider messages. Existing plain histories remain readable. `threadLog.size` measures bytes on disk. Response limits also apply to the expanded records. Older server binaries cannot read the packed objects, so use an expanded account snapshot when moving to an older server.
 
 Send `POST /api/storage` with `{"op":"workspace.load","args":["projects"]}`. Arguments are positional. An empty result is represented by `value:null`. The following operations are available in account modes.
 
@@ -163,6 +175,28 @@ A `cloudTransfer` object alongside `name` and `args` is allowed only for the thr
 
 `getWorkspace` and `getWorkspaceChanges` include managed machine state and cloud worktrees. The server issues a new full workspace cursor when this view changes. Subscribe to `/api/events` for account-scoped `cloudProjectProgress` events with `projectId`, `stage` and `message`. A final empty message clears progress. A project checkout does not enable cloud model execution.
 
+### Managed checkout files and Git
+
+An account with `cloudCheckout: true` can address a prepared project with a `cloudCheckout` field on the versioned `POST /api/call` envelope. Set `worktreeId` to null for the main checkout or to a linked cloud worktree ID from this project's workspace. A request naming a checkout never falls back to the server's own filesystem.
+
+```json
+{"name":"searchFiles","args":["","readme"],"cloudCheckout":{"placement":"cloud","projectId":"p","worktreeId":null}}
+```
+
+The service resolves the authenticated owner's saved lease and rechecks the provider labels, repository root, origin and commit on every request. A linked checkout also has to match its branch and common Git directory. Clients cannot specify a machine, owner, endpoint or guest root. A method whose first argument is already a cloud Place can omit the envelope selector. When both are present they must agree. Thread IDs require a matching synced cloud thread and the explicit selector. An archived thread or a live writer blocks thread-scoped mutations.
+
+| Method | Behavior |
+| --- | --- |
+| `listDir`, `findFile`, `readFile` | The virtual root lists repository names. Paths use `repo/relative/path` or a relative name for a single repository. Reads accept regular files up to 1 MiB and return inert UTF-8 text, inline PNG, JPEG, GIF or WebP, or an unsupported-file result. |
+| `searchFiles`, `warmFileSearch` | Rank tracked and nonignored guest files. The account cache separates machine, commit, checkout, mount and directory. It refreshes after at most one minute or a managed mutation. |
+| `searchCode` | Literal search with case and whole-word options. A request returns up to 200 rows. Regex and include or exclude expressions are unavailable. |
+| `getGitState`, `getBranchLog` | Read the selected changes, pending commits, branch tips, comparison counts and up to 50 recent commits. This provider has no push credential. |
+| `getFileDiff`, `getFileDiffs` | Compare working, staged or branch content. Batch requests take up to 12 paths. A supplied review head must still be current. |
+| `getStagedChanges`, `getUnstagedChanges`, `stagePaths`, `unstagePaths` | Inspect the index or change exactly the selected paths. |
+| `stageForAgent`, `commitChanges`, `commitStaged`, `discardChanges` | Use the authenticated guest checkout only. Writes require a single repository. Select both names of a rename. Discard removes selected untracked files. Pass `"unstaged"` to keep the index. |
+
+Private names, parent traversal and unrecognized selectors fail closed. The server serializes guest operations with turns. Up to eight selected-file commits from the same session and project can wait behind a merge, sync or earlier selected commit. Their tickets expire after 210 seconds. The worker rechecks the waiting session, client connection, project, checkout and thread before executing. Other overlapping writes return HTTP 409. Refresh before retrying a conflict or a provider failure. A provider mutation may have completed before the connection failed.
+
 ### Provider API
 
 `POST /api/cloud-provider` takes `{"op":"create","args":[{"labels":{},"size":"medium"}]}` or the same envelope for another operation. Creation returns an opaque handle. Supplied labels do not confer ownership. Direct machines are independent of project machines.
@@ -177,7 +211,11 @@ The disabled provider route returns 503 in account mode. Cloud operation failure
 
 The MCP routes require a pairing-mode operator or device, or an account session. `GET` and `HEAD /oauth/mcp/client-metadata.json` return OAuth client metadata. `POST /oauth/mcp/<provider>/token` accepts URL-encoded `authorization_code` grants with `code`, `code_verifier` and an allowed `redirect_uri`, or `refresh_token` grants with `refresh_token` and optional `scope`. An optional `resource` is forwarded. The server supplies the configured client ID and secret. It forwards only selected fields to a fixed endpoint. `POST /oauth/mcp/github/revoke` takes `access_token` and optionally `refresh_token` and returns 204 on confirmation. Provider routes have a shared 30-request-per-minute limit and a 4 KiB form limit. The desktop callback is `http://127.0.0.1:33418/oauth/callback`. The host has no pending interactive MCP sign-in handler in this build, so `/oauth/mcp/callback` returns 404. Providers that require anonymous client metadata discovery cannot fetch the protected document directly.
 
+Token replies include an access token and available token type, scope, refresh token, identity token and lifetimes. Other fields and provider diagnostics are discarded. Treat successful replies as secrets. A failed provider grant may arrive as an OAuth error object on HTTP 200. Check for a grant before using it. Rate-limited responses include `Retry-After` in whole seconds. An explicitly trusted proxy can enable separate rate windows per final numeric address, with a maximum of 5,000 tracked windows. Forwarded addresses are never used for authentication.
+
 `GET` and `HEAD` serve files when `WEB_DIR` is set. When an HTTPS `PUBLIC_URL` is configured, web routes requested on another host redirect to that origin. API, health, preview and `/assets/` paths keep their own routing. Missing app routes fall back to `index.html` or `web.html`. Missing assets return 404. `/_preview/pending.attachments/<uuid>`, `/_preview/<thread-uuid>.attachments/<filename>` and `/_preview/<thread-uuid>.<preview-id>/<path>` serve staged files, allowed attachments and saved pages, with account-scoped blob fallback for saved content. Preview HTML has a sandbox CSP. `/_preview/kit/` maps `mermaid.js`, `elk.js` and `inter.woff2` to locally supplied `WEB_DIR/kit/mermaid.min.js`, `elk.bundled.js` and `inter-latin-wght-normal.woff2`, with the short names as fallbacks. No kit library is downloaded at runtime. Static files are limited to 50 MiB and support single byte ranges.
+
+Saved previews with a version 1 manifest resolve only files listed in it. The server checks each uncompressed SHA-256 and any declared size before serving bytes. Non-HTML assets support negotiated gzip. Ranges use uncompressed offsets. Preview responses default to `no-store`. When the operator enables private asset caching, verified non-HTML assets include a weak ETag and support `If-None-Match` with HTTP 304 after authorization and verification. Responses vary by bearer and content encoding. HTML, staged media and attachments stay uncached.
 
 The server accepts up to 64 concurrent sockets, a 16 KiB request head, a 128 MiB aggregate socket buffer budget and a 4 MiB pending queue per event stream. Ordinary requests and responses have a 30-second deadline. HTTP/1.1 requires `Host`. Repeated headers, ambiguous body lengths, chunk extensions and trailers are rejected. `Expect: 100-continue` is honored after header authorization. Request size limits also apply to chunked transfers.
 

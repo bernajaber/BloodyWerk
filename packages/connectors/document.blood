@@ -1,0 +1,149 @@
+/// Account hosts supply one settings document per store. Neither host files
+/// nor process environment variables are consulted by this adapter.
+namespace connectors
+
+pub struct McpDocumentError { message: str }
+
+pub service McpDocument {
+    fn read() -> Option<str> from {} fails { McpDocumentError }
+    fn write(contents: str) fails { McpDocumentError }
+}
+
+/// Optional account storage. The connector can inspect variable names and
+/// the dedicated n8n base URL, never arbitrary saved token values.
+pub service AccountVariables {
+    fn names() -> Vec<str> from {} fails { McpDocumentError }
+    fn n8n_instance_url() -> str from {} fails { McpDocumentError }
+    fn forget(names: Vec<str>) fails { McpDocumentError }
+}
+
+pub struct DocumentStore {
+    local: std.sync.Mutex<bool>
+}
+
+pub fn document_store(allow_local: bool) -> DocumentStore {
+    DocumentStore { local: std.sync.Mutex.new(allow_local) }
+}
+
+pub fn close_document_store(move store: DocumentStore) {
+    let _ = std.sync.Mutex.into_inner(move store.local)
+}
+
+priv fn host_only(config: str) -> bool {
+    has(config,"command") || bw.text(config,"url").is_empty()
+}
+
+priv fn document_view(data: str, local: bool, saved: Vec<str>) -> str fails { Problem } {
+    let entries = bw.raw(data,"mcpServers")
+    let visible = "{}"
+    let missing = "{}"
+    for name in bw.keys(entries) {
+        let config = bw.raw(entries,name)
+        if !local && host_only(config) { continue }
+        if (try parse_server(name,config,false,true,true)).is_err() { continue }
+        visible = bw.put(visible,name,config)
+        let names: Vec<str> = []
+        for key in variable_refs(config)? {
+            if !saved.contains(key) { names.push(key.clone()) }
+        }
+        if !names.is_empty() { missing = bw.put(missing,name,std.json.encode(names)) }
+    }
+    "{\"mcpServers\":$visible,\"missingSecrets\":$missing}"
+}
+
+priv struct DocumentChange {
+    view: str,
+    retired: Vec<str> = []
+}
+
+/// Scan the entire persisted document, including hidden local commands and
+/// disabled entries. Unreadable definitions keep the existing variables.
+priv fn retired_variables(removed: str, entries: str, saved: Vec<str>) -> Vec<str> {
+    if saved.is_empty() || (try parse_server("removed",removed,false,true,true)).is_err() { return [] }
+    let names = variable_refs(removed) ?? []
+    if names.is_empty() { return [] }
+    let retained = Set.new<str>()
+    for name in bw.keys(entries) {
+        let config = bw.raw(entries,name)
+        if (try parse_server(name,config,false,true,true)).is_err() { return [] }
+        let refs = variable_refs(config) catch { Problem { .. } => return [] }
+        for field in refs { let _ = retained.insert(field.clone()) }
+    }
+    let unused: Vec<str> = []
+    for name in names {
+        if saved.contains(name) && !retained.contains(name) { remember(mut unused,name) }
+    }
+    unused
+}
+
+priv fn document_transaction(request: str, local: bool, saved: Vec<str>) -> DocumentChange
+    needs { McpDocument } fails { Problem } {
+    let request_data = checked(request,true)?
+    let kind = bw.text(request_data,"type")
+    if kind == "mcpCatalog" {
+        let entries: Vec<str> = []
+        for entry in curated_entries(bw.text(request_data,"query"),bw.text(request_data,"id")) {
+            if local || !host_only(bw.raw(entry,"config")) { entries.push(entry.clone()) }
+        }
+        return DocumentChange { view: "{\"entries\":[${std.text.join(entries,",")}]}" }
+    }
+    let stored = McpDocument.read() catch { McpDocumentError { message } => fail Problem { message } }
+    let text = stored ?? "{}"
+    if text.len() > MAX_SETTINGS { fail settings_error() }
+    let data = as_settings(text)?
+    if kind == "mcp.list" { return DocumentChange { view: document_view(data,local,saved)? } }
+    let next = edited_settings(data,request_data,local)?
+    if next.len() >= MAX_SETTINGS { fail settings_error() }
+    let view = document_view(next,local,saved)?
+    let retired = if kind == "mcp.remove" {
+        let removed = bw.raw(bw.raw(data,"mcpServers"),bw.text(request_data,"name"))
+        retired_variables(removed,bw.raw(next,"mcpServers"),saved)
+    } else { [] }
+    McpDocument.write("$next\n") catch { McpDocumentError { message } => fail Problem { message } }
+    DocumentChange { view,retired }
+}
+
+/// Hold the per-document mutex through persistence. Each update re-reads the
+/// committed document, so failed writes cannot become the next edit's base.
+pub fn document_call(store: DocumentStore, request: str, saved: Vec<str> = []) -> str needs { McpDocument } {
+    store.local.with { local =>
+        let result = try document_transaction(request,local,saved)
+        match result {
+            .Ok(value) => bw.ok(value.view),
+            .Err(problem) => bw.err(problem.message)
+        }
+    }
+}
+
+priv fn account_transaction(request: str, local: bool) -> str needs { McpDocument, AccountVariables }
+    fails { Problem, McpDocumentError } {
+    let names = AccountVariables.names()?
+    let change = document_transaction(request,local,names)?
+    if !change.retired.is_empty() {
+        AccountVariables.forget(change.retired)?
+        names = AccountVariables.names()?
+    }
+    if !has(change.view,"mcpServers") { return change.view.clone() }
+    let view = bw.put(change.view,"secrets",std.json.encode(names))
+    let entries = bw.raw(view,"mcpServers")
+    let urls = "{}"
+    for name in bw.keys(entries) {
+        if bw.text(bw.raw(entries,name),"url") != N8N_TEMPLATE || !names.contains("N8N_INSTANCE_URL") { continue }
+        let url = AccountVariables.n8n_instance_url()?
+        if endpoint(n8n_instance(url),false) { urls = bw.put(urls,name,bw.q(url)) }
+    }
+    if urls != "{}" { view = bw.put(view,"n8nInstanceUrls",urls) }
+    view
+}
+
+/// The same per-account lock serializes persistence and cleanup. A failed
+/// document write never retires a variable.
+pub fn account_document_call(store: DocumentStore, request: str) -> str needs { McpDocument, AccountVariables } {
+    store.local.with { local =>
+        let view = account_transaction(request,local) catch {
+            Problem { message, .. } => return bw.err(message),
+            McpDocumentError { message } => return bw.err(message)
+        }
+        bw.ok(view)
+    }
+}

@@ -1,0 +1,231 @@
+/// An embedding sandbox can use one approval flow for a turn, its scripts
+/// and its children. All callers keep their own signal and their own result.
+/// Only the approval question is shared. This service never opens a path,
+/// changes a workspace root or authorizes the native command executor.
+/// Adapted from Werk control/policy/approval-flow.ts (Apache-2.0).
+namespace sandbox
+
+priv const REVIEW_CAP: u64 = 256
+
+priv struct ReviewCard {
+    id: str
+    directory: str
+    suggest: str
+    opened: u64
+    closed: bool = false
+}
+
+priv struct ReviewMember {
+    token: u64
+    signal: u64
+    card: u64
+    plan: ReviewPlan
+}
+
+priv struct ReviewState {
+    policy: str
+    initial: str
+    timeout_ms: u64
+    cancelled: bool = false
+    stopped: Vec<u64> = []
+    cards: Vec<ReviewCard> = []
+    members: Vec<ReviewMember> = []
+    saved: Vec<str> = []
+    events: Vec<str> = []
+}
+
+pub struct ApprovalFlow {
+    priv state: std.sync.Mutex<ReviewState>
+}
+
+pub struct ReviewTicket {
+    priv token: u64
+    priv immediate: Option<ReviewPlan> = .None
+}
+
+/// The owner supplies policy and a snapshot of its standing rules. New
+/// suggestions are saved here only after the owner answers the exact card.
+/// Zero disables expiry. The host can poll pending reviews without a timer
+/// task or file handle surviving the lifetime of a turn.
+pub fn approval_flow(policy: str, rules: str = "[]", timeout_ms: u64 = 0) -> ApprovalFlow {
+    let valid = known_policy(policy) && valid_review_rules(rules)
+    let initial = ReviewState { policy:if valid { policy.clone() } else { "" },
+        initial:if valid { rules.clone() } else { "[]" },timeout_ms }
+    ApprovalFlow { state:std.sync.Mutex.new<ReviewState>(initial) }
+}
+
+pub fn close_flow(move flow: ApprovalFlow) {
+    let ApprovalFlow { state } = move flow
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn decided(plan: ReviewPlan) -> ReviewTicket {
+    ReviewTicket { token:0,immediate:.Some(plan.clone()) }
+}
+
+priv fn review_rules(state: ReviewState) -> str {
+    if state.saved.is_empty() { return state.initial.clone() }
+    let initial = bw.items(state.initial)
+    for saved in state.saved { initial.push(saved.clone()) }
+    "[${std.text.join(initial,",")}]"
+}
+
+priv fn settle_card(mut state: ReviewState, index: u64, allow: bool, note: str, expired: bool) {
+    if state.cards[index].closed { return }
+    state.cards[index].closed = true
+    let card = state.cards[index].clone()
+    let suffix = if expired { ",\"expired\":true" } else { "" }
+    state.events.push("{\"type\":\"approval.resolved\",\"requestId\":${bw.q(card.id)},\"approved\":$allow$suffix}")
+    let reason = if expired { "Nobody answered in ${state.timeout_ms} ms." }
+        else if card.directory.is_empty() { "The user didn't allow this action." }
+        else { "The user didn't allow access to ${card.directory}, outside the workspace." }
+    if !note.is_empty() && !expired { reason.push(" User's note: $note") }
+    for i in 0..state.members.len() {
+        if state.members[i].card != index || state.members[i].plan.decision != "ask" { continue }
+        if allow { state.members[i].plan.decision = "allow" }
+        else { state.members[i].plan = denied_plan(reason) }
+    }
+}
+
+priv fn expire_reviews(mut state: ReviewState, at: u64) {
+    if state.timeout_ms == 0 { return }
+    for i in 0..state.cards.len() {
+        let began = state.cards[i].opened
+        if !state.cards[i].closed && at >= began && (at-began)/1_000_000 >= state.timeout_ms {
+            settle_card(mut state,i,false,"",true)
+        }
+    }
+}
+
+priv fn review_path(path: str) -> str {
+    let canonical = workspace(path) ?? return ""
+    let original = if std.os.windows() { path.replace("\\","/") } else { system_path(path) }
+    if original != canonical { return "" }
+    for component in canonical.split("/") { if protected(component) { return "" } }
+    canonical
+}
+
+priv fn external_review(path: str, policy: str, rules: str) -> ReviewPlan {
+    // The caller supplies an already-resolved outside file. Never derive
+    // a standing grant from a relative spelling or the filesystem root.
+    let canonical = review_path(path)
+    if canonical.is_empty() { return denied_plan("Invalid outside path.") }
+    let directory = parent_path(canonical)
+    if !known_policy(policy) || directory == "/" || directory == "." || directory.len() <= 1 ||
+        (std.os.windows() && directory.len() <= 3) {
+        return denied_plan("Invalid outside folder.")
+    }
+    let action = "{\"kind\":\"external\",\"path\":${bw.q(canonical)},\"directory\":${bw.q(directory)}}"
+    let ruled = check_rules(rules,action)
+    if ruled == "deny" { return denied_plan("The user's saved permission rules don't allow this action.") }
+    ReviewPlan { action,decision:if ruled == "allow" { "allow" } else { decide_external(policy) } }
+}
+
+priv fn review_request(mut state: ReviewState, call_id: str, signal: u64, key: str, at: u64,
+    file: bool, value: str) -> ReviewTicket {
+    expire_reviews(mut state,at)
+    if state.cancelled || state.stopped.contains(signal) || signal == 0 {
+        return decided(denied_plan("The call was cancelled."))
+    }
+    if call_id.is_empty() || call_id.len() > 256 || !printable(call_id) ||
+        state.members.len() >= REVIEW_CAP || key.is_empty() {
+        return decided(denied_plan("Cannot open another approval card."))
+    }
+    let rules = review_rules(state)
+    let plan = if file { external_review(value,state.policy,rules) }
+        else { command_review(value,state.policy,rules) }
+    if plan.decision != "ask" { return decided(plan) }
+    let folder = bw.text(plan.action,"directory")
+    let index = state.cards.len()
+    if !folder.is_empty() {
+        for i in 0..state.cards.len() {
+            if !state.cards[i].closed && state.cards[i].directory == folder { index = i; break }
+        }
+    }
+    if index == state.cards.len() {
+        let suggest = suggest_rules(plan.action)
+        let event = "{\"type\":\"approval.request\",\"requestId\":${bw.q(key)},\"callId\":${bw.q(call_id)},\"action\":${plan.action}}"
+        if suggest != "[]" { event = bw.put(event,"suggest",suggest) }
+        state.events.push(event)
+        state.cards.push(ReviewCard { id:key.clone(),directory:folder,suggest,opened:at })
+    }
+    let token = std.sync.next_unique_id()
+    state.members.push(ReviewMember { token,signal,card:index,plan })
+    ReviewTicket { token }
+}
+
+/// The host picks a unique signal for each independent cancellation scope.
+/// Sharing a signal lets one child cancel all its pending calls together.
+pub fn review_folder(flow: ApprovalFlow, call_id: str, signal: u64, path: str) -> ReviewTicket
+    needs { std.sys.Clock, std.sys.Random } {
+    let key = bw.id()
+    flow.state.with { mut state => review_request(mut state,call_id,signal,key,std.sys.Clock.now(),true,path) }
+}
+
+pub fn review_command(flow: ApprovalFlow, call_id: str, signal: u64, input: str) -> ReviewTicket
+    needs { std.sys.Clock, std.sys.Random } {
+    let key = bw.id()
+    flow.state.with { mut state => review_request(mut state,call_id,signal,key,std.sys.Clock.now(),false,input) }
+}
+
+pub fn review_outcome(flow: ApprovalFlow, ticket: ReviewTicket) -> ReviewPlan needs { std.sys.Clock } {
+    if ticket.immediate is .Some(plan) { return plan.clone() }
+    flow.state.with { mut state =>
+        expire_reviews(mut state,std.sys.Clock.now())
+        for row in state.members {
+            if row.token == ticket.token { break row.plan.clone() }
+        } else { denied_plan("Unknown approval ticket.") }
+    }
+}
+
+pub fn review_events(flow: ApprovalFlow) -> Vec<str> needs { std.sys.Clock } {
+    flow.state.with { mut state => expire_reviews(mut state,std.sys.Clock.now()); state.events.clone() }
+}
+
+pub fn remembered_rules(flow: ApprovalFlow) -> Vec<str> {
+    flow.state.with { state => state.saved.clone() }
+}
+
+priv fn answer_review(mut state: ReviewState, id: str, allow: bool, note: str, remember: str, at: u64) -> bool {
+    expire_reviews(mut state,at)
+    for i in 0..state.cards.len() {
+        if state.cards[i].closed || state.cards[i].id != id { continue }
+        if allow && remember != "[]" && remember == state.cards[i].suggest {
+            for rule in bw.items(remember) {
+                if !state.saved.contains(rule) { state.saved.push(rule.clone()) }
+            }
+        }
+        let safe_note = if !allow && note.len() <= 2000 && printable(note) { note.clone() } else { "" }
+        settle_card(mut state,i,allow,safe_note,false)
+        return true
+    }
+    false
+}
+
+/// A late response cannot save a rule or emit a second resolution.
+pub fn respond_review(flow: ApprovalFlow, request_id: str, approved: bool, note: str = "", remember: str = "[]")
+    -> bool needs { std.sys.Clock } {
+    flow.state.with { mut state => answer_review(mut state,request_id,approved,note,remember,std.sys.Clock.now()) }
+}
+
+priv fn stop_reviews(mut state: ReviewState, signal: u64) {
+    if signal == 0 || state.stopped.len() >= REVIEW_CAP { state.cancelled = true }
+    else if !state.stopped.contains(signal) { state.stopped.push(signal) }
+    for i in 0..state.members.len() {
+        if (state.cancelled || state.members[i].signal == signal) && state.members[i].plan.decision == "ask" {
+            state.members[i].plan = denied_plan("The call was cancelled.")
+        }
+    }
+    for i in 0..state.cards.len() {
+        if state.cards[i].closed { continue }
+        let waiting = for row in state.members {
+            if row.card == i && row.plan.decision == "ask" { break true }
+        } else { false }
+        if !waiting { settle_card(mut state,i,false,"",false) }
+    }
+}
+
+/// Without a signal, cancel the entire turn including future requests.
+pub fn cancel_reviews(flow: ApprovalFlow, signal: u64 = 0) {
+    flow.state.with { mut state => stop_reviews(mut state,signal) }
+}

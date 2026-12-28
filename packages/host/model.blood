@@ -59,8 +59,7 @@ priv fn input_budget(options: str, conn: str) -> u64 {
 }
 
 priv fn provider_request(r: Run, conn: str, fitted: str) -> str {
-    let messages: Vec<str> = [core.role_message("system",active_prompt(r))]
-    for item in bw.items(bw.raw(fitted,"messages")) { messages.push(item.clone()) }
+    let messages = provider_messages(r, conn, fitted)
     let req = bw.put(conn, "stream", "true")
     if !bw.flag(r.options, "serverTurn") { req = bw.put(req, "sessionTurn", "true") }
     let provider = bw.text(conn,"model").split("/")[0].clone()
@@ -87,22 +86,29 @@ priv fn elapsed(start: u64) -> u64 needs { std.sys.Clock } {
     std.u64.saturating_sub(bw.now(), start)
 }
 
-priv fn account(home: Home, mut r: Run, conn: str, reply: str, duration: u64) needs { Services } {
+/// Billing and the public context step share a trusted source. A model
+/// response cannot mark itself as a plan call or override plan attribution.
+priv fn subscription_call(conn: str) -> bool {
+    bw.text(conn,"authKind") == "chatgpt-subscription"
+}
+
+priv fn account(home: Home, mut r: Run, conn: str, reply: str, duration: u64, purpose: str = "") needs { Services } {
     let value = bw.raw(reply,"value")
-    let price = bw.raw(conn,"price")
-    if price == "null" || bw.flag(conn,"fast") { price = models.rates(home.root,conn) }
+    let price = models.rates(home.root,conn)
     let child = r.owner != r.turn.id
-    let feature = if child { "subagent" } else { "agent" }
-    let row = ledger.row(r.owner, r.turn.model, feature, bw.raw(value,"usage"), price, duration)
-    if bw.text(conn,"authKind") == "chatgpt-subscription" { row = bw.put(row,"subscription","true") }
+    let feature = if !purpose.is_empty() { purpose.clone() } else if child { "subagent" } else { "agent" }
+    let row = ledger.row(r.owner, bw.text(conn,"model"), feature, bw.raw(value,"usage"), price, duration)
+    if subscription_call(conn) { row = bw.put(row,"subscription","true") }
     if r.turn.project != "" { row = bw.put(row, "projectId", bw.q(r.turn.project)) }
     if child { row = bw.put(row, "agentId", bw.q(r.turn.id)) }
     if !bw.flag(reply,"ok") {
         let status = if bw.text(reply,"error") == "Cancelled" { "aborted" } else { "error" }
         row = bw.put(row, "status", bw.q(status))
     }
-    if !bw.flag(r.options,"ephemeral") && !ledger.record(home.root, row) {
-        core.terminate(mut r.turn,"failed","Could not persist this request's usage record.")
+    usage_first_token(mut row, value, reply)
+    if !bw.flag(r.options,"ephemeral") {
+        row = usage_attribution(home, row, conn, bw.text(r.options,"botId"))
+        if !save_usage(home, row) { core.terminate(mut r.turn,"failed","Could not persist this request's usage record.") }
     }
     r.turn.rows.push(row)
 }
@@ -116,32 +122,92 @@ priv fn request_model(home: Home, r: Run, request: str, pieces: std.sync.Mutex<S
 
 /// Resolve the credential at the last possible moment. The resumable Run only
 /// holds the nonsecret model selection. Reject changes to it while paused.
-priv fn ask_model(home: Home, mut r: Run) needs { Runtime } {
-    if !core.may_call_model(mut r.turn) || !wait_retry(home,mut r) { return }
+priv fn begin_model(home: Home, mut r: Run) -> str needs { Runtime } {
+    if !core.may_call_model(mut r.turn) || !wait_retry(home,mut r) { return "" }
     if !r.turn.recovery.reason.is_empty() {
         core.provider_waiting(mut r.turn, bw.now())
         publish(home, mut r) catch {
-            Problem { message } => { core.terminate(mut r.turn, "failed", message); return }
+            Problem { message } => { core.terminate(mut r.turn, "failed", message); return "" }
         }
     }
     let conn = checked_connection(home,r.options) catch {
-        Problem { message } => { core.terminate(mut r.turn, "failed", message); return }
+        Problem { message } => { core.terminate(mut r.turn, "failed", message); return "" }
     }
     if bw.raw(r.options,"fast") != "null" { conn = bw.put(conn,"fast",bw.raw(r.options,"fast")) }
     refresh_pane_context(home,mut r)
     refresh_bot_context(home,mut r,bw.now()) catch {
-        Problem { message } => { core.terminate(mut r.turn,"failed",message); return }
+        Problem { message } => { core.terminate(mut r.turn,"failed",message); return "" }
     }
-    let limits = models.media_limits(conn,50,20*1024*1024)
-    let fitted = context.fit(active_prompt(r), core.prompt_messages(r.turn), r.tools, input_budget(r.options, conn), limits)
+    conn
+}
+
+/// Text-only server turns perform one model step without entering the
+/// interactive tool loop, even when the context is nearly full.
+priv fn ask_model(home: Home, mut r: Run) needs { Runtime } {
+    let conn = begin_model(home,mut r)
+    if conn.is_empty() { return }
+    let limits = request_media_limits(r,conn)
+    let (plan,before) = memory_plan(r,limits)
+    let _ = apply_memory_plan(home,mut r,conn,limits,plan,before,false)
+    let _ = issue_model(home,mut r,conn,limits,false)
+}
+
+priv fn model_step(home: Home, mut r: Run, scripts: scriptkit.SessionState, outputs: TurnOutputs)
+    needs { Runtime, Foreground, IndependentTools } fails { Problem } {
+    let conn = begin_model(home,mut r)
+    if conn.is_empty() { return }
+    let limits = request_media_limits(r,conn)
+    if r.memory.awaiting_resume { resume_cached_observation(home,mut r,limits) }
+    if r.turn.status != "running" { return }
+    let (plan,before) = memory_plan(r,limits)
+    if !plan.resume && plan.covers > 0 {
+        observe_ahead(home,mut r,conn,limits,plan.covers,scripts,outputs)?
+        return
+    }
+    let _ = apply_memory_plan(home,mut r,conn,limits,plan,before,false)
+    let _ = issue_model(home,mut r,conn,limits,false)
+}
+
+/// While the observer is active, only a clean overflow can interrupt the
+/// current step to wait for its result. Streaming and normal retries stay
+/// with this owner of the event sequence.
+priv fn issue_model(home: Home, mut r: Run, conn: str, limits: str, observing: bool) -> bool needs { Runtime } {
+    let budget = limits.clone()
+    let retries: u64 = 0
+    loop {
+        match issue_attempt(home,mut r,conn,budget,observing,retries) {
+            .Done => return false
+            .Overflow => return true
+            .FewerImages => {
+                budget = request_media_limits(r,conn)
+                retries += 1
+            }
+        }
+    }
+}
+
+priv enum AttemptResult { Done, Overflow, FewerImages }
+
+priv fn issue_attempt(home: Home, mut r: Run, conn: str, limits: str, observing: bool, retries: u64)
+    -> AttemptResult needs { Runtime } {
+    if r.turn.status != "running" || check_cancel(home,mut r) { return .Done }
+    r.image_input = bw.raw(limits,"image") != "false"
+    r.memory.last_limits = limits.clone()
+    let messages = core.prompt_messages(r.turn,visible_history(r))
+    if messages.contains("rokura-attachment:") {
+        let resolved = context.thread_media(messages,limits,home.root,r.turn.id)
+        messages = bw.raw(resolved,"messages")
+    }
+    let fitted = context.fit(active_prompt(r), messages, r.tools, input_budget(r.options, conn), limits)
     if !bw.flag(fitted,"ok") {
         core.terminate(mut r.turn, "context-full", bw.text(fitted,"error"))
-        return
+        return .Done
     }
     let request = provider_request(r, conn, bw.raw(fitted,"value"))
     let started = bw.now()
     let pieces = std.sync.Mutex.new<StreamText>(StreamText { guard:core.guard_for(r.turn.prior_text) })
     let reply = request_model(home,r,request,pieces)
+    r.memory.last_call_at = bw.now()
     let stream = pieces.into_inner()
     let prefix = ""
     for piece in stream.delivered {
@@ -159,11 +225,11 @@ priv fn ask_model(home: Home, mut r: Run) needs { Runtime } {
         }
     }
     account(home, mut r, conn, reply, elapsed(started))
-    if r.turn.status != "running" { return }
+    if r.turn.status != "running" { return .Done }
     if cancelled(home.root,r.owner,r.token) {
         r.turn.prior_text.push(prefix)
         core.terminate(mut r.turn,"cancelled","Cancelled")
-        return
+        return .Done
     }
     if !bw.flag(reply, "ok") {
         // The transport has already reduced failures to local diagnostics.
@@ -174,17 +240,33 @@ priv fn ask_model(home: Home, mut r: Run) needs { Runtime } {
             let status = bw.num(reply,"statusCode")
             let _ = ledger.observe_model(home.root,"{\"status\":\"error\",\"httpStatus\":$status,\"error\":$error}")
         }
-        let subscription = bw.text(conn,"authKind") == "chatgpt-subscription"
+        if prefix.is_empty() && !stream.guard.leaked && !bw.flag(reply,"interruptedTool") &&
+            !bw.flag(reply,"degenerateTool") && core.context_overflow(reply) {
+            if retries < core.MAX_IMAGE_RETRIES && r.turn.prior_text.is_empty() &&
+                reduce_refused_media(mut r,conn,reply,bw.raw(bw.raw(fitted,"value"),"messages"),limits) {
+                return .FewerImages
+            }
+            if observing { return .Overflow }
+            if recover_overflow(home,mut r,conn,limits) { return .Done }
+        }
+        if r.turn.status != "running" { return .Done }
+        let subscription = subscription_call(conn)
         let timing = "{\"ms\":${elapsed(started)},\"received\":${!prefix.is_empty()},\"subscription\":$subscription}"
         timing = copy_into(reply, ["received","quietMs","timedOut","stalled","firstResponseTimeoutMs","streamStallTimeoutMs"], timing)
         if stream.guard.leaked { timing = bw.put(timing,"leakedTool","true") }
         core.provider_failure(mut r.turn, reply, prefix, timing, bw.now())
-        return
+        return .Done
     }
     let value = bw.raw(reply,"value")
     let measured = bw.num(bw.raw(value,"usage"), "input")
     let sent = bw.raw(bw.raw(fitted,"value"),"messages")
     let breakdown = context.breakdown(active_prompt(r), sent, r.tools, measured, core.retained_output(value))
     let bindings = core.ToolBindings { tools:r.tools.clone(), grants:r.grants.clone() }
-    core.receive_bound(mut r.turn, value, bw.now(), prefix, breakdown, bindings)
+    core.receive_bound(mut r.turn, value, bw.now(), prefix, breakdown, bindings, subscription_call(conn))
+    if measured > 0 && r.turn.tokens > 0 {
+        r.memory.restored = .None
+        r.memory.measured_at = r.turn.messages.len()
+        r.memory.images = context.sent_images(sent)
+    } else { r.memory.measured_at = 0 }
+    .Done
 }

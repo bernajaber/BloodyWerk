@@ -49,6 +49,18 @@ The host ignores paths outside the project when grouping `stagePaths` and `unsta
 
 Selective commits build a private index from HEAD and refresh only the selected paths in the real index. A subfolder's staged commit uses a private copy that excludes other folders. Final changes in that copy carry back to the real index only for files that still match the planned version. Independently staged changes stay intact. Repository hooks remain disabled.
 
+When `commitAttribution` is enabled, the host adds the selected model and effort to staged thread commits and suggested messages. It records helper labels from the thread's agent events at turn completion. A successful thread commit consumes helper credit. A rejected commit, a suggestion or a Place commit leaves the credit available. Place commits keep the supplied message. Host callers can request the current trailer reminder with `git_commit_note`.
+
+The host keeps the last processed helper event sequence and pending labels in a private per-thread workspace record. With attribution off, helper events advance the sequence without saving new labels. A repeated turn notification after enabling attribution cannot recover those helpers. A plain staged commit can clear damaged credit without first decoding it.
+
+For a local commit preview, pass authorized `CommitFolder` entries to `staged_diff`. The result contains the staged stat and patch plus up to fifteen recent commit subjects. The default limit is 60,000 UTF-16 units. A trailing notice counts omitted units. This helper reads only the requested folders and never sends patches to a model. The `suggestCommitMessage` RPC still returns a local subject based on file names.
+
+Thread diffs resolve successful tool edits by file and replay them against the same pinned Git blobs used to display each diff. Batches contain up to 32 paths. Each blob is read by byte length and checked for binary data before decoding. A missing HEAD entry stays distinct from a tracked empty file.
+
+Whole-checkout status uses porcelain v2 to read the branch, revision, upstream distances, changed paths and conflict counts together. On Git 2.37 or newer the status command can refresh the index's untracked directory cache. Project-scoped path queries retain NUL-delimited output and leave optional index writes off.
+
+For a project with several folders the host reads status from each distinct registered local repository. The first Git root supplies the displayed branch and default branch. Each root contributes a row and any conflicts. Detached roots contribute to the total dirty count when all roots are detached. A branch based on its own remote tracking ref is compared to the default branch, including when reading older worktree registrations.
+
 The shared-file choices are `own` (default), `skip` and `all`. As in Werk, `own` splits a file only when edit replay accounts for its full disk contents. An inseparable file is included whole. Choose `skip` to omit it. `stageForAgent` first reports other staged files without changing them. Pass `include` or `unstage` to decide what to do with those paths. Discard skips known shared files and non-Git files.
 
 | Project and worktree methods | Arguments | Value |
@@ -78,7 +90,36 @@ For creation, supply a new `branch` with optional `from`, an `existing` local or
 
 `checkoutLocal` can track an origin-only branch. Passing `true` as the fifth argument cuts a new branch and rejects collisions with either local or origin branches. Reordering a subset keeps unlisted worktrees in their existing slots. After moving the main folder on the same filesystem and running Git's worktree repair, registrations follow the Git common directory's filesystem identity. Moving a repository across volumes or replacing it with another clone requires rebinding.
 
+An old app data path may be a symlink to the current data directory. A saved path under that alias resolves to a live managed worktree only when its ID, canonical location and Git repository identity agree. A symlink replacing one checkout or its worktrees folder does not qualify.
+
+The host resolves the account's worktree copy patterns (default `.env*`) and the project's add or replace setting before creation. Only ignored files listed by Git inside the project are eligible. A pattern without a slash matches at any depth. The last matching pattern wins, and `!` excludes a match. Ignored folders that Git reports as directories stay closed. Copies use private permissions, preserve existing files and reject redirected paths. Failures are warnings. Direct RPC callers and adopted worktrees get no copies. Move any ignored files you want to keep before removing a managed tree.
+
+The local host helper `create_for_new_thread` checks for a Git checkout before requesting an optional branch suggestion. It picks a free `werk/` name from the suggestion, message or worktree ID, checking both local and cached origin branches. The caller owns the suggestion and thread assignment.
+
+If a managed worktree folder was deleted outside Werk, removing it also clears its verified Git registration. The operation leaves locked checkouts and unrelated missing records alone. A replacement directory without the original Git link cannot be removed through this operation.
+
 A sync input has `strategy` set to `merge` or `rebase` and a boolean `commit`. A true commit flag authorizes a preliminary work-in-progress commit. The commit stops if it would also include files outside a subfolder project. A true `switchMain` authorizes moving Local to the merge target. A successful worktree merge normally closes the source worktree. A conflict leaves the relevant checkout available for resolution. Use the opaque `checkout` ID and path from the returned conflict state. A resolution is `{"kind":"text","text":"..."}`, `{"kind":"mine"}` or `{"kind":"theirs"}`. During rebase, mine is the user's rebased branch. Either side may represent a deletion. Finish can stop again at another rebase conflict.
+
+During a worktree merge, Git labels saved Local edits with both branch names and a unique identifier. If an integration fails without conflicts, recovery checks the current merge and original branch or detached commit before reapplying those edits. When recovery cannot finish, the error identifies the saved stash and any integration that still needs attention.
+
+`worktree_mounts` takes registered sources and a stored worktree. Each Git folder projects onto the linked checkout at the same relative path. Unrelated folders stay shared. The caller validates these paths before granting access.
+
+Branch listings cache Git's sorted ref output for up to 30 seconds under `gitops/refs`. Changes to HEADs, loose or packed refs, worktree registrations or repository config invalidate a listing. Checkout ownership, query filters and mutations use fresh data. A failed read never enters the cache. Unsupported layouts fall back to Git.
+
+Fetch and pull retry only when Git reports remote-tracking ref contention or a packed-refs lock, after 200 and 600 milliseconds. Overlapping default-branch checks in checkouts of the same repository can share a completed fetch. Each project still makes its own decision about pulling into Local.
+
+## Desktop branch controls
+
+These functions take the caller's current data and return display decisions. The caller owns selection, rendering, prompts and dispatch.
+
+- Pass a branch log to `source_state`, then set the staged, unstaged, committable and request flags. `source_control_action` and `source_control_menu` use tracking counts independently of the selected comparison base.
+- Pass the current worktree status and expansion preference to `main_repo_view`. Repositories on different branches always display separate rows. A shared branch or a fully detached checkout lets the user toggle the list. `repos_open_key` gives the preference key for each placement.
+- Use `branches_to_record` to identify missing thread branch associations and `rehome_threads` to plan moves after branch switches. An omitted thread stays in place. A returned thread with no worktree target moves to Local.
+- `worktree_finished` reports whether a worktree appears deleted, merged or closed. It uses the registered base and status plus any review state the caller already has.
+- `TabDiffCache` keeps the most recently viewed `FileDiff` values. Use `tab_diff_key` to separate stages, files and checkouts. A cache holds up to 40 tabs and 16 MiB of UTF-16 text by default.
+- `stale_branch` reads worktree status, the auto-pull preference, an optional integration kind (empty when unknown) and the current time in milliseconds. `show_stale_branch`, `active_pull_error` and `pull_action_label` take the resulting view.
+- `parse_conflicts` keeps raw text, labels and an optional common ancestor for each merge or diff3 block. `choose_conflict` replaces one block by zero-based index. Its choices refer to file order. Use the returned text in a reviewed text resolution.
+- `summarize_git_error` and `fix_git_error_prompt` only format caller-supplied text. Review diagnostics for private information before sharing. `parse_git_error_fix_prompt` recovers the supported action and message.
 
 ## Host integration and limits
 
@@ -95,6 +136,14 @@ Six additional RPCs connect the synchronous package to its host. The [host integ
 
 The host owns thread creation, movement, archival, cancellation and notifications. Refresh thread snapshots in both the main and linked project folders before a merge or swap, and in the affected folder before a sync or removal. Without a thread snapshot, Git sees no shared ownership or busy turns. Queued operations are persisted until the host calls `gitJob` with `run` after affected turns stop, or `remove` to cancel. Jobs sharing a checkout run in request order. A worktree merge also holds Local. A queued pull is reused for repeated requests. Running is synchronous. A claimed job is removed before execution so a failed mutation is never automatically replayed. The host must refresh the checkout after a queued run or failure.
 
+Queue replies name the checkout and distinguish one active turn, several active turns and an earlier job. Repeating a waiting pull keeps its ID and original checkout label. The host holds queued messages in every affected checkout until its last Git job finishes or is removed.
+
+The local host claims the project before a worktree operation waits for an active commit. Creating, importing and removing worktrees wait for the previous operation. A conflicting branch switch, update, merge or conflict resolution reports that the project is busy. Commits and staging use the repository gate, shared by symlinks and other projects attached to the same checkout.
+
+Simultaneous status requests can share a running read for the same project, placement and source list. The host removes the temporary marker before sending the result through the readers' open file descriptors. A branch switch or other locked Git operation detaches that read. Later callers always inspect the live checkout.
+
+Git RPCs share eight slots per profile across host processes. Interactive file diffs and worktrees for new threads can take two more. A slot covers the serial Git commands in one request and is released on success, failure or process exit. Queue inspection stays available under load. An in-tree data directory bypasses this scheduling to keep lock files out of the inspected checkout.
+
 The trusted application tool uses `host_carry_stamp` and `host_carry` to bind an approved file transfer to the reviewed contents and checkout identities. These functions are private to host integrations and have no RPC entry. The workspace stages the thread change before Git saves the edits and publishes it only after the destination matches the reviewed files. The host integration guide describes safety limits and recovery from a named stash.
 
 State lives under `<root>/gitops/`. The `projects`, `jobs`, `threads` and `fetch` directories hold JSON records keyed by digests. Thread records retain edit text, titles and busy flags, so keep this directory private. `worktrees/<id>` contains managed checkouts. `indexes` and `diffs` hold short-lived private files, `locks` serializes app operations by Git common directory and `watch.json` stores the watch fingerprint. Default-branch refresh is throttled for five minutes. A clean idle default branch fast-forwards only if `options.json` contains `{"autoPullDefaultBranch":true}`. The host should mirror the user's preference there.
@@ -102,18 +151,21 @@ State lives under `<root>/gitops/`. The `projects`, `jobs`, `threads` and `fetch
 - Only local, single-repository operations are included. The caller handles project discovery and multi-root aggregation. Cloud, issues, GitHub APIs, PRs and model-generated commit messages are outside this package.
 - Git runs with structured arguments, noninteractive prompting, disabled hooks and filesystem monitors, and no inherited Git routing variables. Repository and user Git configuration, credential helpers and configured remotes are trusted. Network methods operate on configured remotes only. A local transport is the only one exercised in tests.
 - `pullChanges` follows the configured pull policy or defaults to rebase on divergence. It aborts a conflicting integration it started. `pullCurrent` follows the Werk worktree service's rebase with autostash and leaves conflicts for the caller. Dirty sync blocks on overlapping paths even when an automatic text merge might succeed. Inspect returned stash warnings before continuing.
-- No ignored files are copied into new worktrees. Branch switching and Git configuration may affect the entire repository. Other processes can still change files and refs while an app operation runs.
+- Branch switching and Git configuration may affect the entire repository. Other processes can still change files and refs while an app operation runs.
 - Paths must be UTF-8 on a Unix-like host. There is no Windows/WSL path translation. Binary files omit textual previews. A branch batch reports a per-file error for a newline in a path. Text previews are capped at 16 MiB, conflict previews and untracked line counts at 2 MiB, and combined diff output at 64 MiB. The desktop opener uses `open` or `xdg-open`. Its rejection paths are tested without launching desktop apps.
 
 ## Verification and upstream mapping
 
-From the workspace root with the pinned compiler on PATH, run the package and the matching host fixtures.
+From the workspace root with the pinned compiler on PATH, use Bash or Zsh to run the package and its isolated host fixtures.
 
-```sh
+```bash
 export BLOOD_NO_VERDICT_CACHE=1
-scripts/build-queue.sh blood --frozen check packages/gitops packages/host
-scripts/build-queue.sh blood --frozen lint packages/gitops packages/host
-scripts/build-queue.sh scripts/test-native.sh packages/gitops packages/host/git_history_tests.blood packages/host/git_staging_tests.blood --timeout 150
+"$PWD/scripts/build-queue.sh" blood --frozen check packages/gitops packages/host
+"$PWD/scripts/build-queue.sh" blood --frozen lint packages/gitops packages/host
+"$PWD/scripts/build-queue.sh" "$PWD/scripts/test-native.sh" packages/gitops \
+  packages/host/git_{attribution,carry,copy,history,locks,place,queue,remote,safety,service}_tests.blood \
+  packages/host/git_{shared,staging,status,thread_start,turns,update,waiting,watch,worktrees}_tests.blood \
+  --timeout 180
 ```
 
 Append `--release` to the test command to exercise optimized code. The Blood tests use temporary repositories, fixture-only Git identities and an empty environment with Git restricted to file transport. A bare origin and second local clone exercise branch, push, fetch and pull workflows offline. The [pairing table](../../parity/pairs/git.tsv) identifies the exact original and native tests and any differences in coverage.
@@ -122,8 +174,16 @@ The protocol reference is Werk's `packages/protocol/src/host-api/{ipc-channels,i
 
 | Blood tests | Werk behavior and test sources |
 | --- | --- |
-| `git_tests`, `safety_tests`, `checkout_tests` | `src/locate-file.ts`, `src/git/parse.ts`, thread handlers, `test/git-parse.test.ts`, `test/git-host.test.ts` |
-| `diff_tests`, `remote_tests` | `src/git/thread-git/local.ts`, `test/file-diffs.test.ts`, `test/branch-log.test.ts`, `test/thread-branches.test.ts` |
-| `index_tests`, `shared_tests` | `src/git/thread-commit.ts`, `test/thread-commit.test.ts` |
+| `git_tests`, `safety_tests`, `checkout_tests`, `parse_tests`, `status_tests` | `src/locate-file.ts`, `src/git/parse.ts`, thread handlers, `test/git-parse.test.ts`, `test/worktrees.test.ts` |
+| `diff_tests`, `history_tests`, `transfer_tests`, `remote_tests` | `src/git/thread-git/local.ts`, `test/file-diffs.test.ts`, `test/branch-log.test.ts` |
+| `index_tests`, `shared_tests`, `thread_commit_tests` | `src/git/thread-commit.ts`, `test/thread-commit.test.ts` |
 | `worktrees_tests`, `integrate_tests`, `conflicts_tests` | `src/worktrees/worktrees.ts`, `src/worktrees/worktree-service.ts`, `src/git/conflicts.ts`, `test/worktrees.test.ts`, `test/worktree-service.test.ts`, and the stale-ID guard in `build/upstream/werk.patch` |
-| `jobs_tests` | `src/git/git-queue.ts`, `test/git-queue.test.ts` |
+| `management_tests` | `test/worktrees.test.ts` and the local worktree removal case in `test/host-bindings.test.ts` |
+| `jobs_tests`, `git_waiting_tests` | `src/git/git-queue.ts`, `test/git-queue.test.ts` |
+| `git_locks_tests`, `git_status_tests`, `slots_tests` | `test/git-locks.test.ts`, `test/worktree-service.test.ts`, `test/git-host.test.ts` |
+| `git_attribution_tests` | `test/commit-attribution.test.ts`, `src/handlers/thread-handlers.ts` |
+| `copy_tests`, `git_copy_tests`, `git_thread_start_tests` | `test/worktrees.test.ts`, `test/worktree-copy-setting.test.ts`, `test/worktree-service.test.ts` |
+| `merge_recovery_tests`, `git_place_tests` | `test/worktrees.test.ts`, `test/worktree-service.test.ts`, `src/sources.ts` |
+| `ref_cache_tests`, `ref_update_tests` | `test/ref-cache.test.ts`, `test/git-ref-lock.test.ts`, `src/git/ref-cache.ts`, `src/git/git.ts` |
+| `staged_diff_tests`, `thread_branches_tests` | `test/commit-message-handlers.test.ts`, `test/thread-branches.test.ts` |
+| `branch_controls_tests`, `error_summary_tests`, `marker_tests`, `tab_diffs_tests`, `finished_tests` | Desktop tests under `apps/desktop/test` for source-control-action, stale-branch, the branch view in places, git-error, conflicts, tab-diffs and worktree-finished |

@@ -1,0 +1,245 @@
+namespace knowledge
+
+pub struct EventQuery {
+    query: str
+    source_type: str = ""
+    since_ms: u64 = 0
+    until_ms: Option<u64> = .None
+    limit: u64 = 20
+}
+
+priv struct EventPart {
+    terms: Vec<str>
+    phrase: bool = false
+    excluded: bool = false
+}
+
+priv struct EventTerms {
+    groups: Vec<Vec<EventPart>> = []
+    positive: Vec<str> = []
+    partial: Vec<Vec<str>> = []
+    exclusion: bool = false
+}
+
+priv fn event_query_words(text: str, phrase: bool) -> Vec<str> {
+    let words = event_words(text)
+    if !phrase { return words.filter { word => word != "" } }
+    let start: u64 = 0
+    let end = words.len()
+    while start < end && words[start] == "" { start += 1 }
+    while end > start && words[end - 1] == "" { end -= 1 }
+    words.slice(start, end)
+}
+
+priv fn event_terms(query: str, max_terms: u64) -> EventTerms {
+    let text = compact(query)
+    let parsed = EventTerms {}
+    let group: Vec<EventPart> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ' ' { i += 1; continue }
+        let negative = text.byte(i) == '-'
+        if negative { i += 1; parsed.exclusion = true }
+        let quoted = i < text.len() && text.byte(i) == '"'
+        if quoted { i += 1 }
+        let start = i
+        let end = if quoted { '"' } else { ' ' }
+        while i < text.len() && text.byte(i) != end { i += 1 }
+        let part = text[start..i].clone()
+        if i < text.len() { i += 1 }
+        if !negative && !quoted && part.lower() == "or" {
+            if !group.is_empty() { parsed.groups.push(std.mem.take(mut group)) }
+            continue
+        }
+        let words = event_query_words(part, quoted)
+        if words.is_empty() { continue }
+        if !negative {
+            for word in words {
+                if word != "" && !parsed.positive.contains(word) { parsed.positive.push(word.clone()) }
+            }
+        }
+        group.push(EventPart { terms: words, phrase: quoted, excluded: negative })
+    }
+    if !group.is_empty() { parsed.groups.push(group) }
+    // Like the store's fallback, count each normalized token once. A compound token can include several words.
+    if !parsed.exclusion {
+        let token_start: u64 = 0
+        let seen: Set<str> = []
+        for offset in 0..=text.len() {
+            if offset < text.len() && (std.text.is_ascii_alnum(text.byte(offset)) || text.byte(offset) == '_') { continue }
+            if offset >= token_start + 2 {
+                let terms = unique(event_query_words(text[token_start..offset], false))
+                if !terms.is_empty() && seen.insert(string_array(terms)) { parsed.partial.push(terms) }
+            }
+            if parsed.partial.len() == max_terms { break }
+            token_start = offset + 1
+        }
+    }
+    parsed
+}
+
+priv fn event_phrase(words: Vec<str>, terms: Vec<str>) -> bool {
+    if terms.len() > words.len() { return false }
+    for start in 0..=words.len() - terms.len() {
+        let matched = true
+        for j in 0..terms.len() {
+            if terms[j] != "" && words[start + j] != terms[j] { matched = false; break }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn event_all(words: Vec<str>, terms: Vec<str>) -> bool {
+    for term in terms { if !words.contains(term) { return false } }
+    true
+}
+
+priv fn exact_event(words: Vec<str>, parsed: EventTerms) -> bool {
+    for group in parsed.groups {
+        let matched = true
+        for part in group {
+            let found = if part.phrase { event_phrase(words, part.terms) } else { event_all(words, part.terms) }
+            if found == part.excluded { matched = false; break }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn partial_event(words: Vec<str>, terms: Vec<Vec<str>>) -> bool {
+    let n: u64 = 0
+    for term in terms {
+        if event_all(words, term) { n += 1 }
+        if n >= 2 { return true }
+    }
+    false
+}
+
+priv struct EventHit {
+    index: u64
+    rank: u64
+    at: u64
+    seq: u64
+    recency: u64
+    message: bool
+}
+
+priv fn word_rank(words: Vec<str>, terms: Vec<str>, title_words: u64) -> u64 {
+    let score: u64 = 0
+    let last: u64 = 0
+    let seen: Set<str> = []
+    for i in 0..words.len() {
+        let word = words[i]
+        if !terms.contains(word) { continue }
+        if !seen.is_empty() { score += 20 / (i - last) }
+        if seen.insert(word.clone()) { score += 100 }
+        score += if i < title_words { 10 } else { 4 }
+        last = i
+    }
+    score
+}
+
+priv fn recent_thread_ids(archive: MemoryArchive, query: EventQuery) -> Map<str, u64> {
+    let recent: Map<str, u64> = Map.new()
+    for thread in archive.recent {
+        if thread.updated < query.since_ms { continue }
+        if query.until_ms is .Some(until) { if thread.first > until { continue } }
+        let pos = recent.len()
+        recent.insert(thread.id.clone(), pos)
+        if recent.len() == 1000 { break }
+    }
+    recent
+}
+
+priv fn event_order(a: EventHit, b: EventHit) -> Ordering {
+    if a.at != b.at { return b.at.cmp(a.at) }
+    if a.seq != b.seq { return b.seq.cmp(a.seq) }
+    a.index.cmp(b.index)
+}
+
+// Broad searches first try recent, eligible threads. If none qualify, keep the older matches.
+priv fn ranked_events(archive: MemoryArchive, query: EventQuery, hits: Vec<EventHit>, broad: bool, fallback: bool) -> Vec<str> {
+    let limit = std.num.max(1, std.num.min(query.limit, 100))
+    let bounded = broad && hits.any { hit => hit.message && hit.recency < 1000 }
+    let selected: Vec<EventHit> = []
+    let threads: Vec<EventHit> = []
+    for hit in hits {
+        if bounded && hit.message {
+            if hit.recency < 1000 { threads.push(hit.clone()) }
+        } else { selected.push(hit.clone()) }
+    }
+    if bounded {
+        threads.sort_by { a, b =>
+            if a.recency != b.recency { a.recency.cmp(b.recency) } else { event_order(a, b) }
+        }
+        let cap = if fallback { 500 } else { limit }
+        let count: u64 = 0
+        let per_thread: u64 = 0
+        let previous = std.u64.MAX
+        for hit in threads {
+            if previous != hit.recency { previous = hit.recency; per_thread = 0 }
+            if per_thread == limit { continue }
+            selected.push(hit.clone())
+            count += 1
+            per_thread += 1
+            if count == cap { break }
+        }
+    }
+    selected.sort_by { a, b =>
+        if (bounded && !fallback) || a.rank == b.rank { event_order(a, b) } else { b.rank.cmp(a.rank) }
+    }
+    let rows: Vec<str> = []
+    for hit in selected {
+        rows.push(archive.events[hit.index].row.clone())
+        if rows.len() == limit { break }
+    }
+    rows
+}
+
+priv fn search_event_rows(archive: MemoryArchive, query: EventQuery) -> Vec<str> fails { Problem } {
+    require(units(query.query) <= 4096 && within(query.source_type, 0, 200), "Invalid event search.")?
+    if archive.denied || query.since_ms > (query.until_ms ?? std.u64.MAX) { return [] }
+    let terms = event_terms(query.query, 12)
+    if terms.groups.is_empty() { return [] }
+    let candidates: Set<u64> = []
+    let scan = terms.groups.any { group => !group.any { part => !part.excluded } }
+    if scan {
+        for i in 0..archive.events.len() { let _ = candidates.insert(i) }
+    } else {
+        for word in terms.positive {
+            if archive.postings.get_view(word) is .Some(positions) {
+                for pos in positions { let _ = candidates.insert(pos) }
+            }
+        }
+    }
+    let recent = recent_thread_ids(archive, query)
+    let strict: Vec<EventHit> = []
+    let partial: Vec<EventHit> = []
+    let single_count: u64 = 0
+    let strict_count: u64 = 0
+    for index in candidates.items_view() {
+        let event = archive.events[index]
+        if query.source_type != "" && query.source_type != event.kind { continue }
+        if event.at < query.since_ms || event.at > (query.until_ms ?? std.u64.MAX) { continue }
+        if event.message { single_count += 1 }
+        let exact = exact_event(event.words, terms)
+        if !exact && (terms.exclusion || !strict.is_empty() || !partial_event(event.words, terms.partial)) { continue }
+        let hit = EventHit {
+            index, rank: word_rank(event.words, terms.positive, event.title_words), at: event.at, seq: event.seq,
+            recency: recent.lookup(event.container) ?? std.u64.MAX, message: event.message
+        }
+        if exact {
+            if event.message { strict_count += 1 }
+            strict.push(hit)
+        } else { partial.push(hit) }
+    }
+    if !strict.is_empty() { return ranked_events(archive, query, strict, strict_count >= 500, false) }
+    ranked_events(archive, query, partial, single_count >= 500, true)
+}
+
+/// Read-only event retrieval with inclusive message timestamps, strict matching and a ranked multi-term fallback.
+pub fn search_events(archive: MemoryArchive, query: EventQuery) -> str {
+    let rows = search_event_rows(archive, query) catch { err => return bw.err(err.message) }
+    bw.ok(array(rows))
+}

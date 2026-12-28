@@ -1,24 +1,62 @@
 namespace sandbox
 
-pub bundle FileSystem = { winfiles.System }
+/// The entry point installs the file providers. Every call in the same
+/// scope shares the queue, including edits made by a script.
+pub bundle FileSystem = { winfiles.System, LocalFileTurns, WorkspaceEdits }
+pub bundle FileSession = { FileSystem }
 
-priv fn dispatch(name: str, req: Request, cwd: str, review: bool) -> str
-    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSystem }
-    fails { Refusal, std.os.Errno } {
-    let base = workspace(cwd)?
-    let path = relative(base, req.path)?
+pub struct FileContext {
+    pub cwd: str
+    pub policy: str
+    pub approved: bool = false
+    pub review: bool = false
+    /// Trusted hosts may page the bounded, sanitized command result through
+    /// their private per-turn output registry. Ordinary callers get a preview.
+    pub capture_command: bool = false
+    /// Host-selected children of cwd. None exposes the normal single workspace.
+    pub folders: Option<Vec<str>> = .None
+}
+
+priv fn tool_location(name: str, req: Request, base: str, folders: Vec<str>) -> Location fails { Refusal } {
+    let listing = name == "list_files" || name == "search"
+    let location = locate_in_folders(base, req.path, folders, listing)?
     if (writes(name) || name == "read_file") &&
-        (path == "." || req.path.ends_with("/") || req.path.ends_with("/.")) {
+        (location.path == "." || req.path.ends_with("/") || req.path.ends_with("/.")) {
         fail refused("Expected a file path")
     }
-    let root = open_workspace(base)?
+    location
+}
+
+/// Lexical identity for scheduling. A key grants no access to the named path.
+/// The actual operation checks policy and walks from the workspace descriptor.
+pub fn file_key(name: str, input: str, cwd: str) -> Option<str> {
+    if !writes(name) && name != "read_file" && name != "list_files" && name != "search" { return .None }
+    let req = decode(name, input) ?? return .None
+    let base = workspace(cwd) ?? return .None
+    let location = tool_location(name, req, base, []) ?? return .None
+    .Some(workspace_key(base, location.path))
+}
+
+priv fn dispatch(name: str, req: Request, cwd: str, review: bool, folders: Vec<str> = [],
+    capture_command: bool = false) -> str
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSession }
+    fails { Refusal, std.os.Errno } {
+    let outer = workspace(cwd)?
+    let base = if folders.len() == 1 { "$outer/${folders[0]}" } else { outer.clone() }
+    let Location { path, roots } = tool_location(name, req, base, folders)?
+    if name == "edit_file" && req.edits.len() == 1 && req.edits[0].old == req.edits[0].replacement {
+        fail unchanged_edit(path)
+    }
+    let turn: Option<u64> = if writes(name) { .Some(begin_write(base, path)?) } else { .None }
+    defer { if turn is .Some(id) { FileTurns.finish(id) } }
+    let root = open_selected(outer, folders)?
     defer std.os.DirFd.close_quiet(move root)
     match name {
         "read_file" => read_file(root, path, req, review)?,
-        "list_files" => list_files(root, path, req)?,
-        "search" => search(root, path, req, review)?,
+        "list_files" => list_files(root, path, req, roots)?,
+        "search" => search(root, path, req, review, roots)?,
         "write_file" | "edit_file" | "multi_edit" => write_file(root, path, req, name)?,
-        "run_command" => run_command(root, base, path, req)?,
+        "run_command" => run_command(root, base, path, req, capture_command)?,
         _ => fail refused("Unknown tool"),
     }
 }
@@ -27,23 +65,50 @@ priv fn dispatch(name: str, req: Request, cwd: str, review: bool) -> str
 /// current exact arguments and workspace. Denials always outrank approval.
 pub fn execute(name: str, input: str, cwd: str, policy: str, approved: bool, review: bool) -> str
     needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSystem } {
+    execute_in_session(name, input, FileContext { cwd: cwd.clone(), policy: policy.clone(), approved, review })
+}
+
+/// Execute with the host's shared file queue. Approval applies to one call.
+pub fn execute_in_session(name: str, input: str, ctx: FileContext) -> str
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSession } {
+    checked_call(name, input, ctx) { _ => Option<str>.None }
+}
+
+/// Expose only results registered in this exact output scope to read_file
+/// and search. All other calls use ordinary workspace resolution.
+pub fn execute_with_outputs(name: str, input: str, ctx: FileContext, files: OutputFiles) -> str
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSession } {
+    checked_call(name, input, ctx) { req => output_reply(name, req, ctx, files) }
+}
+
+priv fn checked_call(name: str, input: str, ctx: FileContext, saved: Request -> Option<str> from { saved }) -> str
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSession } {
+    let policy = ctx.policy
     if !known_policy(policy) { return bw.err("Unknown approval policy") }
     try {
         let req = decode(name, input)?
-        let ask = permission(name, req, policy, review) catch {
+        let ask = permission(name, req, policy, ctx.review) catch {
             Refusal { message } => return bw.put(bw.err(message), "denied", "true"),
         }
-        if ask && !approved { return bw.put(bw.err("Approval required for this tool call"), "denied", "true") }
-        bw.ok(dispatch(name, req, cwd, review)?)
+        if ask && !ctx.approved { return bw.put(bw.err("Approval required for this tool call"), "denied", "true") }
+        if saved(req) is .Some(result) { return result }
+        if ctx.folders is .Some(names) {
+            validate_folders(names)?
+            if name == "run_command" { fail refused("Only file tools are available in selected folders") }
+            return bw.ok(dispatch(name, req, ctx.cwd, ctx.review, names)?)
+        }
+        bw.ok(dispatch(name, req, ctx.cwd, ctx.review, [], ctx.capture_command)?)
     } catch {
         Refusal { message } => bw.err(message),
         std.json.Bad { .. } => bw.err("Invalid JSON object or tool argument type"),
-        std.os.Errno { code } => {
-            if code == std.os.ENOENT { return bw.err("Workspace file or directory not found") }
-            if code == std.os.ELOOP || code == std.os.ENOTDIR {
-                return bw.err("Workspace path contains a link or non-directory")
-            }
-            bw.err("Workspace operation failed (errno $code)")
-        },
+        std.os.Errno { code } => workspace_error(code),
     }
+}
+
+priv fn workspace_error(code: i32) -> str {
+    if code == std.os.ENOENT { return bw.err("Workspace file or directory not found") }
+    if code == std.os.ELOOP || code == std.os.ENOTDIR {
+        return bw.err("Workspace path contains a link or non-directory")
+    }
+    bw.err("Workspace operation failed (errno $code)")
 }

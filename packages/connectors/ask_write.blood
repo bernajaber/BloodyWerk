@@ -1,0 +1,204 @@
+/// A foreground ask turn can review one configured write without adding it
+/// to the public tool list. Only digests live in the current discovery receipt.
+namespace connectors
+
+pub struct AskWrite {
+    thread: str,
+    request_id: str,
+    policy: str,
+    server: str,
+    tool: str,
+    arguments: str,
+    interactive: bool,
+    ephemeral: bool
+}
+
+@derive(std.Json)
+priv struct WriteReview {
+    request: str,
+    identity: str,
+    definition: str,
+    used: bool = false
+}
+
+priv struct WriteTarget {
+    launch: Launch,
+    secrets: Vec<str>,
+    body: str,
+    issued: str,
+    request: str,
+    identity: str,
+    existing: Option<WriteReview>
+}
+
+priv fn review_key(record: WriteReview) -> str {
+    digest("mcp/ask-write-approval/1\0${record.request}:${record.identity}:${record.definition}")
+}
+
+priv fn write_card(request: AskWrite, target: WriteTarget, record: WriteReview) -> str {
+    let key = review_key(record)
+    "{\"kind\":\"mcp\",\"server\":${bw.q(request.server)},\"tool\":${bw.q(request.tool)},\"input\":${target.body},\"approvalKey\":\"$key\"}"
+}
+
+priv fn review_for(receipt: Receipt, number: str, identity: str) -> Option<WriteReview> fails { Problem } {
+    let result: Option<WriteReview> = .None
+    for row in receipt.reviews {
+        if row.request != number { continue }
+        if result.is_some() || row.identity != identity || !journal_hash(row.definition) { fail denied() }
+        result = .Some(row.clone())
+    }
+    result
+}
+
+priv fn write_target(root: str, cwd: str, request: AskWrite) -> WriteTarget needs { BoundServices } fails { Problem } {
+    checkpoint()?
+    if !request.interactive || request.ephemeral || request.policy != "ask" ||
+        !bw.local_path(root) || !bw.local_path(cwd) || root.contains("\0") || cwd.contains("\0") ||
+        request.thread.trim().is_empty() || request.thread.len() > 512 || controls(request.thread) ||
+        request.request_id.trim().is_empty() || request.request_id.len() > 512 || controls(request.request_id) ||
+        !valid_name(request.server,false) || !valid_name(request.tool,true) || reserved_server(request.server) ||
+        std.text.eq_ignore_ascii_case(request.server,"github") { fail denied() }
+    let body = stable(checked(request.arguments,false)?)
+    if !is_object(body) { fail denied() }
+    let receipt = read_receipt(receipt_path(root,cwd,"",false))?
+    if receipt.assigned.is_some() || !journal_hash(receipt.ask_source) { fail denied() }
+    // A follow handle or a literal delivered target must go through the
+    // independent current-item review, even if it arrived after this preview.
+    if reply_target(root,request.thread,request.server,request.tool,body,"")?.is_some() { fail denied() }
+    let source = persistent(root,cwd,true)?
+    if source.fingerprint != receipt.ask_source { fail changed_account() }
+    let secrets = all_secrets(source.launches)
+    if transform(body,secrets,false,0)? != body || scrub(request.tool,secrets) != request.tool { fail denied() }
+    for candidate in source.launches {
+        if candidate.server.name != request.server { continue }
+        if candidate.server.run || !ready(candidate,secrets) || candidate.renew_first ||
+            preset_for(candidate.url) == "github" || access_for(candidate.server,request.tool) != "write" { fail denied() }
+        for report in receipt.reports {
+            if report.key == candidate.observation && report.state == "needs-auth" { fail auth_needed() }
+        }
+        if !candidate.url.is_empty() && !has_auth(candidate.server) {
+            let marker = auth_status(auth_file(root,oauth_key(candidate.url)))
+            if has(marker,"id") || bw.flag(marker,"needsAuth") { fail auth_needed() }
+        }
+        let id = server_id(source,"ask",candidate)
+        let number = digest("mcp/ask-request/1\0${request.request_id}")
+        let fields: Vec<str> = [root.clone(),cwd.clone(),receipt.issued.clone(),request.thread.clone(),number.clone(),
+            id,request.server.clone(),request.tool.clone(),digest(stable(body))]
+        let identity = digest("mcp/ask-write/1\0${std.json.encode(fields)}")
+        let existing = review_for(receipt,number,identity)?
+        let launch = candidate.clone()
+        launch.server.grants = [Grant { tool: request.tool.clone(), access: "write", required: true }]
+        return WriteTarget { launch,secrets,body,issued: receipt.issued.clone(),request: number,identity,existing }
+    }
+    fail denied()
+}
+
+/// Record a preview, or irrevocably consume the matching preview before any
+/// dispatch I/O. Concurrent duplicate requests cannot both leave this lock.
+priv fn save_review(root: str, cwd: str, target: WriteTarget, record: WriteReview, consume: bool)
+    needs { std.sys.Fs } fails { Problem } {
+    let file = receipt_path(root,cwd,"",false)
+    let lock = std.sys.Fs.lock_path(std.path.join(root,"mcp.lock")) catch { std.sys.IoError { .. } => fail settings_error() }
+    defer std.sys.Fs.Lock.release(move lock)
+    let receipt = read_receipt(file)?
+    if receipt.issued != target.issued || receipt.assigned.is_some() || receipt.ask_source.is_empty() { fail denied() }
+    let stored = review_for(receipt,target.request,target.identity)?
+    if stored is .Some(previous) {
+        if previous.used || previous.definition != record.definition { fail denied() }
+        if !consume { return }
+        for i in 0..receipt.reviews.len() {
+            if receipt.reviews[i].request == target.request { receipt.reviews[i].used = true }
+        }
+    } else {
+        if consume || receipt.reviews.len() >= 1024 { fail denied() }
+        receipt.reviews.push(record.clone())
+    }
+    write_settings(file,std.json.encode(receipt))?
+}
+
+priv fn preview_write(root: str, cwd: str, request: AskWrite) -> str needs { BoundServices } fails { Problem } {
+    let target = write_target(root,cwd,request)?
+    if target.existing is .Some(record) {
+        if record.used { fail denied() }
+        return write_card(request,target,record)
+    }
+    // Empty target makes listing terminal. No tools/call is possible here.
+    let x = begin(target.launch.server,"",target.body)?
+    x.inspect_write = request.tool.clone()
+    let _ = perform(target.launch,mut x,target.secrets)?
+    if !journal_hash(x.write_descriptor) { fail denied() }
+    let current = write_target(root,cwd,request)?
+    if current.identity != target.identity { fail changed_account() }
+    let review = WriteReview { request: target.request.clone(), identity: target.identity.clone(), definition: x.write_descriptor.clone() }
+    save_review(root,cwd,target,review,false)?
+    write_card(request,target,review)
+}
+
+pub fn ask_write_review(root: str, cwd: str, request: AskWrite) -> str needs { ContentServices } {
+    provide { SystemKeyring } {
+        let card = preview_write(root,cwd,request) catch { Problem { message, .. } => return bw.err(message) }
+        bw.ok(card)
+    }
+}
+
+priv layer ReviewedWrite(root: str, cwd: str, request: AskWrite, expected: str): ToolCheck needs { BoundServices } {
+    fn before_call() fails { Problem } {
+        let current = write_target(root,cwd,request)?
+        let .Some(record) = current.existing else { fail denied() }
+        if !record.used || review_key(record) != expected { fail changed_account() }
+        checkpoint()?
+    }
+}
+
+priv fn reviewed_write_step(root: str, cwd: str, request: AskWrite, approved: str, turn: Option<FormTurn>)
+    -> FormStep needs { BoundServices } fails { Problem } {
+    let card = checked(approved,false)?
+    let target = write_target(root,cwd,request)?
+    let .Some(record) = target.existing else { fail denied() }
+    let google = preset_for(target.launch.url) == "google"
+    let resuming = false
+    if turn is .Some(prompt) {
+        resuming = !prompt.ticket.is_empty()
+        if prompt.thread != request.thread || (resuming && !google) { fail denied() }
+    }
+    if record.used != resuming || stable(card) != stable(write_card(request,target,record)) { fail denied() }
+    let lock = journal_lock(root,request.thread)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if !resuming { save_review(root,cwd,target,record,true)? }
+    let current = write_target(root,cwd,request)?
+    if current.identity != target.identity { fail changed_account() }
+    let x = begin(target.launch.server,request.tool,target.body)?
+    x.inspect_write = request.tool.clone()
+    x.write_descriptor = record.definition.clone()
+    provide { ReviewedWrite(root,cwd,request,review_key(record)) } {
+        if google && turn is .Some(prompt) {
+            return form_exchange(root,prompt,review_key(record),target.launch,mut x,target.secrets)?
+        }
+        FormStep { reply: bw.ok(perform_checked(target.launch,mut x,target.secrets)?) }
+    }
+}
+
+priv fn send_reviewed_write(root: str, cwd: str, request: AskWrite, approved: str) -> str needs { BoundServices } fails { Problem } {
+    let result = reviewed_write_step(root,cwd,request,approved,.None)?
+    bw.raw(result.reply,"value")
+}
+
+/// A resumed Google form must consume both its private ticket and the
+/// matching, already-used review. It cannot start a second write.
+pub fn invoke_ask_form(root: str, cwd: str, request: AskWrite, approved: str, turn: FormTurn)
+    -> FormStep needs { ContentServices } {
+    provide { SystemKeyring } {
+        reviewed_write_step(root,cwd,request,approved,.Some(turn.clone())) catch {
+            Problem { message, .. } => FormStep { reply: bw.err(message) }
+        }
+    }
+}
+
+/// The host supplies the original action, live foreground policy and unique
+/// approval request id. Never pass a card or an identity supplied by a model.
+pub fn invoke_ask_write(root: str, cwd: str, request: AskWrite, approved: str) -> str needs { ContentServices } {
+    provide { SystemKeyring } {
+        let result = send_reviewed_write(root,cwd,request,approved) catch { Problem { message, .. } => return bw.err(message) }
+        bw.ok(result)
+    }
+}

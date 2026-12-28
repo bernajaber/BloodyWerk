@@ -1,0 +1,167 @@
+namespace host
+
+priv fn saved_run(h: Home, listener: std.os.Fd, text: str, thread: str = "", model: str = "custom/local-test")
+    -> Run needs { Services } fails { Problem, std.sys.IoError } {
+    let opts = bw.put(loop_prompt(std.sys.Net.local_port(listener)?,text),"contextLimit","1000000")
+    opts = bw.put(opts,"model",bw.q(model))
+    let id = if thread.is_empty() { new_thread(h,opts)? } else { thread.clone() }
+    let lock = lock_thread(h,id)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let r = prepare(h,id,normalize_options(opts)?,bw.id())?
+    r.memory.policy = context.MemoryPolicy { after_percent:0, fresh_percent:0, cache_ttl_ms:0 }
+    r
+}
+
+priv fn cached_turn(h: Home, mut r: Run, listener: std.os.Fd, replies: Vec<str>)
+    -> Vec<str> needs { Runtime, std.r#test.Asserts } fails { Problem } {
+    let done = std.sync.Atomic.new<u32>(0)
+    let requests = scope {
+        let server = fork { serve_steps(listener,replies,done) }
+        let attempt = try {
+            work(h,mut r)?
+            let result = finalize_run(h,mut r)?
+            std.r#test.assert_msg(bw.text(result,"status") == "completed",result)
+            settle_observation(h,mut r)
+        }
+        done.store(1,std.sync.Ordering.Release)
+        let seen = server.join_ok()
+        if attempt is .Err(e) { fail e }
+        seen
+    }
+    std.r#test.assert_msg(requests.len() == replies.len(),"Expected ${replies.len()} calls, got ${requests.len()} at ${r.turn.status}.")
+    let bodies: Vec<str> = []
+    for request in requests { bodies.push(request_body(request)) }
+    bodies
+}
+
+priv fn cached_notes(text: str) -> str { text_reply("<observations>\n* 🔴 $text\n</observations>") }
+
+priv fn cache_phases(r: Run) -> Vec<str> {
+    let phases: Vec<str> = []
+    for event in r.turn.events {
+        if bw.text(event,"type") == "memory.updated" { phases.push(bw.text(event,"phase")) }
+    }
+    phases
+}
+
+test "A settled observation is private and resumes from the saved history after restart" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-cache-restart")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let first = saved_run(h,listener,"Remember the word amber.")?
+        let notes = "Only the private observer saw this note."
+        let requests = cached_turn(h,mut first,listener,[text_reply("I remember amber."),cached_notes(notes)])?
+        assert observer_request(requests[1]) && requests[1].contains("Remember the word amber.")
+        assert !requests[1].contains("Previous Observations") && requests[1].contains("DURABLE FACTS")
+        assert bw.items(bw.raw(requests[1],"tools")).is_empty()
+        let id = first.turn.id
+        let stored = session_events(h,id,selected_session(h,id)?)?
+        let rows = bw.items(stored)
+        assert bw.text(rows[rows.len()-3],"type") == "turn.finished"
+        assert cache_phases(first) == ["observing","observed"]
+        assert bw.text(rows[rows.len()-2],"phase") == "observing" && !bw.flag(rows[rows.len()-2],"forced")
+        assert bw.text(rows[rows.len()-1],"phase") == "observed" && !stored.contains(notes)
+        let dir = observation_dir(h.root)
+        let path = observation_file(dir,id)
+        let private = read_private(path)
+        assert private.contains(notes) && !private.contains("127.0.0.1") && !private.contains("Remember the word amber.")
+        if !std.os.windows() {
+            assert (std.sys.Fs.lstat(dir)?.mode & 0o077) == 0
+            assert (std.sys.Fs.lstat(path)?.mode & 0o077) == 0
+        }
+        let second = saved_run(h,listener,"Which word?",id)?
+        assert second.memory.awaiting_resume && bw.num(second.memory.record,"covers") == 2
+        let next = cached_turn(h,mut second,listener,[text_reply("Amber."),cached_notes("Additional private note.")])?
+        assert cache_phases(second) == ["resumed","observing","observed"]
+        assert next[0].contains(notes) && next[0].contains("Which word?") && !next[0].contains("I remember amber.")
+        assert bw.items(bw.raw(next[0],"messages")).len() == 2
+        assert next[1].contains("Previous Observations") && next[1].contains(notes) && !next[1].contains("I remember amber.")
+        assert bw.num(second.memory.record,"covers") == 4 && second.memory.record.contains("Additional private note.")
+        let events = session_events(h,id,selected_session(h,id)?)?
+        assert !events.contains(notes) && !events.contains("Additional private note.")
+        assert context.history(events).contains("I remember amber.") && bw.items(context.history(events)).len() == 4
+        let _ = unwrap(workspace_rpc(h,"deleteThread","[${bw.q(id)}]")?)?
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "A final observer sees current memory but cannot save durable suggestions" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-cache-scopes")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let r = saved_run(h,listener,"Run the checks.")?
+        let own = "{\"kind\":\"project\",\"projectId\":${bw.q(r.turn.project)}}"
+        let other = r#"{"kind":"project","projectId":"sibling"}"#
+        let user = r#"{"kind":"user"}"#
+        for (scope, fact) in [(own.clone(),"Run the retry suite"), (user,"Prefer short replies"), (other,"Hidden sibling fact")] {
+            let note = "{\"kind\":\"add\",\"fields\":{\"text\":${bw.q(fact)},\"visibility\":\"private\"}}"
+            let _ = verified(knowledge.call("memoryApply","[$scope,$note]",h.root,h.cwd))
+        }
+        let reply = "<observations>\n* 🔴 Checks ran.\n</observations>\n<durable>\n- [project] Never persist this suggestion\n</durable>"
+        let requests = cached_turn(h,mut r,listener,[text_reply("Done."),text_reply(reply)])?
+        assert observer_request(requests[1]) && requests[1].contains("## Long-term Memory")
+        assert requests[1].contains("Run the retry suite") && requests[1].contains("Prefer short replies")
+        assert !requests[1].contains("Hidden sibling fact")
+        assert cache_phases(r) == ["observing","observed"]
+        let events = session_events(h,r.turn.id,selected_session(h,r.turn.id)?)?
+        let checkpoint = read_private(observation_file(observation_dir(h.root),r.turn.id))
+        assert checkpoint.contains("Checks ran.") && !checkpoint.contains("Never persist")
+        assert !events.contains("Never persist") && !events.contains("Run the retry suite")
+        assert verified(knowledge.call("memoryProposals","[]",h.root,h.cwd)) == "[]"
+        let saved = verified(knowledge.call("memoryFind","[{\"scopes\":[$own]}]",h.root,h.cwd))
+        assert saved.contains("Run the retry suite") && !saved.contains("Never persist")
+    }
+}
+
+test "A warm cache survives short turns and a new model reuses the newest summary once" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-cache-model")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let one = saved_run(h,listener,"first")?
+        let _ = cached_turn(h,mut one,listener,[text_reply("One."),cached_notes("private first")])?
+        let id = one.turn.id
+        let policy = context.MemoryPolicy { after_percent:0 }
+        let two = saved_run(h,listener,"second",id)?
+        two.memory.policy = policy
+        let requests = cached_turn(h,mut two,listener,[text_reply("Two.")])?
+        assert cache_phases(two).is_empty()
+        assert requests[0].contains("One.") && !requests[0].contains("private first")
+        let three = saved_run(h,listener,"third",id,"custom/other")?
+        three.memory.policy = policy
+        let next = cached_turn(h,mut three,listener,[text_reply("Three.")])?
+        assert cache_phases(three) == ["resumed"]
+        assert next[0].contains("private first") && !next[0].contains("One.") && next[0].contains("Two.")
+        let four = saved_run(h,listener,"fourth",id,"custom/other")?
+        four.memory.policy = policy
+        let last = cached_turn(h,mut four,listener,[text_reply("Four.")])?
+        assert cache_phases(four).is_empty() && last[0].contains("private first") && !last[0].contains("One.")
+        assert last[0].contains("Two.") && last[0].contains("Three.")
+    }
+}
+
+test "A one shot skips only its final observer and the following turn sees both messages" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-cache-once")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let one = saved_run(h,listener,"go")?
+        one.options = bw.put(one.options,"oneShot","true")
+        let _ = cached_turn(h,mut one,listener,[text_reply("First.")])?
+        assert cache_phases(one).is_empty() && observation_dir(h.root).is_empty()
+        let two = saved_run(h,listener,"continue",one.turn.id)?
+        let requests = cached_turn(h,mut two,listener,[text_reply("Second."),cached_notes("both turns")])?
+        assert requests[1].contains("First.") && requests[1].contains("Second.")
+        assert cache_phases(two) == ["observing","observed"] && bw.num(two.memory.record,"covers") == 4
+    }
+}

@@ -10,20 +10,32 @@ library's `std.os.Libc` service. Windows edits share the sandbox's
 
 ## Host interface
 
-- `definitions(policy, review) -> str` returns an OpenAI Chat Completions
-  tools array containing `run_script`. Core supplies the separate
-  `read_history` descriptor. An unknown policy yields `[]`.
+- `definitions(policy, review, commands = false) -> str` returns an OpenAI
+  Chat Completions tools array containing `run_script`. In script mode,
+  `history.*` supplies history access. An unknown policy yields `[]`.
 - `execute(input, root, cwd, thread, events, policy, review) -> str` needs
   `std.sys.Fs`, `std.os.Libc`, `std.sys.Clock`, `std.sys.Process`,
   `std.sys.Random` and `sandbox.FileSystem`. Pass a JSON object with `title` and `script`. Werk's
   original `code` field is also accepted in place of `script`. The optional
   `timeout_ms` ranges from 1,000 to 300,000 and defaults to 120,000.
-- `history(input, events) -> str` is pure. Both entry points take the
+- `execute_in_session(session, input, root, cwd, thread, events, policy, review)`
+  shares a bounded JSON object across calls in a live run. Create a handle
+  with `session_state()` and use `defer session.close()`. The host creates a
+  separate handle for every run, including child agents. A resumed run
+  starts fresh. The one-shot `execute` interface always starts fresh.
+- `execute_with_catalog` and `execute_in_session_with_catalog` pass evaluated namespace,
+  tool, arguments and call order to a synchronous host callback. A callback
+  can return a JSON value, bounded images, a denial or a suspension. The host
+  checks the current account, policy and advertised tools for each call.
+- `execute_with_commands` also sends typed command requests through the host
+  callback. The host enables these explicitly with `definitions(policy, review, true)`.
+  A catalog namespace cannot request the same authority by name.
+- `history(input, events) -> str` is pure. These entry points take the
   current conversation's `CoreEvent[]` as JSON in `events`. Only the host
   chooses that event stream, the thread ID, project directory, app state
   root, policy, and review flag.
 
-Both operations return `bw.ok({summary, output, meta})` or `bw.err(message)`.
+The operations return `bw.ok({summary, output, meta})` or `bw.err(message)`.
 For scripts, `output` is a JSON **string** carrying the explicit `result`,
 optional `logs` and `failedEdits`, and `meta.calls` and `meta.durationMs`.
 No return or a return of `undefined` omits the result field. A timeout
@@ -55,6 +67,12 @@ return { count: paid.length, total: paid.reduce((n, row) => n + Number(row.amoun
 The lexer and precedence parser build a bounded tree before any file call.
 The interpreter walks that tree directly. Values are JSON data with an
 internal marker for `undefined`. Locals are scoped to one invocation.
+Use `state.name` or `state[key]` to save a JSON value for a later invocation
+on the same handle. Assigning `undefined` removes a field. State stays in
+memory and is limited to 256 KiB, 512 fields and 256 bytes per field name.
+Uncaught errors and timeouts discard the invocation's state changes.
+Changing the account root, project directory, thread, policy or review
+flag clears the object. An empty thread ID also clears it on each call.
 
 ```text
 body       = statement*
@@ -97,8 +115,8 @@ including compound arithmetic assignment and postfix `++ --`.
 
 ## File capabilities
 
-All workspace operations use fixed sandbox operations with `approved=false`.
-The script has no command, process, network or approval primitive.
+File helpers use fixed sandbox operations with `approved=false`.
+The host controls the workspace, approvals and process lifetime.
 
 - `fs.list(dir?, glob?)` returns sorted workspace-relative filenames.
   Additional pages are read internally up to 16 pages per list, 64 extra
@@ -117,6 +135,117 @@ The script has no command, process, network or approval primitive.
   Edits accept camelCase or snake_case keys. Each multi-edit is atomic for
   one file. A batch can report partial success. Under `ask` and `auto`
   use a separately approved direct tool. `read-only` and review reject writes.
+
+## Sandboxed commands
+
+Use `await sh(['cat', 'file name'], {cwd: 'sub', timeoutMs: 5000})` or
+`await sh('cat data')` in a local turn that offers both `run_script` and
+`run_command`. The result includes `ok`, `exitCode` and clean combined
+output. A nonzero exit returns a value with `ok: false`. The interpreter
+receives up to 1 MiB of captured bytes. Exceeding that cap stops the child
+and marks the result `truncated`. The trace keeps the command subject, exit
+code and a bounded sample of the output.
+
+The host checks the live saved rules and exact command and folder before
+using the sandbox's fixed utility launcher. The ordinary interactive
+approval flow applies to gated actions. A prior mutation prevents replay.
+Literal vectors preserve empty arguments, quotes, dollar signs and backticks.
+Only data words of `echo` and `printf` accept literal line feeds. Shell
+syntax, interpreters, project tools and Git remain unavailable through
+`sh`. Review, read-only, child, bot, unattended, server, assigned and
+ephemeral turns have no scripted command access. Windows has no utility
+launcher. The one-shot and catalog-only interfaces also refuse `sh`.
+
+## Commands in a live turn
+
+A timed inspection or `sleep` can return `{ok:false,running:true,job,exitCode:null,output}`.
+It remains supervised in the same turn. Check `running` before using the
+output. The active IDs also appear in `backgroundJobs` on successful,
+oversized and timed-out script results, and in error text after a throw.
+
+A direct `run_command` inspection or sleep can also continue as a job in
+an eligible local turn. It uses the same approval and sandbox rules. A
+message waiting before launch gives a slow utility up to 1.5 seconds in
+the foreground if a slot is free. A message arriving after launch leaves
+the foreground deadline in effect. A completed utility keeps its normal
+status footer and output capture. A handoff gives the job ID and up to
+32,000 bytes of initial output. Use the following operations inside
+`run_script` during that turn.
+
+- `bg.list()` lists active commands and retained background scripts.
+  `bg.status(id)` peeks at a bounded command tail or a script result.
+- `await bg.wait(id, ms?)` waits up to the remaining script budget and
+  returns output since the previous read. A live read advances only over
+  complete lines. The final read also includes the last unterminated line.
+  A user message wakes the first wait. Foreground `sh` continues until it
+  finishes or reaches its deadline.
+- `bg.stop(id)` stops a job in this session. `stoppedBy` distinguishes an
+  agent stop from a user stop. Only the host can submit a user stop.
+
+Detached commands publish complete lines of progress and a final chunk
+up to a total of 32,000 bytes and 32 events per job. Publishing leaves
+the script's read position unchanged. The normal capture limit still
+applies to the complete result.
+
+The host supervises up to four detached commands and eight foreground
+commands. `Promise.all` can overlap independent inspections or sleeps in
+an array of direct calls or a simple `.map` expression. Results and traces
+keep input order. Other expressions execute in order. File-changing
+commands always finish in the foreground or stop at the deadline. When
+all four slots are occupied, a further timeout stops the child and returns
+`timedOut` and a recovery hint. No shell interpreter or project tool is
+started by these APIs.
+
+Every child ends on turn completion, cancellation, an approval pause or
+session closure. A settings or workspace change drops the live registry.
+There is no cross-turn job handle or durable background log. The host
+supports the literal delay `await new Promise(r => setTimeout(r, 100))`
+without evaluating an arbitrary callback.
+
+## Background scripts
+
+In an eligible local turn, set `background: true` on a `run_script` request
+to receive a `scriptId`. A later foreground script in that turn can call
+`await bg.wait(scriptId, 5000)`, `bg.status(scriptId)` or `bg.stop(scriptId)`.
+The host advances statements between foreground steps and while waiting
+on supervised commands, timers and other scripts. A blocking model or tool
+call can delay the next step. The elapsed time still counts toward the
+script deadline.
+
+A background script can use simple local declarations, expressions,
+`log`, `return` and `throw`. Only top-level `sh`, `bg.wait` and literal promise
+timers can suspend. Each command goes through a fresh permission check.
+Only an inspection or sleep that can run without a new approval can start.
+Requests for `fs.*`, history, session state, catalog tools, nested commands
+and arbitrary callbacks are refused. A foreground wait can wake on a user
+message. A background script waiting on another script keeps waiting.
+
+The turn retains up to twelve script records with up to four running.
+Each script has an 8 MiB data budget and a 256 KiB result limit. Status
+includes the last 50 retained log entries and any detached commands still
+running. Stopping the script closes its current command. Already detached
+commands remain available for an explicit stop. Closing the turn clears
+all scripts, logs and commands.
+
+## Catalog calls and approvals
+
+Use `await call("demo", "list", {page: 1})` or `await demo.list({page: 1})`.
+The one-shot interface without a catalog denies both forms. A local variable
+that shadows a namespace stays local. The host recognizes the application’s
+legacy `loop` aliases and verifies that the canonical tool is available.
+
+Interactive approval suspends the outer tool. Approval resumes by evaluating
+the script again with a fresh state object. The host checks the exact script,
+ordered sequence of prior reads and results, arguments, approval event and
+active connection before dispatch. An earlier file edit or catalog mutation
+prevents replay. Changed inputs and repeated approvals fail closed. A read-only
+turn cannot create a write approval. Background, bot and assigned connections
+cannot use the interactive MCP write path.
+
+`fs.readImage` and catalog images use bounded image parts outside the JSON
+result. The host validates the image signature, media type, canonical base64,
+maximum of eight parts and 5,000,000 encoded bytes in total. The model receives
+typed image parts. Tool event metadata does not include the encoded data.
 
 ## History
 
@@ -169,14 +298,15 @@ returned path. Supplying an empty state root disables persistence for
 ephemeral use. Unavailable storage produces `spillError` alongside the
 preview. The caller manages retention.
 
-`await` and `Promise.all` evaluate in deterministic order. Deadlines are
+Outside the independent command groups above, expressions evaluate in
+deterministic order. Deadlines are
 cooperative between interpreter steps and sandbox operations. A blocking
 sandbox operation can finish after the script's deadline. Values have
 copy semantics, Unicode scalar indexing, finite numeric arithmetic and no
 prototype chain. This subset omits the host JavaScript VM, arbitrary
-functions, TypeScript annotations, dynamic imports, image attachments,
-persistent session state, external namespaces, shell commands, background
-jobs and cross-thread loading. Unsupported calls fail explicitly.
+functions, TypeScript annotations, dynamic imports, durable session state,
+unregistered namespaces, arbitrary shell commands, persistent background scripts
+and cross-thread loading. Unsupported calls fail explicitly.
 
 ## Verification
 
@@ -184,11 +314,10 @@ Run these commands at the repository root. Filesystem tests use disposable
 `std.r#test.TempDir` fixtures. The timeout test drives Blood's test clock.
 
 ```sh
-EXTRA_PKGS=sandbox .local/verify scriptkit test
-EXTRA_PKGS=sandbox .local/verify scriptkit check
-EXTRA_PKGS=sandbox .local/verify scriptkit lint
-EXTRA_PKGS=sandbox .local/verify scriptkit test packages/scriptkit --guard
-EXTRA_PKGS=sandbox .local/verify scriptkit test packages/scriptkit/syntax_tests.blood --seeds 128 --guard
+export PATH="$PWD/.local/toolchain:$PATH"
+./scripts/build-queue.sh blood --frozen check packages/scriptkit packages/host
+./scripts/build-queue.sh blood --frozen lint packages/scriptkit
+BLOOD_NO_VERDICT_CACHE=1 ./scripts/build-queue.sh ./scripts/test-native.sh --engine native packages/scriptkit packages/host/script_*tests.blood
 ```
 
 The tests adapt cases from Werk's `packages/core/test/tools/run-script.test.ts`,

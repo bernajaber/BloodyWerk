@@ -1,5 +1,19 @@
 namespace knowledge
 
+// A missing or failed classification must leave the candidates unlabelled. Cancellation is
+// checked again before any state is committed by the watch.
+priv service WatchClassifier {
+    fn labels(root: str, input: str) -> Classification
+}
+
+priv layer SerialWatch: WatchClassifier needs { MemoryModel, std.sys.Fs, std.sys.Clock } {
+    fn labels(root: str, input: str) -> Classification { classify_items(root, input) ?? Classification {} }
+}
+
+priv layer ParallelWatch: WatchClassifier needs { MemoryModel, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn labels(root: str, input: str) -> Classification { parallel_classification(root, input) ?? Classification {} }
+}
+
 priv struct LabelBatch {
     labels: Vec<str>
     calls: u64 = 0
@@ -46,9 +60,7 @@ priv fn nearest_for_watch(session: WatchSession, items: Vec<str>, own: Set<str>)
     let scopes = session.config.also_read.clone()
     scopes.push(session.config.project.clone())
     scopes.push(USER_SCOPE.clone())
-    let entries = session.store.entries.filter { e => scopes.contains(bw.raw(e, "scope")) && active(e, session.now) }
-    entries.sort_by { a, b => entry_order(a, b) }
-    if entries.len() > 200 { entries = entries.slice(0, 200) }
+    let entries = watch_memory(session.store, session.config, session.now, false)
     if entries.len() > 12 {
         let keep: Set<str> = []
         for i in 0..10 { let _ = keep.insert(bw.text(entries[i], "id")) }
@@ -73,7 +85,7 @@ priv fn nearest_for_watch(session: WatchSession, items: Vec<str>, own: Set<str>)
 }
 
 priv fn watch_labels(root: str, session: WatchSession, candidates: Vec<Candidate>, order: Vec<u64>) -> LabelBatch
-    needs { MemoryModel, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    needs { MemoryModel, WatchClassifier } fails { Problem } {
     let own: Set<str> = []
     let survivors: Vec<u64> = []
     let keys: Vec<str> = []
@@ -100,16 +112,11 @@ priv fn watch_labels(root: str, session: WatchSession, candidates: Vec<Candidate
         }
         let entries = nearest_for_watch(session, items, own)
         let input = classify_body(session.config, entries, items)
-        let result = classify_items(root, input) catch {
-            err => {
-                if MemoryModel.cancelled() { fail err }
-                // Unlabelled survivors may only become cards.
-                continue
-            }
-        }
+        let result = WatchClassifier.labels(root, input)
+        if result.labels.is_empty() { continue }
         batch.calls += 1
-        batch.input += result.input
-        batch.output += result.output
+        batch.input = std.u64.saturating_add(batch.input, result.input)
+        batch.output = std.u64.saturating_add(batch.output, result.output)
         for n in 0..indices.len() { batch.labels[indices[n]] = result.labels[n].clone() }
     }
     batch
@@ -125,9 +132,9 @@ priv fn watch_snapshot(root: str, config: WatchConfig, now: u64) -> WatchSession
 
 /// Release the memory lock while obtaining labels. On reacquisition rebuild every
 /// guard context in priority order, retaining the caller's order in the result.
-priv fn submit_watch(root: str, config: WatchConfig, candidates: Vec<Candidate>, now: u64) -> Vec<str>
-    needs { MemoryModel, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
-    let project = bw.text(config.project, "projectId")
+priv fn run_watch_batch(root: str, config: WatchConfig, candidates: Vec<Candidate>, now: u64) -> Vec<str>
+    needs { MemoryModel, WatchClassifier, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let project = watch_workspace(config)
     for candidate in candidates {
         require(candidate.project == "" || project == "" || candidate.project == project, "Candidate belongs to another project.")?
     }
@@ -145,15 +152,19 @@ priv fn submit_watch(root: str, config: WatchConfig, candidates: Vec<Candidate>,
         rows[index] = decision
     }
     if session.ledger.decisions.len() > 1000 { session.ledger.decisions = last_records(session.ledger.decisions, 500) }
-    let usage = session.ledger.usage
-    session.ledger.usage = "{\"inputTokens\":${bw.num(usage, "inputTokens") + answers.input},\"outputTokens\":${bw.num(usage, "outputTokens") + answers.output},\"calls\":${bw.num(usage, "calls") + answers.calls}}"
+    add_watch_usage(mut session.ledger, answers.input, answers.output, answers.calls)
     require(!MemoryModel.cancelled(), "Memory request cancelled.")?
     save_watch(root, session)?
     rows
 }
 
-priv fn submit_raw(root: str, settings: str, input: str, agent: bool) -> str
+priv fn submit_watch(root: str, config: WatchConfig, candidates: Vec<Candidate>, now: u64) -> Vec<str>
     needs { MemoryModel, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    provide { SerialWatch } { run_watch_batch(root, config, candidates, now)? }
+}
+
+priv fn submit_raw(root: str, settings: str, input: str, agent: bool) -> str
+    needs { MemoryModel, WatchClassifier, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
     let config = watch_config(settings)?
     if agent && config.mode == "off" { return "null" }
     require(bw.unique_json(input), "Invalid memory watch request.")?
@@ -164,7 +175,7 @@ priv fn submit_raw(root: str, settings: str, input: str, agent: bool) -> str
     } else {
         for row in elements(input, 0, 500)? { candidates.push(watch_input(row)?) }
     }
-    let decisions = submit_watch(root, config, candidates, bw.now())?
+    let decisions = run_watch_batch(root, config, candidates, bw.now())?
     if agent {
         if config.mode == "shadow" { return "null" }
         return decisions[0].clone()
@@ -172,17 +183,27 @@ priv fn submit_raw(root: str, settings: str, input: str, agent: bool) -> str
     array(decisions)
 }
 
+priv fn dispatch_watch(root: str, settings: str, input: str, agent: bool) -> str
+    needs { MemoryModel, WatchClassifier, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let result = submit_raw(root, settings, input, agent) catch { err => return bw.err(err.message) }
+    bw.ok(result)
+}
+
 /// Trusted host interface. Policy and classifier labels cannot be supplied by a candidate.
 pub fn watch_submit(root: str, settings: str, input: str) -> str
     needs { MemoryModel, std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    let result = submit_raw(root, settings, input, false) catch { err => return bw.err(err.message) }
-    bw.ok(result)
+    provide { SerialWatch } { dispatch_watch(root, settings, input, false) }
+}
+
+/// Batch classification for hosts with a concurrent adapter. Decisions still commit in priority order.
+pub fn watch_submit_parallel(root: str, settings: str, input: str) -> str
+    needs { MemoryModel, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    provide { ParallelWatch } { dispatch_watch(root, settings, input, false) }
 }
 
 pub fn watch_agent(root: str, settings: str, input: str) -> str
     needs { MemoryModel, std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    let result = submit_raw(root, settings, input, true) catch { err => return bw.err(err.message) }
-    bw.ok(result)
+    provide { SerialWatch } { dispatch_watch(root, settings, input, true) }
 }
 
 priv fn watch_state_at(root: str, now: u64) -> str needs { std.sys.Fs, std.sys.Random } fails { Problem } {

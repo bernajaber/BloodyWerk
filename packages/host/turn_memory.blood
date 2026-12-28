@@ -1,0 +1,181 @@
+/// In-turn memory belongs to one run. Its private text is never part of
+/// the event log, exported thread, usage rows or a parent agent's history.
+/// Adapted from Werk control/loop/memory-scheduler.ts (Apache-2.0).
+namespace host
+
+@derive(std.Json)
+priv struct TurnMemory {
+    generation: u64 = 0
+    policy: context.MemoryPolicy = context.MemoryPolicy {}
+    record: str = "{}"
+    active: str = "{}"
+    failures: u64 = 0
+    measured_at: u64 = 0
+    images: u64 = 0
+    last_limits: str = "{}"
+    noted_step: u64 = 0
+    told: str = "{}"
+    last_call_at: u64 = 0
+    observer_window: u64 = 0
+    reflect_after: u64 = 0
+    ceiling_after: u64 = 0
+    changed: str = "[]"
+    cached_model: str = ""
+    awaiting_resume: bool = false
+    @std.Json(omit_empty: true) restored: Option<ContextMeasurement> = .None
+}
+
+priv fn visible_history(r: Run) -> str {
+    if bw.num(r.memory.active,"covers") == 0 { return core.array(r.turn.messages) }
+    context.resume_view(r.turn.messages,r.memory.active,r.memory.changed,true,true)
+}
+
+/// Invalidate the replayed suffix once, at the change of prefix. Later
+/// steps are signed against the new prefix and remain valid until it moves.
+priv fn activate_observation(mut r: Run) needs { std.os.Libc } {
+    r.memory.active = r.memory.record.clone()
+    r.memory.changed = changed_since_observation(r,r.memory.active)
+    let covers = bw.num(r.memory.active,"covers")
+    let _ = core.drop_turn_thinking(mut r.turn,covers)
+    r.memory.restored = .None
+    r.memory.measured_at = 0
+    r.turn.tokens = 0
+}
+
+priv fn projected_tokens(r: Run, limits: str) -> u64 {
+    let visible = visible_history(r)
+    let measure = limits.clone()
+    let at = r.memory.measured_at
+    if at > 0 && at <= r.turn.messages.len() && r.turn.tokens > 0 {
+        let pending = r.turn.messages.len()-at
+        let n = bw.items(visible).len()
+        if n >= pending {
+            measure = bw.put(measure,"messages","${n-pending}")
+            measure = bw.put(measure,"tokens","${r.turn.tokens}")
+            measure = bw.put(measure,"images","${r.memory.images}")
+        }
+    } else if at == 0 && r.turn.steps == 0 && r.memory.generation == 0 &&
+        bw.num(r.memory.active,"covers") == 0 && r.memory.restored is .Some(saved) {
+        // No image count was saved. Let the context estimator recover it
+        // from the measured slice with the current media limits.
+        measure = bw.put(measure,"messages","${saved.messages}")
+        measure = bw.put(measure,"tokens","${saved.tokens}")
+    }
+    context.next_request_tokens(active_prompt(r),visible,r.tools,measure)
+}
+
+priv fn memory_progress(home: Home, mut r: Run, fields: str) -> bool needs { Runtime } {
+    core.emit(mut r.turn,"memory.updated",fields)
+    publish(home,mut r) catch {
+        Problem { message } => { core.terminate(mut r.turn,"failed",message); return false }
+    }
+    !check_cancel(home,mut r)
+}
+
+priv fn begin_observation(home: Home, mut r: Run, covers: u64, forced: bool = true) -> bool needs { Runtime } {
+    let start = bw.num(r.memory.record,"covers")
+    if start >= covers || covers > r.turn.messages.len() { return false }
+    let fields = "\"phase\":\"observing\",\"messages\":${covers-start}"
+    if forced { fields.push(",\"forced\":true") }
+    memory_progress(home,mut r,fields)
+}
+
+priv fn write_observation(home: Home, mut r: Run, conn: str, covers: u64, forced: bool = true) -> bool needs { Runtime } {
+    if !begin_observation(home,mut r,covers,forced) { return false }
+    let job = observation_job(r,conn,covers,forced)
+    let received = provide { ModelProgress(home.root,r.owner,r.token) } {
+        request_observation(conn,job)
+    }
+    charge_observation(home,mut r,conn,received)
+    if r.turn.status == "failed" || check_cancel(home,mut r) { return false }
+    finish_observation(home,mut r,conn,job,received)
+}
+
+priv fn finish_observation(home: Home, mut r: Run, conn: str, job: ObservationJob, received: ObservationReply)
+    -> bool needs { Runtime } {
+    if job.generation != r.memory.generation || bw.flag(r.options,"memoryOff") { return false }
+    if job.start != bw.num(r.memory.record,"covers") || job.covers > r.turn.messages.len() { return false }
+    let result = bw.raw(received.result,"value")
+    let count = bw.num(result,"count")
+    let fields = "\"durationMs\":${received.duration}"
+    if !bw.flag(received.result,"ok") || count == 0 || count > job.covers-job.start {
+        r.memory.failures += 1
+        // Neither raw provider errors nor the private request are events.
+        fields.push(",\"messages\":${job.covers-job.start},\"failures\":${r.memory.failures}")
+        let _ = memory_progress(home,mut r,"\"phase\":\"failed\",$fields")
+        return false
+    }
+    let before = bw.num(r.memory.record,"tokens")
+    let after = bw.num(result,"tokens")
+    let reflected = bw.flag(result,"reflected")
+    let ceiling = after > job.window/4
+    let now = bw.now()
+    if bw.raw(result,"reflectError") != "null" || (ceiling && !reflected && now >= r.memory.ceiling_after) {
+        r.memory.reflect_after = std.u64.saturating_add(now,REFLECT_REST_MS)
+        if ceiling { r.memory.ceiling_after = r.memory.reflect_after }
+    } else if reflected { r.memory.reflect_after = 0 }
+    let model = bw.raw(conn,"model")
+    let covers = job.start+count
+    let files = if covers == job.covers { job.files.clone() } else { files_before(r,covers,job.files) }
+    let record = "{\"covers\":$covers,\"files\":$files,\"at\":${job.at},\"model\":$model,\"cacheModel\":${bw.q(r.turn.model)}}"
+    for key in ["observations","tokens","currentTask","workingSet","suggestedResponse","reflecting","reflected","usage"] {
+        let value = bw.raw(result,key)
+        if value != "null" { record = bw.put(record,key,value) }
+    }
+    r.memory.record = record
+    r.memory.failures = 0
+    fields.push(",\"messages\":$count,\"reflected\":$reflected,\"tokensBefore\":$before,\"tokensAfter\":$after")
+    fields.push(",\"model\":$model,\"step\":${bw.raw(result,"usage")}")
+    memory_progress(home,mut r,"\"phase\":\"observed\",$fields")
+}
+
+priv fn no_room(mut r: Run) {
+    core.terminate(mut r.turn,"context-full","The conversation no longer fits this thread's context window.")
+}
+
+priv fn memory_plan(r: Run, limits: str, emergency: bool = false) -> (context.ObservationPlan,u64) {
+    let window = bw.num(r.options,"contextLimit")
+    if bw.flag(r.options,"memoryOff") || bw.flag(r.options,"serverTurn") || window == 0
+        || r.turn.messages.len() <= 1 { return (context.ObservationPlan {},0) }
+    let before = projected_tokens(r,limits)
+    let fixed = context.estimate(active_prompt(r),"[]",r.tools)
+    let used = bw.num(r.memory.active,"covers")
+    let plan = context.observation_plan(r.turn.messages,r.memory.record,used,window,fixed,before,emergency,r.memory.failures,r.memory.policy)
+    (plan,before)
+}
+
+/// Return true only when the next provider request has a fresh resume
+/// point. The ordinary retry policy handles any unresolved refusal.
+priv fn apply_memory_plan(home: Home, mut r: Run, conn: str, limits: str, plan: context.ObservationPlan,
+    before: u64, emergency: bool) -> bool needs { Runtime } {
+    let window = bw.num(r.options,"contextLimit")
+    let used = bw.num(r.memory.active,"covers")
+    if plan.blocked && !emergency { no_room(mut r); return false }
+    if !plan.resume || plan.covers <= used { return false }
+    // A single request only reads part of a large backlog. Keep completed
+    // batches and continue while their cursor advances. Do not resume
+    // twice from a stale prefix when a later request failed.
+    let reached = bw.num(r.memory.record,"covers")
+    while reached < plan.covers {
+        if !write_observation(home,mut r,conn,plan.covers) {
+            if !emergency && before > window && r.turn.status == "running" { no_room(mut r) }
+            return false
+        }
+        let next = bw.num(r.memory.record,"covers")
+        if next <= reached || r.turn.status != "running" { return false }
+        reached = next
+    }
+    if reached != plan.covers { return false }
+    activate_observation(mut r)
+    let after = projected_tokens(r,limits)
+    let fields = "\"phase\":\"resumed\",\"reason\":\"limit\",\"tokensBefore\":$before,\"tokensAfter\":$after"
+    if plan.mid_turn { fields.push(",\"midTurn\":true") }
+    if !memory_progress(home,mut r,fields) { return false }
+    if after > window { no_room(mut r); return false }
+    true
+}
+
+priv fn recover_overflow(home: Home, mut r: Run, conn: str, limits: str) -> bool needs { Runtime } {
+    let (plan,before) = memory_plan(r,limits,true)
+    apply_memory_plan(home,mut r,conn,limits,plan,before,true)
+}

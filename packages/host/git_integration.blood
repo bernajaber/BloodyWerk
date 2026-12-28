@@ -15,7 +15,7 @@ priv fn project_operation(name: str) -> bool {
 priv fn checkout_operation(name: str) -> bool {
     match name {
         "getFileDiff" | "getFileDiffs" | "getGitState" | "getSharedChanges" | "commitChanges" |
-        "stageForAgent" | "discardChanges" | "pushChanges" | "pullChanges" | "commitStaged" |
+        "stageForAgent" | "discardChanges" | "pushChanges" | "pullChanges" | "commitStaged" | "suggestCommitMessage" |
         "stagePaths" | "unstagePaths" | "resolveConflict" | "finishConflicts" | "abortConflicts" => true
         _ => false
     }
@@ -49,7 +49,7 @@ priv fn checkout_git(home: Home, where: GitPlace, name: str, args: str) -> str n
     let view = git_view(where, false)?
     let path = if where.tree == "" { where.local.cwd.clone() } else { view.linked.clone() }
     if home.cwd != path { fail problem("The thread no longer works in this checkout.") }
-    if !name.starts_with("get") {
+    if !name.starts_with("get") && name != "suggestCommitMessage" {
         require_released(where)?
         let busy = if where.tree == "" { !view.local_busy.is_empty() } else { !view.tree_busy.is_empty() }
         if busy { fail problem("Finish the active turns before changing this checkout.") }
@@ -57,7 +57,8 @@ priv fn checkout_git(home: Home, where: GitPlace, name: str, args: str) -> str n
     if name == "stagePaths" || name == "unstagePaths" { return stage_checkout(home, name, args)? }
     let committing = one_of(["commitChanges", "commitStaged", "finishConflicts"], name) && has_terminals(home)
     let previous = if committing { bw.text(gitops.commit_details(home.cwd), "hash") } else { "" }
-    let result = git_value(home, name, args)?
+    let result = if name == "commitStaged" || name == "suggestCommitMessage" { staged_action(home, name, args)? }
+        else { git_value(home, name, args)? }
     if committing { commit_hook(home, where, bw.unquote(bw.at(args, 0)), previous) }
     result
 }
@@ -74,22 +75,52 @@ priv fn published_git(where: GitPlace, value: str) -> str needs { Services } {
     value.clone()
 }
 
+// Only an exact Git-listed outside checkout can be a deletion candidate.
+// Recheck project ownership under the workspace lock and Git membership
+// under the repository lock immediately before removal.
+priv fn delete_outside_trees(where: GitPlace, raw: str) -> str needs { Services } fails { Problem } {
+    let home = where.local
+    let paths = std.json.decode<Vec<str>>(raw) catch {
+        std.json.Bad { .. } => fail problem("Invalid outside worktree list.")
+    }
+    if paths.is_empty() || paths.len() > 500 { fail problem("Invalid outside worktree list.") }
+    let listed = git_value(home, "listOutsideWorktrees", "[${bw.q(where.project)}]")?
+    let outside: Set<str> = Set.new()
+    for entry in bw.items(listed) { let _ = outside.insert(bw.text(entry, "path")) }
+    let warnings: Vec<str> = []
+    let accepted: Vec<str> = []
+    for path in paths {
+        if outside.contains(path) { accepted.push(path.clone()) }
+        else {
+            let name = std.path.file_name(path) ?? "This folder"
+            warnings.push("$name: It isn't a worktree outside n8n Werk any more.")
+        }
+    }
+    if accepted.is_empty() { return gitops.outside_deletion_result(0, warnings) }
+    let change = workspace.GitChange {
+        project: where.project.clone(), folder: home.cwd.clone(), action: "outside", outside: move accepted
+    }
+    let result = unwrap(workspace.git_change(home.root, change))?
+    if warnings.is_empty() { return result }
+    let notes = bw.items(bw.raw(result, "warnings"))
+    for warning in warnings { notes.push(bw.q(warning)) }
+    bw.put(result, "warnings", core.array(notes))
+}
+
 priv fn project_git(where: GitPlace, name: str, args: str) -> str needs { Services } fails { Problem } {
     let home = where.local
     verify_main(where)?
-    if name == "createWorktree" { return created_tree(where, args, true)? }
-    if name == "fetchBranches" { return git_value(home, name, args)? }
-    if name == "deleteOutsideWorktrees" {
-        let paths = std.json.decode<Vec<str>>(bw.at(args, 1)) catch {
-            std.json.Bad { .. } => fail problem("Invalid outside worktree list.")
-        }
-        let change = workspace.GitChange {
-            project: where.project.clone(), folder: home.cwd.clone(), action: "outside", outside: paths
-        }
-        return unwrap(workspace.git_change(home.root, change))?
+    if name == "createWorktree" {
+        let result = created_tree(where, args, true)?
+        observe_trees(home.root,if bw.text(bw.at(args,1),"adopt").is_empty() { .User } else { .Import },1)
+        return result
     }
+    if name == "fetchBranches" { return git_value(home, name, args)? }
+    if name == "deleteOutsideWorktrees" { return delete_outside_trees(where, bw.at(args, 1))? }
     if one_of(["renameWorktree", "reorderWorktrees", "importWorktrees"], name) {
-        return published_git(where, git_value(home, name, args)?)
+        let result = git_value(home, name, args)?
+        if name == "importWorktrees" { observe_imported_trees(home.root,args,result) }
+        return published_git(where, result)
     }
     let view = git_view(where, name == "removeWorktree")?
     if name == "removeWorktree" {
@@ -138,7 +169,22 @@ priv fn git_watch(home: Home, name: str, args: str) -> str needs { Services } fa
         std.sys.IoError { .. } => fail problem("Could not lock the checkout watch."),
     }
     defer std.sys.Fs.Lock.release(move lock)
-    if name != "pollCheckout" { return gitops.call(name, args, home.root, home.cwd) }
+    if name == "unwatchCheckout" { return gitops.call(name, args, home.root, home.root) }
+    if name == "watchCheckout" {
+        // Include resolution in the lock so a stop racing with a slow Git
+        // lookup cannot leave a newly published watch behind. A vanished
+        // folder replaces the old watch with nothing, never with Local.
+        let folder = folder_for(home, bw.at(args, 0)) catch {
+            Problem { message } => {
+                if one_of(["Project folder not found.", "Worktree not found.",
+                    "The project folder is missing from this worktree."], message) {
+                    return gitops.call("unwatchCheckout", "[]", home.root, home.root)
+                }
+                fail problem(message)
+            }
+        }
+        return gitops.call(name, args, home.root, folder)
+    }
     let watched = unwrap(gitops.watched_checkout(home.root))?
     if watched == "null" { return bw.ok("false") }
     let at = bw.raw(watched, "checkout")
@@ -151,8 +197,41 @@ priv fn git_watch(home: Home, name: str, args: str) -> str needs { Services } fa
     gitops.call(name, args, home.root, actual)
 }
 
+// Read just the registered sources of this project. A Git snapshot also
+// includes neighboring projects for busy checks and cannot scope this read.
+priv fn project_git_status(home: Home, args: str) -> str needs { Services } fails { Problem } {
+    let project = unwrap(workspace.local_project(home.root, bw.unquote(bw.at(args, 0))))?
+    let first = ""
+    let additional: Vec<str> = []
+    for source in bw.items(bw.raw(project, "sources")) {
+        if bw.text(source, "kind") != "folder" { continue }
+        let folder = bw.text(source, "path")
+        if folder == "" { continue }
+        if first == "" { first = move folder } else { additional.push(move folder) }
+    }
+    if first != home.cwd { fail problem("The Git project changed.") }
+    let status = read_project_status(home, project, args, additional)
+    if !bw.flag(status, "ok") || !bw.flag(bw.raw(status, "value"), "git") { return status }
+    // The registry follows the verified Git common directory when it moves.
+    // Republish the repaired root for all entries, including missing ones.
+    for tree in bw.items(bw.raw(project, "worktrees")) {
+        let root = bw.text(bw.at(bw.raw(tree, "repos"), 0), "repoRoot")
+        if root == "" || root == first || bw.inside(root, first) || (std.sys.Fs.exists(root) ?? true) { continue }
+        let ref = place(bw.text(project, "id"), "")
+        let where = bound_git(home, ref)?
+        let lock = git_lock(where, 5000)?
+        defer run_git_wake(where)
+        defer std.sys.Fs.Lock.release(move lock)
+        verify_binding(where, ref)?
+        refresh_git(where)?
+        break
+    }
+    status
+}
+
 priv fn integrated_git(home: Home, name: str, args: str) -> str needs { Services } fails { Problem } {
     if std.os.windows() || name == "setGitThreads" { fail problem("Git operation unavailable.") }
+    if name == "getWorktreeStatus" { return project_git_status(home, args)? }
     if one_of(["watchCheckout", "pollCheckout", "unwatchCheckout"], name) { return git_watch(home, name, args)? }
     let project = project_operation(name)
     if name != "gitJob" && !project && !checkout_operation(name) {
@@ -163,6 +242,8 @@ priv fn integrated_git(home: Home, name: str, args: str) -> str needs { Services
         else if project { git_project_ref(name, args) } else { bw.at(args, 0) }
     let where = bound_git(home, ref)?
     if (project || job != "null") && home.cwd != where.local.cwd { fail problem("The Git project changed.") }
+    let claim = hold_worktree(where, worktree_hold(name))?
+    defer release_worktree(move claim)
     let lock = git_lock(where, 5000)?
     defer run_git_wake(where)
     defer std.sys.Fs.Lock.release(move lock)

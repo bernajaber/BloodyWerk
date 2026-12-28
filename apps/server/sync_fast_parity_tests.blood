@@ -1,0 +1,163 @@
+namespace server
+
+priv fn account_http(config: Config, mut state: State, token: str, endpoint: str, data: str = "") -> str
+    needs { HttpFixture } fails { Problem }
+{
+    let method = if data == "" { "GET" } else { "POST" }
+    let reply = serve_fixture(config, mut state, request_wire(method, endpoint, token, data))?
+    if reply.status != 200 { fail problem(reply.status, "Unexpected account operation status.") }
+    response_text(reply)
+}
+
+priv fn account_storage(config: Config, mut state: State, token: str, op: str, args: str) -> str
+    needs { HttpFixture } fails { Problem }
+{
+    let payload = "{\"op\":${bw.q(op)},\"args\":$args}"
+    let reply = account_http(config, mut state, token, "/api/storage", payload)?
+    if !bw.flag(reply, "ok") { fail server_error() }
+    bw.raw(reply, "value")
+}
+
+priv fn metadata_with(settings: str, auth: str = "") -> str {
+    let docs = bw.put("{}", "settings.json", bw.q(settings))
+    if auth != "" { docs = bw.put(docs, "auth.json", bw.q(auth)) }
+    "{\"version\":1,\"mode\":\"merge\",\"collections\":{},\"documents\":$docs,\"logs\":{}}"
+}
+
+test "Account sync accepts attachments and preview data but rejects whole batches containing legacy histories or journals" {
+    provide { Offline, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, EchoDispatch, TestOAuth } {
+        let config = test_config("local")
+        let state = State { registry: open_registry(config)? }
+        let token = bw.text(test_signin(config, mut state, "owner@example.test", "Laptop")?, "token")
+        let endpoint = "/api/sync/blobs-batch"
+        let valid = r#"{"threads/abc-123/attachments/img.png":"AAE=","threads/abc-123/previews/k1/manifest.json":"e30=","preview-assets/deadbeef.gz":"H4s="}"#
+        for key in ["threads/abc-123.json", "threads/abc-123.journal.jsonl"] {
+            let batch = bw.put(valid, key, bw.q("e30="))
+            let payload = "{\"version\":1,\"blobs\":$batch}"
+            let res = serve_fixture(config, mut state, request_wire("POST", endpoint, token, payload))?
+            assert res.status == 400 && res.pushes.is_empty()
+            assert bw.raw(account_http(config, mut state, token, "/api/sync/manifest")?, "blobs") == "{}"
+        }
+        let saved = account_http(config, mut state, token, endpoint, "{\"version\":1,\"blobs\":$valid}")?
+        assert bw.num(saved, "written") == 3
+        let blobs = bw.raw(account_http(config, mut state, token, "/api/sync/manifest")?, "blobs")
+        assert bw.keys(blobs).len() == 3
+        for key in bw.keys(valid) {
+            assert bw.num(bw.raw(blobs, key), "size") == 2
+            assert object_key(bw.text(bw.raw(blobs, key), "sha256"))
+        }
+    }
+}
+
+test "A single account batch preserves structured assistant content, empty events and escaped user text after restart" {
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch, TestOAuth } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-batch")?
+        defer tmp.close_quiet()
+        let config = test_config("local")
+        config.data = std.sys.Fs.resolve(tmp.path())?
+        let state = State { registry: open_registry(config)? }
+        let signed = test_signin(config, mut state, "batch@example.test", "Laptop")?
+        let token = bw.text(signed, "token")
+        let owner = bw.text(bw.raw(signed, "account"), "id")
+        let dir = "${account_root(config, owner)}/threads"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/legacy-1.json", "{\"legacy\":true}")?
+        std.sys.write_text("$dir/legacy-1.journal.jsonl", "{\"event\":1}\n")?
+        let attachment = r#"{"version":1,"blobs":{"threads/t1/attachments/note.txt":"aGVsbG8="}}"#
+        let _ = account_http(config, mut state, token, "/api/sync/blobs-batch", attachment)?
+        let t1 = r#"{"history":[{"role":"user","content":"hello one"},{"role":"assistant","content":[{"type":"text","text":"hi back"}]}],"events":[{"type":"turn_start","turn":1}]}"#
+        let text = "second thread with \"quotes\", \\backslashes\\, {braces}, NULL,\nnewlines & 🚀"
+        let t2 = "{\"history\":[{\"role\":\"user\",\"content\":${bw.q(text)}}],\"events\":[]}"
+        let threads = "{\"version\":1,\"mode\":\"merge\",\"threads\":{\"t1\":$t1,\"t2\":$t2}}"
+        let saved = account_http(config, mut state, token, "/api/sync/threads", threads)?
+        assert bw.num(saved, "written") == 2 && bw.num(saved, "skipped") == 0
+        let restarted = State { registry: open_registry(config)? }
+        let a = account_storage(config, mut restarted, token, "threadLog.read", "[\"t1\"]")?
+        let b = account_storage(config, mut restarted, token, "threadLog.read", "[\"t2\"]")?
+        assert bw.raw(a, "history") == bw.raw(t1, "history") && bw.raw(a, "events") == bw.raw(t1, "events")
+        assert bw.text(bw.at(bw.raw(b, "history"), 0), "content") == text && bw.raw(b, "events") == "[]"
+        let index = account_http(config, mut restarted, token, "/api/sync/manifest")?
+        let logs = bw.raw(index, "threads")
+        assert bw.keys(logs).len() == 2 && bw.num(bw.raw(logs, "t1"), "events") == 1
+        assert bw.num(bw.raw(logs, "t2"), "version") > 0 && !index.contains("legacy-1")
+        assert bw.text(bw.raw(bw.raw(index, "blobs"), "threads/t1/attachments/note.txt"), "sha256") == digest("hello")
+        let outsider = bw.text(test_signin(config, mut restarted, "other@example.test", "Phone")?, "token")
+        let other = account_http(config, mut restarted, outsider, "/api/sync/manifest")?
+        assert bw.raw(other, "threads") == "{}" && bw.raw(other, "blobs") == "{}"
+    }
+}
+
+test "Initial settings import fills missing models by ID, preserves cloud choices and refuses mixed credential documents atomically" {
+    provide { Offline, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, EchoDispatch, TestOAuth } {
+        let config = test_config("local")
+        let state = State { registry: open_registry(config)? }
+        let token = bw.text(test_signin(config, mut state, "settings@example.test", "Laptop")?, "token")
+        let meta = "/api/sync/meta"
+        let before = r#"{"version":5,"policy":"auto","credentials":[{"id":"existingCred","name":"Cloud Anthropic","providerId":"anthropic","adapter":"anthropic"}],"models":[],"defaultModelId":null,"smallModelId":"cloud-small"}"#
+        let incoming = r#"{"version":5,"policy":"prompt","credentials":[{"id":"existingCred","name":"Local Duplicate"},{"id":"localAnthropic","name":"Anthropic","providerId":"anthropic","adapter":"anthropic"}],"models":[{"id":"claude-sonnet","name":"Claude Sonnet","providerId":"anthropic","credentialId":"localAnthropic"}],"defaultModelId":"claude-sonnet","smallModelId":"local-small-ignored","subagentModelId":"claude-sonnet","observerModelId":"claude-sonnet"}"#
+        let _ = account_http(config, mut state, token, meta, metadata_with(before))?
+        let mixed = metadata_with(incoming, r#"{"credentials":{"existingCred":"fixture-denied"},"daytona":{"gitToken":"fixture-denied"},"mcpSecrets":{"LINEAR_KEY":"fixture-denied"}}"#)
+        let refused = serve_fixture(config, mut state, request_wire("POST", meta, token, mixed))?
+        assert refused.status == 403 && refused.pushes.is_empty() && !response_text(refused).contains("fixture-denied")
+        let old = account_http(config, mut state, token, meta)?
+        assert bw.text(bw.raw(old, "documents"), "settings.json") == before
+        let sent = account_http(config, mut state, token, meta, metadata_with(incoming))?
+        assert bw.num(sent, "documents") == 1
+        let saved = account_http(config, mut state, token, meta)?
+        let settings = bw.text(bw.raw(saved, "documents"), "settings.json")
+        let credentials = bw.raw(settings, "credentials")
+        let models = bw.raw(settings, "models")
+        assert bw.text(settings, "policy") == "auto" && bw.text(settings, "smallModelId") == "cloud-small"
+        assert bw.items(credentials).len() == 2 && bw.text(bw.at(credentials, 0), "name") == "Cloud Anthropic"
+        assert bw.text(bw.at(credentials, 1), "id") == "localAnthropic"
+        assert bw.items(models).len() == 1 && bw.text(bw.at(models, 0), "id") == "claude-sonnet"
+        for key in ["defaultModelId", "subagentModelId", "observerModelId"] { assert bw.text(settings, key) == "claude-sonnet" }
+        assert !saved.contains("fixture-denied") && !saved.contains("auth.json")
+        assert bw.num(account_http(config, mut state, token, meta, metadata_with(incoming))?, "documents") == 0
+    }
+}
+
+test "The account manifest counts committed events including zero without publishing journal-only work" {
+    provide { Offline, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, EchoDispatch, TestOAuth } {
+        let config = test_config("local")
+        let state = State { registry: open_registry(config)? }
+        let token = bw.text(test_signin(config, mut state, "summary@example.test", "Laptop")?, "token")
+        let rows = r#"[[{"id":"t-events","data":{"history":[{"role":"user","content":"hi"}],"events":[{"type":"turn_start","turn":1},{"type":"turn_end","turn":1},{"type":"turn_start","turn":2}]}},{"id":"t-empty","data":{"history":[{"role":"user","content":"no events"}],"events":[]}}]]"#
+        let _ = account_storage(config, mut state, token, "threadLog.writeBatch", rows)?
+        let journal = r#"["t-journal-only",{"events":[{"type":"user","text":"in progress"}]}]"#
+        let _ = account_storage(config, mut state, token, "threadLog.appendJournal", journal)?
+        let ids = account_storage(config, mut state, token, "threadLog.journalIds", "[]")?
+        assert ids == "[\"t-journal-only\"]"
+        let index = bw.raw(account_http(config, mut state, token, "/api/sync/manifest")?, "threads")
+        assert bw.keys(index).len() == 2 && bw.raw(index, "t-journal-only") == "null"
+        let expected: Vec<(str, u64)> = [("t-events", 3), ("t-empty", 0)]
+        for (id, count) in expected {
+            let row = bw.raw(index, id)
+            assert bw.num(row, "version") > 0 && bw.num(row, "events") == count
+            let events = account_storage(config, mut state, token, "threadLog.readEventsWithMeta", "[\"$id\"]")?
+            assert bw.num(events, "version") == bw.num(row, "version") && bw.items(bw.raw(events, "events")).len() == count
+        }
+    }
+}
+
+test "Flag merges preserve true cloud opt-in and unrelated keys and never unwrap plaintext credentials into the transport" {
+    provide { Offline, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, EchoDispatch, TestOAuth } {
+        let config = test_config("local")
+        let state = State { registry: open_registry(config)? }
+        let token = bw.text(test_signin(config, mut state, "flags@example.test", "Phone")?, "token")
+        let meta = "/api/sync/meta"
+        let before = r#"{"featureFlags":{"cloud":false,"server":true}}"#
+        let incoming = r#"{"featureFlags":{"cloud":true,"experimentalX":true}}"#
+        let _ = account_http(config, mut state, token, meta, metadata_with(before))?
+        let mixed = metadata_with(incoming, r#"{"credentials":{"openai":"plain:fixture-value"},"daytona":{"gitToken":"plain:plain:fixture-value"}}"#)
+        let denied = serve_fixture(config, mut state, request_wire("POST", meta, token, mixed))?
+        assert denied.status == 403 && !response_text(denied).contains("fixture-value")
+        let _ = account_http(config, mut state, token, meta, metadata_with(incoming))?
+        let _ = account_http(config, mut state, token, meta, metadata_with(before))?
+        let saved = account_http(config, mut state, token, "/api/snapshot")?
+        let flags = bw.raw(bw.text(bw.raw(saved, "documents"), "settings.json"), "featureFlags")
+        assert bw.flag(flags, "cloud") && bw.flag(flags, "server") && bw.flag(flags, "experimentalX")
+        assert !saved.contains("fixture-value") && !saved.contains("auth.json")
+        assert !cloud_allowed(config, ACCOUNT_A)
+    }
+}

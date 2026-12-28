@@ -1,0 +1,168 @@
+/// A session owns one queue. A drawer read posts work without running a
+/// provider inline. The owning host drains jobs outside the event stream.
+namespace forge
+
+@derive(Eq)
+pub enum ProjectJob {
+    Outcome(str),
+    Plan { project: str, group: str, key: str },
+    Progress { project: str, account: str },
+}
+
+pub service PlanRequests {
+    fn schedule(job: ProjectJob) -> bool
+    fn pending(job: ProjectJob) -> bool
+}
+
+pub service ProjectJobs {
+    fn take() -> Option<ProjectJob>
+    fn finish(job: ProjectJob)
+}
+
+/// Use this when the caller exits after each RPC and cannot keep a refresh worker.
+pub layer SynchronousPlans: PlanRequests {
+    fn schedule(job: ProjectJob) -> bool { false }
+    fn pending(job: ProjectJob) -> bool { false }
+}
+
+/// A transition can supersede cached data in every linked group.
+/// Schedule a reread even when the display cache is still fresh.
+pub layer QueuedLinearRefresh: LinearRefresh needs { std.sys.Env, PlanRequests } {
+    fn refresh(project: str) {
+        let _ = PlanRequests.schedule(.Progress { project: project.clone(), account: account_scope() })
+    }
+}
+
+priv struct WorkQueue {
+    waiting: Vec<ProjectJob> = [],
+    running: Vec<ProjectJob> = [],
+}
+
+priv fn queue_job(mut jobs: WorkQueue, job: ProjectJob) -> bool {
+    if jobs.waiting.contains(job) { return true }
+    // Turns and writes can supersede running work. Preserve one follow-up
+    // for those, while concurrent stale plan reads share one job.
+    if job is .Plan { .. } && jobs.running.contains(job) { return true }
+    if jobs.waiting.len() >= 4096 { return false }
+    jobs.waiting.push(job.clone())
+    true
+}
+
+pub layer ProjectQueue: ProjectBackfill, PlanRequests, ProjectJobs {
+    let work: std.sync.Shared<std.sync.Mutex<WorkQueue>> = std.sync.Shared.new_mutex<WorkQueue>(WorkQueue {})
+    fn request(thread: str) {
+        std.sync.Shared.with_mutex<WorkQueue, ()>(work, |mut q: WorkQueue| {
+            let _ = queue_job(mut q, .Outcome(thread.clone()))
+        })
+    }
+    fn schedule(job: ProjectJob) -> bool {
+        std.sync.Shared.with_mutex<WorkQueue, bool>(work, |mut q: WorkQueue| { queue_job(mut q, job) })
+    }
+    fn pending(job: ProjectJob) -> bool {
+        std.sync.Shared.with_mutex<WorkQueue, bool>(work, |mut q: WorkQueue| {
+            q.waiting.contains(job) || q.running.contains(job)
+        })
+    }
+    fn take() -> Option<ProjectJob> {
+        std.sync.Shared.with_mutex<WorkQueue, Option<ProjectJob>>(work, |mut q: WorkQueue| {
+            let next: Option<ProjectJob> = .None
+            for i in 0..q.waiting.len() {
+                if q.running.contains(q.waiting[i]) { continue }
+                let item = q.waiting.remove(i) catch { NotFound {} => break }
+                q.running.push(item.clone())
+                next = .Some(item)
+                break
+            }
+            next
+        })
+    }
+    fn finish(job: ProjectJob) {
+        std.sync.Shared.with_mutex<WorkQueue, ()>(work, |mut q: WorkQueue| { q.running.retain { item => item != job } })
+    }
+}
+
+priv fn publish_plan(pid: str, gid: str) needs { IssueHost } {
+    IssueHost.project_update("projectLinearChanged", "{\"projectId\":${bw.q(pid)},\"groupId\":${bw.q(gid)}}")
+}
+
+priv fn scheduled_plan(ctx: Context, pid: str, group: str, mode: str) -> str
+    needs { IssueIO, PlanRequests, IssueHost } fails { Problem } {
+    let links = group_links(group)?
+    if links.issues.is_empty() && links.projects.is_empty() { return view_of_snapshot(pid, group, empty_snapshot(), bw.now())? }
+    let account = account_scope()
+    let gid = bw.text(group, "id")
+    let available = linear_available()
+    if !account.is_empty() {
+        let key = snap_key(ctx, pid, group, account)?
+        if read_cache(plan_path(ctx.root, pid, gid), key) is .Some(saved) {
+            if !available { return view_of_snapshot(pid, group, saved.snapshot, saved.at, UNAVAILABLE_PLAN)? }
+            if mode == "refresh" {
+                let view = plan_view(ctx, pid, group, mode)?
+                publish_plan(pid, gid)
+                return view
+            }
+            let job = ProjectJob.Plan { project: pid.clone(), group: gid.clone(), key }
+            if cache_fresh(saved, bw.now(), mode) {
+                let view = saved_view(pid, group, saved)?
+                if PlanRequests.pending(job) { return bw.put(view, "refreshing", "true") }
+                return view
+            }
+            if PlanRequests.schedule(job) {
+                let view = bw.put(saved_view(pid, group, saved)?, "refreshing", "true")
+                if !has(view, "warning") { return bw.put(view, "warning", bw.q("Refreshing saved tickets…")) }
+                return view
+            }
+        }
+    }
+    if !available { fail problem("Connect to Linear to load issues and projects.") }
+    plan_view(ctx, pid, group, mode)?
+}
+
+priv fn refresh_plan_job(ctx: Context, pid: str, gid: str, expected: str)
+    needs { IssueIO, IssueHost } fails { Problem } {
+    let _ = require_projects(ctx)?
+    let project = find_project(workspace_view(ctx)?, pid)?
+    let group = project_group(project, gid)?
+    let target = project_context(ctx, pid)?
+    let account = account_scope()
+    if account.is_empty() || !linear_available() || snap_key(target, pid, group, account)? != expected { return }
+    // A manual refresh may already have superseded this queued one.
+    if read_cache(plan_path(ctx.root, pid, gid), expected) is .Some(saved) && cache_fresh(saved, bw.now(), "auto") { return }
+    let _ = plan_view(target, pid, group, "auto")?
+    publish_plan(pid, gid)
+}
+
+priv fn refresh_after_progress(ctx: Context, pid: str, expected: str) needs { IssueIO, IssueHost } fails { Problem } {
+    let _ = require_projects(ctx)?
+    let project = find_project(workspace_view(ctx)?, pid)?
+    let target = project_context(ctx, pid)?
+    for group in bw.items(bw.raw(project, "groups")) {
+        let links = group_links(group) catch { Problem { .. } => continue }
+        if links.issues.is_empty() && links.projects.is_empty() { continue }
+        if !linear_available() || account_scope() != expected { return }
+        let _ = require_projects(ctx)?
+        if !(try refreshed_group(target, pid, group)).is_ok() { continue }
+        // A provider failure still warrants a change notification, so the
+        // drawer can show the last confirmed facts with a warning.
+        let _ = plan_view(target, pid, group, "refresh") ?? "null"
+        if account_scope() != expected { return }
+        let _ = require_projects(ctx)?
+        if (try refreshed_group(target, pid, group)).is_ok() { publish_plan(pid, bw.text(group, "id")) }
+    }
+}
+
+priv fn process_job(ctx: Context) -> bool
+    needs { IssueIO, IssueHost, ProjectJobs, ThreadSummaries, ProjectPrivacy } {
+    let .Some(job) = ProjectJobs.take() else { return false }
+    defer ProjectJobs.finish(job)
+    match job {
+        .Outcome(thread) => { let _ = record_outcome(ctx, thread) ?? false },
+        .Plan { project, group, key } => {
+            refresh_plan_job(ctx, project, group, key) catch { Problem { .. } => return true }
+        },
+        .Progress { project, account } => {
+            refresh_after_progress(ctx, project, account) catch { Problem { .. } => return true }
+        },
+    }
+    true
+}

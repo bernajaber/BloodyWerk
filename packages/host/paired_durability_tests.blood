@@ -1,0 +1,142 @@
+/// Werk session/durability.test.ts and session/session.test.ts (Apache-2.0).
+/// The host's own loop and worker batch determine checkpoint boundaries.
+namespace host
+
+priv fn durable_run(h: Home, listener: std.os.Fd, text: str, history: str = "[]", seq: u64 = 0,
+    intent: str = "null") -> Run needs { Runtime } fails { Problem, std.sys.IoError } {
+    let options = bw.put(turn_options(std.sys.Net.local_port(listener)?,text),"ephemeral","true")
+    let r = prepare(h,"thread-1",normalize_options(options)?,bw.id())?
+    if intent != "null" { r.options = bw.put(r.options,"intent",intent) }
+    r.turn = core.start("thread-1","",r.options,history,core.role_message("user",text),seq,bw.now())
+    r.tools = sandbox.definitions(r.turn.policy,false)
+    r.system_prompt = context.system(r.options,h.cwd,"{}",r.tools)
+    r
+}
+
+priv fn durable_requests(h: Home, listener: std.os.Fd, mut r: Run, replies: Vec<str>)
+    -> Vec<str> needs { Runtime } fails { Problem } {
+    let done = std.sync.Atomic.new<u32>(0)
+    let requests = scope {
+        let server = fork { serve_steps(listener,replies,done) }
+        let outcome = try work(h,mut r)
+        done.store(1,std.sync.Ordering.Release)
+        let sent = server.join_ok()
+        if outcome is .Err(e) { fail e }
+        sent
+    }
+    let _ = finalize_run(h,mut r)?
+    requests
+}
+
+test "Six ordered checkpoints rebuild a conversation after two parallel reads and a final answer" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-checkpoint")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        assert bw.save(std.path.join(h.cwd,"a.txt"),"alpha\n")
+        assert bw.save(std.path.join(h.cwd,"b.txt"),"beta\n")
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let r = durable_run(h,listener,"read both")?
+        assert core.watch_history(mut r.turn)
+        let calls = batch_reply([batch_call("c1","read_file",r#"{"path":"a.txt"}"#),batch_call("c2","read_file",r#"{"path":"b.txt"}"#)])
+        let sent = durable_requests(h,listener,mut r,[calls,text_reply("Both read.")])?
+        assert r.turn.status == "completed" && sent.len() == 2
+        let changes = core.take_checkpoints(mut r.turn)
+        assert changes.len() == 6 && changes[0].at == 0 && changes[1].at == 0
+        let counts: Vec<u64> = []
+        let rebuilt: Vec<str> = []
+        for change in changes {
+            counts.push(change.pending.len())
+            assert core.apply_checkpoint(mut rebuilt,change)
+        }
+        assert counts == [0u64,0,0,2,0,0]
+        assert bw.text(changes[3].pending[0],"content").contains("alpha")
+        assert bw.text(changes[3].pending[1],"content").contains("beta")
+        assert rebuilt == r.turn.messages && rebuilt.len() == 5
+        assert !core.array(r.turn.events).contains("\"pending\":[")
+    }
+}
+
+test "Stopping before the first call retracts a local message and its checkpoint but keeps an app continuation" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, AbortedRetry } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-checkpoint-undo")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let r = durable_run(h,listener,"go")?
+        assert core.watch_history(mut r.turn)
+        let sent = durable_requests(h,listener,mut r,[text_reply("never seen")])?
+        let done = r.turn.events[r.turn.events.len()-1]
+        assert sent.is_empty() && bw.text(done,"type") == "turn.finished" && bw.text(done,"status") == "cancelled"
+        assert bw.raw(done,"withdrawn") == "true" && r.turn.messages.is_empty()
+        let changes = core.take_checkpoints(mut r.turn)
+        let last = changes[changes.len()-1]
+        assert last.at == 0 && last.messages.is_empty() && last.pending.is_empty()
+        let continued = durable_run(h,listener,"carry on","[]",0,r#"{"kind":"resume"}"#)?
+        let next = durable_requests(h,listener,mut continued,[text_reply("never seen")])?
+        let resumed = continued.turn.events[continued.turn.events.len()-1]
+        assert next.is_empty() && bw.text(resumed,"type") == "turn.finished"
+        assert !bw.keys(resumed).contains("withdrawn") && continued.turn.messages.len() == 1
+    }
+}
+
+priv layer StopAtHang: Progress {
+    let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+    fn event(row: str) {
+        if bw.text(row,"type") == "tool.started" && bw.text(row,"tool") == "hang" {
+            stop.store(1,std.sync.Ordering.Release)
+        }
+    }
+    fn cancelled() -> bool { stop.load(std.sync.Ordering.Acquire) == 1 }
+}
+
+test "Cancelling the second tool keeps the first file list and supplies a cancellation result in call order" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, StopAtHang } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-checkpoint-hang")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let r = durable_run(h,listener,"go")?
+        let tools = bw.items(r.tools)
+        tools.push(core.describe("hang","hangs until cancelled","{}","[]"))
+        r.tools = core.array(tools)
+        let calls = batch_reply([batch_call("c1","list_files","{}"),batch_call("c2","hang","{}")])
+        let sent = durable_requests(h,listener,mut r,[calls])?
+        let done = r.turn.events[r.turn.events.len()-1]
+        assert sent.len() == 1 && bw.text(done,"type") == "turn.finished" && bw.text(done,"status") == "cancelled"
+        assert r.turn.messages.len() == 4 && !bw.flag(done,"withdrawn")
+        let ids: Vec<str> = []
+        for row in r.turn.messages { if bw.text(row,"role") == "tool" { ids.push(bw.text(row,"tool_call_id")) } }
+        assert ids == ["c1","c2"] && !bw.flag(r.turn.messages[2],"isError")
+        assert bw.text(r.turn.messages[3],"content").contains("Cancelled: the user stopped the agent")
+        let replay = bw.items(context.history(core.array(r.turn.events)))
+        assert bw.text(replay[replay.len()-1],"content").contains("Cancelled: the user stopped the agent")
+    }
+}
+
+test "An interrupted saved file read is answered before the next prompt and resumes at sequence seven" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-checkpoint-resume")?
+        defer tmp.close_quiet()
+        let h = isolated_home(tmp.path())?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let call = batch_call("c1","read_file",r#"{"path":"a"}"#)
+        let history = core.array([core.role_message("user","hello"),core.role_message("assistant","Hi!"),
+            core.role_message("user","read a file"),"{\"role\":\"assistant\",\"tool_calls\":[$call],\"content\":null}"])
+        let r = durable_run(h,listener,"are you there?",history,7)?
+        assert r.turn.turn_at == 5 && bw.text(r.turn.messages[4],"role") == "tool"
+        let sent = durable_requests(h,listener,mut r,[text_reply("Welcome back.")])?
+        assert sent.len() == 1
+        let prompt = request_body(sent[0])
+        assert prompt.contains("Hi!") && prompt.contains("Interrupted: BloodyWerk stopped while this call was running")
+        assert bw.text(r.turn.events[0],"type") == "turn.started" && bw.text(r.turn.events[0],"text") == "are you there?"
+        for i in 0..r.turn.events.len() {
+            assert bw.text(r.turn.events[i],"sessionId") == "thread-1" && bw.num(r.turn.events[i],"seq") == 7+i
+        }
+        assert r.turn.messages.len() == 7 && r.turn.status == "completed"
+    }
+}
