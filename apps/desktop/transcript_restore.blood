@@ -1,0 +1,164 @@
+namespace desktop
+
+priv fn transcript_window(s: State) -> TranscriptWindow {
+    if s.transcript_sessions.opening is .Some(w) { return w }
+    let prefix = std.num.min(s.transcript_sessions.prefix, s.events.len())
+    let tail = if prefix == 0 { s.transcript_cursor.stamp } else { transcript_stamp(s.events, prefix) }
+    let page = TranscriptPage {
+        earlier: s.earlier, earliest: s.earliest, before: s.transcript_before,
+        total: std.num.max(s.transcript_sessions.total, s.events.len())
+    }
+    TranscriptWindow { page, visible: s.visible_messages, prefix, tail }
+}
+
+priv fn transcript_set_page(mut s: State, page: TranscriptPage) {
+    s.earlier = page.earlier
+    s.earliest = page.earliest
+    s.transcript_before = page.before
+    s.transcript_sessions.total = page.total
+}
+
+priv fn transcript_loaded_page(body: str, earlier: bool, more: bool) -> TranscriptPage {
+    TranscriptPage {
+        earlier: more,
+        earliest: bw.num(body, "earliestSeq"), before: bw.num(body, "omittedFinishedTurns"),
+        total: bw.num(body, if earlier { "totalCount" } else { "totalEventCount" })
+    }
+}
+
+priv fn transcript_unmount(mut s: State) -> Transcript {
+    Transcript {
+        items: std.mem.replace(mut s.messages, []),
+        cursor: std.mem.replace(mut s.transcript_cursor, TranscriptCursor {})
+    }
+}
+
+priv fn transcript_park(mut s: State, forget: bool) {
+    let owner = transcript_owner(s)
+    let cache = std.mem.replace(mut s.transcript_sessions.saved, [])
+    cache.retain { row => row.owner.thread != owner.thread && transcript_local(s.threads, row.owner) }
+    s.transcript_sessions.saved = move cache
+    // An optimistic prompt or fallback error isn't part of the replay.
+    if !forget && transcript_local(s.threads, owner) && s.transcript_cursor.events > 0 &&
+        s.transcript_cursor.owner is .Some(prior) && prior == owner &&
+        !s.transcript_cursor.detached && s.messages.len() == s.transcript_cursor.rows &&
+        (s.transcript_sessions.opening.is_some() || s.events.len() == s.transcript_cursor.events) {
+        let window = transcript_window(s)
+        s.transcript_cursor.commands.clear()
+        let frame = transcript_unmount(mut s)
+        transcript_store(mut s.transcript_sessions, TranscriptSession { owner, frame, window })
+    }
+    s.transcript_sessions.opening = .None
+    s.transcript_sessions.loading = .None
+    s.transcript_sessions.prefix = 0
+    s.transcript_sessions.total = 0
+}
+
+priv fn transcript_restore(mut s: State) {
+    if !s.messages.is_empty() || !s.events.is_empty() || s.transcript_sessions.opening.is_some() { return }
+    let owner = transcript_owner(s)
+    let .Some(entry) = transcript_take(mut s.transcript_sessions, owner.thread) else { return }
+    if entry.owner != owner || !transcript_local(s.threads, owner) { return }
+    s.transcript_sessions.opening = .Some(entry.window)
+    s.transcript_sessions.prefix = entry.window.prefix
+    s.visible_messages = entry.window.visible
+    transcript_set_page(mut s, entry.window.page)
+    publish_transcript(mut s, std.mem.replace(mut entry.frame, Transcript {}), true)
+}
+
+priv fn transcript_stream_cache(mut s: State, start: u64) {
+    if start >= s.live_events.len() { return }
+    if in_run(s) {
+        let .Some(window) = s.transcript_sessions.opening else { return }
+        let frame = transcript_unmount(mut s)
+        transcript_deliver(mut frame, mut window, s.run_thread, s.live_events, start)
+        s.transcript_sessions.opening = .Some(window)
+        publish_transcript(mut s, move frame, true)
+        return
+    }
+    for thread in s.threads {
+        if thread.id != s.run_thread || thread.project != s.run_project || thread.cloud || thread.archived { continue }
+        let owner = TranscriptOwner {
+            thread: thread.id.clone(), project: thread.project.clone(), tree: thread.tree.clone(), cwd: s.run_cwd.clone()
+        }
+        transcript_hidden(mut s.transcript_sessions, owner, s.live_events, start)
+        return
+    }
+}
+
+priv fn transcript_session_failed(mut s: State) {
+    s.waiting_session = false
+    if s.transcript_sessions.opening.is_none() { return }
+    let page = s.transcript_sessions.loading ?? TranscriptPage {}
+    if s.transcript_sessions.loading.is_none() { s.transcript_sessions.prefix = 0; s.events.clear() }
+    s.transcript_sessions.opening = .None
+    s.transcript_sessions.loading = .None
+    transcript_set_page(mut s, page)
+    rebuild_transcript(mut s)
+    if !s.running || !in_run(s) {
+        let request = unresolved(s.events)
+        let thread = s.thread_id.clone()
+        set_approval(mut s, thread, request)
+    }
+}
+
+priv fn transcript_matches_session(s: State, body: str) -> bool {
+    let thread = bw.text(body, "threadId")
+    let project = bw.text(body, "projectId")
+    let tree = bw.text(body, "worktreeId")
+    if (!thread.is_empty() && thread != s.thread_id) || (!project.is_empty() && project != s.project_id) ||
+        (!tree.is_empty() && tree != s.tree) { return false }
+    if s.transcript_sessions.opening.is_none() { return true }
+    // Selection can move or disappear during a workspace refresh.
+    let owner = transcript_owner(s)
+    s.transcript_cursor.owner is .Some(prior) && prior == owner && transcript_local(s.threads, owner) &&
+        bw.text(body, "placement") != "cloud"
+}
+
+// A warm frame may include pages older than getSession returns. Restore
+// those raw rows only for the active thread, so approvals and subsequent
+// suffix replacement still see the contiguous log. Keep the user's loaded
+// window visible throughout the refresh.
+priv fn transcript_load_prefix(mut s: State, page: TranscriptPage, missing: u64) {
+    s.transcript_sessions.loading = .Some(page)
+    s.waiting_session = true
+    let thread = s.thread_id.clone()
+    let args = "[${bw.q(thread)},${page.earliest},${std.num.min(missing, 20_000)}]"
+    queue(mut s, .Earlier, "getEarlierThreadEvents", args, thread)
+}
+
+priv fn transcript_receive(mut s: State, body: str, earlier: bool, move events: Vec<str>) -> bool {
+    let page = transcript_loaded_page(body, earlier, s.earlier)
+    let cache = s.transcript_sessions.opening
+    let loading = s.transcript_sessions.loading
+    let added = if earlier { events.len().saturating_sub(s.events.len()) } else { 0 }
+    if earlier {
+        s.transcript_sessions.prefix += added
+    } else { s.transcript_sessions.prefix = 0 }
+    s.events = move events
+    if cache is .Some(window) {
+        let missing = s.transcript_cursor.events.saturating_sub(s.events.len())
+        let continuing = earlier && loading is .Some(previous) && added > 0 && page.earliest < previous.earliest
+        let original = !earlier && window.prefix > 0 && window.prefix == missing &&
+            window.tail == transcript_stamp(s.events)
+        if (continuing || original) && missing > 0 && page.earlier && page.earliest > window.page.earliest {
+            transcript_set_page(mut s, window.page)
+            transcript_load_prefix(mut s, page, missing)
+            return false
+        }
+        s.transcript_sessions.opening = .None
+        s.transcript_sessions.loading = .None
+        // A rewind or edit can reuse both the old count and last sequence.
+        // Compare the actual event contents before reusing any derived data.
+        if s.transcript_cursor.events == s.events.len() && s.transcript_cursor.stamp == transcript_stamp(s.events) &&
+            s.transcript_cursor.rows == s.messages.len() &&
+            !s.transcript_cursor.detached {
+            transcript_set_page(mut s, if loading.is_some() { window.page } else { page })
+            transcript_relayout(mut s)
+            return true
+        }
+    }
+    transcript_set_page(mut s, page)
+    rebuild_transcript(mut s)
+    true
+}
