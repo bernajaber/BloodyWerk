@@ -31,7 +31,7 @@ export BLOODYWERK_TERMINAL_WORKER="$PWD/build/bin/bloodywerk-terminal"
 export BLOODYWERK_HOME="$tmp/state"
 
 # Run the complete workspace, including the opt-in real-binary tests.
-blood --frozen test --all-reaching --timeout 150 --slowest 10
+./scripts/test-native.sh --all-reaching --timeout 150 --slowest 10
 build/bin/verify-desktop "$BLOODYWERK_TEST_BIN"
 build/bin/werk rpc methods > build/methods.json
 build/bin/werk --help > build/cli-help.txt
@@ -45,8 +45,8 @@ if [ "$(uname -s)" = Darwin ]; then
     BLOODYWERK_HOME="$tmp/packed" HOME="$tmp/home" CFFIXED_USER_HOME="$tmp/home" \
         "$packed/BloodyWerk" --project "$tmp/project" --smoke
     build/bin/verify-desktop "$packed/werk"
-    blood --frozen test apps/cli -k 'CLI end to end' --timeout 150
-    blood --frozen test packages/webpanel -k 'WebKit end to end' --timeout 150
+    ./scripts/test-native.sh apps/cli -k 'CLI end to end' --timeout 150
+    ./scripts/test-native.sh packages/webpanel -k 'WebKit end to end' --timeout 150
     blood --frozen build benchwerk.main -o build/bin/benchwerk
     build/bin/benchwerk static native > build/native-macos.json
     build/bin/checkwerk budget build/native-macos.json
