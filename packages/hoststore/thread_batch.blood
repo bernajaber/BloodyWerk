@@ -1,0 +1,131 @@
+/// Bulk saves replace only the specified threads' messages and visible
+/// events. Existing journals and leases are independent of a bulk import.
+namespace hoststore
+
+pub struct ThreadWrite {
+    pub id: str,
+    pub data: ThreadData,
+}
+
+priv struct ThreadBatch {
+    keys: Vec<str> = [],
+    data: Map<str,ThreadData> = Map.new(),
+    now: u64,
+    owner: str,
+}
+
+priv fn prepare_threads(entries: Vec<ThreadWrite>, now: u64, owner: str) -> ThreadBatch fails { Failure } {
+    let batch = ThreadBatch { now, owner:owner.clone() }
+    for entry in entries {
+        let key = thread_key(entry.id)?
+        let _ = storage_key(key)?
+        if batch.data.contains(key) { fail problem("A thread occurs more than once in a bulk save.") }
+        let data = ThreadData {
+            history:checked_objects(entry.data.history)?, events:workspace.compact(checked_objects(entry.data.events)?)
+        }
+        batch.keys.push(key.clone())
+        batch.data.insert(key,data)
+    }
+    batch
+}
+
+priv fn replace_thread(log: ThreadLog, batch: ThreadBatch, before: Head) -> Replacement fails { Failure } {
+    check_lease(before,batch.owner,batch.now)?
+    if !log.shared && log.meta.lookup(before.id) is .Some(known) && known.stamp != before.stamp { fail conflict() }
+    let .Some(data) = batch.data.lookup(before.id) else { fail corruption() }
+    let tails: Vec<Tail> = [
+        Tail { column:MESSAGES.clone(), rows:data.history.clone() },
+        Tail { column:EVENTS.clone(), rows:data.events.clone() }
+    ]
+    let next = new_head(before,tails)?
+    next.version = next.stamp
+    next.updated = batch.now
+    next.size = array_length(data.history) + array_length(data.events)
+    Replacement { before:before.clone(), next, tails }
+}
+
+priv fn batch_in_files(root: str, log: ThreadLog, batch: ThreadBatch) -> Vec<Head>
+    needs { std.sys.Fs } fails { Failure }
+{
+    let lock = file_lock(root)?
+    defer lock.release()
+    let changes: Vec<Replacement> = []
+    for key in batch.keys {
+        let current = file_head(root,key,storage_key(key)?)?
+        changes.push(replace_thread(log,batch,current)?)
+    }
+    publish_file_batch(root,changes)?
+}
+
+priv fn pg_thread_group(mut sql: std.sys.PipeChild, log: ThreadLog, batch: ThreadBatch, keys: Vec<str>)
+    -> Vec<Head> needs { std.sys.Process } fails { Failure }
+{
+    if keys.is_empty() { return [] }
+    let current = Map.new<str,Head>()
+    for head in scan_pg_heads(mut sql,keys)? { current.insert(head.id.clone(),head.clone()) }
+    let changes: Vec<Replacement> = []
+    let next: Vec<Head> = []
+    for key in keys {
+        let prior = current.lookup(key) ?? Head { id:key.clone() }
+        let change = replace_thread(log,batch,prior)?
+        next.push(change.next.clone())
+        changes.push(change)
+    }
+    let filter = pg_selected_keys(keys)
+    for name in [MESSAGES, EVENTS] {
+        let table = relation(name)?
+        let _ = pg_query(mut sql,"DELETE FROM $table WHERE account_id=$ACCOUNT $filter")?
+        let group = PgInserts { target:"$table(id,idx,body,hash)" }
+        for change in changes {
+            for tail in change.tails {
+                if tail.column == name { push_tail(mut sql,mut group,change.before.id,tail)? }
+            }
+        }
+        flush_values(mut sql,mut group)?
+    }
+    pg_save_heads(mut sql,next)?
+    next
+}
+
+priv fn batch_in_database(db: Database, log: ThreadLog, batch: ThreadBatch) -> Vec<Head>
+    needs { std.sys.Process } fails { Failure }
+{
+    let sql = pg_begin(db)?
+    defer pg_close(move sql)
+    pg_lock(mut sql,"bloodywerk:host:transfer:${db.account}")?
+    let next: Vec<Head> = []
+    let start: u64 = 0
+    while start < batch.keys.len() {
+        let end = std.num.min(start + 128,batch.keys.len())
+        let keys = batch.keys.slice(start,end)
+        for head in pg_thread_group(mut sql,log,batch,keys)? { next.push(head.clone()) }
+        start = end
+    }
+    pg_commit(mut sql)?
+    next
+}
+
+priv fn save_batch(log: ThreadLog, batch: ThreadBatch) -> Vec<Head>
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let guard = authorize_write(log.store)?
+    defer release_write(move guard)
+    match log.store.backend {
+        .Files(root) => batch_in_files(root,log,batch)?
+        .Postgres(db) => batch_in_database(db,log,batch)?
+    }
+}
+
+pub fn ThreadLog.write_batch(mut log: ThreadLog, entries: Vec<ThreadWrite>, now: u64 = 0, owner: str = "")
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    if entries.is_empty() { return }
+    let batch = prepare_threads(entries,now,owner)?
+    let next = save_batch(log,batch) catch { err => { log.forget(); fail err } }
+    log.store.io.commits += 1
+    for head in next {
+        let .Some(data) = batch.data.lookup(head.id) else { fail corruption() }
+        log.store.io.written_rows += data.history.len() + data.events.len()
+        cache_data(mut log,head,data,true)
+    }
+}
