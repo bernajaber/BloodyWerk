@@ -1,0 +1,255 @@
+namespace server
+
+priv const CLIENT_SET: str = r#"{"github":{"client_id":"gh-id","client_secret":"gh-private"},"google":{"client_id":"google-id","client_secret":"google-private"},"hubspot":{"client_id":"hs-id","client_secret":"hs-private"},"asana":{"client_id":"as-id","client_secret":"as-private"}}"#
+priv const PROXY_FORM: str = "application/x-www-form-urlencoded"
+
+priv service RecordedExchanges {
+    fn take() -> Vec<Exchange>
+}
+
+/// Capture at the HTTP provider boundary. Even the fixed public endpoints
+/// are never contacted. Revocation makes the same sequence as a real grant.
+priv layer ProxyFixture: OAuthTransport, RecordedExchanges {
+    let seen: std.sync.Mutex<Vec<Exchange>> = std.sync.Mutex.new<Vec<Exchange>>([])
+    fn take() -> Vec<Exchange> {
+        seen.with { requests => std.mem.replace<Vec<Exchange>>(mut requests, []) }
+    }
+    fn exchange(request: Exchange) -> Upstream fails { Problem } {
+        seen.with { requests => requests.push(request.clone()) }
+        if request.delete_grant {
+            let status: u64 = match bw.text(request.body, "access_token") {
+                "broken" => 500
+                "expired" => 404
+                "rejected" => 422
+                _ => 204
+            }
+            return Upstream { status, body: "{}" }
+        }
+        let refresh = param(request.body, "refresh_token")
+        match refresh {
+            "retired" => return Upstream { status: 200, body: r#"{"error":"bad_refresh_token"}"# }
+            "bad-config" => return Upstream { status: 200, body: r#"{"error":"incorrect_client_credentials"}"# }
+            "broken" => return Upstream { status: 500, body: r#"{"error":"bad_refresh_token","access_token":"fresh"}"# }
+            "reflect" => return Upstream { status: 400, body: r#"{"error":"invalid_grant","error_description":"gh-private"}"# }
+            "lost" => fail problem(502,"private network diagnostics")
+            "substitute" => return Upstream { status: 200, body: r#"{"access_token":"gh-\u0070rivate"}"# }
+            _ => ()
+        }
+        if request.provider == "google" {
+            return Upstream { status: 200, body: r#"{"access_token":"new-google","expires_in":3600}"# }
+        }
+        Upstream { status: 200, body: r#"{"access_token":"fresh","token_type":"bearer","debug":{"client_secret":"gh-private"}}"# }
+    }
+}
+
+priv fn proxy_config() -> Config {
+    let config = test_config("pairing")
+    config.mcp_clients = CLIENT_SET.clone()
+    config
+}
+
+priv fn proxy_request(provider: str, action: str = "token") -> Request {
+    Request { method: "POST", path: "/oauth/mcp/$provider/$action", content_type: PROXY_FORM }
+}
+
+priv fn code_form() -> str {
+    "grant_type=authorization_code&code=code%2Babc&code_verifier=verifier-xyz&redirect_uri=${encode_param(DESKTOP_CALLBACK)}"
+}
+
+test "MCP configuration retains only supported providers and their required client fields" {
+    let raw = r#"{"google":{"client_id":"g-id","client_secret":"g-sec","other":false},"github":{"client_id":"gh-id","client_secret":"gh-sec"},"ignored":{"client_id":"x"}}"#
+    let parsed = parse_clients(raw)?
+    assert bw.keys(parsed).len() == 2 && bw.raw(parsed, "ignored") == "null"
+    assert bw.raw(parsed, "google") == r#"{"client_id":"g-id","client_secret":"g-sec"}"#
+    assert bw.raw(parsed, "github") == r#"{"client_id":"gh-id","client_secret":"gh-sec"}"#
+    for invalid in ["not json", "[]", "null", r#"{"google":[]}"#, r#"{"github":{"client_id":"gh-id"}}"#,
+        r#"{"github":{"client_id":"id","client_secret":""}}"#, r#"{"slack":{"client_id":3,"client_secret":"s"}}"#,
+        r#"{"google":{},"google":{"client_id":"g-id","client_secret":"g-sec"}}"#] {
+        assert (try parse_clients(invalid)).is_err()
+    }
+}
+
+test "A paired HTTP authorization exchange attaches only the host credentials and exact PKCE fields" {
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch, ProxyFixture } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-oauth")?
+        defer tmp.close_quiet()
+        let config = proxy_config()
+        config.data = std.sys.Fs.resolve(tmp.path())?
+        config.port = 0
+        let state = State { registry: open_registry(config)? }
+        let listener = std.sys.Net.listen(address(config), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        register_listener(listener, mut poller)?
+        let sockets = Vec.new_linear<Option<std.os.Fd>>()
+        defer close_peers(move sockets)
+        let peers: Vec<Peer> = []
+        let body = "${code_form()}&client_id=caller&client_secret=caller-secret&extra=discard&token_endpoint=https://wrong.invalid"
+        let token = bw.text(test_device(config,mut state,"Laptop")?,"token")
+        let raw = request_wire("POST", "/oauth/mcp/github/token", token, body).replace("application/json", "$PROXY_FORM; charset=UTF-8")
+        let denied = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, raw.replace(token, "invalid"))?
+        assert denied.starts_with("HTTP/1.1 401") && RecordedExchanges.take().is_empty()
+        let wire = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, raw)?
+        assert wire.starts_with("HTTP/1.1 200") && wire.contains("Cache-Control: no-store") && wire.contains("Pragma: no-cache")
+        assert reply_body(wire) == r#"{"access_token":"fresh","token_type":"bearer"}"#
+        let seen = RecordedExchanges.take()
+        assert seen.len() == 1 && seen[0].provider == "github" && !seen[0].delete_grant
+        let (cmd, stdin) = curl_request(seen[0])?
+        assert cmd.args.contains("https://github.com/login/oauth/access_token") && cmd.args.contains("Accept: application/json")
+        assert !std.text.join(cmd.args, " ").contains("gh-private") && stdin.contains("gh-private")
+        let form = seen[0].body
+        assert form.split("&").len() == 6 && !form.contains("caller") && !form.contains("wrong.invalid")
+        assert param(form, "client_id") == "gh-id" && param(form, "client_secret") == "gh-private"
+        assert param(form, "code") == "code+abc" && param(form, "code_verifier") == "verifier-xyz"
+        assert param(form, "grant_type") == "authorization_code" && param(form, "redirect_uri") == DESKTOP_CALLBACK
+        assert param(form, "extra") == ""
+    }
+}
+
+test "HubSpot and Asana receive only their own client credentials at the configured HTTPS endpoints" {
+    provide { ProxyFixture } {
+        let limits = OAuthLimits {}
+        for (provider, url, id, secret) in [
+            ("hubspot", "https://mcp.hubspot.com/oauth/v3/token", "hs-id", "hs-private"),
+            ("asana", "https://app.asana.com/-/oauth_token", "as-id", "as-private")
+        ] {
+            let result = oauth_route(proxy_config(), mut limits, proxy_request(provider), code_form(), 1000)?
+            assert result.status == 200 && bw.text(response_text(result), "access_token") == "fresh"
+            let seen = RecordedExchanges.take()
+            assert seen.len() == 1 && seen[0].provider == provider
+            let (cmd, _) = curl_request(seen[0])?
+            assert cmd.args.contains(url) && !std.text.join(cmd.args, " ").contains(secret)
+            assert param(seen[0].body, "client_id") == id && param(seen[0].body, "client_secret") == secret
+        }
+    }
+}
+
+test "A Google refresh keeps the refresh value and scope bound to the server client" {
+    provide { ProxyFixture } {
+        let limits = OAuthLimits {}
+        let body = "grant_type=refresh_token&refresh_token=1%2F%2Frefresh&client_secret=untrusted&scope=read+write&resource=https%3A%2F%2Fexample.invalid&code=ignore"
+        let result = oauth_route(proxy_config(), mut limits, proxy_request("google"), body, 1000)?
+        assert result.status == 200 && bw.num(response_text(result), "expires_in") == 3600
+        assert bw.text(response_text(result), "access_token") == "new-google"
+        let seen = RecordedExchanges.take()
+        assert seen.len() == 1 && seen[0].provider == "google"
+        let form = seen[0].body
+        assert param(form, "grant_type") == "refresh_token" && param(form, "refresh_token") == "1//refresh"
+        assert param(form, "client_id") == "google-id" && param(form, "client_secret") == "google-private"
+        assert param(form, "resource") == "https://example.invalid" && param(form, "scope") == "read write"
+        assert !form.contains("ignore") && !form.contains("untrusted")
+    }
+}
+
+test "The proxy enforces methods, provider configuration, grant fields, body bounds and sliding windows" {
+    provide { ProxyFixture } {
+        let config = proxy_config()
+        let limits = OAuthLimits { maximum: 12 }
+        let req = proxy_request("github")
+        req.method = "GET"
+        let get = oauth_route(config, mut limits, req, "", 1000000)?
+        assert get.status == 405 && get.headers.contains("Allow: POST")
+        assert oauth_route(config, mut limits, proxy_request("unknown"), "", 1000000)?.status == 404
+        assert oauth_route(config, mut limits, proxy_request("slack"), "", 1000000)?.status == 503
+        req.method = "POST"
+        req.content_type = "application/json"
+        assert oauth_route(config, mut limits, req, "{}", 1000000)?.status == 415
+        req.content_type = PROXY_FORM.clone()
+        for body in [
+            "grant_type=authorization_code&code=abc&redirect_uri=$DESKTOP_CALLBACK",
+            "grant_type=authorization_code&code=abc&code_verifier=xyz&redirect_uri=https://wrong.invalid",
+            "grant_type=client_credentials", "grant_type=refresh_token"
+        ] {
+            assert oauth_route(config, mut limits, req, body, 1000000)?.status == 400
+        }
+        let oversized = "grant_type=refresh_token&refresh_token=x"
+        for _ in 0..500 { oversized.push("0123456789") }
+        assert oauth_route(config, mut limits, req, oversized, 1000000)?.status == 413
+        assert RecordedExchanges.take().is_empty()
+        let small = OAuthLimits { maximum: 2 }
+        let valid = "grant_type=refresh_token&refresh_token=valid"
+        for now in [1000000u64, 1000500] {
+            assert oauth_route(config, mut small, req, valid, now)?.status == 200
+        }
+        let limited = oauth_route(config, mut small, req, valid, 1059010)?
+        assert limited.status == 429 && limited.headers.contains("Retry-After: 1\r\n")
+        assert oauth_route(config, mut small, req, valid, 1061000)?.status == 200
+        assert RecordedExchanges.take().len() == 3
+    }
+}
+
+priv fn forwarded_exchange(config: Config, mut limits: OAuthLimits, chain: str) -> u64 needs { OAuthTransport } fails { Problem } {
+    let frame = request_head("POST /oauth/mcp/github/token HTTP/1.1\r\nHost: localhost\r\nContent-Type: $PROXY_FORM\r\nX-Forwarded-For: $chain")?
+    oauth_route(config, mut limits, frame.request, "grant_type=refresh_token&refresh_token=valid", 1000000)?.status
+}
+
+test "Only the final numeric address from an opted-in proxy can partition an OAuth rate limit" {
+    provide { ProxyFixture } {
+        let config = proxy_config()
+        let direct = OAuthLimits { maximum: 1 }
+        assert forwarded_exchange(config, mut direct, "203.0.113.7")? == 200
+        assert forwarded_exchange(config, mut direct, "203.0.113.8")? == 429
+        config.trust_proxy_client_ip = true
+        let limited = OAuthLimits { maximum: 1 }
+        assert forwarded_exchange(config, mut limited, "192.0.2.1, 203.0.113.7")? == 200
+        assert forwarded_exchange(config, mut limited, "192.0.2.2, 203.0.113.7")? == 429
+        assert forwarded_exchange(config, mut limited, "192.0.2.1, 203.0.113.8")? == 200
+        assert forwarded_exchange(config, mut limited, "192.0.2.1, 2001:db8::1")? == 200
+        assert forwarded_exchange(config, mut limited, "2001:db8:0:0:0:0:0:1")? == 429
+        assert forwarded_exchange(config, mut limited, "192.0.2.1, invalid")? == 200
+        assert forwarded_exchange(config, mut limited, "192.0.2.1,")? == 429
+        assert !limited.windows.contains("203.0.113.7")
+        assert admit_exchange(mut limited, "new", 1060000) == 0 && limited.windows.len() == 1
+    }
+    let invalid = std.sys.EnvMap.from([("HOME","/test"), ("BLOODYWERK_TOKEN",TEST_SECRET), ("BLOODYWERK_TRUST_PROXY_CLIENT_IP","1")])?
+    provide { std.sys.Env.Fixed(move invalid), std.sys.MemFs } { assert (try read_config()).is_err() }
+}
+
+test "GitHub revocation deletes one live grant, refreshes expired grants and reports unconfirmed deletion" {
+    provide { ProxyFixture } {
+        let config = proxy_config()
+        let limits = OAuthLimits {}
+        let req = proxy_request("github","revoke")
+        let live = oauth_route(config, mut limits, req, "access_token=live&refresh_token=r", 1)?
+        assert live.status == 204 && live.cache == "no-store" && live.body.is_empty()
+        let first = RecordedExchanges.take()
+        assert first.len() == 1 && first[0].delete_grant && first[0].client_id == "gh-id"
+        let encoded = std.enc.base64_str("gh-id:gh-private", .Standard)
+        assert first[0].basic == encoded && bw.text(first[0].body,"access_token") == "live"
+        let (cmd, input) = curl_request(first[0])?
+        assert cmd.args.contains("DELETE") && cmd.args.contains("https://api.github.com/applications/gh-id/grant")
+        assert input.contains("Authorization: Basic $encoded") && !std.text.join(cmd.args, " ").contains(encoded)
+        let expired = oauth_route(config, mut limits, req, "access_token=expired&refresh_token=r", 2)?
+        assert expired.status == 204
+        let steps = RecordedExchanges.take()
+        assert steps.len() == 3 && steps[0].delete_grant && bw.text(steps[0].body,"access_token") == "expired"
+        assert !steps[1].delete_grant && param(steps[1].body,"refresh_token") == "r"
+        assert steps[2].delete_grant && bw.text(steps[2].body,"access_token") == "fresh"
+        for (body, expected) in [
+            ("access_token=expired&refresh_token=retired",204u64),
+            ("access_token=expired&refresh_token=bad-config",502),
+            ("access_token=expired&refresh_token=broken",502),
+            ("access_token=broken",502), ("access_token=rejected",502), ("",400)
+        ] {
+            assert oauth_route(config, mut limits, req, body, 3)?.status == expected
+        }
+        assert oauth_route(config, mut limits, proxy_request("google","revoke"), "access_token=live", 4)?.status == 400
+    }
+}
+
+test "OAuth failures discard private diagnostics and never report an ambiguous token as a grant" {
+    provide { ProxyFixture } {
+        let limits = OAuthLimits {}
+        for (refresh, expected) in [("reflect",400u64), ("lost",502), ("substitute",502)] {
+            let body = "grant_type=refresh_token&refresh_token=$refresh"
+            let result = oauth_route(proxy_config(), mut limits, proxy_request("github"), body, 1000)?
+            let output = response_text(result)
+            assert result.status == expected && !output.contains("gh-private") && !output.contains("diagnostics")
+            assert !output.contains("access_token") && result.cache == "no-store"
+            if refresh == "reflect" { assert bw.text(output,"error") == "invalid_grant" }
+        }
+        assert (try parse_upstream("{\"access_token\":\"one\",\"access_token\":\"two\"}\n200")).is_err()
+        assert public_grant(r#"{"access_token":"ok","scope":["private"],"expires_in":{"secret":"private"}}"#, "private") == r#"{"access_token":"ok"}"#
+    }
+}
