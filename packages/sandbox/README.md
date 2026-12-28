@@ -69,7 +69,7 @@ prompt UI or reusable approval tokens. The same public API covers all commands.
 
 | Name | JSON arguments | Result details |
 | --- | --- | --- |
-| `read_file` | `path`, optional `offset` and `limit` | Numbered UTF-8 lines, one-based offset, default and maximum 2,000 lines. `meta` includes `total`, `finalNewline`, `lineClipped`, `truncated` and, for a nonempty page, `readRange.{path,startLine,endLine}`. |
+| `read_file` | `path`, optional `offset` and `limit` | A supported image or numbered UTF-8 lines with one-based offset. Text defaults to 2,000 lines at most. Text `meta` includes `total`, `finalNewline`, `lineClipped`, `truncated` and, for a nonempty page, `readRange.{path,startLine,endLine}`. |
 | `list_files` | Optional `path`, `glob`, `offset`, `limit` | Recursive, sorted paths relative to the selected directory. Offset is zero-based. Default 500, maximum 2,000. `meta` reports `total`, `offset`, `shown` and `truncated`. |
 | `search` | `pattern` and optional `path`, `glob`, `ignore_case`, `literal`, `files_only`, `context`, `max_results` | Search one file or a directory. Context clamps to 20. Default and maximum 2,000 matches. `meta.matches` contains workspace-relative `{path,line,text}` rows with one-based lines. `files_only` gives `meta.files` instead. `count`, `skipped`, `truncated` and `lineClipped` describe the result. |
 | `write_file` | `path` and `content` | Create missing parent directories and create or replace a regular file. `meta.bytes` counts UTF-8 bytes. |
@@ -83,6 +83,15 @@ existing regular file without first decoding its previous contents. Read lines
 clip at 2,000 bytes, keeping valid UTF-8 boundaries. Read and list pages reserve
 39,872 bytes for their rows and give continuation offsets when needed. Limits
 refer to decoded text before JSON escaping.
+
+`read_file` recognizes PNG, JPEG, GIF and WebP by their leading bytes. It
+returns the description in `value.output` and one entry in `value.images` with
+`mediaType` and standard base64 `data`. The image limit of 3,750,000 bytes
+keeps the encoded data within 5,000,000 characters. The package does not
+decode pixels or validate the entire image. Text-only callers should check
+for `images` before reading line metadata. Other binary files with NULs
+produce a refusal with the file size. Raw text reads and edits still require
+valid UTF-8 without NULs.
 
 ### Script helpers
 
@@ -215,7 +224,9 @@ disk quota. Keep unrelated host descriptors close-on-exec.
 
 The default command timeout is 120,000 ms, configurable from 1 through 600,000.
 Blood terminates the process group at the deadline or the 1 MiB combined
-capture ceiling. The preview retains the beginning and end of captured output
+capture ceiling. The model preview strips complete ANSI CSI and OSC sequences
+and keeps the last redraw of each progress line. CRLF counts as one newline.
+The preview retains the beginning and end of captured output
 when it exceeds 39,872 bytes. A missing or rejected launcher never triggers a
 direct retry. The compatibility fields `outside_sandbox=false` and
 `justification` grant no permissions. `outside_sandbox=true` always fails.
@@ -358,12 +369,12 @@ cannot run after a host crash or an external kill.
 | `packages/sandbox/src/{local-sandbox,env,seatbelt,bubblewrap,capped-buffer}.ts` | `paths.blood`, `files.blood`, `command.blood`, `snapshot.blood`, `launch.blood`, `linux_filter.blood` and `run_development.blood` |
 | `packages/core/src/control/policy/{approval-policy,shell-scan,approval-flow}.ts` | `policy.blood`, `development.blood`, `git_inspect.blood`, `recipes.blood` and `execute.blood` implement decisions and enforcement. The host owns consent prompts and persistence. |
 | `packages/core/src/control/capabilities/tools` | `tools.blood`, `files.blood`, `edits.blood`, `walk.blood`, `glob.blood`, `pattern.blood`, `match.blood`, `search.blood` and `script.blood` |
-| `packages/core/src/execution/{sandbox,tool-output,jobs}.ts` | Bounded synchronous calls, paginated reads and command previews. The package keeps no background job registry or spill directory. |
+| `packages/core/src/execution/{sandbox,tool-output,jobs}.ts` | Bounded synchronous calls, paginated reads and command previews in `command.blood` and `progress.blood`. The package keeps no background job registry or spill directory. |
 
-The local port deliberately has one selected root, UTF-8 text reads, a
+The local port deliberately has one selected root, bounded text and image reads, a
 restricted command language and no elevation or unsandboxed execution.
-Images, cloud providers, Windows isolation, PTYs, cancellation handles, saved
-permission rules, extra mounts and network-enabled modes are outside this
+Cloud providers, Windows isolation, PTYs, cancellation handles, persistent
+rule storage, extra mounts and network-enabled modes are outside this
 package. The separate script interpreter can call the host-only helpers.
 
 From the workspace root with Blood 0.0.25 installed, run the package tests
