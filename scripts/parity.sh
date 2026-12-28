@@ -214,7 +214,9 @@ run_module() {
             tsx_env=()
             tsx_mount=()
             case "$source" in
-                apps/desktop/test/preview.test.ts|apps/desktop/test/browser-navigation.test.ts) set -- --experimental-test-module-mocks ;;
+                apps/desktop/test/preview.test.ts|apps/desktop/test/browser-navigation.test.ts|apps/desktop/test/account-manager.test.ts|                apps/desktop/test/cli-install.test.ts|apps/desktop/test/keep-awake.test.ts|apps/desktop/test/updater.test.ts)
+                    set -- --experimental-test-module-mocks
+                    ;;
                 apps/desktop/test/review-drafts.test.ts|apps/desktop/test/voice-realtime-clients.test.ts|apps/desktop/test/voice-shortcut.test.ts)
                     set -- --experimental-test-module-mocks
                     tsx_env=(TSX_TSCONFIG_PATH=apps/desktop/tsconfig.web.json)
