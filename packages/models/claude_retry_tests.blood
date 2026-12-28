@@ -1,0 +1,178 @@
+namespace models
+
+priv layer UnusedCliWire(): ClaudeMessages, CliTrace {
+    let events: Mutex<CliLog> = Mutex.new(CliLog {})
+    fn log() -> CliLog { events.with { s => s.clone() } }
+    fn retry_within(_timeout_ms: u64) -> bool { false }
+    fn exchange(post: ClaudePost) -> ClaudePacket {
+        let _ = post
+        events.with { s => s.steps.push(.Verify) }
+        cli_closed()
+    }
+}
+
+priv layer AccountReports(counter: str, version: str): ClaudeTranscript needs { std.sys.Fs } {
+    fn canceled() -> bool { false }
+    fn terminate() {}
+    fn read(step: ClaudeRead) -> ClaudeCapture {
+        if step.phase == .Version { return ClaudeCapture { stdout: "$version (Claude Code)" } }
+        if step.phase != .Status { return ClaudeCapture { code: 99 } }
+        if !counter.is_empty() {
+            let n = std.num.parse_u64(bw.load(counter, "0")) ?? 0
+            if !bw.save(counter, "${n+1}") { return ClaudeCapture { code: 1 } }
+        }
+        ClaudeCapture { stdout: r#"{"loggedIn":true,"authMethod":"claude.ai","email":"user@example.com"}"# }
+    }
+}
+
+test "Werk enforces the minimum CLI version before either refresh or recorded transport" {
+    let identity = ClaudeAccountLabel { account_id: "claude:user@example.com", email: "user@example.com" }
+    let .Err(err) = try review_claude_refresh(identity, "2.1.100 (Claude Code)", "", 1000) else { fail problem("Old refresh accepted.") }
+    assert err.problem == .Outdated && err.message.contains("claude update")
+    provide { std.sys.Host, AccountReports("", "2.1.100"), UnusedCliWire() } {
+        let cache = ClaudeCache {}
+        let request = ClaudeMessage { body: r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"# }
+        let turn = ClaudeTurn { request }
+        let .Err(failed) = try cli_review_reply(mut cache, mut turn) else { fail problem("Old request accepted.") }
+        assert failed.message.contains("claude update") && CliTrace.log().steps.is_empty()
+    }
+}
+
+priv fn expected_attempts(seen: Vec<str>) needs { std.r#test.Asserts } {
+    let auths: Vec<str> = []
+    for request in seen {
+        for line in request.lines() {
+            if line.starts_with("Authorization: ") { auths.push(line[15..].trim()) }
+        }
+    }
+    assert seen.len() == 2 && auths == ["Bearer attempt-1", "Bearer attempt-2"]
+}
+
+test "Werk admits one authentication retry, returns the second 401 and refuses a third attempt" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let denied = fixture_reply(401, CLI_UNAUTHORIZED)
+        let success = "${cli_start("msg_retry_ok", 5)}${cli_text("recovered")}${cli_complete(3)}"
+        let request = ClaudeMessage { body: CLI_USER }
+        let round = cli_round_trip(request, [denied.clone(), cli_reply(success)], true)?
+        let recovered = cli_response(round)?
+        assert recovered.status == 200
+        let json = recovered.text()?
+        assert bw.text(json, "id") == "msg_retry_ok"
+        assert bw.text(bw.at(bw.raw(json, "content"), 0), "text") == "recovered"
+        expected_attempts(round.requests)
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let wire = FixtureWire { port: std.sys.Net.local_port(listener)?, attempts: true }
+        let replies: Vec<str> = [denied.clone(), denied]
+        let fixture = CliScript { before: cli_plan("user@example.com", "max") }
+        provide { RecordedCli(fixture), TraceWire(wire) } {
+            let cache = ClaudeCache {}
+            let turn = ClaudeTurn { request, start_timeout_ms: 10_000 }
+            let (second, third, seen) = scope {
+                let server = fork { serve(listener, replies) }
+                let failure = try cli_review_reply(mut cache, mut turn)
+                let extra = try cli_review_reply(mut cache, mut turn)
+                (failure, extra, server.join_ok())
+            }
+            let failed = second?
+            assert failed.status == 401 && failed.text()? == CLI_UNAUTHORIZED
+            expected_attempts(seen)
+            let rejected = third?
+            let temp = std.r#test.TempDir.with_prefix("loop-claude-auth-retry-")?
+            defer temp.close_quiet()
+            let path = "${temp.path()}/third-result.json"
+            let evidence = "{\"status\":${rejected.status},\"body\":${bw.q(rejected.text()?)} }"
+            std.sys.Fs.write_atomic(path, evidence)?
+            let extra = bw.load(path, "")
+            assert bw.num(extra, "status") == 400 && bw.text(extra, "body").contains("LOOP_CLAUDE_ADMISSION_CONSUMED")
+            assert cache.checked is .None
+        }
+    }
+}
+
+test "Werk settles a stalled authentication refresh, clears the cached identity and preserves an empty 502" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("loop-claude-401-stall-")?
+        defer temp.close_quiet()
+        let counter = "${temp.path()}/auth-count.txt"
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let wire = FixtureWire { port: std.sys.Net.local_port(listener)?, stall_dir: temp.path().clone() }
+        let stalled = fixture_reply(401, CLI_UNAUTHORIZED.replace("token expired", "Token expired"))
+        let empty = "HTTP/1.1 502 Error\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let replies: Vec<str> = [stalled, empty]
+        let request = ClaudeMessage { body: r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"# }
+        let cache = ClaudeCache { expected_account: "b4c9a289323b21a01c3e940f150eb9b8" }
+        provide { AccountReports(counter.clone(), "2.1.280"), TraceWire(wire) } {
+            let first = ClaudeTurn { request: request.clone(), start_timeout_ms: 1000 }
+            let next = ClaudeTurn { request, start_timeout_ms: 1000 }
+            let (one, count, two, seen) = scope {
+                let server = fork { serve(listener, replies) }
+                let reply = try cli_review_reply(mut cache, mut first)
+                let calls = bw.load(counter, "")
+                let second = try cli_review_reply(mut cache, mut next, 2001)
+                (reply, calls, second, server.join_ok())
+            }
+            let denied = one?
+            assert denied.status == 401 && count == "1"
+            assert bw.load("${temp.path()}/budget", "") == "1000"
+            let pid = std.num.parse_u64(bw.load("${temp.path()}/stalled.pid", "")) ?? 0
+            assert pid > 0 && (try std.sys.Process.kill(pid, 0)).is_err()
+            let result = two?
+            assert result.status == 502 && result.text()? == ""
+            assert bw.load(counter, "") == "2" && seen.len() == 2
+        }
+    }
+}
+
+priv fn cli_delayed(listener: std.os.Fd, dir: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + 4_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        if !bw.flag(request_body(read_fixture(fd, deadline)), "stream") { return false }
+        std.sys.Net.set_nonblocking(fd, false) catch { std.sys.IoError { .. } => return false }
+        let start = cli_event(r#"{"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[]}}"#)
+        let text = cli_event(r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"delayed"}}"#)
+        let rest = "$text$CLI_STOP"
+        let first = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${start.len()+rest.len()}\r\nConnection: close\r\n\r\n$start"
+        std.sys.Net.send(fd, first) catch { std.sys.IoError { .. } => return false }
+        while std.sys.Clock.now() < deadline {
+            if bw.load("$dir/child-stop", "").contains("message_stop") {
+                std.sys.Clock.sleep(std.time.millis(400))
+                std.sys.Net.send(fd, rest) catch { std.sys.IoError { .. } => return false }
+                return true
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        return false
+    }
+    false
+}
+
+test "Werk keeps the upstream stream open after the child emits message stop and exits" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("loop-claude-slow-stream-")?
+        defer temp.close_quiet()
+        let dir = temp.path()
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let wire = FixtureWire { port: std.sys.Net.local_port(listener)?, child_dir: dir.clone() }
+        let request = ClaudeMessage { body: r#"{"model":"claude-sonnet-4-6","stream":true,"messages":[{"role":"user","content":"hi"}]}"# }
+        let cache = ClaudeCache {}
+        let turn = ClaudeTurn { request }
+        provide { AccountReports("", "2.1.280"), TraceWire(wire) } {
+            let (result, delivered) = scope {
+                let worker = fork { cli_delayed(listener, dir) }
+                let reply = try cli_review_reply(mut cache, mut turn)
+                (reply, worker.join_ok())
+            }
+            let response = result?
+            assert delivered && response.status == 200
+            let text = response.text()?
+            assert text.contains("delayed") && text.contains("message_stop")
+        }
+    }
+}
