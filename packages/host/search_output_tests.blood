@@ -1,0 +1,218 @@
+namespace host
+
+priv fn search_text(leaf: str, count: u64) -> str {
+    "{\"path\":${bw.q(leaf)},\"pattern\":\"hit\",\"max_results\":$count}"
+}
+
+priv fn search_step(id: str, input: str) -> str {
+    "{\"id\":${bw.q(id)},\"name\":\"search\",\"arguments\":$input}"
+}
+
+test "Unscoped and review searches preserve their original limits in a foreground batch" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("ordinary-search-output")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let _ = wide_report(h.cwd, "large", 45_000)?
+            for review in [false, true] {
+                let r = app_live(h, "read-only")?
+                r.options = bw.put(r.options, "reviewProfile", std.json.encode(review))
+                let marker = turn_path(h.root, r.turn.id, "active")
+                assert bw.save(marker, r.token)
+                defer discard_file(marker)
+                let outputs = turn_outputs(if review { output_binding(h, r, true) } else { .None })
+                defer close_turn_outputs(move outputs)
+                assert outputs.binding.is_none()
+                let input = search_text("large", 400)
+                let a = search_step("one", input)
+                let b = search_step("two", input)
+                core.receive(mut r.turn, "{\"toolCalls\":[$a,$b]}", bw.now())
+                assert independent_step(h, mut r, outputs)?
+                let expected = output_text(sandbox.execute("search", input, h.cwd, "read-only", false, review))
+                assert expected.len() < 40_000 && !expected.contains("saved at ")
+                if review {
+                    assert expected.contains("Truncated at 30 matches") && !expected.contains("large:31:")
+                } else { assert expected.contains("Output truncated.") && expected.contains("large:31:") }
+                for id in ["one", "two"] {
+                    let event = r.turn.events[output_event(r.turn, "tool.finished", id)]
+                    assert bw.flag(event, "ok") && bw.text(event, "output") == expected
+                }
+                assert outputs.storage.with { active => active.is_empty() }
+            }
+        }
+    }
+}
+
+// Match the upstream row lengths and call IDs. The review profile keeps
+// its stricter cap, so this capture uses a local read-only session.
+test "Parallel searches deliver 130 rows inline and save the full 150 row result after the workers join in source order" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("parallel-search-output")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let input: Vec<str> = []
+            let matches: Vec<str> = []
+            let tail = std.text.repeat("x", 280)
+            for i in 0..150 {
+                let line = "hit$i $tail"
+                input.push(line.clone())
+                matches.push("sample:${i + 1}:$line")
+            }
+            let body = std.text.join(input, "\n")
+            let expected = std.text.join(matches, "\n")
+            std.sys.write_text("${h.cwd}/sample", body)?
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let opts = bw.put(loop_prompt(std.sys.Net.local_port(listener)?, "Read sample"), "policy", bw.q("read-only"))
+            let id = new_thread(h, opts)?
+            let lock = lock_thread(h, id)?
+            defer std.sys.Fs.Lock.release(move lock)
+            let token = bw.id()
+            let marker = turn_path(h.root, id, "active")
+            assert bw.save(marker, token)
+            defer discard_file(marker)
+            let r = prepare(h, id, normalize_options(opts)?, token)?
+            let outputs = turn_outputs(output_binding(h, r, true))
+            defer close_turn_outputs(move outputs)
+            publish(h, mut r)?
+            assert current_outputs(outputs, h, r)
+            let replies: Vec<str> = [batch_reply([
+                batch_call("inline", "search", search_text("sample", 130)),
+                batch_call("large", "search", search_text("sample", 150))
+            ]), text_reply("done")]
+            let sent = output_steps(h, mut r, listener, replies, outputs)?
+            let first = output_event(r.turn, "tool.started", "inline")
+            let next = output_event(r.turn, "tool.started", "large")
+            let a = output_event(r.turn, "tool.finished", "inline")
+            let b = output_event(r.turn, "tool.finished", "large")
+            assert first < next && next < a && a < b
+            assert bw.flag(r.turn.events[a], "ok") && bw.flag(r.turn.events[b], "ok")
+            let inline = bw.text(r.turn.events[a], "output")
+            assert inline.len() > 36_000 && inline.len() < 40_000 && !inline.contains("saved at ")
+            assert inline.ends_with(matches[129]) && !inline.contains("hit130 ")
+            let preview = bw.text(r.turn.events[b], "output")
+            assert preview.len() > 36_000 && preview.len() < 40_000
+            assert preview.starts_with(expected[0..36_000]) && !preview.contains("hit149 ")
+            assert !bw.keys(r.turn.events[b]).contains("exitCode")
+            let file = output_path(preview)
+            assert std.sys.Fs.read_text(file)? == expected && std.sys.Fs.read_text("${h.cwd}/sample")? == body
+            assert request_body(sent[1]).contains(file) && !request_body(sent[1]).contains("hit149 ")
+            assert outputs.storage.with { active => active.len() == 1 && sandbox.registered_outputs(active[0].files) == [file.clone()] }
+        }
+    }
+}
+
+// Exactly the requested number of UTF-16 units in the rendered report,
+// with one- and two-unit scalars on each side of the inline boundary.
+priv fn wide_report(cwd: str, leaf: str, units: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let input: Vec<str> = []
+    let matches: Vec<str> = []
+    for n in 1..=400 {
+        let prefix = "$leaf:$n:"
+        let width = units / 400 + (if n <= units % 400 { 1 } else { 0 })
+        let space = width - prefix.len() - (if n > 1 { 1 } else { 0 }) - 3
+        let last = if space % 2 == 1 { "é" } else { "" }
+        let line = "hit${std.text.repeat("🍐", space / 2)}$last"
+        input.push(line.clone())
+        matches.push("$prefix$line")
+    }
+    std.sys.write_text("$cwd/$leaf", std.text.join(input, "\n"))?
+    std.text.join(matches, "\n")
+}
+
+test "Serial UTF-8 searches keep exactly forty thousand UTF-16 units inline and page the first larger report" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("wide-search-output")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let r = app_live(h, "read-only")?
+            let marker = turn_path(h.root, r.turn.id, "active")
+            assert bw.save(marker, r.token)
+            defer discard_file(marker)
+            let outputs = turn_outputs(output_binding(h, r, true))
+            defer close_turn_outputs(move outputs)
+            let scripts = scriptkit.session_state()
+            defer scripts.close()
+            assert current_outputs(outputs, h, r)
+            for n in [39_999u64, 40_000u64, 40_001u64] {
+                let leaf = "wide$n"
+                let expected = wide_report(h.cwd, leaf, n)?
+                assert expected.len() > 72_000 && expected.len() < 80_000
+                let input = search_text(leaf, 400)
+                let step = search_step(leaf, input)
+                core.receive(mut r.turn, "{\"toolCalls\":[$step]}", bw.now())
+                let .Some(call) = core.current(r.turn) else { assert false; return }
+                tool_step_with_state(h, mut r, call, scripts, outputs)?
+                let row = r.turn.events[output_event(r.turn, "tool.finished", leaf)]
+                std.r#test.assert_msg(bw.flag(row, "ok"), bw.text(row, "summary"))
+                let output = bw.text(row, "output")
+                if n <= 40_000 {
+                    assert output == expected && !output.contains("saved at ")
+                    assert outputs.storage.with { active => active.is_empty() }
+                } else {
+                    let path = output_path(output)
+                    assert std.sys.Fs.read_text(path)? == expected && output.contains("40001 characters")
+                    assert !output.contains("$leaf:400:") && output.starts_with("$leaf:1:hit🍐")
+                    let page = core.Call { id:"page", name:"read_file", input:"{\"path\":${bw.q(path)},\"offset\":400,\"limit\":1}" }
+                    assert output_text(read_turn_output(outputs, h, r, page)).contains("$leaf:400:hit🍐")
+                }
+                publish(h, mut r)?
+            }
+        }
+    }
+}
+
+priv layer StopCapturedSearch(stop: std.sync.Atomic<u32>): IndependentTools needs { IndependentTools } {
+    fn invoke(job: ToolJob) -> str {
+        let result = IndependentTools.invoke(job)
+        if job.capture_search && bw.flag(result, "ok") { stop.store(1, std.sync.Ordering.Release) }
+        result
+    }
+    ..
+}
+
+priv layer SearchStop(stop: std.sync.Atomic<u32>): Progress {
+    fn cancelled() -> bool { stop.load(std.sync.Ordering.Acquire) == 1 }
+    fn event(_event: str) {}
+}
+
+priv fn cancel_after_search(h: Home, mut r: Run, outputs: TurnOutputs, stop: std.sync.Atomic<u32>) -> bool
+    needs { Runtime } fails { Problem } {
+    provide { SearchStop(stop), StopCapturedSearch(stop) } { independent_step(h, mut r, outputs)? }
+}
+
+test "Cancellation after a search worker finishes prevents both previews and private files from being published" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("cancel-search-output")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let r = app_live(h, "read-only")?
+            let marker = turn_path(h.root, r.turn.id, "active")
+            assert bw.save(marker, r.token)
+            defer discard_file(marker)
+            let outputs = turn_outputs(output_binding(h, r, true))
+            defer close_turn_outputs(move outputs)
+            assert current_outputs(outputs, h, r)
+            let _ = wide_report(h.cwd, "many", 42_000)?
+            std.sys.write_text("${h.cwd}/one", "hit only")?
+            let a = search_step("first", search_text("many", 400))
+            let b = search_step("second", search_text("one", 1))
+            core.receive(mut r.turn, "{\"toolCalls\":[$a,$b]}", bw.now())
+            let stop = std.sync.Atomic.new<u32>(0)
+            assert cancel_after_search(h, mut r, outputs, stop)?
+            assert r.turn.status == "cancelled" && stop.load(std.sync.Ordering.Acquire) == 1
+            assert outputs.storage.with { active => active.is_empty() }
+            let first = output_event(r.turn, "tool.finished", "first")
+            let second = output_event(r.turn, "tool.finished", "second")
+            assert first < second
+            for i in [first, second] {
+                let row = r.turn.events[i]
+                assert !bw.flag(row, "ok") && !row.contains("saved at ") && !row.contains("hit")
+            }
+        }
+    }
+}

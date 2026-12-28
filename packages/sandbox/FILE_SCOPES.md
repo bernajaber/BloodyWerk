@@ -78,3 +78,44 @@ depends on helper availability even when a different test is selected.
 The Bubblewrap fixtures also rely on local Git, Node, shell utilities,
 namespace support and a private loopback listener. A skip or a provider
 trace cannot establish that a native process ran.
+
+## Private search results
+
+Ordinary `execute_in_session` calls and searches of saved files retain
+the 39,400 byte display budget. Review mode also caps the match count at
+30. A foreground host with a live private output registry can request
+`capture_search_output`. Only the checked search request and the larger
+display budget reach workers. Each report and its structured records
+have separate 128 KiB budgets. The report can also contain short notices
+about truncation, skipped files or context. Incomplete matches and their
+leading context are rolled back.
+
+The host checks the turn, profile, project and cancellation again after
+the workers join. It publishes results in request order. A report of
+40,000 UTF-16 units fits inline. For longer text the model sees a prefix
+of up to 36,000 units with a paging hint. A private file contains the
+bounded report, including any truncation notice. If exclusive storage
+fails, the inline fallback does not advertise a file. Standalone callers
+can use `search_with_spill` with an existing registry and the same
+workspace and folder selection.
+
+A host can use `save_job_log` to register a completed, sanitized job log.
+It can use `restore_outputs` to open a specific set of ordinary .txt files
+in a protected legacy output directory. Neither API grants access by
+basename alone. `spill_script_output` is for hosts exposing the named
+script operations in the hint. The default formatter still names the
+ordinary file tools.
+
+## Disposable file providers
+
+`DiskBoxes` stores a POSIX guest directory index in memory. A host supplies
+a private profile outside the project. Every write creates a new immutable
+block there. A single layer owns up to eight boxes. Each box can hold 8 MiB
+of live data in up to 2,048 entries, with 4 MiB per file. The private block
+store also caps lifetime writes at 256 blocks and 32 MiB per box, including
+overwrites. Stop and start retain the volume. Destroy and scope exit clean
+up unchanged blocks, leaving any replacement or unrelated file alone.
+
+The provider tests use direct calls and private loopback sockets to carry
+the RPC documents and responses. They do not start an HTTP server, contact
+a cloud account, or implement an interactive terminal.
