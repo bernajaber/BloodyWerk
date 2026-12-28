@@ -231,7 +231,7 @@ Build a fresh `MemoryArchive {}` with `load_memory_archive(mut archive, account,
 
 `search_events(archive, query)` uses the message's time mark or the latest prior mark, with the thread update time as a fallback. Bounds are inclusive. If strict search yields no rows, a query without exclusions can fall back to matches on two distinct normalized terms. Broad queries try recent eligible threads first and retain older hits when that window yields none.
 
-`run_memory_sql(archive, sql)` evaluates a read-only SQL subset in Blood. The available relations are `memories`, `events` and `search_events(query, source, since, until, limit)`. Supported forms include projections, comparisons, `LIKE`, `ILIKE`, inner joins, common tables, subqueries, `COUNT(*)`, `GROUP BY`, `UNION ALL`, ordering and pagination. Results include `rows`, `truncated` and `elapsedMs`. At most 100 rows are returned. The interpreter bounds nesting, work and intermediate data, and checks elapsed time during evaluation. `run_memory_sql_with_options` accepts a timeout in milliseconds. No query text reaches a server or shell. PostgreSQL-specific syntax, catalog access, server roles and ranking functions are outside this interpreter.
+`run_memory_sql(archive, sql)` evaluates a read-only SQL subset in Blood. The available relations are `memories`, `events` and `search_events(query, source, since, until, limit)`. Supported forms include projections, comparisons, `LIKE`, `ILIKE`, inner joins, common tables, subqueries, `COUNT(*)`, `GROUP BY`, `UNION ALL`, ordering and pagination. Results include `rows`, `truncated` and `elapsedMs`. At most 100 rows are returned. A simple query evaluates output expressions after ordering and pagination. Grouped projections and sort keys may refer only to grouped columns or aggregates. Common tables and union branches share a 64 MiB budget for projected values. Each projection and set of sort keys has a 32 MiB limit. The interpreter also limits nesting and work and checks elapsed time during evaluation. `run_memory_sql_with_options` accepts a timeout in milliseconds. No query text reaches a server or shell. PostgreSQL-specific syntax, catalog access, server roles and ranking functions are outside this interpreter.
 
 For a script tool, provide `MemorySqlTelemetry` or `NoMemorySqlTelemetry` and call `query_memory(archive, input)` with a JSON object containing `sql`. It returns the same tool shape as `read_history` and records query duration, count, truncation and success. Treat diagnostic messages as private.
 
@@ -339,25 +339,27 @@ The credential guard recognizes common key shapes, private keys, signed token sh
 | `protocol/src/long-term-memory.ts`, `host/src/stores/memory-store.ts`, `host/src/handlers/memory-handlers.ts` | `protocol.blood`, `store.blood`, `rpc.blood`, `groups.blood`, `search.blood` |
 | `host/src/data/pg` memory and event stores, `host/src/memory/memory-sql-tool.ts` | `memory_migrate.blood`, `archive_*.blood`, `memory_sql*.blood` |
 | `core/src/intelligence/memory`, `host/src/memory-watch`, `core/src/control/capabilities/app/memory-tool.ts` | `observe.blood`, `transcript.blood`, `review.blood`, `watch.blood`, `memory_tool.blood`, `render.blood`, `recall.blood`, `recall_hook.blood`, `moments.blood` |
+| `core/src/control/loop/memory-scheduler.ts`, `core/src/intelligence/memory/observer.ts` and `prompts.ts` | `session_*.blood`, `memory_session.blood`, `observation_worker.blood`, `observer*.blood` and `reflection.blood` |
 | `core/src/intelligence/memory/discover.ts` and `host/src/issues/project-catch-up.ts` | `discovery.blood` and `projects.blood` |
 | `protocol/src/skills.ts`, `core/src/skills`, `host/src/skills/skill-sources.ts` and `docs/cli-ci-contract.md` | `skills*.blood`, `frontmatter.blood`, `source*.blood` and `bundled.blood` |
 | `host/src/memory/skill-watch.ts`, `core/src/intelligence/skills/pass.ts` and agent tool implementations | `learned*.blood`, `skill_watch.blood`, `skill_pass.blood` and `tools.blood` |
 
 This is a local Blood port of the above interfaces. It uses a new on-disk layout and does not directly open Werk databases or histories. The host provides checkout and group metadata. The default memory tool searches retained notes and turn excerpts. The archive API additionally reads authorized history supplied by its host. Named-group context requires a thread-aware tool or recall request. The generic `context` function has no thread identity. The separate context package handles request compaction and repeated-read reduction.
 
-Review, discovery and filing use local rules plus optional host-provided inference. The package has no built-in provider connections, background scheduler, vector retrieval, MCP transport or cloud memory sync. A static script scan cannot resolve arbitrary dynamically constructed commands. The frontmatter reader supports the upstream top-level string subset, including indented and block values. It is not a full YAML implementation. Matching uses the upstream ASCII search-term strategy and a local field-weighted ranker. Unicode normalization does not implement full NFKC. The bundled documents are derived from the pinned n8n Werk `packages/host/skills` under Apache-2.0. See the repository license and notice.
+Review, discovery and filing use local rules plus optional host-provided inference. Hosts drive the session scheduler and supply the observation worker. The package has no built-in provider connections, vector retrieval, MCP transport or cloud memory sync. A static script scan cannot resolve arbitrary dynamically constructed commands. The frontmatter reader supports the upstream top-level string subset, including indented and block values. It is not a full YAML implementation. Memory matching uses the upstream ASCII search-term strategy and a local field-weighted ranker. Unicode normalization does not implement full NFKC. The bundled skill documents and model instructions derive from the pinned n8n Werk `packages/host/skills` and `packages/core/src/intelligence` under Apache-2.0. See the repository license and notice.
 
 ## Verification
 
 The three optional PostgreSQL tests require the [marked disposable Linux fixture](POSTGRES.md). With no fixture configured, they report a skip. The archive tests that exercise local persistence, queries and access controls run independently.
 
-Use the shared isolated verifier from the repository root.
+Run from the repository root with the pinned compiler after bootstrap. On a shared machine, prefix each compiler command with the build queue launcher.
 
 ```sh
-.local/verify knowledge test
-BLOOD_NO_VERDICT_CACHE=1 .local/verify knowledge test --guard --slowest 8
-.local/verify knowledge check
-.local/verify knowledge lint
+export BLOOD_NO_VERDICT_CACHE=1
+.local/toolchain/blood --frozen check packages/knowledge
+.local/toolchain/blood --frozen lint packages/knowledge
+.local/toolchain/blood --frozen test packages/knowledge --engine native --timeout 180
+.local/toolchain/blood --frozen test packages/knowledge --guard --timeout 180 --slowest 8
 ```
 
 Tests use Blood temporary directories and fixed environment maps for filesystem discovery. The suite covers memory revisions, proposal expiration and stale decisions, approval policies, large named groups, guarded review, event replay, standing rules, discovery cancellation, question delivery, staged bundles, marketplace plugin selection, learned skill use and restoration, maintenance checks, and safe handling of failed source refreshes. Source checks create isolated local Git indexes. Repository tests validate clone command construction, cached snapshots and preflight errors without contacting the network, reading personal credentials or launching the desktop opener. A real clone, SSH authentication and OS document opening therefore remain integration checks.
