@@ -80,6 +80,10 @@ The model can cite a file only when it was readable under the workspace's folder
 
 Filing, retrieval cues and checks can be recorded directly. A user profile requires at least five other entries. Project rewordings must keep most of the original words to apply directly. A named project's list stays flat and a pinned entry's wording always needs approval. Other changes to meaning, including merges and stale marks, go to the inbox with a limit of ten proposals per pass. Keep `apply_user_scope` off unless the host has authorization to update the user's own entries directly. The result includes counts of checks, applied changes and proposals, plus token usage.
 
+Use `call_with_maintenance(name, args, root, cwd, options)` to route `memoryCleanup` through the model. The ordinary `call` path keeps its local cleanup behavior. A named-project request only reviews that group's entries. A workspace request reviews the user's memory, the workspace, its populated and enabled groups, and known systems, then checks saved rules unless `check_saved_rules` is disabled. Set `available` to false when there is no model.
+
+`dream_if_due(root, scopes, options)` is an optional host-driven daily check. Manual cleanup leaves the daily timestamp untouched. A nonblocking OS lock prevents overlapping passes on the same data directory and releases when the owner exits. A live process holding the lock keeps the lease until it returns. The host owns scheduling and cancellation.
+
 ### Host-provided memory models
 
 The optional `MemoryModel` service lets the host supply `generate(request)`, `cancelled()` and `on_call(record)`. The host owns the connection, enforces the requested timeout and stops in-flight work on cancellation. Requests include a prompt, system instructions, a schema name, output limit and no tools. Return JSON with `text`, optional `model`, `finishReason`, `usage` with `inputTokens` and `outputTokens`, or an `error`. A nonempty root enables a separate best-effort call log. It records counts, timings, model id and a bounded error, excluding prompts and responses. The host should keep sensitive content out of diagnostic messages.
@@ -246,6 +250,7 @@ All persistent paths are below `root/knowledge`. Treat this directory as private
 | `memory.json` | Entries, proposals, history, notes, thread mappings, dismissals, review evidence and feedback |
 | `watch.json` | Model-assisted watch decisions, budgets, rejections, usage and unresolved evidence |
 | `calls.jsonl` | Bounded model call records |
+| `dreaming.json` | Last daily pass timestamp and any legacy usage records |
 | `discovery-<digest>` | Per-group discovery generation and cancellation state |
 | `skills/<project-key>/<name>/` | Learned `SKILL.md` and supporting files |
 | `skills/<project-key>/.meta/<key>/` | Version history, uses, cases and separate notes |
