@@ -162,9 +162,13 @@ verify_reference
 
 # Keep the network limited to in-process fixtures and loopback. Stock Werk's
 # persistence tests require fdatasync, which Node --permission disables.
-run_reference() {
-    local folder=$1
-    shift
+run_reference() (
+    local folder=$1 source_file=$2
+    shift 2
+    # The original MCP replacement test creates an ordinary file and
+    # expects the process default of 0644. Only this private child gets
+    # that default. Its profile and output files were opened under 077.
+    if [ "$source_file" = packages/mcp/test/mcp.test.ts ]; then umask 022; fi
     if [ "$platform" = macos ]; then
         env -i ${tsx_env[@]+"${tsx_env[@]}"} HOME="$folder/h" TMPDIR="$folder/t" USER=test LC_ALL=C TZ=UTC PATH="$tmp/bin:/usr/bin:/bin" \
             GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 \
@@ -186,7 +190,7 @@ run_reference() {
             --setenv GIT_CONFIG_NOSYSTEM 1 --setenv GIT_ALLOW_PROTOCOL file --setenv GIT_TERMINAL_PROMPT 0 \
             -- /runtime/node "$@"
     fi
-}
+)
 run_module() {
     local module=$1 key source pattern profile
     printf 'Starting %s reference fixtures\n' "$module"
@@ -203,14 +207,14 @@ run_module() {
             tsx_env=()
             tsx_mount=()
             case "$source" in
-                apps/desktop/test/preview.test.ts) set -- --experimental-test-module-mocks ;;
+                apps/desktop/test/preview.test.ts|apps/desktop/test/browser-navigation.test.ts) set -- --experimental-test-module-mocks ;;
                 apps/desktop/test/review-drafts.test.ts|apps/desktop/test/voice-realtime-clients.test.ts|apps/desktop/test/voice-shortcut.test.ts)
                     set -- --experimental-test-module-mocks
                     tsx_env=(TSX_TSCONFIG_PATH=apps/desktop/tsconfig.web.json)
                     tsx_mount=(--setenv TSX_TSCONFIG_PATH apps/desktop/tsconfig.web.json)
                     ;;
             esac
-            run_reference "$profile" "$@" --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
+            run_reference "$profile" "$source" "$@" --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
                 --import tsx --import ./packages/host/raw-loader.mjs --test --test-timeout=30000 \
                 --test-isolation=none --test-reporter=tap "--test-name-pattern=$pattern" "$source" \
                 < /dev/null > "$profile/result.tap" 2> "$profile/diagnostics" || result=$?
