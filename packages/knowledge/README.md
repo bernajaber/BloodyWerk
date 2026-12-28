@@ -34,6 +34,7 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `missing_memory_code(workspace, scope, entries)` | Missing backticked symbols and paths keyed by entry id | Fs, Process |
 | `skill(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Env, Clock, Random |
 | `skill_pass(root, cwd, input, policy, approved)` | Maintenance preview or the applied operation | Fs, Env, Clock, Random |
+| `maintain_skills(session, options)` | Results of one authorized skill review, including changes, log, calls and usage | Fs, Clock, Random, MemoryModel |
 | `take_reply(root, thread, request_id)` | Matching one-shot question response or `null` | Fs, Clock |
 | `group_impact(root, project_id, group_id)` | `{memories, revision}` across all active records, independent of the search limit | Fs, Clock |
 | `delete_group_memory(root, project_id, group_id)` | Number of entries removed, including stale or expired entries | Fs, Clock |
@@ -250,7 +251,11 @@ Set `SkillSession.learned_scope` to the trusted project or repository scope and 
 
 Feed live events to a `SkillWatch` with `skill_event`, or use the existing batch observer for the same turns. Choose one recorder per turn to avoid counting a use twice. The live watch keeps at most 30 unfinished threads and captures the version at the first successful load in each turn. It discards a pending turn if its store disappears or changes. The host should send the current session on every event. Usage and cases contain thread IDs and may include excerpts of the request and steering. Keep this data private.
 
-`skill_pass` is an explicit host integration, separate from the agent's skill tool.
+For a host-authorized model review call `maintain_skills` with `SkillMaintenance`. Supply a run ID and the other visible skills as name and description pairs. Set `memory` only when the scope can receive inferred facts and replace entries with a procedure. The `count_only` setting retires inactive skills without asking the model to revise or create any. To run this after memory cleanup, populate `DreamOptions.skills` for the authorized scope keys only. This option is empty by default.
+
+A pass considers at most five annotated skills. The model sees the procedure and its notes first. A proposed revision must get one non-regressing verdict for each of up to eight recent tasks. The comparison excludes steering text and prior outcomes. Independent facts can move to memory even if the revision is declined. A new procedure requires at least five eligible entries to inspect and three distinct current sources. The store rechecks revisions under a lock before writing. It keeps the procedure and related changes together if saving a supporting file or the memory snapshot fails.
+
+The separate `skill_pass` interface lets a host preview, inspect and authorize individual operations.
 
 - `{"action":"preview"}` reads the active catalog, lists retirement candidates after 60 days of inactivity, and offers up to five annotated learned skills for review. Each review includes a content key and up to eight recent safe examples. With at least five eligible project facts, the preview also lists current facts with id and version.
 - Every change needs `runId`, `name` and `reason`. Only a trusted approval or a `yolo` policy allows changes. `read-only` always blocks them. Each request changes one skill.
