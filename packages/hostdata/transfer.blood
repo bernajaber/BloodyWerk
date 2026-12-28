@@ -1,0 +1,240 @@
+/// Trusted, in-process transfer between two isolated stores. Never include
+/// a host selection, working directory binding, live journal or cache.
+namespace hostdata
+
+@derive(Copy, Eq)
+pub enum ImportMode { Merge, Replace }
+
+/// The workspace owns project path and repository merge rules. The same
+/// blob allowlist must be used on export and installation.
+pub service SnapshotPolicy {
+    fn export_project(project: str) -> str from {} fails { Error }
+    fn import_project(mode: ImportMode, incoming: str, current: str) -> Option<str> from {} fails { Error }
+    fn include_blob(key: str) -> bool
+}
+
+@derive(Copy)
+pub struct ImportCount {
+    pub records: u64 = 0
+    pub documents: u64 = 0
+    pub log_entries: u64 = 0
+    pub threads: u64 = 0
+    pub blobs: u64 = 0
+}
+
+priv struct NamedLog { key: str, rows: Vec<str> }
+priv struct Transcript { id: str, saved: Conversation }
+priv struct InlineFile { key: str, bytes: Vec<u8> }
+
+/// Deliberately opaque. An explicit auth transfer lives only in memory,
+/// without a debug representation or a general-purpose serializer.
+pub struct StorageSnapshot {
+    priv version: u64 = 1
+    priv projects: Vec<str> = []
+    priv threads: Vec<str> = []
+    priv documents: Map<str,str> = []
+    priv logs: Vec<NamedLog> = []
+    priv conversations: Vec<Transcript> = []
+    priv files: Vec<InlineFile> = []
+    priv auth: Option<str> = .None
+}
+
+pub fn snapshot_version(snapshot: StorageSnapshot) -> u64 { snapshot.version }
+pub fn snapshot_files(snapshot: StorageSnapshot) -> Vec<str> {
+    let keys: Vec<str> = []
+    for file in snapshot.files { keys.push(file.key.clone()) }
+    keys
+}
+
+pub fn snapshot_records(snapshot: StorageSnapshot, kind: str) -> Vec<str> {
+    match kind {
+        "projects" => snapshot.projects.clone(),
+        "threads" => snapshot.threads.clone(),
+        _ => [],
+    }
+}
+
+priv fn transfer_documents() -> Vec<str> {
+    [
+        "settings.json", "view-state.json", "bots.json", "mods.json", "thread-routines.json", "todos.json",
+        "mcp/servers.json", "mcp/follows.json", "memory/memory.json", "memory/reads.json", "memory/watch.json",
+        "memory/evidence.json", "memory/moment-words.json", "memory/dreaming.json", "memory/imported.json",
+        "usage/imported.json",
+    ]
+}
+
+priv fn snapshot_blobs(root: str) -> Vec<InlineFile> needs { SnapshotPolicy, std.sys.Fs } fails { Error } {
+    if root == "" { return [] }
+    require(bw.local_path(root) && directory(root, false)?, "Missing local snapshot folder.")?
+    let source = files(root)?
+    let result: Vec<InlineFile> = []
+    let total: u64 = 0
+    for prefix in ["threads/", "themes/", "skills/", "bots/", "preview-assets/"] {
+        for key in keys_below(source, prefix, true)? {
+            if !SnapshotPolicy.include_blob(key) { continue }
+            let .Some(path) = locate(root, key, false)? else { fail problem(IO) }
+            let .Some(info) = stat(path)? else { fail problem(IO) }
+            if info.len > 10 * 1024 * 1024 || total + info.len > 32 * 1024 * 1024 { continue }
+            let .Some(bytes) = get_blob(source, bucket(), key)? else { fail problem(IO) }
+            require(bytes.len() == info.len, IO)?
+            total += info.len
+            result.push(InlineFile { key: key.clone(), bytes })
+        }
+    }
+    result
+}
+
+/// Export a consistent, idle source under the normal writer lock. Pass a
+/// separate local blob root only when attachments should travel too.
+pub fn export_snapshot(source: Backend, data_dir: str = "") -> StorageSnapshot
+    needs { SnapshotPolicy, std.sys.Fs } fails { Error } {
+    collect_snapshot(source, data_dir, false)?
+}
+
+priv fn collect_snapshot(source: Backend, data_dir: str, with_auth: bool) -> StorageSnapshot
+    needs { SnapshotPolicy, std.sys.Fs } fails { Error } {
+    let guard = exclusive(source)?
+    defer release(move guard)
+    let state = read_state(source)?
+    let batch = StorageSnapshot {
+        threads: bw.items(rows_of(state, "threads").rows), files: snapshot_blobs(data_dir)?,
+    }
+    for project in bw.items(rows_of(state, "projects").rows) {
+        batch.projects.push(SnapshotPolicy.export_project(project)?)
+    }
+    if with_auth { batch.auth = read_document(source, "auth.json")? }
+    for name in transfer_documents() {
+        if read_document(source, name)? is .Some(raw) { batch.documents.insert(name.clone(), raw) }
+    }
+    for prefix in ["memory/", "usage/"] {
+        for key in streams(source, prefix)? {
+            let rows = read_log(source, key)?
+            if !rows.is_empty() { batch.logs.push(NamedLog { key: key.clone(), rows }) }
+        }
+    }
+    let known = Set.new<str>()
+    for thread in batch.threads { let _ = known.insert(row_id(thread)?) }
+    let prefix = "threads/"
+    for key in keys_below(source, prefix, false)? {
+        for suffix in [".json", ".journal.jsonl"] {
+            if key.ends_with(suffix) {
+                let id = key[prefix.len()..key.len() - suffix.len()]
+                let _ = known.insert(id.clone())
+            }
+        }
+    }
+    for id in known.items_view() {
+        require(journal(source, id)?.is_empty(), "Finish the active thread before exporting.")?
+        if thread_version(source, id)? != 0 {
+            batch.conversations.push(Transcript { id: id.clone(), saved: read_thread(source, id)? })
+        }
+    }
+    batch
+}
+
+priv fn newer_record(incoming: str, current: str) -> bool {
+    let src = std.json.decode<u64>(bw.raw(incoming, "updatedAt")) ?? return false
+    let dest = std.json.decode<u64>(bw.raw(current, "updatedAt")) ?? return false
+    src > dest
+}
+
+priv fn collection_import(current: Vec<str>, incoming: Vec<str>, kind: str, mode: ImportMode)
+    -> Write needs { SnapshotPolicy } fails { Error } {
+    let batch = Write { kind: kind.clone() }
+    let saved = index_rows(current)?
+    let ids: Vec<str> = []
+    let seen = Set.new<str>()
+    for row in incoming {
+        let id = row_id(row)?
+        require(seen.insert(id.clone()), "Duplicate snapshot record.")?
+        ids.push(id.clone())
+        let old = saved.lookup(id) ?? "null"
+        if kind == "projects" {
+            if SnapshotPolicy.import_project(mode, row, old)? is .Some(project) {
+                require(row_id(project)? == id, "Unexpected snapshot project identity.")?
+                batch.put.push(project)
+            }
+        } else if mode == .Replace || old == "null" || newer_record(row, old) {
+            batch.put.push(row.clone())
+        }
+    }
+    if mode == .Replace {
+        for row in current {
+            let id = row_id(row)?
+            if !seen.contains(id) { batch.deleted.push(id) }
+        }
+        batch.order = .Some(ids)
+    }
+    batch
+}
+
+priv fn install_files(batch: StorageSnapshot, data_dir: str, mode: ImportMode) -> u64
+    needs { SnapshotPolicy, std.sys.Fs } fails { Error } {
+    if data_dir == "" || batch.files.is_empty() { return 0 }
+    let dest = files(data_dir)?
+    let count: u64 = 0
+    let held = exclusive(dest)?
+    defer release(move held)
+    for file in batch.files {
+        require(SnapshotPolicy.include_blob(file.key) && normalize_blob_key(file.key)? == file.key, IO)?
+        if mode == .Merge && version(dest, file.key)? != 0 { continue }
+        write_bytes(mut dest, file.key, file.bytes)?
+        count += 1
+    }
+    count
+}
+
+/// Apply to an isolated memory image. Publish with publish_profile only
+/// after success. File installation is separately durable per object.
+pub fn import_snapshot(mut target: Backend, batch: StorageSnapshot, mode: ImportMode, data_dir: str = "")
+    -> ImportCount needs { SnapshotPolicy, std.sys.Fs } fails { Error } {
+    require(batch.auth.is_none(), "This snapshot needs an explicit destination cipher.")?
+    apply_snapshot(mut target, batch, mode, .None, data_dir)?
+}
+
+priv fn apply_snapshot(mut target: Backend, batch: StorageSnapshot, mode: ImportMode, auth: Option<str>, data_dir: str)
+    -> ImportCount needs { SnapshotPolicy, std.sys.Fs } fails { Error } {
+    require(target.root == "" && batch.version == 1, "Expected a staged profile and a version 1 snapshot.")?
+    let next = target.clone()
+    let projects = collection_import(load_records(next, "projects")?, batch.projects, "projects", mode)?
+    let threads = collection_import(load_records(next, "threads")?, batch.threads, "threads", mode)?
+    let count = ImportCount { records: projects.put.len() + threads.put.len() }
+    // Replacing the metadata collection does not purge absent transcripts.
+    for id in threads.deleted { require(journal(next, id)?.is_empty(), "Cannot unlist a pending conversation.")? }
+    for row in threads.put { require(journal(next, row_id(row)?)?.is_empty(), "Cannot change a pending conversation.")? }
+    let edits: Vec<Write> = []
+    if mode == .Replace || !projects.put.is_empty() { edits.push(move projects) }
+    if mode == .Replace || !threads.put.is_empty() { edits.push(move threads) }
+    write_records(mut next, edits)?
+    for key in batch.documents.keys_view() {
+        let .Some(raw) = batch.documents.lookup(key) else { fail problem(IO) }
+        let old = read_document(next, key)?
+        if mode == .Merge && old is .Some(current) {
+            if key != "settings.json" { continue }
+            let merged = fill_missing(current, raw)?
+            if merged == current { continue }
+            write_document(mut next, key, merged)?
+        } else { write_document(mut next, key, raw)? }
+        count.documents += 1
+    }
+    if auth is .Some(encoded) {
+        write_document(mut next, "auth.json", encoded)?
+        count.documents += 1
+    }
+    for log in batch.logs {
+        if mode == .Merge && read_log(next, log.key)?.len() >= log.rows.len() { continue }
+        replace_log(mut next, log.key, log.rows)?
+        count.log_entries += log.rows.len()
+    }
+    for transcript in batch.conversations {
+        let id = transcript.id
+        require(journal(next, id)?.is_empty(), "Cannot overwrite a pending conversation.")?
+        if mode == .Merge && thread_version(next, id)? != 0 &&
+            read_thread(next, id)?.events.len() >= transcript.saved.events.len() { continue }
+        write_thread(mut next, id, transcript.saved)?
+        count.threads += 1
+    }
+    count.blobs = install_files(batch, data_dir, mode)?
+    target = move next
+    count
+}
