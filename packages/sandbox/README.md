@@ -107,6 +107,12 @@ for `images` before reading line metadata. Other binary files with NULs
 produce a refusal with the file size. Raw text reads and edits still require
 valid UTF-8 without NULs.
 
+An unchanged single edit fails before it queues or reads the file. A failed
+literal match may include a nearby line to help locate stale text. The hint
+uses the first nonblank line of the old text and up to five following lines.
+It considers at most 4,096 candidate lines starting in the first 512 KiB of
+the file. Matching and replacement still use the complete original strings.
+
 ### Large non-script output
 
 The host can opt into saved output for one file session. Supply an existing,
@@ -435,7 +441,7 @@ cannot run after a host crash or an external kill.
 | `packages/sandbox/src/{local-sandbox,env,seatbelt,bubblewrap,capped-buffer}.ts` | `paths.blood`, `files.blood`, `command.blood`, `snapshot.blood`, `launch.blood`, `linux_filter.blood` and `run_development.blood` |
 | `packages/core/src/control/policy/{approval-policy,shell-scan,approval-flow}.ts` | `policy.blood`, `development.blood`, `git_inspect.blood`, `recipes.blood` and `execute.blood` implement decisions and enforcement. The host owns consent prompts and persistence. |
 | `packages/core/src/control/capabilities/tools` | `tools.blood`, `files.blood`, `edits.blood`, `walk.blood`, `glob.blood`, `pattern.blood`, `match.blood`, `search.blood` and `script.blood` |
-| `packages/core/src/execution/{sandbox,tool-output,jobs}.ts` | Bounded synchronous calls, paginated reads and command previews in `command.blood` and `progress.blood`. The package keeps no background job registry or spill directory. |
+| `packages/core/src/execution/{sandbox,tool-output,jobs}.ts` | `command.blood` and `progress.blood` provide synchronous calls and command previews. `output.blood` saves non-script output in a host-provided directory. The host owns background jobs and directory cleanup. |
 
 The local port deliberately has one selected root, bounded text and image reads, a
 restricted command language and no elevation or unsandboxed execution.
