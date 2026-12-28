@@ -1,0 +1,145 @@
+/// Child event arrays stay in the native profile. Only the host can write
+/// one, and only after publishing the matching parent agent.started event.
+namespace files
+
+priv const AGENT_BYTES: u64 = 64 * 1024 * 1024
+
+priv fn agent_events(body: str, agent: str) -> Vec<str> fails { Error } {
+    if body.len() > AGENT_BYTES || !body.starts_with("[") || !bw.unique_json(body) { fail invalid() }
+    let rows = bounded_rows(body, 200_000)?
+    if rows.is_empty() || bw.text(rows[0], "type") != "turn.started" ||
+        !bw.raw(rows[0], "text").starts_with("\"") || bw.text(rows[0], "projectId").is_empty() { fail invalid() }
+    for i in 0..rows.len() {
+        let kind = bw.text(rows[i], "type")
+        if kind.is_empty() || bw.text(rows[i], "sessionId") != agent || bw.raw(rows[i], "seq") != "$i" ||
+            (i > 0 && kind == "turn.started") || (kind == "turn.finished" && i + 1 != rows.len()) { fail invalid() }
+    }
+    rows
+}
+
+/// Exact spelling matters on case-insensitive volumes. An existing parent
+/// and child must both be ordinary directories on the same filesystem.
+priv fn agent_folder(parent: std.os.DirFd, name: str, create: bool) -> std.os.DirFd
+    needs { std.os.Libc } fails { Error } {
+    if create && at_info(parent, name)?.is_none() {
+        make_dir(parent, name, 0o700)?
+        if !std.os.windows() { parent.sync() catch { std.os.Errno { code } => fail io_failure(code) } }
+    }
+    let .Some(info) = at_info(parent, name)? else { fail outside() }
+    let here = parent.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW) catch { std.os.Errno { code } => fail io_failure(code) }
+    if !(info.kind is .Dir) || info.dev != std.sys.stat_meta(here).dev || info.file_id().is_none() ||
+        !names_in(parent, MAX_ENTRIES)?.contains(name) { fail outside() }
+    let dir = open_child(parent, name, false)?
+    errdefer dir.close_quiet()
+    let opened = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW) catch { std.os.Errno { code } => fail io_failure(code) }
+    if std.sys.stat_meta(opened).file_id() != info.file_id() { fail outside() }
+    dir
+}
+
+priv fn existing_agent(dir: std.os.DirFd, agent: str, name: str) -> str
+    needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let .Some(info) = at_info(dir, name)? else { fail outside() }
+    if !(info.kind is .File) || info.nlink != 1 || info.len > AGENT_BYTES || info.file_id().is_none() { fail outside() }
+    let bytes = read_at(dir, name, AGENT_BYTES)?
+    if bytes.len() != info.len || at_info(dir, name)? != .Some(info) { fail outside() }
+    let body = bytes.to_str() catch { _ => fail invalid() }
+    let _ = agent_events(body, agent)?
+    body
+}
+
+priv fn open_agent(root: str, thread: str, create: bool) -> std.os.DirFd needs { std.os.Libc } fails { Error } {
+    let profile = open_root(root)?
+    defer profile.close_quiet()
+    let agents = agent_folder(profile, "agents", create)?
+    defer agents.close_quiet()
+    agent_folder(agents, thread, create)?
+}
+
+pub fn load_agent_record(root: str, thread: str, agent: str) -> str needs { std.os.Libc, std.sys.Fs } {
+    if !thread_key(thread) || !safe_id(agent, 100) { return "null" }
+    let dir = open_agent(root, thread, false) catch { _ => return "null" }
+    defer dir.close_quiet()
+    existing_agent(dir, agent, "$agent.json") ?? "null"
+}
+
+priv fn write_agent(root: str, started: str, body: str) needs { Host, winfiles.System } fails { Error } {
+    let thread = bw.text(started, "sessionId")
+    let agent = bw.text(started, "agentId")
+    if !safe_id(agent, 100) || !is_leaf("$agent.json") { fail problem("Invalid subagent id.") }
+    let seq = bw.num(started, "seq")
+    if !thread_key(thread) || seq == 0 || bw.text(started, "type") != "agent.started" { fail invalid() }
+    let rows = agent_events(body, agent)?
+    if bw.text(rows[0], "text") != bw.text(started, "task") { fail invalid() }
+
+    // Removal uses the same file lock after committing the workspace edit.
+    // A late child can neither re-create a deleted thread nor replace a
+    // transcript belonging to a different invocation.
+    let lock = state_lock(root)?
+    defer lock.release()
+    let args = "[${bw.q(thread)},${seq - 1}]"
+    let page = workspace_value(workspace_api(root, root), "threadEventsSince", args)?
+    if !bw.flag(page, "resumed") || bw.at(bw.raw(page, "events"), 0) != started { fail invalid() }
+    let dir = open_agent(root, thread, true)?
+    defer dir.close_quiet()
+    let name = "$agent.json"
+    let replace = at_info(dir, name)?.is_some()
+    if replace {
+        let before = existing_agent(dir, agent, name)?
+        if before == body { return }
+        if before != "[${rows[0]}]" { fail invalid() }
+    }
+    if !publish_private(dir, name, body, replace)? { fail invalid() }
+    if !std.os.windows() {
+        let fd = dir.open_at_bytes(name, std.sys.open_flags(.ReadNonBlockNoFollow), 0) catch {
+            std.os.Errno { code } => fail io_failure(code)
+        }
+        defer std.os.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable) catch { _ => fail problem("Could not sync the agent transcript.") }
+        dir.sync() catch { std.os.Errno { code } => fail io_failure(code) }
+    }
+}
+
+pub fn save_agent_record(root: str, started: str, body: str) -> str needs { Host, winfiles.System } {
+    write_agent(root, started, body) catch { Error { message } => return bw.err(message) }
+    bw.ok("null")
+}
+
+/// Never recursively remove a directory. Unknown files, damaged records
+/// and links are left in place, even on a committed deletion.
+priv fn drop_agents(root: str, thread: str) needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let profile = open_root(root)?
+    defer profile.close_quiet()
+    let parent = agent_folder(profile, "agents", false)?
+    defer parent.close_quiet()
+    if at_info(parent, thread)?.is_none() { return }
+    let folder = agent_folder(parent, thread, false)?
+    defer folder.close_quiet()
+    let original = at_info(parent, thread)?
+    for name in names_in(folder, MAX_ENTRIES)? {
+        if !name.ends_with(".json") { continue }
+        let id = name[0..name.len() - 5].clone()
+        if !safe_id(id, 100) { continue }
+        let before = at_info(folder, name) catch { _ => continue }
+        let _ = existing_agent(folder, id, name) catch { _ => continue }
+        if before.is_none() || at_info(folder, name)? != before { continue }
+        folder.unlink_at(name, 0) catch { std.os.Errno { code } => fail io_failure(code) }
+    }
+    let .Some(start) = original else { return }
+    let .Some(end) = at_info(parent, thread)? else { return }
+    if start.file_id() == end.file_id() { let _ = try parent.unlink_at(thread, std.os.AT_REMOVEDIR) }
+}
+
+pub fn remove_agent_records(root: str, removed: str) -> bool
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ids = std.json.decode<Vec<str>>(removed) catch { _ => return false }
+    if ids.is_empty() || !(std.sys.Fs.exists(std.path.join(root, "agents")) ?? true) { return true }
+    let lock = state_lock(root) catch { _ => return false }
+    defer lock.release()
+    let catalog = workspace.task_catalog(root, ids)
+    if !bw.flag(catalog, "ok") || bw.raw(bw.raw(catalog, "value"), "threads") != "[]" { return false }
+    let ok = true
+    for id in ids {
+        if !thread_key(id) || (try drop_agents(root, id)).is_err() { ok = false }
+    }
+    ok
+}
