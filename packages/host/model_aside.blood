@@ -1,0 +1,140 @@
+/// Side questions use a read-only copy of the model view. Only typed file
+/// references can cause attachment reads. A tool's free-form output is text,
+/// including when it happens to contain a path or an attachment URI.
+namespace host
+
+priv const ASIDE_SYSTEM: str = "Answer the user's quick side question (/btw) directly and concisely, using only this conversation. You have no tools. If the answer would require reading files or checking something else, say so briefly. Leave the main task alone."
+priv const ASIDE_PREFIX: str = "[Side question (/btw). Answer from the conversation only. This question is separate from the main task.]\n\n"
+
+priv service AsideMedia {
+    fn read(id: str) -> str
+}
+
+/// A stored ID is always resolved inside the selected thread. No original
+/// path, claimed thread ID or local text file can become an image.
+priv layer ThreadAsideMedia(root: str, thread: str): AsideMedia needs { std.sys.Fs, std.os.Libc } {
+    fn read(id: str) -> str {
+        let item = "[{\"id\":${bw.q(id)}}]"
+        let reply = context.thread_attachment_message("", item, root, "", thread)
+        if !bw.flag(reply, "ok") { return "null" }
+        let part = bw.at(bw.raw(bw.raw(reply, "value"), "content"), 0)
+        if bw.text(part, "type") == "image_url" || bw.text(part, "type") == "file" { return part }
+        "null"
+    }
+}
+
+priv struct AsideLimits {
+    image: bool
+    pdf: bool
+    count: u64
+    bytes: u64
+}
+
+priv fn aside_note(text: str) -> str { "{\"type\":\"text\",\"text\":${bw.q("[$text]")}}" }
+
+priv fn aside_media_part(part: str, mut limits: AsideLimits) -> str needs { AsideMedia } {
+    let kind = bw.text(part, "type")
+    if kind == "image_url" && !limits.image { return aside_note("This model doesn't take images.") }
+    if kind != "file" { return part.clone() }
+    let media_type = bw.text(part, "mediaType")
+    let pdf = media_type == "application/pdf" || bw.raw(part, "file") != "null"
+    if pdf && !limits.pdf { return aside_note("This model doesn't take PDFs.") }
+    if !pdf && !limits.image { return aside_note("This model doesn't take images.") }
+    if bw.raw(part, "file") != "null" { return part.clone() }
+    let ref = bw.text(part, "data")
+    let nested = bw.raw(part, "data")
+    if bw.text(nested, "type") == "data" { ref = bw.text(nested, "data") }
+    let prefix = "rokura-attachment:"
+    let label = protocol.cut_units(first(bw.text(part, "filename"), "attachment"), 500)
+    let missing = aside_note("The $label file is unavailable in this side question.")
+    if !ref.starts_with(prefix) || limits.count == 0 || limits.bytes == 0 { return missing }
+    let id = ref[prefix.len()..].clone()
+    if id.is_empty() || id.len() > 111 || id.contains("/") || id.contains("\\") || id.contains(":") { return missing }
+    limits.count -= 1
+    let file = AsideMedia.read(id)
+    let data = if pdf { bw.text(bw.raw(file, "file"), "file_data") }
+        else { bw.text(bw.raw(file, "image_url"), "url") }
+    if !data.starts_with(if pdf { "data:application/pdf;base64," } else { "data:image/" }) { return missing }
+    let cut = data.find(",") ?? data.len()
+    if cut >= data.len() { return missing }
+    let padding: u64 = if data.ends_with("==") { 2 } else if data.ends_with("=") { 1 } else { 0 }
+    let encoded = data.len() - cut - 1
+    if encoded < 4 || encoded % 4 != 0 { return missing }
+    let size = (encoded - padding) * 3 / 4
+    if size > limits.bytes {
+        limits.bytes = 0
+        return missing
+    }
+    limits.bytes -= size
+    file
+}
+
+priv fn aside_snapshot(history: str, question: str, mut limits: AsideLimits) -> str needs { AsideMedia } {
+    let rows: Vec<str> = []
+    for original in bw.items(history) {
+        let role = bw.text(original, "role")
+        if role != "assistant" && role != "user" && role != "tool" { continue }
+        let row = copy_into(original, ["role", "content", "tool_call_id", "isError", "steered", "contextState"], "{}")
+        if role == "assistant" && bw.raw(original, "tool_calls") != "null" {
+            let calls: Vec<str> = []
+            for call in bw.items(bw.raw(original, "tool_calls")) {
+                calls.push(copy_into(call, ["type", "id", "function"], "{}"))
+            }
+            row = bw.put(row, "tool_calls", core.array(calls))
+        }
+        let content = bw.raw(row, "content")
+        if content.starts_with("[") {
+            let parts: Vec<str> = []
+            for part in bw.items(content) {
+                let kind = bw.text(part, "type")
+                if kind == "text" { parts.push(copy_into(part, ["type", "text"], "{}")) }
+                else if role != "assistant" && (kind == "file" || kind == "image_url") {
+                    parts.push(aside_media_part(part, mut limits))
+                }
+            }
+            if parts.is_empty() {
+                if bw.raw(row, "tool_calls") == "null" { continue }
+                row = bw.put(row, "content", "null")
+            } else { row = bw.put(row, "content", core.array(parts)) }
+        }
+        rows.push(row)
+    }
+    rows.push(core.role_message("user", "$ASIDE_PREFIX$question"))
+    core.array(rows)
+}
+
+priv fn aside_request(config: str, history: str, question: str, thread: str, budget: u64, max_images: u64 = 50) -> str
+    needs { AsideMedia } fails { Problem } {
+    if !history.starts_with("[") || !bw.unique_json(history) { fail problem("Could not read the conversation.") }
+    let caps = bw.raw(config, "capabilities")
+    let options = models.media_limits(config, max_images, 20 * 1024 * 1024)
+    let limits = AsideLimits { image: bw.raw(caps, "vision") != "false", pdf: bw.raw(caps, "pdf") != "false",
+        count: bw.num(options, "maxImages"), bytes: bw.num(options, "maxBytes") }
+    // Count typed references before reading files, so the same oldest-first
+    // batching applies to stored references and to inline media.
+    let selected = if history.contains("rokura-attachment:") {
+        bw.raw(context.fit_media(history, options), "messages")
+    } else { history.clone() }
+    let snapshot = aside_snapshot(selected, question, mut limits)
+    // context.fit closes active calls, clips diagnostics and applies the
+    // provider's media limits before the adapter moves any tool images.
+    let fitted = unwrap(context.fit(ASIDE_SYSTEM, snapshot, "[]", budget, options))?
+    let prompt: Vec<str> = [core.role_message("system", ASIDE_SYSTEM)]
+    for m in bw.items(bw.raw(fitted, "messages")) { prompt.push(m.clone()) }
+    let request = config.clone()
+    for field in ["responseState", "workspaceKey", "promptCacheKey", "user", "tags", "responseFormat", "response_format"] {
+        if bw.raw(request, field) != "null" { request = bw.put(request, field, "null") }
+    }
+    request = bw.put(request, "stream", "true")
+    request = bw.put(request, "sessionTurn", "false")
+    request = bw.put(request, "oneShot", "true")
+    request = bw.put(request, "tools", "[]")
+    request = bw.put(request, "timeoutMs", "60000")
+    let max = bw.num(config, "maxOutput")
+    request = bw.put(request, "maxTokens", if max > 0 && max < 2048 { "$max" } else { "2048" })
+    let provider = first(bw.text(config, "providerId"), bw.text(config, "model").split("/")[0])
+    let key = if bw.text(config, "authKind") == "chatgpt-subscription" { thread.clone() }
+        else { std.enc.hex_32(std.crypto.sha256("$provider/$thread")) }
+    request = bw.put(request, "cacheKey", bw.q(key))
+    bw.put(request, "messages", core.array(prompt))
+}
