@@ -1,0 +1,144 @@
+namespace cloudproject
+
+priv struct SelectedChanges {
+    tracked: Vec<str> = []
+    unstaged: Vec<str> = []
+    new_files: Vec<str> = []
+    staged: Vec<str> = []
+    other_staged: Vec<str> = []
+}
+
+priv fn no_changes() -> Error {
+    problem(409, "CLOUD_UNCHANGED", "The selected files have no changes to commit.")
+}
+
+priv fn classify(files: Vec<WorkingPath>, changes: Vec<Change>) -> SelectedChanges fails { Error } {
+    let wanted = Set.new<str>()
+    for file in files { let _ = wanted.insert(file.relative.clone()) }
+    let selected = SelectedChanges {}
+    for row in changes {
+        if row.code.contains("U") || row.code == "AA" || row.code == "DD" {
+            fail problem(409, "CLOUD_CONFLICT", "Resolve the checkout conflicts before changing the index.")
+        }
+        let staged = row.code.byte(0) != ' ' && row.code != "??"
+        let rename = row.code.contains("R")
+        let mine = wanted.contains(row.path)
+        // A partially selected rename can otherwise leave a deletion in the
+        // index, or discard changes to a path the user never identified.
+        if rename && mine != wanted.contains(row.previous) {
+            fail problem(409, "CLOUD_RENAME", "Select both the old and new paths of a rename.")
+        }
+        if !mine && !staged { continue }
+        if !transfer_path(row.path) || (row.previous != "" && !transfer_path(row.previous)) { fail denied() }
+        if !mine {
+            selected.other_staged.push(row.path.clone())
+            if rename { selected.other_staged.push(row.previous.clone()) }
+            continue
+        }
+        if row.code == "??" {
+            selected.new_files.push(row.path.clone())
+            continue
+        }
+        selected.tracked.push(row.path.clone())
+        if rename { selected.tracked.push(row.previous.clone()) }
+        if staged {
+            selected.staged.push(row.path.clone())
+            if rename { selected.staged.push(row.previous.clone()) }
+        }
+        if row.code.byte(1) != ' ' {
+            selected.unstaged.push(row.path.clone())
+            if row.code.byte(1) == 'R' { selected.unstaged.push(row.previous.clone()) }
+        }
+    }
+    selected
+}
+
+/// Commands always have "--" before these exact, validated paths. No glob
+/// expansion, recursive directory removal, repository switch or remote write.
+priv fn git_files(repo: MountedRepo, move action: Vec<str>, paths: Vec<str>) needs { Progress, GuestOps } fails { Error } {
+    if paths.is_empty() { return }
+    action.push("--")
+    for name in paths {
+        if !transfer_path(name) { fail denied() }
+        action.push(name.clone())
+    }
+    let _ = run(repo.guest, .Git, repo.path, action)?
+}
+
+priv fn stage_selection(repo: MountedRepo, choice: SelectedChanges) needs { Progress, GuestOps } fails { Error } {
+    let paths = choice.unstaged.clone()
+    for path in choice.new_files { paths.push(path.clone()) }
+    git_files(repo, ["add", "-A"], paths)?
+}
+
+priv fn agent_staging(repo: MountedRepo, files: Vec<WorkingPath>, choice: SelectedChanges, option: str) -> str
+    needs { Progress, GuestOps } fails { Error }
+{
+    if !choice.other_staged.is_empty() && option.is_empty() {
+        return "{\"staged\":[],\"otherStaged\":${std.json.encode(choice.other_staged)}}"
+    }
+    if option == "unstage" {
+        git_files(repo, ["restore", "--staged"], choice.other_staged)?
+    } else if option != "" && option != "include" { fail invalid() }
+    stage_selection(repo, choice)?
+    let after = classify(files, work_status(repo)?)?
+    let staged: Vec<str> = []
+    for file in files { if after.staged.contains(file.relative) { staged.push(file.requested.clone()) } }
+    if staged.is_empty() { fail no_changes() }
+    "{\"staged\":${std.json.encode(staged)},\"otherStaged\":${std.json.encode(after.other_staged)}}"
+}
+
+priv fn discard_selection(repo: MountedRepo, choice: SelectedChanges, unstaged: bool) needs { Progress, GuestOps } fails { Error } {
+    if unstaged {
+        git_files(repo, ["restore", "--worktree"], choice.unstaged)?
+    } else {
+        git_files(repo, ["restore", "--source=HEAD", "--staged", "--worktree"], choice.tracked)?
+    }
+    // A path is eligible for deletion only if this checkout's fresh status
+    // reported this exact file as untracked. Never pass a client directory.
+    git_files(repo, ["clean", "-f"], choice.new_files)?
+}
+
+priv fn commit_selection(repo: MountedRepo, files: Vec<WorkingPath>, choice: SelectedChanges, message: str)
+    needs { Progress, GuestOps } fails { Error }
+{
+    if message.trim().is_empty() || message.len() > 10000 || message.contains("\0") { fail invalid() }
+    stage_selection(repo, choice)?
+    let after = classify(files, work_status(repo)?)?
+    if after.staged.is_empty() { fail no_changes() }
+    git_files(repo, ["commit", "--quiet", "--no-gpg-sign", "--only", "-m", message.clone()], after.staged)?
+}
+
+/// Called by the server's exclusive provider worker after admission and
+/// protocol validation. A write can affect a single checkout only.
+pub fn checkout_git(repos: Vec<MountedRepo>, method: str, args: str) -> str needs { GuestOps, Progress } fails { Error } {
+    if repos.is_empty() { fail repository_error() }
+    if method == "getBranchLog" {
+        let base = bw.unquote(bw.at(args, 1))
+        return branch_log(repos[0], base)?
+    }
+    if method == "getFileDiff" || method == "getFileDiffs" { return checkout_diff(repos, args, method == "getFileDiffs")? }
+    if method == "commitStaged" { commit_staged(repos, bw.unquote(bw.at(args, 1)))?; return "null" }
+    let files = locate_all(repos, bw.at(args, 1))?
+    if method == "getStagedChanges" || method == "getUnstagedChanges" { return change_overview(repos, files, method == "getStagedChanges")? }
+    if method == "getGitState" { return changes_state(repos, files)? }
+    if files.is_empty() { fail invalid() }
+    let index = files[0].repo
+    for file in files {
+        if file.repo != index { fail problem(400, "CLOUD_REPOSITORY", "Select files in one repository at a time.") }
+    }
+    let repo = repos[index]
+    let choice = classify(files, work_status(repo)?)?
+    if head(repo.guest, repo.path)? != repo.generation { fail stale() }
+    match method {
+        "stageForAgent" => agent_staging(repo, files, choice, bw.unquote(bw.at(args, 3)))?
+        "stagePaths" => { stage_selection(repo, choice)?; "null" }
+        "unstagePaths" => { git_files(repo, ["restore", "--staged"], choice.staged)?; "null" }
+        "discardChanges" => { discard_selection(repo, choice, bw.at(args, 2) == "\"unstaged\"")?; "[]" }
+        "commitChanges" => {
+            commit_selection(repo, files, choice, bw.unquote(bw.at(args, 2)))?
+            changes_state(repos, files)?
+        }
+        _ => fail invalid()
+    }
+}

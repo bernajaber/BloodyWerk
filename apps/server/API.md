@@ -175,6 +175,28 @@ A `cloudTransfer` object alongside `name` and `args` is allowed only for the thr
 
 `getWorkspace` and `getWorkspaceChanges` include managed machine state and cloud worktrees. The server issues a new full workspace cursor when this view changes. Subscribe to `/api/events` for account-scoped `cloudProjectProgress` events with `projectId`, `stage` and `message`. A final empty message clears progress. A project checkout does not enable cloud model execution.
 
+### Managed checkout files and Git
+
+An account with `cloudCheckout: true` can address a prepared project with a `cloudCheckout` field on the versioned `POST /api/call` envelope. Set `worktreeId` to null for the main checkout or to a linked cloud worktree ID from this project's workspace. A request naming a checkout never falls back to the server's own filesystem.
+
+```json
+{"name":"searchFiles","args":["","readme"],"cloudCheckout":{"placement":"cloud","projectId":"p","worktreeId":null}}
+```
+
+The service resolves the authenticated owner's saved lease and rechecks the provider labels, repository root, origin and commit on every request. A linked checkout also has to match its branch and common Git directory. Clients cannot specify a machine, owner, endpoint or guest root. A method whose first argument is already a cloud Place can omit the envelope selector. When both are present they must agree. Thread IDs require a matching synced cloud thread and the explicit selector. An archived thread or a live writer blocks thread-scoped mutations.
+
+| Method | Behavior |
+| --- | --- |
+| `listDir`, `findFile`, `readFile` | The virtual root lists repository names. Paths use `repo/relative/path` or a relative name for a single repository. Reads accept regular files up to 1 MiB and return inert UTF-8 text, inline PNG, JPEG, GIF or WebP, or an unsupported-file result. |
+| `searchFiles`, `warmFileSearch` | Rank tracked and nonignored guest files. The account cache separates machine, commit, checkout, mount and directory. It refreshes after at most one minute or a managed mutation. |
+| `searchCode` | Literal search with case and whole-word options. A request returns up to 200 rows. Regex and include or exclude expressions are unavailable. |
+| `getGitState`, `getBranchLog` | Read the selected changes, pending commits, branch tips, comparison counts and up to 50 recent commits. This provider has no push credential. |
+| `getFileDiff`, `getFileDiffs` | Compare working, staged or branch content. Batch requests take up to 12 paths. A supplied review head must still be current. |
+| `getStagedChanges`, `getUnstagedChanges`, `stagePaths`, `unstagePaths` | Inspect the index or change exactly the selected paths. |
+| `stageForAgent`, `commitChanges`, `commitStaged`, `discardChanges` | Use the authenticated guest checkout only. Writes require a single repository. Select both names of a rename. Discard removes selected untracked files. Pass `"unstaged"` to keep the index. |
+
+Private names, parent traversal and unrecognized selectors fail closed. The server serializes guest operations with turns. Up to eight selected-file commits from the same session and project can wait behind a merge, sync or earlier selected commit. Their tickets expire after 210 seconds. The worker rechecks the waiting session, client connection, project, checkout and thread before executing. Other overlapping writes return HTTP 409. Refresh before retrying a conflict or a provider failure. A provider mutation may have completed before the connection failed.
+
 ### Provider API
 
 `POST /api/cloud-provider` takes `{"op":"create","args":[{"labels":{},"size":"medium"}]}` or the same envelope for another operation. Creation returns an opaque handle. Supplied labels do not confer ownership. Direct machines are independent of project machines.
