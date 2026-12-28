@@ -175,8 +175,10 @@ status footer and output capture. A handoff gives the job ID and up to
 - `bg.list()` lists active commands and retained background scripts.
   `bg.status(id)` peeks at a bounded command tail or a script result.
 - `await bg.wait(id, ms?)` waits up to the remaining script budget and
-  returns output since the previous read. A user message wakes the first
-  wait. Foreground `sh` continues until it finishes or reaches its deadline.
+  returns output since the previous read. A live read advances only over
+  complete lines. The final read also includes the last unterminated line.
+  A user message wakes the first wait. Foreground `sh` continues until it
+  finishes or reaches its deadline.
 - `bg.stop(id)` stops a job in this session. `stoppedBy` distinguishes an
   agent stop from a user stop. Only the host can submit a user stop.
 
