@@ -1,0 +1,201 @@
+/// Only a local callback endpoint and a synthetic in-memory issuer are used.
+/// No test calls the browser launcher, the operating system vault or a provider.
+namespace settings
+
+priv fn callback_proof(root: str, id: str) -> str needs { AuthIO } fails { Error } {
+    let session = by_id(load_store(root)?.sessions, id)
+    read_secret(root, bw.text(session, "slot"), proof_binding(session))
+}
+
+/// Bind the pre-signed issuer's fixed nonce after testing that the retry
+/// generated a fresh one. Keep the generated state, verifier and client.
+priv fn signed_retry(root: str, id: str) needs { AuthIO } fails { Error } {
+    let lock = lock_store(root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let store = load_store(root)?
+    let session = by_id(store.sessions, id)
+    let current = read_secret(root, bw.text(session, "slot"), proof_binding(session))
+    if !bw.flag(current, "retry") || bw.text(current, "clientId") != "fixture-client" { fail invalid() }
+    let _ = install_proof(mut store, session, bw.put(current, "nonce", bw.q("fixture-nonce")))?
+    commit(root, mut store)?
+}
+
+priv fn retry_proof_checks(first: str, next: str, url: str) needs { std.r#test.Asserts } {
+    assert bw.flag(next, "retry") && !bw.flag(first, "retry")
+    assert bw.text(next, "clientId") == "fixture-client" && url.contains("client_id=fixture-client")
+    assert !url.contains("agent_name_hint") && bw.text(next, "redirect") == bw.text(first, "redirect")
+    for field in ["state", "nonce", "verifier"] {
+        assert bw.text(first, field).len() == 43 && bw.text(next, field).len() == 43
+        assert bw.text(first, field) != bw.text(next, field)
+    }
+    let challenge = std.enc.base64_str(std.crypto.sha256(bw.text(next, "verifier")), .UrlNoPad)
+    assert url.contains("state=${bw.text(next, "state")}") && url.contains("nonce=${bw.text(next, "nonce")}")
+    assert url.contains("code_challenge=$challenge") && !url.contains(bw.text(next, "verifier"))
+}
+
+test "Plan account manual callbacks recover from invalid input, rotate one proof and reject an expired session" {
+    provide { SignedHost, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("bw-plan-manual")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Clock.Test.advance(std.time.millis(1_800_000_000_000))
+        let host = "11111111-2222-4333-8444-555555555555"
+        {
+            let lock = lock_store(root)?
+            defer std.sys.Fs.Lock.release(move lock)
+            let initial = load_store(root)?
+            initial.host = "host_$host"
+            commit(root, mut initial)?
+        }
+        let start = start_chatgpt(root, "", MANUAL_URI, false)?
+        let id = bw.text(start, "sessionId")
+        let url = bw.text(start, "authorizeUrl")
+        assert url.starts_with("https://auth.openai.com/api/accounts/authorize?")
+        assert MANUAL_URI == "http://127.0.0.1:1455/auth/callback"
+        assert url.contains("redirect_uri=${form_value(MANUAL_URI)}")
+        assert url.contains("ext_agent_host_id=${form_value("urn:uuid:$host")}")
+        let original = callback_proof(root, id)?
+        for bad in ["not a url", "https://chatgpt.com/?code=abc&state=xyz", "$MANUAL_URI?code=abc&state=wrong-state"] {
+            let .Err(error) = try complete_chatgpt(root, id, bad, false) else { fail invalid() }
+            assert error.message.contains(if bad.starts_with(MANUAL_URI) { "does not match" } else { "Paste the full callback URL" })
+            assert callback_proof(root, id)? == original && FixtureControl.snapshot().http.is_empty()
+        }
+        set_reply("{\"error\":\"invalid_grant\"}\n400")
+        let retry = complete_chatgpt(root, id, test_callback(start), false)?
+        assert bw.text(retry, "status") == "retry" && bw.text(retry, "sessionId") == id
+        let rotated = callback_proof(root, id)?
+        retry_proof_checks(original, rotated, bw.text(retry, "authorizeUrl"))
+        let .Err(stale) = try complete_chatgpt(root, id, test_callback(start), false) else { fail invalid() }
+        assert stale.message.contains("does not match") && callback_proof(root, id)? == rotated
+        let state = bw.text(rotated, "state")
+        signed_retry(root, id)?
+        issue_grant(initial_grant())
+        let result = complete_chatgpt(root, id, "$MANUAL_URI?code=code_2&state=$state", false)?
+        assert bw.text(result, "status") == "connected" && !result.contains(TEST_ACCESS)
+        let row = first_credential(bw.raw(result, "settings"))
+        let auth = read_plan(root, bw.text(row, "id"))?.auth
+        assert bw.text(auth, "access") == TEST_ACCESS && bw.text(auth, "refresh") == "test-only-refresh"
+        assert bw.text(auth, "accountId") == "fixture-account" && bw.text(auth, "email") == "sample@example.invalid"
+        assert bw.text(auth, "clientId") == "fixture-client"
+        let expired = start_chatgpt(root, "", MANUAL_URI, false)?
+        std.sys.Clock.Test.advance(std.time.millis(600_001))
+        let .Err(timeout) = try complete_chatgpt(root, bw.text(expired, "sessionId"), test_callback(expired), false) else { fail invalid() }
+        assert timeout.message.contains("ChatGPT sign-in timed out") && load_store(root)?.sessions.is_empty()
+        assert count_requests(FixtureControl.snapshot(), "$ISSUER/api/accounts/oauth/token") == 2
+        assert !FixtureControl.snapshot().unexpected
+    }
+}
+
+priv fn local_callback(root: str, id: str, listener: std.os.Fd, port: u16, query: str)
+    -> (str, Result<Option<str>, Error>) needs { AuthIO, std.sys.Process, std.sys.Net } fails { std.sys.IoError } {
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, "GET /auth/callback?$query HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")?
+    let fd = std.sys.Net.accept_nonblocking(listener)?
+    let result = try browser_callback(root, id, fd, port)
+    std.sys.Net.close_quiet(move fd)
+    let response = read_probe_request(client, std.sys.Clock.now() + 2_000_000_000)
+    (response, result)
+}
+
+test "Plan account callbacks settle invalid matched state and server errors with 400 and time out without a token exchange" {
+    provide { SignedHost, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("bw-plan-callback")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Clock.Test.advance(std.time.millis(1_800_000_000_000))
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let uri = "http://127.0.0.1:$port/auth/callback"
+        for (extra, expected) in [("", "callback is invalid"), ("&error=server_error&error_description=private", "server_error")] {
+            let session = start_chatgpt(root, "", uri, true)?
+            let id = bw.text(session, "sessionId")
+            let state = query_value(bw.text(session, "authorizeUrl"), "state")
+            let (response, result) = local_callback(root, id, listener, port, "state=$state$extra")?
+            let .Err(failure) = result else { fail invalid() }
+            assert failure.message.contains(expected) && !failure.message.contains("private")
+            assert response.starts_with("HTTP/1.1 400") && !response.contains(state) && !response.contains("private")
+            assert load_store(root)?.sessions.is_empty() && FixtureControl.snapshot().vault.len() == 0
+        }
+        let session = start_chatgpt(root, "", uri, true)?
+        let id = bw.text(session, "sessionId")
+        std.sys.Clock.Test.advance(std.time.millis(600_001))
+        let .Err(timeout) = try browser_exchange(root, id, listener, port) else { fail invalid() }
+        assert timeout.message.contains("timed out")
+        end_browser_session(root, id)?
+        assert load_store(root)?.sessions.is_empty() && FixtureControl.snapshot().vault.len() == 0
+        assert FixtureControl.snapshot().http.is_empty() && !FixtureControl.snapshot().unexpected
+    }
+}
+
+test "Plan account callback retries a rejected grant once with 302 and scrubs second rejection details" {
+    provide { SignedHost, FixturesRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("bw-plan-redirect")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Clock.Test.advance(std.time.millis(1_800_000_000_000))
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let uri = "http://127.0.0.1:$port/auth/callback"
+        for approved in [true, false] {
+            let session = start_chatgpt(root, "", uri, true)?
+            let id = bw.text(session, "sessionId")
+            let url = bw.text(session, "authorizeUrl")
+            assert url.contains("client_id=dynamic_agent_client") && url.contains("agent_name_hint=BloodyWerk")
+            let original = callback_proof(root, id)?
+            let state = bw.text(original, "state")
+            let query = "state=$state&client_id=fixture-client&code=first-code"
+            let before = count_requests(FixtureControl.snapshot(), "$ISSUER/api/accounts/oauth/token")
+            set_reply("{\"error\":\"invalid_grant\"}\n400")
+            let (response, result) = local_callback(root, id, listener, port, query)?
+            assert response.starts_with("HTTP/1.1 302") && (result?).is_none()
+            assert response.contains("Cache-Control: no-store") && response.contains("Referrer-Policy: no-referrer")
+            let redirected = for line in response.lines() {
+                if line.starts_with("Location: ") { break line[10..].trim() }
+            } else { "" }
+            assert redirected.starts_with("$ISSUER/api/accounts/authorize?")
+            let rotated = callback_proof(root, id)?
+            retry_proof_checks(original, rotated, redirected)
+            assert !response.contains("first-code")
+            let (stale, rejected) = local_callback(root, id, listener, port, query)?
+            assert stale.starts_with("HTTP/1.1 400") && (rejected?).is_none()
+            assert callback_proof(root, id)? == rotated
+            let verifier = bw.text(rotated, "verifier")
+            if approved {
+                signed_retry(root, id)?
+                issue_grant(initial_grant())
+            } else {
+                let details = "second-code and $verifier"
+                set_reply("{\"error\":\"invalid_grant\",\"error_reason\":\"code_expired\",\"error_description\":${bw.q(details)}}\n400")
+            }
+            let second = "state=${bw.text(rotated, "state")}&code=second-code"
+            let (final_reply, completed) = local_callback(root, id, listener, port, second)?
+            if approved {
+                assert final_reply.starts_with("HTTP/1.1 200")
+                let .Some(prefs) = completed? else { fail invalid() }
+                let auth = read_plan(root, bw.text(first_credential(prefs), "id"))?.auth
+                assert bw.text(auth, "accountId") == "fixture-account" && bw.text(auth, "clientId") == "fixture-client"
+                assert bw.text(auth, "access") == TEST_ACCESS && !final_reply.contains(TEST_ACCESS)
+            } else {
+                assert final_reply.starts_with("HTTP/1.1 400")
+                let .Err(err) = completed else { fail invalid() }
+                assert err.message.contains("HTTP 400, invalid_grant, code_expired")
+                for secret in ["second-code", verifier] {
+                    assert !err.message.contains(secret) && !final_reply.contains(secret)
+                }
+            }
+            let fixture = FixtureControl.snapshot()
+            assert count_requests(fixture, "$ISSUER/api/accounts/oauth/token") == before + 2
+            for http in fixture.http {
+                if http.starts_with("url = \"$ISSUER/api/accounts/oauth/token\"") {
+                    assert http.contains("client_id=fixture-client")
+                }
+            }
+            assert load_store(root)?.sessions.is_empty() && !fixture.unexpected
+        }
+    }
+}
