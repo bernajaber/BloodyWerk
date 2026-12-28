@@ -29,6 +29,12 @@ On macOS, [voice input](../../docs/voice.md) requires activation in Settings and
 | `--snapshot FILE.png` | Run the smoke check and save the window image. Linux uses an offscreen surface for this option. |
 | `--offscreen-snapshot FILE.png` | Run the same startup check in a headless window and save the result. |
 
+## Window position
+
+On a normal launch, the desktop starts at 1280 × 820 logical points or restores the last window from `window-bounds.json` in the local profile. On Apple Silicon, the desktop keeps windows spanning connected displays, fits a stranded window into the nearest available work area and restores the last zoom choice. Minimizing or entering full screen leaves the previous normal frame intact. Smoke and snapshot modes ignore this file.
+
+Other hosts restore the size and use the active display’s work area. Positioning depends on the window manager, and native zoom restoration and multi-display detection currently require Apple Silicon. A missing, invalid or read-only state file never prevents the app from opening or closing.
+
 ## Keyboard, voice and suggested prompts
 
 Open **Settings → Keyboard shortcuts → Keyboard map** to search key combinations or choose a keyboard layout. On macOS and Linux, enable **Vim-style navigation** under **Appearance and mods → Keymap**. Press Escape in the composer for normal mode. Press **g** then **t** to change tabs, **Space** twice for the command palette or **i** to write.
