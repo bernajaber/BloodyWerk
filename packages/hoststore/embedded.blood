@@ -1,0 +1,126 @@
+/// Launch only an explicitly prepared cluster. The controller owns the
+/// child handle for its entire lifetime. A pidfile can identify an old
+/// owner but cannot authorize a signal to an unrelated process.
+namespace hoststore
+
+priv struct Launch {
+    root: str,
+    program: str,
+    certificate: str,
+    key: str,
+    port: u16,
+}
+
+pub linear struct EmbeddedServer {
+    priv spec: Launch,
+    priv child: std.sys.IoChild,
+}
+
+pub fn EmbeddedServer.pid(server: EmbeddedServer) -> u64 { server.child.pid().to_u64() }
+
+priv fn unavailable() -> Failure { problem("The embedded PostgreSQL server did not become ready.") }
+
+priv fn prepared(spec: Launch) needs { std.sys.Fs } fails { Failure } {
+    let root = spec.root
+    let data = "$root/data"
+    if std.os.windows() || !std.path.is_abs(root) || !std.path.is_abs(spec.program) ||
+       !spec.program.ends_with("/postgres") || !std.path.is_abs(spec.certificate) ||
+       !std.path.is_abs(spec.key) || spec.port == 0 || spec.port == 5432 ||
+       (std.sys.Fs.resolve(root) ?? "") != root || (std.sys.Fs.resolve(data) ?? "") != data ||
+       text_file("$data/PG_VERSION",64)?.is_none() { fail unavailable() }
+    check_cluster(data)?
+    let dir = std.sys.Fs.stat(data) catch { _ => fail unavailable() }
+    let key = std.sys.Fs.stat(spec.key) catch { _ => fail unavailable() }
+    if dir.kind != .Dir || (dir.mode & 0o077) != 0 ||
+       key.kind != .File || key.nlink != 1 || (key.mode & 0o077) != 0 { fail unavailable() }
+}
+
+priv fn server_command(spec: Launch) -> std.sys.Command {
+    let root = spec.root
+    let cmd = std.sys.command(spec.program)
+    cmd.cwd = root.clone()
+    cmd.args = [
+        "-D", "$root/data", "-h", "127.0.0.1", "-p", "${spec.port}", "-c", "unix_socket_directories=",
+        "-c", "ssl=on", "-c", "ssl_key_file=${spec.key}", "-c", "ssl_cert_file=${spec.certificate}",
+        "-c", "max_connections=16", "-c", "shared_buffers=8MB"
+    ]
+    cmd.env = .Some(["LC_ALL=C", "PATH=/usr/bin:/bin", "HOME=$root", "TMPDIR=$root"])
+    cmd
+}
+
+priv fn owns_ready_server(spec: Launch, pid: u64) -> bool needs { std.sys.Fs } fails { Failure } {
+    let data = "${spec.root}/data"
+    let .Some(raw) = lock_text("$data/postmaster.pid")? else { return false }
+    let lines = raw.split("\n")
+    lines.len() >= 8 && lines[0] == "$pid" && lines[1] == data && lines[3] == "${spec.port}" &&
+        lines[5] == "127.0.0.1" && lines[7].trim() == "ready"
+}
+
+priv fn spawn_prepared(spec: Launch) -> EmbeddedServer
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure }
+{
+    let data = "${spec.root}/data"
+    if lock_text("$data/postmaster.pid")?.is_some() {
+        fail Failure { code:"Busy", message:"The local database is already in use or requires lock recovery." }
+    }
+    let child = std.sys.spawn_io(server_command(spec), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    }) catch { _ => fail unavailable() }
+    errdefer child.abort()
+    let until = std.sys.Clock.now().saturating_add(15_000_000_000)
+    while std.sys.Clock.now() < until {
+        if !((try child.try_wait()) is .Ok(.None)) { fail unavailable() }
+        if owns_ready_server(spec, child.pid().to_u64())? {
+            return EmbeddedServer { spec: spec.clone(), child: move child }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail unavailable()
+}
+
+priv fn launch_lock(spec: Launch) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Failure } {
+    prepared(spec)?
+    std.sys.Fs.lock_path("${spec.root}/data.startup-lock") catch { _ => fail disk_error() }
+}
+
+/// The caller supplies a private root with a prepared PostgreSQL 17 data
+/// directory and server certificate. This never initializes a missing one.
+pub fn launch_embedded(root: str, program: str, certificate: str, key: str, db: Database) -> EmbeddedServer
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure }
+{
+    let spec = Launch { root: root.clone(), program: program.clone(), certificate: certificate.clone(), key: key.clone(), port: db.port }
+    let guard = launch_lock(spec)?
+    defer guard.release()
+    spawn_prepared(spec)?
+}
+
+priv fn stop_owned(move child: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    defer child.abort()
+    if !((try child.try_wait()) is .Ok(.None)) { return false }
+    let pid = child.pid().to_u64()
+    if pid <= 1 { return false }
+    // PostgreSQL fast shutdown. The PID is taken solely from the unreaped
+    // child handle. A timeout falls back to aborting that handle.
+    std.sys.Process.kill(pid,std.os.SIGINT) catch { _ => return false }
+    (try child.wait_within(10_000_000_000)) is .Ok(.Some(.Code(0)))
+}
+
+pub fn EmbeddedServer.stop(move server: EmbeddedServer) -> bool needs { std.sys.Process } {
+    let EmbeddedServer { child, .. } = move server
+    stop_owned(move child)
+}
+
+/// A new host worker may reclaim a server still owned by its supervisor.
+/// A process with no retained child handle is never stopped automatically.
+pub fn EmbeddedServer.restart(move server: EmbeddedServer) -> (EmbeddedServer,str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure }
+{
+    let pid = server.pid()
+    let EmbeddedServer { spec, child } = move server
+    let guard = launch_lock(spec) catch { e => { let _ = stop_owned(move child); fail e } }
+    defer guard.release()
+    let verified = owns_ready_server(spec,pid) ?? false
+    if !stop_owned(move child) || !verified { fail problem("Cannot restart the local PostgreSQL server.") }
+    let next = spawn_prepared(spec)?
+    (move next, "stopping orphaned postgres (pid $pid)")
+}

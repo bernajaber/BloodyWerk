@@ -1,0 +1,227 @@
+namespace host
+
+priv struct RegistryTrace {
+    now: u64 = 0
+    interval: u64 = 0
+    timer: str = ""
+    downloads: Vec<str> = []
+    forced: Vec<bool> = []
+    discovery: Vec<str> = []
+    registrations: Vec<PickerRegistration> = []
+    pushes: Vec<str> = []
+    canceled: Vec<str> = []
+}
+
+priv service RegistryProbe {
+    fn trace() -> RegistryTrace
+    fn at(value: u64)
+}
+
+priv layer RegistryShell: HostCatalogJobs, RegistryProbe {
+    let state: std.sync.Mutex<RegistryTrace> = std.sync.Mutex.new(RegistryTrace {})
+    fn trace() -> RegistryTrace { state.with { s => s.clone() } }
+    fn now_ms() -> u64 { state.with { s => s.now } }
+    fn at(value: u64) { state.with { s => s.now = value } }
+    fn submit(job: CatalogJob) {
+        state.with { mut s =>
+            match job {
+                .Every { ticket, interval_ms } => { s.timer = ticket.clone(); s.interval = interval_ms }
+                .Download { ticket, force } => { s.downloads.push(ticket.clone()); s.forced.push(force) }
+                .Discover { ticket, picker } => { s.discovery.push(ticket.clone()); s.registrations.push(picker.clone()) }
+                .Cancel(ticket) => s.canceled.push(ticket.clone())
+                .SettingsChanged(frame) => s.pushes.push(frame.clone())
+            }
+        }
+    }
+}
+
+priv fn registry_fixture(provider: str, ids: Vec<str>) -> str {
+    let entries: Vec<str> = []
+    for id in ids {
+        let limit = r#"{"context":200000,"output":8192}"#
+        entries.push("\"$id\":{\"id\":\"$id\",\"name\":\"$id\",\"tool_call\":true,\"limit\":$limit}")
+    }
+    let models = "{${std.text.join(entries,",")}}"
+    let env = if provider == "openai" { "OPENAI_API_KEY" } else { "ANTHROPIC_API_KEY" }
+    "{\"$provider\":{\"id\":\"$provider\",\"name\":\"$provider\",\"npm\":\"@ai-sdk/$provider\",\"env\":[\"$env\"],\"models\":$models}}"
+}
+
+priv fn read_registry(mut built: CatalogHost, method: str = "getCatalog") -> str
+    needs { Services, HostLifecycle } fails { BootError } {
+    let client = protocol.RpcPeer.new()
+    let .Ok(frame) = client.begin(method) else { fail BootError { message: "Closed client." } }
+    let .Reply { result,.. } = client.receive(built.receive(frame)) else { fail BootError { message: "No reply." } }
+    let .Ok(value) = result else { fail BootError { message: "Invalid catalog." } }
+    value.clone()
+}
+
+test "Periodic catalog refresh forces a new registry, pushes the current settings and cancels its timer" {
+    provide { GitTestHost, BootShell(false) } {
+        let tmp = std.r#test.TempDir.with_prefix("werk-registry-interval")?
+        defer tmp.close_quiet()
+        let options = portable_options(isolated_home(tmp.path())?)
+        provide { RegistryShell } {
+            RegistryProbe.at(bw.now())
+            let host = boot_catalog_host(options,CatalogOptions { interval_ms: 123_456 })?
+            let boot = RegistryProbe.trace()
+            assert boot.interval == 123_456 && !boot.timer.is_empty() && boot.forced == [false]
+            assert !host.catalog_timer("other") && !host.catalog_timer(boot.timer)
+            let first = registry_fixture("anthropic",["claude-test-1"])
+            assert !host.registry_ready("wrong-ticket",.Some(first.clone()))
+            assert host.registry_ready(boot.downloads[0],.Some(first.clone()))
+            assert read_registry(mut host)?.contains("claude-test-1")
+            assert host.catalog_timer(boot.timer)
+            let tick = RegistryProbe.trace()
+            assert tick.forced == [false,true] && tick.downloads[0] != tick.downloads[1]
+            assert !host.registry_ready(boot.downloads[0],.Some(first))
+            let second = registry_fixture("anthropic",["claude-test-2"])
+            assert host.registry_ready(tick.downloads[1],.Some(second))
+            let view = read_registry(mut host)?
+            assert view.contains("claude-test-2") && !view.contains("claude-test-1")
+            let pushes = RegistryProbe.trace().pushes
+            assert pushes.len() == 2
+            let client = protocol.RpcPeer.new()
+            let .Pushed(event) = client.receive(pushes[1]) else { fail BootError { message: "Missing settings update." } }
+            assert event.name == "settingsChanged" && event.payload == read_registry(mut host,"getSettings")?
+            assert host.dispose(100) && host.dispose(100) && !host.catalog_timer(boot.timer)
+            assert RegistryProbe.trace().canceled == [boot.timer] && BootProbe.trace().closes == 1
+        }
+    }
+}
+
+test "Window focus and resume respect freshness and retry delay before refreshing account model labels" {
+    provide { GitTestHost, BootShell(false) } {
+        let tmp = std.r#test.TempDir.with_prefix("werk-registry-focus")?
+        defer tmp.close_quiet()
+        let options = portable_options(isolated_home(tmp.path())?)
+        let account = PickerRegistration { id: "account-a", provider: .ChatGPT }
+        let initial = registry_fixture("openai",["gpt-5.4"])
+        let updated = registry_fixture("openai",["gpt-5.4","gpt-5.5","hidden"])
+        let list = r#"{"data":[{"id":"gpt-5.4"},{"id":"gpt-5.5"},{"id":"hidden","visibility":"hidden"},{"id":"absent"}]}"#
+        provide { RegistryShell } {
+            RegistryProbe.at(bw.now())
+            let host = boot_catalog_host(options,CatalogOptions { pickers: [account] })?
+            let boot = RegistryProbe.trace()
+            assert boot.interval == 21_600_000 && boot.downloads.len() == 1
+            assert host.registry_ready(boot.downloads[0],.Some(initial))
+            let first = RegistryProbe.trace()
+            assert first.registrations[0].id == "account-a" && first.registrations[0].provider == .ChatGPT
+            assert host.picker_ready(first.discovery[0],.ChatGPT(list.clone()))
+            assert host.picker_models("account-a") == ["chatgpt-subscription/gpt-5.4"]
+            assert host.picker_models("account-b").is_empty()
+            RegistryProbe.at(boot.now + 5 * 3_600_000)
+            assert !host.window_focus(true) && RegistryProbe.trace().downloads.len() == 1
+            let late = boot.now + 6 * 3_600_000 + 1_800_000
+            RegistryProbe.at(late)
+            assert !host.window_focus(false) && host.window_focus(true) && !host.resume()
+            let attempt = RegistryProbe.trace()
+            assert attempt.forced == [false,true] && !host.registry_ready(attempt.downloads[1],.None)
+            assert !host.window_focus(true) && RegistryProbe.trace().discovery.len() == 1
+            RegistryProbe.at(late + 299_999)
+            assert !host.resume() && read_registry(mut host)?.contains("gpt-5.4")
+            RegistryProbe.at(late + 6 * 60_000)
+            assert host.resume()
+            let retried = RegistryProbe.trace()
+            assert retried.forced == [false,true,true] && host.registry_ready(retried.downloads[2],.Some(updated))
+            let next = RegistryProbe.trace()
+            assert next.discovery.len() == 2 && !host.picker_ready(first.discovery[0],.Offline)
+            assert host.picker_ready(next.discovery[1],.ChatGPT(list))
+            let ids = host.picker_models("account-a")
+            assert ids.len() == 2 && ids.contains("chatgpt-subscription/gpt-5.4") && ids.contains("chatgpt-subscription/gpt-5.5")
+            assert bw.items(bw.raw(read_registry(mut host,"getSettings")?,"credentials")).is_empty()
+            assert host.dispose(100)
+        }
+    }
+}
+
+
+priv layer CatalogPickerTranscript(rows: str): models.ClaudeTranscript {
+    fn canceled() -> bool { false }
+    fn terminate() {}
+    fn read(step: models.ClaudeRead) -> models.ClaudeCapture {
+        if step.phase != .Picker || !step.close_stdin || bw.text(bw.raw(step.input,"request"),"subtype") != "initialize" {
+            return models.ClaudeCapture { code: 1 }
+        }
+        let response = "{\"type\":\"control_response\",\"response\":{\"response\":{\"models\":$rows}}}\n"
+        models.ClaudeCapture { stdout: response }
+    }
+}
+
+priv fn picker_fixture(rows: str) -> PickerReply {
+    provide { CatalogPickerTranscript(rows) } {
+        let .Some(items) = models.read_claude_picker("{}") else { return .Offline }
+        .Claude(items)
+    }
+}
+
+test "A fresh registry on relaunch still checks the Claude picker without downloading the registry again" {
+    provide { GitTestHost, BootShell(false) } {
+        let tmp = std.r#test.TempDir.with_prefix("werk-registry-restart")?
+        defer tmp.close_quiet()
+        let options = portable_options(isolated_home(tmp.path())?)
+        let account = PickerRegistration { id: "account-a", provider: .Claude }
+        let policy = CatalogOptions { pickers: [account] }
+        let catalog = registry_fixture("anthropic",["claude-opus-5-5","claude-opus-5-6"])
+        provide { RegistryShell } {
+            RegistryProbe.at(bw.now())
+            let first = boot_catalog_host(options,policy)?
+            let boot = RegistryProbe.trace()
+            assert first.registry_ready(boot.downloads[0],.Some(catalog))
+            let earlier = RegistryProbe.trace().discovery[0].clone()
+            assert first.picker_ready(earlier,picker_fixture(r#"[{"value":"claude-opus-5-5"}]"#))
+            assert first.picker_models("account-a") == ["claude-subscription/claude-opus-5-5"]
+            assert first.dispose(100)
+            let second = boot_catalog_host(options,policy)?
+            let next = RegistryProbe.trace()
+            assert next.downloads.len() == 1 && next.discovery.len() == 2
+            assert next.registrations[1].provider == .Claude && next.registrations[1].id == "account-a"
+            assert next.discovery[1] != earlier && !second.picker_ready(earlier,.Offline)
+            let rows = r#"[{"value":"claude-opus-5-5"},{"value":"claude-opus-5-6"}]"#
+            assert second.picker_ready(next.discovery[1],picker_fixture(rows))
+            let ids = second.picker_models("account-a")
+            assert ids.len() == 2 && ids.contains("claude-subscription/claude-opus-5-6")
+            assert !read_registry(mut second,"getSettings")?.contains("claude-subscription")
+            assert second.dispose(100) && BootProbe.trace().closes == 2
+        }
+    }
+}
+
+test "Catalog callbacks reject stale work, preserve a failed picker and skip ephemeral account discovery" {
+    provide { GitTestHost, BootShell(false) } {
+        let tmp = std.r#test.TempDir.with_prefix("werk-registry-dispose")?
+        defer tmp.close_quiet()
+        let options = portable_options(isolated_home(tmp.path())?)
+        let item = PickerRegistration { id: "chat", provider: .ChatGPT }
+        let policy = CatalogOptions { pickers: [item.clone()] }
+        let catalog = registry_fixture("openai",["gpt-5.4"])
+        provide { RegistryShell } {
+            RegistryProbe.at(bw.now())
+            let first = boot_catalog_host(options,policy)?
+            let boot = RegistryProbe.trace()
+            assert first.registry_ready(boot.downloads[0],.Some(catalog.clone()))
+            let saved = read_registry(mut first)?
+            let offered = PickerReply.ChatGPT(r#"{"data":[{"id":"gpt-5.4"}]}"#)
+            assert first.picker_ready(RegistryProbe.trace().discovery[0],offered)
+            assert first.catalog_timer(boot.timer)
+            assert !first.registry_ready(RegistryProbe.trace().downloads[1],.Some("{"))
+            assert read_registry(mut first)? == saved && RegistryProbe.trace().discovery.len() == 1
+            assert first.catalog_timer(boot.timer)
+            assert first.registry_ready(RegistryProbe.trace().downloads[2],.Some(catalog.clone()))
+            assert !first.picker_ready(RegistryProbe.trace().discovery[1],.Offline)
+            assert first.picker_models("chat") == ["chatgpt-subscription/gpt-5.4"]
+            assert first.catalog_timer(boot.timer)
+            let hold = RegistryProbe.trace().downloads[3].clone()
+            assert first.dispose(100) && !first.registry_ready(hold,.Some(catalog))
+            assert RegistryProbe.trace().canceled == [boot.timer,hold] && first.picker_models("chat").is_empty()
+            let temp = boot_catalog_host(options,CatalogOptions { pickers: [item.clone()], ephemeral: true, interval_ms: 0 })?
+            assert !temp.catalog_timer("") && !temp.resume() && RegistryProbe.trace().discovery.len() == 2
+            assert temp.dispose(100)
+            let last = boot_catalog_host(options,policy)?
+            let check = RegistryProbe.trace().discovery[2].clone()
+            assert last.dispose(100) && RegistryProbe.trace().canceled.contains(check)
+            assert !last.picker_ready(check,.Offline)
+            let duplicate = CatalogOptions { pickers: [item.clone(),item] }
+            assert (try boot_catalog_host(options,duplicate)).is_err() && BootProbe.trace().closes == 4
+        }
+    }
+}

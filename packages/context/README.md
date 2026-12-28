@@ -36,6 +36,8 @@ Objects and arrays cross the package boundary as raw JSON in `str`. Plain text, 
 
 `thread_history(events, root, thread_id)` returns the same array with available stored IDs restored. It processes surviving files newest first, with at most 50 attempts and 20 MiB of reads for the whole replay. It never reopens a historical workspace path. Missing, invalid or over-budget files retain a note. An invalid root or thread ID falls back to plain replay.
 
+SDK tools can pass a successful result and up to eight images to `core.tool_result_with_images`. Supply the exact authorized call and a trusted store callback that saves the batch atomically and returns distinct attachment IDs in order. Select `ToolImageOptions.image_input` from the model's capabilities. Text-only models receive an omission note and skip storage. An optional `model_prefix` of up to 4,096 bytes accompanies the model text and stays out of the public event. The tool owns the image bytes and MIME types. The encoded batch limit is 5,000,000 bytes. A rejected batch leaves the call open. Both pending and committed messages keep only references. Use `resolve_media(messages, options, read)` with a reader scoped to the same store to obtain the transient model request. The host file adapter still checks each file signature before publishing it.
+
 `last_assistant_text(messages)` joins the most recent answer and adjacent plain assistant prefixes after a stream recovery. `truncate_middle(text, cap: u64)` caps UTF-8 bytes safely while keeping diagnostic headers and tails when space permits.
 
 ### Budget and compaction

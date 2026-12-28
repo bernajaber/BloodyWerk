@@ -1,0 +1,294 @@
+namespace hoststore
+
+priv const START: u64 = 1_700_000_000_000
+
+/// Persist a completed turn through both record and log interfaces.
+priv fn save_turn(store: Storage, id: str, prompt: str, reply: str, now: u64, project: str = "demo")
+    needs { std.sys.Host } fails { Failure }
+{
+    let records = open_records(store)?
+    let project_found = false
+    for item in records.rows("projects") { if bw.text(item,"id") == project { project_found = true } }
+    let changes: Vec<RecordChange> = []
+    if !project_found {
+        let row = "{\"id\":${bw.q(project)},\"name\":\"demo\",\"sources\":[]}"
+        changes.push(RecordChange { kind:"projects", upsert:[row] })
+    }
+    let row = "{\"id\":${bw.q(id)},\"projectId\":${bw.q(project)},\"updatedAt\":$now}"
+    changes.push(RecordChange { kind:"threads", upsert:[row] })
+    records.commit(changes)?
+    let log = thread_log(store)
+    log.write(id,ThreadData {
+        history: ["{\"role\":\"user\",\"content\":${bw.q(prompt)}}", "{\"role\":\"assistant\",\"content\":${bw.q(reply)}}"],
+        events: [
+            "{\"type\":\"turn.started\",\"sessionId\":${bw.q(id)},\"seq\":0,\"text\":${bw.q(prompt)}}",
+            "{\"type\":\"assistant.delta\",\"sessionId\":${bw.q(id)},\"seq\":1,\"text\":${bw.q(reply)}}",
+            "{\"type\":\"turn.finished\",\"sessionId\":${bw.q(id)},\"seq\":2,\"status\":\"completed\"}"
+        ]
+    },now)?
+}
+
+priv fn assert_turn(store: Storage,id: str,reply: str) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let log = thread_log(store)
+    let saved = log.read(id)?
+    assert saved.events.len() == 3 && bw.text(saved.events[1],"text") == reply
+    assert bw.text(saved.events[2],"type") == "turn.finished" && bw.text(saved.events[2],"status") == "completed"
+    assert saved.history.len() == 2 && bw.text(saved.history[1],"content") == reply
+    let records = open_records(store)?
+    let project = ""
+    for row in records.rows("threads") { if bw.text(row,"id") == id { project = bw.text(row,"projectId") } }
+    let found = false
+    for row in records.rows("projects") { if bw.text(row,"id") == project { found = true } }
+    assert !project.is_empty() && found
+}
+
+priv fn manifest_path(store: Storage, id: str) -> str fails { Failure } {
+    let root = match store.backend { .Files(path) => path.clone(), .Postgres(_) => fail problem("Expected a file source.") }
+    "$root/${storage_key(id)?}.head"
+}
+
+priv fn check_roundtrip(p: Profile, mode: Mode) needs { std.sys.Host, std.r#test.Asserts } fails { Failure, std.sys.IoError, std.Malformed } {
+    let initial = p.open(false,START)?
+    assert initial.mode == .Files && initial.direction.is_none()
+    save_turn(initial.store,"one","first on files","re: first on files",START+1)?
+    let index = manifest_path(initial.store,RECORD_KEY)?
+    let log = manifest_path(initial.store,"t/one")?
+    let before_index = std.sys.Fs.read_text(index)?
+    let before_log = std.sys.Fs.read_text(log)?
+    let first = p.open(true,START+2)?
+    assert first.mode == mode && first.direction == .Some(.Import)
+    assert first.copied.records > 0 && first.copied.threads == 1 && p.in_use()?
+    assert_turn(first.store,"one","re: first on files")?
+    let second = p.open(true,START+3)?
+    assert second.direction.is_none()
+    save_turn(second.store,"two","second on database","re: second on database",START+4)?
+    second.store.write_document("settings.json",r#"{"policy":"ask"}"#)?
+    assert std.sys.Fs.read_text(index)? == before_index && std.sys.Fs.read_text(log)? == before_log
+    assert !std.sys.Fs.exists(manifest_path(initial.store,"t/two")?)?
+    assert bw.text(std.sys.Fs.read_text("${p.dir}/settings.json")?,"policy") == "ask"
+    let back = p.open(false,START+5)?
+    assert back.mode == .Files && back.direction == .Some(.Export) && !p.in_use()?
+    assert back.store.document("settings.json")? == .Some(r#"{"policy":"ask"}"#)
+    assert_turn(back.store,"two","re: second on database")?
+    assert_turn(back.store,"one","re: first on files")?
+    assert_turn(second.store,"two","re: second on database")?
+}
+
+priv fn check_active_wins(p: Profile) needs { std.sys.Host, std.r#test.Asserts } fails { Failure, std.sys.IoError } {
+    let flat = p.open(false,START)?
+    let first = p.open(true,START+1)?
+    save_turn(first.store,"t","saved in database","re: saved in database",START+2)?
+    assert p.in_use()?
+    save_turn(flat.store,"t","newer file","stale file reply",START+3)?
+    let reopened = p.open(true,START+4)?
+    assert reopened.direction.is_none() && p.in_use()?
+    assert !std.sys.Fs.exists("${p.dir}/database/set-aside")?
+    assert_turn(reopened.store,"t","re: saved in database")?
+}
+
+priv fn check_reimport(p: Profile) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let first = p.open(true,START)?
+    save_turn(first.store,"gone","only in db","re: only in db",START+1)?
+    let off = p.open(false,START+2)?
+    let rows = open_records(off.store)?
+    assert rows.rows("threads").len() == 1
+    rows.commit([RecordChange { kind:"threads", remove:["gone"] }])?
+    let log = thread_log(off.store)
+    log.remove("gone")?
+    let on = p.open(true,START+3)?
+    assert on.direction == .Some(.Import) && open_records(on.store)?.rows("threads").is_empty()
+    let fresh = thread_log(on.store)
+    assert fresh.read("gone")? == ThreadData {}
+}
+
+priv fn check_retry(p: Profile) needs { std.sys.Host, std.r#test.Asserts } fails { Failure, std.sys.IoError } {
+    let flat = p.open(false,START)?
+    save_turn(flat.store,"flat","from flat files","re: from flat files",START+1)?
+    let partial = p.open(true,START+2)?
+    save_turn(partial.store,"partial","interrupted","partial data",START+3)?
+    std.sys.Fs.remove("${p.dir}/database/in-use")?
+    assert !p.in_use()?
+    let retried = p.open(true,START+4)?
+    assert retried.direction == .Some(.Import) && p.in_use()?
+    assert_turn(retried.store,"flat","re: from flat files")?
+    let log = thread_log(retried.store)
+    assert log.version("partial")? == 0
+}
+
+priv fn set_aside(p: Profile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${p.dir}/database"
+    std.sys.Fs.rename("$dir/active","$dir/set-aside")?
+    std.sys.Fs.remove("$dir/in-use")?
+}
+
+test "Storage selection copies completed turns both ways and mirrors settings while files remain intact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("profile-roundtrip")?
+        defer tmp.close_quiet()
+        check_roundtrip(profile(tmp.path(),"local",.Archive)?,.Archive)?
+    }
+}
+
+test "An active store remains authoritative when newer flat file rows appear" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("profile-active")?
+        defer tmp.close_quiet()
+        check_active_wins(profile(tmp.path(),"local",.Archive)?)?
+    }
+}
+
+test "Selecting the database again respects a thread deleted while the files were active" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("profile-reimport")?
+        defer tmp.close_quiet()
+        check_reimport(profile(tmp.path(),"local",.Archive)?)?
+    }
+}
+
+test "A newer set aside volume and JSON activation marker restore exactly once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("profile-restore")?
+        defer tmp.close_quiet()
+        let p = profile(tmp.path(),"local",.Archive)?
+        let dir = "${p.dir}/database"
+        save_turn(p.open(false,START)?.store,"old","stale flat-file thread","old reply",START+1)?
+        save_turn(p.open(true,START+2)?.store,"new","real recent work","re: real recent work",START+3)?
+        set_aside(p)?
+        assert p.open(true,START+4)?.direction == .Some(.Import)
+        let mark = "{\"at\":${bw.q(profile_time(START+5)?)},\"files\":{\"mtimeMs\":123,\"size\":45}}\n"
+        assert bw.save("$dir/in-use",mark)
+        let recovered = p.open(true,START+6)?
+        assert !std.sys.Fs.exists("$dir/set-aside")? && std.sys.Fs.exists("$dir/replaced")?
+        let result = std.sys.Fs.read_text("$dir/set-aside-checked")?
+        assert result.starts_with("restored ")
+        assert_turn(recovered.store,"new","re: real recent work")?
+        let second = p.open(true,START+7)?
+        assert second.direction.is_none() && std.sys.Fs.read_text("$dir/set-aside-checked")? == result
+        assert_turn(second.store,"new","re: real recent work")?
+    }
+}
+
+test "An empty reimport recovers the surviving populated archive and keeps a backup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("profile-empty")?
+        defer tmp.close_quiet()
+        let p = profile(tmp.path(),"local",.Archive)?
+        let dir = "${p.dir}/database"
+        save_turn(p.open(true,START)?.store,"new","important work","re: important work",START+1)?
+        set_aside(p)?
+        let empty = p.open(true,START+2)?
+        assert open_records(empty.store)?.rows("threads").is_empty()
+        let recovered = p.open(true,START+3)?
+        assert !std.sys.Fs.exists("$dir/set-aside")? && std.sys.Fs.exists("$dir/replaced")?
+        assert_turn(recovered.store,"new","re: important work")?
+    }
+}
+
+test "Set aside recovery keeps newer created threads along with their project rows logs and journal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("profile-merge")?
+        defer tmp.close_quiet()
+        let p = profile(tmp.path(),"local",.Archive)?
+        let dir = "${p.dir}/database"
+        save_turn(p.open(false,START)?.store,"old","stale flat-file thread","old reply",START+1)?
+        save_turn(p.open(true,START+2)?.store,"lost","real work before update","re: real work before update",START+3)?
+        set_aside(p)?
+        let current = p.open(true,START+4)?
+        save_turn(current.store,"recent","created while broken","re: created while broken",START+5,"another")?
+        let log = thread_log(current.store)
+        log.append_journal("recent",r#"{"seq":9}"#)?
+        let recovered = p.open(true,START+6)?
+        assert !std.sys.Fs.exists("$dir/set-aside")? && std.sys.Fs.exists("$dir/replaced")?
+        assert std.sys.Fs.read_text("$dir/set-aside-checked")?.starts_with("restored:merged=1 ")
+        assert_turn(recovered.store,"lost","re: real work before update")?
+        assert_turn(recovered.store,"recent","re: created while broken")?
+        let restarted = thread_log(recovered.store)
+        assert restarted.journal("recent")? == [r#"{"seq":9}"#]
+    }
+}
+
+test "An older set aside volume stays untouched when the active volume predates the marker but is newer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("profile-newer")?
+        defer tmp.close_quiet()
+        let p = profile(tmp.path(),"local",.Archive)?
+        let dir = "${p.dir}/database"
+        save_turn(p.open(true,START)?.store,"old","weeks-old set-aside","old reply",START+1)?
+        set_aside(p)?
+        let current = p.open(true,START+2)?
+        save_turn(current.store,"new","newer live pg","re: newer live pg",START+3)?
+        assert bw.save("$dir/in-use","${profile_time(START+60000)?}\n")
+        let reopened = p.open(true,START+4)?
+        assert std.sys.Fs.exists("$dir/set-aside")? && !std.sys.Fs.exists("$dir/replaced")?
+        assert std.sys.Fs.read_text("$dir/set-aside-checked")?.starts_with("skipped:pg-newer ")
+        assert_turn(reopened.store,"new","re: newer live pg")?
+    }
+}
+
+test "Missing active storage after a directory swap crash is restored from a valid set aside" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("profile-crash")?
+        defer tmp.close_quiet()
+        let p = profile(tmp.path(),"local",.Archive)?
+        let dir = "${p.dir}/database"
+        save_turn(p.open(true,START)?.store,"saved","survived crash","re: survived crash",START+1)?
+        std.sys.Fs.rename("$dir/active","$dir/set-aside")?
+        let reopened = p.open(true,START+2)?
+        assert !std.sys.Fs.exists("$dir/set-aside")?
+        assert std.sys.Fs.read_text("$dir/set-aside-checked")?.starts_with("restored:missing-pg ")
+        assert_turn(reopened.store,"saved","re: survived crash")?
+    }
+}
+
+test "An unreadable set aside folder leaves the active volume intact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("profile-unreadable")?
+        defer tmp.close_quiet()
+        let p = profile(tmp.path(),"local",.Archive)?
+        let dir = "${p.dir}/database"
+        save_turn(p.open(true,START)?.store,"live","live database work","re: live database work",START+1)?
+        std.sys.Fs.make_dir_all("$dir/set-aside")?
+        assert bw.save("$dir/set-aside/archive-format","invalid")
+        let reopened = p.open(true,START+2)?
+        assert std.sys.Fs.read_text("$dir/set-aside-checked")?.starts_with("skipped:unreadable ")
+        assert !std.sys.Fs.exists("$dir/replaced")?
+        assert_turn(reopened.store,"live","re: live database work")?
+    }
+}
+
+test "An interrupted first import without an activation marker retries from flat files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("profile-retry")?
+        defer tmp.close_quiet()
+        check_retry(profile(tmp.path(),"local",.Archive)?)?
+    }
+}
+
+test "PostgreSQL profile bindings separate local endpoints and accounts and survive password rotation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("profile-bound")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let base = loopback("$root/psql",49111,"app","user_role","fake-one","$root/ca.crt","one")?
+        let first = profile(root,"one",.Database(base.clone()))?
+        let local = first.open(false,START)?
+        local.store.write_document("draft.json",r#"{"server":1}"#)?
+        assert (try profile(root,"two",.Database(base.clone()))).is_err()
+
+        let moved = base.clone()
+        moved.port = 49112
+        let second = profile(root,"one",.Database(moved))?
+        let other = base.clone()
+        other.account = "two"
+        let third = profile(root,"two",.Database(other))?
+        let renewed = base.clone()
+        renewed.password = "fake-two"
+        let same = profile(root,"one",.Database(renewed))?
+        let second_view = second.open(false,START+1)?
+        let third_view = third.open(false,START+1)?
+        let original = same.open(false,START+1)?
+        assert second_view.store.document("draft.json")?.is_none()
+        assert third_view.store.document("draft.json")?.is_none()
+        assert original.store.document("draft.json")? == .Some(r#"{"server":1}"#)
+    }
+}

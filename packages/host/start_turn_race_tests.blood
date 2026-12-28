@@ -19,24 +19,31 @@ priv struct StartingTurn {
     reply: str = "",
 }
 
-/// The first turn owns its run lock but cannot resolve the selected checkout
-/// until the test releases the workspace lock. At this point there is no
-/// provider request or turn.started event to observe.
-priv fn race_preflight(h: Home, id: str, duplicate: str) -> StartingTurn needs { Runtime } {
-    let result = StartingTurn {}
-    let deadline = std.sys.Clock.now() + 5_000_000_000
-    while std.sys.Clock.now() < deadline && !race_held(h, id) {
-        std.sys.Clock.sleep(std.time.millis(1))
+/// Hold the first real acquisition before the guard is returned to the host.
+/// Only successful locks and releases on this run's actual sentinel count.
+priv layer TurnLeaseTrace(marker: std.sys.FileId, trace: std.sync.Channel<str>, proceed: std.sync.Latch):
+    std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        let selected = std.sys.Fs.stat_fd(fd)?.file_id() == .Some(marker)
+        std.sys.Fs.lock(fd, how)?
+        if !selected { return }
+        if how is .Unlock {
+            let _ = trace.send("release")
+        } else {
+            let _ = trace.send("acquire")
+            if !proceed.wait_timeout(std.time.millis(8_000)) { fail std.sys.io(.TimedOut, "test lease") }
+        }
     }
-    if race_held(h, id) {
-        result.preflight = bw.load(turn_path(h.root, id, "active"), "").is_empty()
-        result.rejected = stream_turn(duplicate, h.root, h.cwd)
-        result.retained = race_held(h, id)
-    }
-    result
+    ..
 }
 
-priv fn race_response(h: Home, id: str, listener: std.os.Fd, mut result: StartingTurn) needs { Services } {
+priv fn race_turn(h: Home, input: str, marker: std.sys.FileId, trace: std.sync.Channel<str>, proceed: std.sync.Latch)
+    -> str needs { Runtime } {
+    provide { TurnLeaseTrace(marker, trace, proceed) } { stream_turn(input, h.root, h.cwd) }
+}
+
+priv fn race_response(h: Home, id: str, listener: std.os.Fd, mut result: StartingTurn, trace: std.sync.Channel<str>)
+    needs { Services } {
     let deadline = std.sys.Clock.now() + 12_000_000_000
     while std.sys.Clock.now() < deadline {
         let fd = std.sys.Net.accept_nonblocking(listener) catch {
@@ -44,7 +51,7 @@ priv fn race_response(h: Home, id: str, listener: std.os.Fd, mut result: Startin
         }
         defer std.sys.Net.close_quiet(move fd)
         result.request = request_body(read_fixture(fd, deadline))
-        result.active = active_marker(h, id) ?? false
+        result.active = (active_marker(h, id) ?? false) && race_held(h, id) && trace.len() == 0
         result.session = selected_session(h, id) ?? "null"
         let _ = try std.sys.Net.set_nonblocking(fd, false)
         let _ = try std.sys.Net.send(fd, text_reply("OK"))
@@ -58,7 +65,7 @@ priv fn still_pending(listener: std.os.Fd) -> bool needs { std.sys.Net } {
     true
 }
 
-test "A second start during checkout resolution cannot release the first turn lease or send a second provider request" {
+test "A second start during lease acquisition cannot release the first guard or send a second provider request" {
     provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
         let temp = std.r#test.TempDir.with_prefix("workspace-local-host")?
         defer temp.close_quiet()
@@ -71,18 +78,31 @@ test "A second start during checkout resolution cannot release the first turn le
             let id = new_thread(h, options)?
             let first = "[${bw.put(options, "threadId", bw.q(id))}]"
             let second = "[${bw.put(turn_options(port, "routine 2"), "threadId", bw.q(id))}]"
-            let gate = std.sys.Fs.open("${h.root}/workspace/lock", .ReadWriteCreateNoFollow)?
-            std.sys.Fs.lock(gate, .Exclusive) catch { e => { std.sys.Fs.close_quiet(move gate); fail e } }
+            let turns = std.path.join(h.root, "turns")
+            std.sys.Fs.make_dir_all(turns)?
+            assert !race_held(h, id)
+            let path = std.path.join(turns, ".$id.run.lock")
+            let .Some(marker) = std.sys.Fs.stat(path)?.file_id() else { fail std.NotFound {} }
+            let trace = std.sync.Channel.unbounded<str>()
+            defer trace.release()
+            let proceed = std.sync.Latch.new(1)
             let result = scope {
-                let turn = fork { stream_turn(first, h.root, h.cwd) }
-                let probe = race_preflight(h, id, second)
-                std.sys.Fs.close_quiet(move gate)
-                race_response(h, id, listener, mut probe)
+                let turn = fork { race_turn(h, first, marker, trace, proceed) }
+                let probe = StartingTurn {}
+                let entered = trace.recv_timeout(5_000_000_000)
+                if entered is .Ok("acquire") {
+                    probe.preflight = race_held(h, id) && bw.load(turn_path(h.root, id, "active"), "").is_empty()
+                    probe.rejected = race_turn(h, second, marker, trace, proceed)
+                    probe.retained = race_held(h, id) && trace.len() == 0
+                }
+                proceed.count_down()
+                race_response(h, id, listener, mut probe, trace)
                 probe.reply = turn.join_ok()
                 probe
             }
+            assert trace.len() == 1 && trace.recv_timeout(1_000_000) is .Ok("release")
             assert result.preflight && result.retained && result.active
-            assert !bw.flag(result.rejected, "ok") && bw.text(result.rejected, "error") == "Another turn is already running in this thread."
+            assert !bw.flag(result.rejected, "ok") && bw.text(result.rejected, "error") == "The agent is still working in this thread."
             assert bw.text(result.session, "status") == "running"
             assert queue_texts(bw.raw(result.session, "events"), "turn.started") == ["routine 1"]
             assert result.request.contains("routine 1") && !result.request.contains("routine 2")
@@ -92,6 +112,51 @@ test "A second start during checkout resolution cannot release the first turn le
             assert bw.text(saved, "status") == "idle"
             assert queue_texts(bw.raw(saved, "events"), "turn.started") == ["routine 1"]
             assert queue_texts(bw.raw(saved, "events"), "turn.finished").len() == 1
+        }
+    }
+}
+
+priv fn thread_lock_error(h: Home, id: str) -> str needs { Services } {
+    let lock = lock_thread(h, id) catch { Problem { message } => return message }
+    std.sys.Fs.Lock.release(move lock)
+    ""
+}
+
+test "A second run lease times out after exactly twenty five milliseconds and leaves the first guard held" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("turn-lease-timeout")?
+        defer temp.close_quiet()
+        let h = isolated_home(temp.path())?
+        provide { std.sys.Clock.Test, std.sys.Env.Empty } {
+            let held = lock_thread(h, "t1")?
+            let reason = thread_lock_error(h, "t1")
+            let elapsed = std.sys.Clock.now()
+            let retained = race_held(h, "t1")
+            std.sys.Fs.Lock.release(move held)
+            assert reason == "The agent is still working in this thread."
+            assert elapsed == 25_000_000 && retained
+            assert thread_lock_error(h, "t1").is_empty() && std.sys.Clock.now() == elapsed
+        }
+    }
+}
+
+test "A broken turn lock path reports storage failure immediately without replacing the obstructing entry" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("turn-lease-path")?
+        defer temp.close_quiet()
+        let h = isolated_home(temp.path())?
+        let turns = std.path.join(h.root, "turns")
+        let bad = std.path.join(turns, ".t1.run.lock")
+        std.sys.write_text(turns, "keep")?
+        provide { std.sys.Clock.Test, std.sys.Env.Empty } {
+            assert thread_lock_error(h, "t1") == "Could not prepare the turn directory."
+            assert std.sys.Fs.read_text(turns)? == "keep"
+            std.sys.Fs.remove(turns)?
+            std.sys.Fs.make_dir_all(bad)?
+            assert thread_lock_error(h, "t1") == "Could not lock this thread."
+            assert std.sys.Fs.stat(bad)?.kind is .Dir
+            assert !std.sys.Fs.exists(turn_path(h.root, "t1", "active"))?
+            assert thread_lock_error(h, "t2").is_empty() && std.sys.Clock.now() == 0
         }
     }
 }

@@ -19,6 +19,8 @@ The `Wire` service carries typed control-plane and toolbox requests. Only `Live`
 
 `RemoteTools` translates a closed set of Git, directory and transfer operations to the guest API. Input to the sandbox shell is quoted argument by argument. The server never executes the shell or opens a path taken from a provider request. `Progress` supplies cancellation checks and bounded startup messages. The server serializes provider mutations with its turn worker. A connection failure may leave an upstream operation already applied.
 
+Direct file operations accept a guest path under the fixed workspace. They reject private names, verify directory components before creating files and refuse to follow a link when reading or replacing a file. A missing guest file returns `ENOENT`. This lets a remote client distinguish an absent file from a deleted machine.
+
 Direct guest jobs require a separate operator opt-in for either buffered or streaming execution. Streaming creates a fresh provider session, checks that each cumulative log extends the last one, and sends only the new text to the requesting client. Cancelling or finishing closes that session with its own cleanup deadline. The account event feed never carries command output. See the [provider API](../../apps/server/API.md#provider-api) for limits.
 
 The private index permits eight machines per account, eight sources per project and 32 linked worktrees per machine. This package currently supports public GitHub SHA-1 repositories, literal branch names and one repository per desktop transfer. It has no live agent setup thread, automatic dependency installation, Git push, interactive PTY, browser automation or automatic secret deployment.

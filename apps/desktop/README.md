@@ -73,7 +73,7 @@ To request follow-up ideas, enable **Prompt suggestions** in Settings and approv
 
 ## Workspace images and unsaved edits
 
-Open **Workspaces**, edit a workspace and select **Workspace settings**. Search icons by name or keyword. For example, “git branch” finds the branch icon and “delete” also finds the trash can. The picker starts with the original 40 workspace icons and shows up to 96 choices per page. Use the arrow buttons to change pages. Older Lucide names still resolve to their current drawings.
+Open **Workspaces**, edit a workspace and select **Workspace settings**. Search icons by name or keyword. For example, “git branch” finds the branch icon and “delete” also finds the trash can. The picker starts with the original 40 workspace icons. Scroll near the bottom to reveal another 96 choices or use the arrow buttons to change pages. With an icon focused, use the arrow keys to move through the grid and press Enter or Space to choose it. Starting a search returns to the top. Older Lucide names still resolve to their current drawings.
 
 Paste an emoji into the search field to use the first emoji in the text. The shuffle button pairs an original icon with a vivid color. You can also choose any of the 16 swatches yourself.
 

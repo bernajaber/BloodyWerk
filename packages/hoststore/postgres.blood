@@ -1,0 +1,131 @@
+/// A single private psql process owns each transaction. Its environment
+/// explicitly names the database, loopback endpoint, CA and login. Only
+/// SQLSTATE and bounded result rows can cross the process boundary.
+namespace hoststore
+
+pub struct Database {
+    priv client: str,
+    priv port: u16,
+    priv name: str,
+    priv role: str,
+    priv password: str,
+    priv ca: str,
+    priv account: str,
+    priv fixture: bool,
+}
+
+priv fn simple_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let ch = id.byte(i)
+        if !std.text.is_ascii_alnum(ch) && ch != '_' && ch != '-' { return false }
+    }
+    true
+}
+
+pub fn loopback(client: str, port: u16, name: str, role: str, password: str, ca: str, account: str) -> Database
+    fails { Failure }
+{
+    let forbidden: Vec<str> = ["postgres","template0","template1"]
+    if !std.path.is_abs(client) || !client.ends_with("/psql") || !std.path.is_abs(ca) ||
+       client.contains("\0") || ca.contains("\0") || password.contains("\0") || password.is_empty() ||
+       port == 0 || port == 5432 || !simple_id(name) || !simple_id(role) || !simple_id(account) ||
+       name.len() > 63 || role.len() > 63 || forbidden.contains(name) ||
+       role == "postgres" {
+        fail problem("Choose an explicit local PostgreSQL database, unprivileged role and TLS endpoint.")
+    }
+    let fixture = name == "werk_cloudstore_fixture"
+    if fixture && (role != "werk_fixture" || password.len() != 64 || !std.enc.is_lower_hex(password) || !ca.ends_with("/ca.crt")) {
+        fail problem("Invalid disposable PostgreSQL configuration.")
+    }
+    Database { client: client.clone(), port, name: name.clone(), role: role.clone(), password: password.clone(),
+        ca: ca.clone(), account: account.clone(), fixture }
+}
+
+priv fn pg_client(db: Database) -> std.sys.Command {
+    let cmd = std.sys.command(db.client)
+    cmd.cwd = "/"
+    cmd.args = ["-X", "-qAt", "-w", "--set=ON_ERROR_STOP=off", "--set=VERBOSITY=sqlstate", "--pset=pager=off", "--file=-"]
+    cmd.env = .Some([
+        "PGHOST=127.0.0.1", "PGHOSTADDR=127.0.0.1", "PGPORT=${db.port}", "PGDATABASE=${db.name}", "PGUSER=${db.role}",
+        "PGPASSWORD=${db.password}", "PGPASSFILE=/dev/null", "PGCLIENTENCODING=UTF8", "PGCONNECT_TIMEOUT=5",
+        "PGGSSENCMODE=disable", "PGSSLMODE=verify-full", "PGSSLROOTCERT=${db.ca}", "PGSSLMINPROTOCOLVERSION=TLSv1.2",
+        "PGSSLCERTMODE=disable", "PGSSLCERT=/dev/null/disabled", "PGSSLKEY=/dev/null/disabled",
+        "PGSSLCRL=${db.ca}.crl", "PGREQUIREAUTH=scram-sha-256", "PGAPPNAME=bloodywerk-hoststore",
+        "PGOPTIONS=-c search_path=pg_catalog,pg_temp -c statement_timeout=15000 -c lock_timeout=5000 -c idle_in_transaction_session_timeout=20000"
+    ])
+    cmd.stderr = .Null
+    cmd.timeout_ns = 45_000_000_000
+    cmd
+}
+
+priv fn connection_lost() -> Failure {
+    Failure { code: "08006", message: "PostgreSQL did not confirm the transaction." }
+}
+
+/// User text is sent only as hex. It cannot terminate a statement, start
+/// a psql command, introduce a newline or change a result delimiter.
+priv fn bind(value: str) -> str { "convert_from(decode('${std.enc.hex_str(value)}','hex'),'UTF8')" }
+
+priv fn unbind(value: str) -> str fails { Failure } {
+    let bytes = std.enc.hex_decode_vec(value) catch { _ => fail connection_lost() }
+    std.bytes.to_str(bytes) catch { _ => fail connection_lost() }
+}
+
+priv fn pg_query(mut session: std.sys.PipeChild, sql: str) -> str needs { std.sys.Process } fails { Failure } {
+    // The client is deliberately kept alive after an error to read the
+    // server-issued SQLSTATE. No more statements are issued on failure.
+    session.write_all("$sql;\n\\echo ! :SQLSTATE\n") catch { _ => fail connection_lost() }
+    let data = std.bytes.Bytes.new()
+    loop {
+        let n = session.read_some(mut data) catch { _ => fail connection_lost() }
+        if n == 0 || data.len() > 64 * 1024 * 1024 { fail connection_lost() }
+        let len = data.len()
+        if len < 8 || data.view_of()[len - 1] != '\n' || data.view_of()[len - 8] != '!' { continue }
+        let at = len - 8
+        if (at > 0 && data.view_of()[at - 1] != '\n') || data.view_of()[at + 1] != ' ' { continue }
+        let value = data.to_str() catch { _ => fail connection_lost() }
+        let code = value[at + 2..len - 1]
+        if code == "00000" { return value[0..at].clone() }
+        for i in 0..5 {
+            if !std.text.is_ascii_alnum(code.byte(i)) { fail connection_lost() }
+        }
+        fail Failure { code: code.clone(), message: "PostgreSQL rejected the storage operation." }
+    }
+}
+
+/// EOF rolls back any uncommitted transaction even when the caller fails.
+priv fn pg_close(move session: std.sys.PipeChild) needs { std.sys.Process } {
+    session.close_stdin()
+    let _ = try session.close()
+}
+
+priv fn pg_check(mut session: std.sys.PipeChild, db: Database, read_only: bool)
+    needs { std.sys.Process } fails { Failure }
+{
+    let begin = if read_only { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" } else { "BEGIN" }
+    let _ = pg_query(mut session, begin)?
+    let marker = if db.fixture { "AND EXISTS (SELECT 1 FROM public.bloodywerk_fixture WHERE id=17)" } else { "" }
+    let guard = """
+SELECT current_user = ${bind(db.role)} AND current_database() = ${bind(db.name)}
+ AND current_setting('server_encoding') = 'UTF8'
+ AND current_setting('row_security') = 'on'
+ AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname=current_user AND NOT rolsuper AND NOT rolbypassrls)
+ AND EXISTS (SELECT 1 FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl)
+ AND EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname='bloodywerk_store_v1' AND nspowner=current_user::regrole)
+ $marker
+"""
+    if pg_query(mut session, guard)? != "t\n" { fail problem("Unexpected PostgreSQL database, role or schema.") }
+    let _ = pg_query(mut session, "SET LOCAL search_path=pg_catalog,bloodywerk_store_v1,pg_temp")?
+    let _ = pg_query(mut session, "SET LOCAL bloodywerk.host_account='${db.account}'")?
+}
+
+priv fn pg_begin(db: Database, read_only: bool = false) -> std.sys.PipeChild needs { std.sys.Process } fails { Failure } {
+    let session = std.sys.spawn_stdin(pg_client(db)) catch { _ => fail connection_lost() }
+    pg_check(mut session, db, read_only) catch { e => { pg_close(move session); fail e } }
+    session
+}
+
+priv fn pg_commit(mut session: std.sys.PipeChild) needs { std.sys.Process } fails { Failure } {
+    let _ = pg_query(mut session, "COMMIT")?
+}

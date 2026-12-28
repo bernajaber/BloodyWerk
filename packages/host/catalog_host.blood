@@ -1,0 +1,213 @@
+/// Opt-in model refresh for a shell that owns its event loop and workers.
+/// Booting a PortableHost alone never schedules these jobs. A worker returns
+/// only public registry bytes or picker metadata, never an account secret.
+namespace host
+
+priv const REGISTRY_FRESH_MS: u64 = 6 * 60 * 60 * 1000
+priv const REGISTRY_RETRY_MS: u64 = 5 * 60 * 1000
+
+@derive(Copy, Eq)
+pub enum PickerProvider { ChatGPT, Claude }
+
+pub struct PickerRegistration {
+    pub id: str
+    pub provider: PickerProvider
+}
+
+pub struct CatalogOptions {
+    pub interval_ms: u64 = REGISTRY_FRESH_MS
+    pub ephemeral: bool = false
+    pub pickers: Vec<PickerRegistration> = []
+}
+
+pub enum CatalogJob {
+    Every { ticket: str, interval_ms: u64 }
+    Download { ticket: str, force: bool }
+    Discover { ticket: str, picker: PickerRegistration }
+    Cancel(str)
+    SettingsChanged(str)
+}
+
+pub enum PickerReply {
+    ChatGPT(str)
+    Claude(Vec<models.ClaudePickerItem>)
+    Offline
+}
+
+pub service HostCatalogJobs {
+    fn now_ms() -> u64
+    fn submit(job: CatalogJob)
+}
+
+priv struct AccountPicker {
+    registration: PickerRegistration
+    ticket: str = ""
+    ids: Vec<str> = []
+}
+
+pub struct CatalogHost {
+    priv inner: PortableHost
+    priv interval: u64
+    priv timer: str = ""
+    priv download: str = ""
+    priv downloaded_ms: u64 = 0
+    priv tried_ms: u64 = 0
+    priv catalog: str = "[]"
+    priv pickers: Vec<AccountPicker> = []
+}
+
+priv fn publish_registry(mut built: CatalogHost) needs { Services, HostCatalogJobs } {
+    let home = built.inner.home
+    let response = call("getSettings","[]",home.root,home.cwd,true)
+    if bw.flag(response,"ok") {
+        let frame = built.inner.port.push("settingsChanged",bw.raw(response,"value"))
+        if !frame.is_empty() { HostCatalogJobs.submit(.SettingsChanged(frame)) }
+    }
+    for account in mut built.pickers {
+        if !account.ticket.is_empty() { HostCatalogJobs.submit(.Cancel(account.ticket.clone())) }
+        account.ticket = bw.id()
+        if !account.ticket.is_empty() {
+            HostCatalogJobs.submit(.Discover { ticket: account.ticket.clone(), picker: account.registration.clone() })
+        }
+    }
+}
+
+priv fn request_registry(mut built: CatalogHost, force: bool) -> bool needs { std.sys.Random, HostCatalogJobs } {
+    if built.inner.closed || !built.download.is_empty() { return false }
+    built.download = bw.id()
+    if built.download.is_empty() { return false }
+    built.tried_ms = HostCatalogJobs.now_ms()
+    HostCatalogJobs.submit(.Download { ticket: built.download.clone(), force })
+    true
+}
+
+pub fn boot_catalog_host(options: HostOptions, refresh: CatalogOptions = CatalogOptions {}) -> CatalogHost
+    needs { Services, HostLifecycle, HostCatalogJobs } fails { BootError } {
+    let built = CatalogHost { inner: boot_host(options)?, interval: refresh.interval_ms }
+    errdefer { let _ = built.inner.dispose(0) }
+    if !refresh.ephemeral {
+        let seen = Set.new<str>()
+        for item in refresh.pickers {
+            if !identifier(item.id) || !seen.insert(item.id.clone()) {
+                fail BootError { message: "Invalid or repeated catalog picker registration." }
+            }
+            built.pickers.push(AccountPicker { registration: item.clone() })
+        }
+    }
+    if built.interval > 0 {
+        built.timer = bw.id()
+        if built.timer.is_empty() { fail BootError { message: "Could not schedule model refresh." } }
+        HostCatalogJobs.submit(.Every { ticket: built.timer.clone(), interval_ms: built.interval })
+    }
+    if models.registry_snapshot(options.root) is .Some(cache) {
+        built.downloaded_ms = cache.downloaded_ms
+        built.catalog = cache.models.clone()
+    }
+    let now = HostCatalogJobs.now_ms()
+    if built.downloaded_ms != 0 && std.u64.saturating_sub(now,built.downloaded_ms) < REGISTRY_FRESH_MS {
+        built.tried_ms = now
+        publish_registry(mut built)
+    } else if !request_registry(mut built,false) {
+        if !built.timer.is_empty() { HostCatalogJobs.submit(.Cancel(built.timer.clone())) }
+        fail BootError { message: "Could not request the model registry." }
+    }
+    built
+}
+
+pub fn CatalogHost.receive(mut built: CatalogHost, frame: str) -> str needs { Services, HostLifecycle } {
+    built.inner.receive(frame)
+}
+
+pub fn CatalogHost.mcp_timer(mut built: CatalogHost, ticket: str) -> bool needs { HostLifecycle } {
+    built.inner.mcp_timer(ticket)
+}
+
+pub fn CatalogHost.catalog_timer(mut built: CatalogHost, ticket: str) -> bool needs { std.sys.Random, HostCatalogJobs } {
+    !ticket.is_empty() && built.timer == ticket && request_registry(mut built,true)
+}
+
+pub fn CatalogHost.resume(mut built: CatalogHost) -> bool needs { std.sys.Random, HostCatalogJobs } {
+    if built.inner.closed || built.interval == 0 || !built.download.is_empty() { return false }
+    let now = HostCatalogJobs.now_ms()
+    if std.u64.saturating_sub(now,built.tried_ms) < REGISTRY_RETRY_MS ||
+        std.u64.saturating_sub(now,built.downloaded_ms) < built.interval { return false }
+    request_registry(mut built,true)
+}
+
+pub fn CatalogHost.window_focus(mut built: CatalogHost, focused: bool) -> bool needs { std.sys.Random, HostCatalogJobs } {
+    focused && built.resume()
+}
+
+/// A canceled or superseded worker cannot publish files. Transport and parse
+/// failures retain the old catalog and do not schedule subscription checks.
+pub fn CatalogHost.registry_ready(mut built: CatalogHost, ticket: str, response: Option<str>) -> bool
+    needs { Services, HostCatalogJobs } {
+    if built.inner.closed || ticket.is_empty() || built.download != ticket { return false }
+    built.download = ""
+    let .Some(raw) = response else { return false }
+    let root = built.inner.home.root
+    if !bw.flag(models.install_registry_download(root,raw),"ok") { return false }
+    let .Some(cache) = models.registry_snapshot(root) else { return false }
+    built.catalog = cache.models.clone()
+    built.downloaded_ms = cache.downloaded_ms
+    publish_registry(mut built)
+    true
+}
+
+priv fn matching_picker(catalog: str, provider: PickerProvider, reply: PickerReply) -> Option<Vec<str>> {
+    let name = if provider == .ChatGPT { "openai" } else { "anthropic" }
+    let rows = bw.items(bw.raw(app_find(catalog,name),"models"))
+    let ids: Vec<str> = []
+    match reply {
+        .ChatGPT(payload) => {
+            if provider != .ChatGPT { return .None }
+            let .Some(shown) = models.plan_catalog_ids(payload) else { return .None }
+            for row in rows {
+                let id = bw.text(row,"id")
+                if shown.contains(id) { ids.push("chatgpt-subscription/$id") }
+            }
+        }
+        .Claude(options) => {
+            if provider != .Claude { return .None }
+            let .Some(shown) = models.match_claude_picker(rows,options) else { return .None }
+            for row in shown { ids.push("claude-subscription/${bw.text(row,"id")}") }
+        }
+        .Offline => return .None
+    }
+    if ids.is_empty() { .None } else { .Some(ids) }
+}
+
+/// These account-scoped labels inform the shell's picker only. They never
+/// create a registration, change a grant, or authorize a model invocation.
+pub fn CatalogHost.picker_ready(mut built: CatalogHost, ticket: str, reply: PickerReply) -> bool {
+    if built.inner.closed || ticket.is_empty() { return false }
+    for account in mut built.pickers {
+        if account.ticket != ticket { continue }
+        account.ticket = ""
+        let .Some(ids) = matching_picker(built.catalog,account.registration.provider,reply) else { return false }
+        account.ids = ids.clone()
+        return true
+    }
+    false
+}
+
+pub fn CatalogHost.picker_models(built: CatalogHost, id: str) -> Vec<str> {
+    if built.inner.closed { return [] }
+    for account in built.pickers {
+        if account.registration.id == id { return account.ids.clone() }
+    }
+    []
+}
+
+pub fn CatalogHost.dispose(mut built: CatalogHost, timeout_ms: u64 = 1000) -> bool
+    needs { HostLifecycle, std.sys.Clock, HostCatalogJobs } {
+    if !built.inner.closed {
+        for ticket in [built.timer.clone(),built.download.clone()] {
+            if !ticket.is_empty() { HostCatalogJobs.submit(.Cancel(ticket.clone())) }
+        }
+        for account in built.pickers {
+            if !account.ticket.is_empty() { HostCatalogJobs.submit(.Cancel(account.ticket.clone())) }
+        }
+    }
+    built.inner.dispose(timeout_ms)
+}

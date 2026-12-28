@@ -194,7 +194,7 @@ Pass ordered JSON model messages to `model_view`. Use `with_observation` on the 
 
 The host supplies an `ObservationFiles` adapter for tool-specific input parsing and sandboxed reads. `WorkspaceFiles(root)` handles standard local file operations. `NoObservationFiles` skips tool hooks and reports every file as missing. `touched_files` keeps the latest 40 paths. Snapshot them with `hash_files` before inference, then call `changed_files` on resume.
 
-Use `with_script_steps` before saving the result of a script. It only attaches file or command subjects already visible in the input or returned output. Intermediate command output is excluded. `coding_ledger` reduces trusted tool calls and their results, and `render_coding_ledger` formats the recent paths and command status for a resume. Treat `providerOptions.rokura` as private host metadata and remove it before sending messages to a model provider.
+Use `with_script_steps` before saving the result of a script. It only attaches file or command subjects already visible in the input or returned output. Intermediate command output is excluded. `coding_ledger` reduces trusted tool calls and their results, and `render_coding_ledger` formats the recent paths and command status for a resume. It returns `.None` for a history with no coding activity. Treat `providerOptions.rokura` as private host metadata and remove it before sending messages to a model provider.
 
 ### Session scheduling
 
