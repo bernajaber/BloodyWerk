@@ -38,6 +38,12 @@ On macOS and Linux, a connected window can receive `werk_panes` requests from a 
 - A temporary pane normally closes at the end of the turn. Choose **Keep this tab open** to retain it. Editing the file, changing the dock or dragging the divider also retains it.
 - The window supports chat and one workspace pane. It can move an owned terminal pane. Close the shell directly from Terminal. Requests for additional splits, mod tabs or secondary artifact pages are unsupported. Windows currently uses manual panes without the model-driven renderer.
 
+## Edit Markdown
+
+Choose **Edit** in a Markdown preview to work one block at a time. Use the arrows to move through the document. The toolbar changes headings, lists, quotes and code blocks. You can also move or duplicate a block, insert a paragraph and check off tasks. Edit the selected lines directly above the live preview. HTML and scripts stay inert.
+
+**Source** shows the same buffer in pages of 80 lines. Use it for long blocks or documents above the block editor's limits. **Done** leaves editing mode and **Save** writes your changes after checking the original file for edits on disk. Copy your draft before reloading if a conflict occurs.
+
 ## Verify a build
 
 After building the desktop, run the unit tests and the live integration fixture from the repository root.
