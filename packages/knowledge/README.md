@@ -49,6 +49,8 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `named_memory(root, cwd, thread, input, policy, ask_first, secrets)` | Group write result with approval decision, output and optional card id | Fs, Clock, Random |
 | `memory_model(thread, choices)` | A one-shot model descriptor or `null` | None |
 | `memory_calls(root)` | Recent model calls in completion order | Fs |
+| `evaluate_skill_cases(scratch, episodes, input)` | Offline lesson prompts, probe prompts, a storage check or an answer score | Fs, Env, Clock, Random |
+| `evaluate_classifier(root, input)` | Label mismatches, cue and topic coverage, and token usage | Fs, Clock, host-provided `MemoryModel` |
 | `classify_candidates(root, input)` | Ordered labels and token usage | Fs, Clock, host-provided `MemoryModel` |
 | `review_project_threads(root, input)` | Suggested facts and reversals for one batch | Fs, Clock, host-provided `MemoryModel` |
 | `project_discovery(root, name, args)` | Discovery IPC against the host's current workspace and UI event streams | Fs, Clock, Random, `ProjectHistory` and `ProjectReviewer` |
@@ -347,6 +349,21 @@ The separate `skill_pass` interface lets a host preview, inspect and authorize i
 - `improve` requires the preview `key`. It can replace `description`, `body` and `notes`, or move up to three safe `facts` into project memory. Changes to instructions require one distinct `{"case":1,"verdict":"same"}` or `better` result for each example. A missing or worse verdict blocks the update. The host supplies the judgments.
 - `create` accepts `description`, `body` and `entries` containing at least three distinct current `{id,version}` references from the preview. Eligible saved artifacts transfer to supporting files. The source records receive undoable stale revisions. Conflicting filenames or stale reference versions abort the change.
 
+### Evaluating learned skills and memory labels
+
+Use `evaluate_skill_cases` with a trusted temporary directory, a vector of episode JSON strings and an input object. Each episode has a numeric string `id`, `skill`, `trace`, boolean `learn` and a `follow` probe. Positive episodes also have a `boundary` probe. Supply `task`, three distinct `choices` and the correct letter in `answer` for each probe. The optional `split` is `all`, `general` for ids 1–16, or `project` for later ids.
+
+| Mode | Result |
+| --- | --- |
+| `check` (default) | Verify note storage, reloads and scoring with marker notes. Return episode, probe and expected write counts. |
+| `learn` | Return the skill guidance and an `episodes` array with opaque ids, instructions and traces. Ask the participant for a JSON object mapping each id to a note or an empty string. |
+| `probe` | Return a `probes` array with loaded instructions, tasks and choices. Omit `notes` for the baseline. Supply the notes object for the candidate. Use independent participants or contexts. |
+| `score` | Pass `notes`, `baseline` and `candidate` objects keyed by the corresponding opaque ids. Probe values must be A, B or C. The report separates writes, misses, transfer gains, regressions and boundary errors. |
+
+Each render creates and removes its own private learned-skill store, with local tools only. The earlier session adds notes and a later one loads the procedures. Commands from the cases are never run. The native suite uses the 24 sanitized episodes and 38 probes from the pin. A storage or scoring check makes no claim about a model’s performance.
+
+For `evaluate_classifier`, use the same input as `classify_candidates`. Each item also needs a `kind` array of acceptable labels and may specify the expected `about` subject. The classifier receives the statement, scope and provenance. The report includes `passed`, `total`, `correct`, `errors`, `uncued`, `general` and `usage`. Misclassifications appear in the report. Invalid inputs, cancellation and generation failures use the error envelope. Tests use deterministic fixture replies for the 20 pinned statements.
+
 ### Storage and boundaries
 
 All persistent paths are below `root/knowledge`. Treat this directory as private application data. JSON files are local plaintext.
@@ -381,6 +398,7 @@ The credential guard recognizes common key shapes, private keys, signed token sh
 | `core/src/intelligence/memory`, `host/src/memory-watch`, `core/src/control/capabilities/app/memory-tool.ts` | `observe.blood`, `transcript.blood`, `review.blood`, `watch.blood`, `memory_tool.blood`, `render.blood`, `recall.blood`, `recall_hook.blood`, `moments.blood` |
 | `core/src/control/loop/memory-scheduler.ts`, `core/src/intelligence/memory/observer.ts` and `prompts.ts` | `session_*.blood`, `memory_session.blood`, `observation_worker.blood`, `observer*.blood` and `reflection.blood` |
 | `host/scripts/memory-replay.ts`, `host/scripts/memory-reflect-replay.ts` | `recall_replay.blood` and `observer_replay.blood` |
+| `core/scripts/memory-classify-eval.ts`, `host/evals/skills/run.ts` and `cases.ts` | `classifier_eval.blood`, `skill_evaluation.blood` and the pinned fixtures in the corresponding test files |
 | `host/evals/memory/fixtures/core-experience.ts`, `cases/core-experience*.ts`, `run-retrieval.ts` | Synthetic conversations, deterministic generators and scoring in `retrieval_*_tests.blood` |
 | `core/src/intelligence/memory/discover.ts` and `host/src/issues/project-memory-discovery.ts` | `discovery.blood`, `project_review.blood` and `projects.blood` |
 | `protocol/src/skills.ts`, `core/src/skills`, `host/src/skills/skill-sources.ts` and `docs/cli-ci-contract.md` | `skills*.blood`, `frontmatter.blood`, `source*.blood` and `bundled.blood` |
