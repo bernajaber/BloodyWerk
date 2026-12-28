@@ -1,0 +1,245 @@
+namespace hostdata
+
+priv fn specs() -> Vec<Spec> {
+    [Spec { kind: "items", scope: .Account, ordered: true }, Spec { kind: "local", scope: .Host }]
+}
+
+priv fn item(id: str, name: str) -> str { "{\"id\":${bw.q(id)},\"name\":${bw.q(name)}}" }
+
+priv fn ids(rows: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for row in rows { names.push(bw.text(row, "id")) }
+    names
+}
+
+priv fn changed(id: str, rev: u64) -> Change { Change { kind: "items", id: id.clone(), rev } }
+
+test "Record commits persist only changed content at the next revision and leave host rows unscoped" {
+    provide { std.sys.Host } {
+        let backend = memory()
+        let store = open(backend, specs())?
+        replace(mut store, "items", [item("a", "A"), item("b", "B")])?
+        assert commit(mut store, mut backend)? == [changed("a", 1), changed("b", 1)]
+        let initial = records(store, "items")?
+        assert bw.text(initial[0], "accountId") == "local" && bw.num(initial[0], "savedAt") > 0
+        assert records(store, "local")?.is_empty()
+        put(mut store, "items", item("b", "B2"))?
+        assert commit(mut store, mut backend)? == [changed("b", 2)]
+        assert commit(mut store, mut backend)?.is_empty()
+        flush(mut store, mut backend)?
+        assert write_count(backend) == 2
+        let reopened = open(backend, specs())?
+        let rows = records(reopened, "items")?
+        assert ids(rows) == ["a", "b"] && rows[0] == initial[0]
+        assert bw.text(rows[0], "name") == "A" && bw.num(rows[0], "rev") == 1
+        assert bw.text(rows[1], "name") == "B2" && bw.num(rows[1], "rev") == 2
+        put(mut store, "local", item("sel", "S"))?
+        let _ = commit(mut store, mut backend)?
+        assert !bw.keys(load_records(backend, "local")?[0]).contains("accountId")
+    }
+}
+
+test "Reordering emits one order marker and deletion emits only the removed ID across reopen" {
+    provide { std.sys.Host } {
+        let backend = memory()
+        let store = open(backend, specs())?
+        replace(mut store, "items", [item("a", "A"), item("b", "B")])?
+        let _ = commit(mut store, mut backend)?
+        let old = records(store, "items")?
+        replace(mut store, "items", [old[1].clone(), old[0].clone()])?
+        assert commit(mut store, mut backend)? == [Change { kind: "items", id: "*", rev: 0, reordered: true }]
+        flush(mut store, mut backend)?
+        let saved = records(open(backend, specs())?, "items")?
+        assert ids(saved) == ["b", "a"] && saved[0] == old[1] && saved[1] == old[0]
+        replace(mut store, "items", [saved[0].clone()])?
+        assert commit(mut store, mut backend)? == [Change { kind: "items", id: "a", rev: 0, deleted: true }]
+        flush(mut store, mut backend)?
+        assert ids(records(open(backend, specs())?, "items")?) == ["b"]
+    }
+}
+
+test "A stale writer's order does not delete a concurrent addition to the collection" {
+    provide { std.sys.Host } {
+        let backend = memory()
+        let a = open(backend, specs())?
+        put(mut a, "items", item("a", "A"))?
+        let _ = commit(mut a, mut backend)?
+        flush(mut a, mut backend)?
+        let b = open(backend, specs())?
+        put(mut b, "items", item("b", "B"))?
+        let _ = commit(mut b, mut backend)?
+        flush(mut b, mut backend)?
+        put(mut a, "items", item("c", "C"))?
+        let _ = commit(mut a, mut backend)?
+        flush(mut a, mut backend)?
+        let fresh = open(backend, specs())?
+        assert ids(records(fresh, "items")?) == ["a", "c", "b"]
+    }
+}
+
+test "Expected revisions distinguish a stale record from a missing one" {
+    provide { std.sys.Host } {
+        let backend = memory()
+        let store = open(backend, specs())?
+        put(mut store, "items", item("a", "A"))?
+        let _ = commit(mut store, mut backend)?
+        expect_rev(store, "items", "a", 1)?
+        assert (try expect_rev(store, "items", "a", 0)) is .Err(e) &&
+            e.conflict == .Some(Conflict { kind: "items", id: "a", expected: .Some(0), actual: .Some(1) })
+        assert (try expect_rev(store, "items", "gone", 1)) is .Err(e) && e.message.contains("is gone") &&
+            e.conflict is .Some(c) && c.actual.is_none()
+    }
+}
+
+test "The change feed coalesces revisions and resets missing, foreign or expired cursors" {
+    provide { std.sys.Host } {
+        let backend = memory()
+        let store = open(backend, specs())?
+        let start = cursor(store)
+        let seen: Vec<str> = []
+        for name in ["A", "A2"] {
+            put(mut store, "items", item("a", name))?
+            let _ = commit_with_listener(mut store, mut backend, { batch =>
+                for change in batch { seen.push(change.id.clone()) }
+            })?
+        }
+        let since = changes_since(store, .Some(start))
+        assert !since.reset && since.changes == [changed("a", 2)] && seen == ["a", "a"]
+        assert changes_since(store, .Some(since.cursor.clone())).changes.is_empty()
+        let other = open(backend, specs())?
+        assert changes_since(other, .Some(since.cursor.clone())).reset
+        assert changes_since(store, .None).reset
+        for i in 0..2100 {
+            put(mut store, "items", item("a", "A$i"))?
+            let _ = commit(mut store, mut backend)?
+        }
+        assert changes_since(store, .Some(since.cursor)).reset
+        let oldest = Cursor { epoch: cursor(store).epoch, seq: 102 }
+        let kept = changes_since(store, .Some(oldest))
+        assert !kept.reset && kept.changes == [changed("a", 2102)]
+    }
+}
+
+test "A commit between a reload's read and installation survives the old result" {
+    provide { std.sys.Host } {
+        let backend = memory()
+        let store = open(backend, specs())?
+        let ticket = read_for_reload(store, backend, "items")?
+        assert ticket.table.rows == "[]"
+        put(mut store, "items", item("a", "A"))?
+        let _ = commit(mut store, mut backend)?
+        assert finish_reload(mut store, backend, ticket)?.is_empty()
+        assert ids(records(store, "items")?) == ["a"]
+        let other = open(backend, specs())?
+        let older = read_for_reload(store, backend, "items")?
+        put(mut other, "items", item("b", "B"))?
+        let _ = commit(mut other, mut backend)?
+        assert finish_reload(mut store, backend, older)? == [changed("b", 1)]
+        assert ids(records(store, "items")?) == ["a", "b"]
+    }
+}
+
+test "Two commits in a batch wait for the completion gate and reach the backend in one write" {
+    provide { std.sys.Host } {
+        let backend = memory()
+        let store = open(backend, specs())?
+        let gate = completion()?
+        begin_batch(mut store)
+        put(mut store, "items", item("a", "A"))?
+        assert commit(mut store, mut backend)?.is_empty()
+        put(mut store, "local", item("sel", "S"))?
+        assert commit(mut store, mut backend)?.is_empty()
+        assert end_batch_after(mut store, mut backend, gate)?.len() == 2
+        assert !try_flush_after(mut store, mut backend, gate)? && !try_flush(mut store, mut backend)?
+        let unrelated = completion()?
+        resolve(unrelated)
+        assert !try_flush_after(mut store, mut backend, unrelated)?
+        assert write_count(backend) == 0 && load_records(backend, "items")?.is_empty()
+        resolve(gate)
+        flush_after(mut store, mut backend, gate)?
+        assert write_count(backend) == 1
+        assert ids(load_records(backend, "items")?) == ["a"] && ids(load_records(backend, "local")?) == ["sel"]
+    }
+}
+
+priv fn write_from(root: str, owner: str) -> bool needs { std.sys.Fs } {
+    let backend = files(root) catch { Error { .. } => return false }
+    for step in 0..3 {
+        let row = item("$owner-$step", owner)
+        let change = Write { kind: "items", put: [row.clone()] }
+        write_records(mut backend, [change]) catch { Error { .. } => return false }
+        append_log(mut backend, "usage/calls.jsonl", [row.clone()]) catch { Error { .. } => return false }
+    }
+    true
+}
+
+test "Separate file handles serialize competing record and log updates across atomic replacements" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hostdata-writers")?
+        defer tmp.close_quiet()
+        let root = tmp.path().clone()
+        let (a, b) = scope {
+            let first = fork { write_from(root.clone(), "a") }
+            let second = fork { write_from(root.clone(), "b") }
+            (first.join_ok(), second.join_ok())
+        }
+        assert a && b
+        let reader = files(root)?
+        let saved = ids(load_records(reader, "items")?)
+        let calls = ids(read_log(reader, "usage/calls.jsonl")?)
+        saved.sort()
+        calls.sort()
+        assert saved == ["a-0", "a-1", "a-2", "b-0", "b-1", "b-2"] && calls == saved
+        assert collection_version(reader, "items")? == 6
+    }
+}
+
+test "A failed deferred write remains queued ahead of later changes until its retry succeeds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hostdata-retry")?
+        defer tmp.close_quiet()
+        let backend = files(tmp.path())?
+        let store = open(backend, specs())?
+        let gate = completion()?
+        begin_batch(mut store)
+        put(mut store, "items", item("a", "A"))?
+        let _ = commit(mut store, mut backend)?
+        assert end_batch_after(mut store, mut backend, gate)? == [changed("a", 1)]
+        put(mut store, "items", item("a", "B"))?
+        assert commit(mut store, mut backend)? == [changed("a", 2)]
+        assert !try_flush(mut store, mut backend)? && write_count(backend) == 0
+        let damaged = std.path.join(tmp.path(), ".hostdata-records")
+        std.sys.write_text(damaged, "{")?
+        resolve(gate)
+        assert (try flush_after(mut store, mut backend, gate)) is .Err(e) && e.message.contains("Corrupt")
+        assert std.sys.Fs.read_text(damaged)? == "{" && write_count(backend) == 0
+        std.sys.Fs.remove(damaged)?
+        flush(mut store, mut backend)?
+        let row = load_records(files(tmp.path())?, "items")?[0].clone()
+        assert write_count(backend) == 2 && bw.num(row, "rev") == 2 && bw.text(row, "name") == "B"
+    }
+}
+
+test "Conflicting file commits leave every collection unchanged and reload the losing writer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hostdata-conflict")?
+        defer tmp.close_quiet()
+        let left = files(tmp.path())?
+        let right = files(tmp.path())?
+        let a = open(left, specs())?
+        put(mut a, "items", item("a", "A"))?
+        let _ = commit_strict(mut a, mut left)?
+        let b = open(right, specs())?
+        put(mut a, "items", item("a", "winner"))?
+        let _ = commit_strict(mut a, mut left)?
+        put(mut b, "items", item("a", "stale"))?
+        put(mut b, "local", item("lost", "never installed"))?
+        assert (try commit_strict(mut b, mut right)) is .Err(e) && e.conflict is .Some(c) && c.actual == .Some(2)
+        assert bw.text(records(b, "items")?[0], "name") == "winner"
+        assert records(b, "local")?.is_empty() && load_records(files(tmp.path())?, "local")?.is_empty()
+        assert write_count(right) == 0
+        put(mut b, "items", item("a", "retry"))?
+        assert commit_strict(mut b, mut right)? == [changed("a", 3)]
+        assert reload(mut a, left, "items")? == [changed("a", 3)]
+    }
+}
