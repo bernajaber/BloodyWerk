@@ -31,11 +31,12 @@ plutil -lint "$app/Contents/Info.plist"
 cp LICENSE NOTICE "$res/"
 cp -R notices/. "$res/notices/"
 # Rasterize only the in-repository vector asset. icns contains normal and
-# Retina renditions for each Finder size, including the 1024 px master.
+# Retina renditions up to 512 px. The 1024 px rendition is left out for size.
 sips -s format png assets/icon.svg --out "$tmp/master.png" >/dev/null
 for size in 16 32 128 256 512; do
   for scale in 1 2; do
     px=$((size * scale))
+    if [ "$px" = 1024 ]; then continue; fi
     suffix=''
     if [ "$scale" = 2 ]; then suffix=@2x; fi
     sips -z "$px" "$px" "$tmp/master.png" --out "$icons/icon_${size}x${size}${suffix}.png" >/dev/null

@@ -1,0 +1,140 @@
+/// TB41 prices are pinned to the benchmark, independent of the catalog.
+namespace models
+
+pub const TB41_PROJECT: str = "instance-ai-494613"
+priv const TB41_MAIN: str = "claude-opus-5-5"
+priv const SAFE_COUNT: u64 = 9_007_199_254_740_991
+
+pub struct VertexRecordingError { pub message: str }
+
+@derive(Copy)
+priv struct VertexRates { input: u64, read: u64, short: u64, long: u64, output: u64 }
+
+priv fn vertex_rates(model: str) -> Option<VertexRates> {
+    match model {
+        _ if model == TB41_MAIN => .Some(VertexRates { input: 40, read: 2, short: 50, long: 80, output: 200 }),
+        "claude-sonnet-5-5" => .Some(VertexRates { input: 30, read: 3, short: 38, long: 60, output: 150 }),
+        "claude-haiku-5-5" => .Some(VertexRates { input: 10, read: 1, short: 13, long: 20, output: 50 }),
+        _ => .None,
+    }
+}
+
+priv fn vertex_count(obj: str, field: str, optional: bool = true) -> u64 fails { VertexRecordingError } {
+    let raw = bw.raw(obj, field)
+    if optional && raw == "null" { return 0 }
+    let count = std.num.parse_u64(raw) ?? std.u64.MAX
+    if count > SAFE_COUNT { fail VertexRecordingError { message: "Invalid token count" } }
+    count
+}
+
+priv fn vertex_stream_usage(payload: str) -> str fails { VertexRecordingError } {
+    let initial = ""
+    let latest = ""
+    let last = ""
+    let incomplete = VertexRecordingError { message: "Incomplete usage stream" }
+    for line in payload.lines() {
+        if !line.starts_with("data:") { continue }
+        let event = line[5..line.len()].trim()
+        if !bw.valid(event) { fail incomplete }
+        last = bw.text(event, "type")
+        match last {
+            "message_start" => {
+                if !initial.is_empty() { fail incomplete }
+                initial = bw.raw(bw.raw(event, "message"), "usage")
+            },
+            "message_delta" => latest = bw.raw(event, "usage"),
+            "error" => fail incomplete,
+            _ => {},
+        }
+    }
+    if initial.is_empty() || latest.is_empty() || last != "message_stop" { fail incomplete }
+    let usage = initial
+    for key in bw.keys(latest) {
+        match key {
+            "input_tokens" | "cache_read_input_tokens" | "cache_creation_input_tokens" | "output_tokens" | "cache_creation" =>
+                usage = bw.put(usage, key, bw.raw(latest, key)),
+            _ => {},
+        }
+    }
+    usage
+}
+
+/// Cost is in tenths of one microdollar. Unclassified cache writes use
+/// the longer duration. A truncated stream is never a billable completion.
+pub fn vertex_charge(payload: str, model: str = TB41_MAIN, streaming: bool = true) -> u64 fails { VertexRecordingError } {
+    let .Some(rates) = vertex_rates(model) else {
+        fail VertexRecordingError { message: "Unsupported Vertex model: $model" }
+    }
+    let usage = if streaming { vertex_stream_usage(payload)? } else {
+        if !bw.valid(payload) || bw.raw(payload, "usage") == "null" {
+            fail VertexRecordingError { message: "Missing usage in Vertex JSON response" }
+        }
+        bw.raw(payload, "usage")
+    }
+    let input = vertex_count(usage, "input_tokens", false)?
+    let read = vertex_count(usage, "cache_read_input_tokens")?
+    let write = vertex_count(usage, "cache_creation_input_tokens")?
+    let output = vertex_count(usage, "output_tokens", false)?
+    if input + read + write > 1_000_000 || output == 0 || output > 128_000 {
+        fail VertexRecordingError { message: "Unexpected model usage" }
+    }
+    let short = vertex_count(bw.raw(usage, "cache_creation"), "ephemeral_5m_input_tokens")?
+    if short > write { fail VertexRecordingError { message: "Invalid cache usage" } }
+    input * rates.input + read * rates.read + short * rates.short + (write - short) * rates.long + output * rates.output
+}
+
+pub service VertexLedger { fn record(cost: u64) }
+
+priv fn append_vertex_spend(path: str, cost: u64) needs { std.sys.Fs } fails { VertexRecordingError } {
+    let prior = if std.sys.Fs.exists(path) ?? true { bw.load(path, "") } else { "{}" }
+    if !prior.trim().starts_with("{") || !bw.unique_json(prior) { return }
+    let spent = vertex_count(prior, "spent")? + cost
+    let calls = vertex_count(prior, "calls")? + 1
+    if spent > SAFE_COUNT || calls > SAFE_COUNT { return }
+    let _ = bw.save(path, "{\"spent\":$spent,\"calls\":$calls}\n")
+}
+
+/// One layer per benchmark run. Only the local read and atomic replacement
+/// share a critical section. No budget file lock spans the model exchange.
+pub layer LocalVertexLedger(directory: str): VertexLedger needs { std.sys.Fs } {
+    let ledger: Mutex<()> = Mutex.new(())
+    fn record(cost: u64) {
+        if directory.is_empty() { return }
+        ledger.with { _guard =>
+            append_vertex_spend(std.path.join(directory, "budget.json"), cost) ?? ()
+        }
+    }
+}
+
+priv fn benchmark_url(model: str, action: str) -> str {
+    "https://aiplatform.googleapis.com/v1/projects/$TB41_PROJECT/locations/global/publishers/anthropic/models/$model:$action"
+}
+
+priv fn metered_recording(post: RecordedPost, model: str, streaming: bool, project: str) -> RecordedResponse
+    needs { ModelRecording, VertexLedger } fails { VertexRecordingError } {
+    if project != TB41_PROJECT { fail VertexRecordingError { message: "Paid requests disabled" } }
+    if vertex_rates(model).is_none() { fail VertexRecordingError { message: "Unexpected Vertex model: $model" } }
+    let response = ModelRecording.reply(post)
+    if response.complete && response.status >= 200 && response.status < 300 && !response.chunks.is_empty() {
+        let cost = vertex_charge(std.text.join(response.chunks, ""), model, streaming) catch {
+            VertexRecordingError { .. } => return response,
+        }
+        VertexLedger.record(cost)
+    }
+    response
+}
+
+pub fn guarded_vertex_recording(post: RecordedPost, project: str) -> RecordedResponse
+    needs { ModelRecording, VertexLedger } fails { VertexRecordingError } {
+    if project != TB41_PROJECT { fail VertexRecordingError { message: "Paid requests disabled" } }
+    let body = post.body.clone()
+    let tools = bw.items(bw.raw(body, "tools"))
+    if post.url != benchmark_url(TB41_MAIN, "streamRawPredict") || post.method != "POST" ||
+        !bw.unique_json(body) || (std.num.parse_u64(bw.raw(body, "max_tokens")) ?? std.u64.MAX) > 128_000 ||
+        bw.text(bw.raw(body, "output_config"), "effort") != "max" || tools.len() != 1 ||
+        bw.text(tools[0], "name") != "shell" || bw.raw(tools[0], "type") != "null" ||
+        bw.raw(body, "service_tier") != "null" || bw.raw(body, "speed") != "null" {
+        fail VertexRecordingError { message: "Unexpected Vertex request: ${post.url}" }
+    }
+    metered_recording(post, TB41_MAIN, true, project)?
+}
