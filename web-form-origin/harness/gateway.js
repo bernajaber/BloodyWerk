@@ -1,0 +1,4 @@
+const https=require('https'),http=require('http'),fs=require('fs');const d=process.argv[2];
+const log=(k,q)=>fs.appendFileSync(d+'/seen.jsonl',JSON.stringify({k,path:q.url.split('?')[0],referer:q.headers.referer||null,site:q.headers['sec-fetch-site']||null})+'\n');
+const h=k=>(q,s)=>{log(k,q);const u=new URL(q.url,'http://x');const r=u.searchParams.get('redirect');if(u.pathname==='/auth/start'&&r&&r.startsWith('http://127.0.0.1:')){s.writeHead(302,{Location:r+'&code='+'Synthetic0123456789Synthetic0123'});return s.end();}s.end('ok');};
+const a=https.createServer({key:fs.readFileSync(d+'/k.pem'),cert:fs.readFileSync(d+'/c.pem')},h('gateway'));a.listen(0,'127.0.0.1',()=>{const b=http.createServer(h('external'));b.listen(0,'127.0.0.1',()=>fs.writeFileSync(d+'/ports',a.address().port+' '+b.address().port));});
