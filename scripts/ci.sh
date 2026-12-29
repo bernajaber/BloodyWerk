@@ -5,16 +5,28 @@ set -eu
 umask 022
 cd "$(dirname "$0")/.."
 phase=${1:-all}
+[ "$#" -eq 0 ] || shift
 case "$phase" in
-    all|build|test|ui|package|parity|verify) ;;
-    *) echo 'Expected all, build, test, ui, package, parity or verify.' >&2; exit 2 ;;
+    all|build|ui|package|parity|check|inventory)
+        [ "$#" -eq 0 ] || { echo 'Only test and shard accept shard names.' >&2; exit 2; } ;;
+    test) ;;
+    shard) [ "$#" -gt 0 ] || { echo 'Name the shards to run.' >&2; exit 2; } ;;
+    *) echo 'Expected all, build, test, ui, package, parity, check, inventory or shard.' >&2; exit 2 ;;
 esac
+# Shard names contain no spaces. See scripts/ci-shards.sh.
+shards=$*
 ./scripts/bootstrap.sh
 export PATH="$PWD/.local/toolchain:$PATH"
 unset BLOODYWERK_BUILD_MODE
-if [ "$(uname -s)" = Linux ]; then
+# check and lint generate no code and need no C compiler or renderer.
+if [ "$(uname -s)" = Linux ] && [ "$phase" != check ]; then
     ./scripts/linux/setup.sh
     export BLOOD_CC="$PWD/.local/linux-wgpu/bin/clang"
+    # Blood reuses objects only after it verifies clang's default config files
+    # with a bare `clang -v`. The driver above always adds linker options, so
+    # that call tries to link and fails. Without config files there is nothing
+    # to verify, and the compiled objects stay reusable.
+    export CLANG_NO_DEFAULT_CONFIG=1
 fi
 blood pkg fetch
 queued_blood() { ./scripts/build-queue.sh blood --frozen "$@"; }
@@ -23,16 +35,19 @@ check_tree() {
     if [ -n "${GITHUB_SHA:-}" ]; then test "$(git rev-parse HEAD)" = "$GITHUB_SHA"; fi
 }
 check_tree
-if [ "$phase" = verify ]; then
-    queued_blood check
-    queued_blood lint
+if [ "$phase" = inventory ]; then
+    ./scripts/ci-shards-test.sh
     ./scripts/parity.sh verify
     check_tree
     exit 0
 fi
-if [ "$phase" = all ]; then
+if [ "$phase" = all ] || [ "$phase" = check ]; then
     queued_blood check
     queued_blood lint
+    if [ "$phase" = check ]; then
+        check_tree
+        exit 0
+    fi
 fi
 if [ "$phase" = all ] || [ "$phase" = build ]; then
     ./scripts/build.sh all
@@ -43,29 +58,47 @@ if [ "$phase" = all ] || [ "$phase" = build ]; then
         check_tree
         exit 0
     fi
-else
+elif [ "$phase" != shard ]; then
     ./scripts/ci-artifact.sh restore
 fi
 
+mkdir -p build
 tmp=$(mktemp -d "$PWD/build/ci.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/project" "$tmp/home"
 export BLOOD_NO_VERDICT_CACHE=1
+export BLOODYWERK_HOME="$tmp/state"
+run_tests() {
+    if [ -z "$shards" ]; then
+        ./scripts/build-queue.sh ./scripts/test-native.sh --all-reaching --timeout 180 --slowest 10
+        return
+    fi
+    ./scripts/ci-shards.sh files $shards > "$tmp/files"
+    test -s "$tmp/files"
+    # Repository paths contain no spaces.
+    ./scripts/build-queue.sh ./scripts/test-native.sh $(cat "$tmp/files") --timeout 180 --slowest 10
+}
+if [ "$phase" = shard ]; then
+    # No release programs here. Tests that need one report a skip and run in
+    # the test phase of the full workflow.
+    run_tests
+    check_tree
+    exit 0
+fi
 export BLOODYWERK_TEST_BIN="$PWD/build/bin/werk"
 export BLOODYWERK_SERVER_TEST_BIN="$PWD/build/bin/bloodywerk-server"
 export BLOODYWERK_WEB_TEST_BIN="$PWD/build/bin/bloodywerk-web"
 export BLOODYWERK_TERMINAL_WORKER="$PWD/build/bin/bloodywerk-terminal"
-export BLOODYWERK_HOME="$tmp/state"
 
 if [ "$phase" = all ] || [ "$phase" = test ]; then
-    ./scripts/build-queue.sh ./scripts/test-native.sh --all-reaching --timeout 180 --slowest 10
+    run_tests
+fi
+if [ "$phase" = all ] || [ "$phase" = ui ]; then
     build/bin/verify-desktop "$BLOODYWERK_TEST_BIN"
     build/bin/werk rpc methods > build/methods.json
     build/bin/werk --help > build/cli-help.txt
     build/bin/checkwerk routes build/methods.json build/cli-help.txt
-fi
-if [ "$phase" = all ] || [ "$phase" = ui ]; then
     queued_blood build desktop.ui_evidence.main --dev -o build/bin/verify-ui
     build/bin/verify-ui "$PWD/build/bin/BloodyWerk"
 fi

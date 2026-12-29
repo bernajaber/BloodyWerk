@@ -2,7 +2,7 @@
 
 # BloodyWerk
 
-[![Blood regression tests](https://github.com/bernajaber/BloodyWerk/actions/workflows/ci.yml/badge.svg)](https://github.com/bernajaber/BloodyWerk/actions/workflows/ci.yml)
+[![Fast checks](https://github.com/bernajaber/BloodyWerk/actions/workflows/ci.yml/badge.svg)](https://github.com/bernajaber/BloodyWerk/actions/workflows/ci.yml) [![Full validation](https://github.com/bernajaber/BloodyWerk/actions/workflows/full.yml/badge.svg)](https://github.com/bernajaber/BloodyWerk/actions/workflows/full.yml)
 
 BloodyWerk is an independent native port of [n8n Werk](https://github.com/n8n-io/werk) in [Blood](https://github.com/anomalyco/blood). It includes a desktop workspace, a command-line client and an optional authenticated server. The client and host share the same project, conversation, approval and tool implementations.
 
@@ -40,6 +40,8 @@ The last example needs a running local Ollama server with the selected model. Ch
 ./scripts/upstream.sh status
 ./scripts/upstream.sh review
 ```
+
+**Green fast checks are not a validated release.** They cover Linux only, without release programs. A release needs a green Full validation run for its `v*` tag. [Continuous integration](docs/ci.md) lists what each workflow runs.
 
 - [Upstream tracking](docs/upstream.md) explains the recorded revision, source inventory, API changes, patch review and explicit acceptance.
 - [Behavioral parity](tools/parityreport/README.md) explains the dashboard and regression checks. [Paired trials](tools/pairwerk/README.md) documents isolation and verified reference reuse.
