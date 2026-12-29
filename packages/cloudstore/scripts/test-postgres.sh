@@ -20,6 +20,14 @@ case "$psql" in /*) ;; *) exit 2 ;; esac
 # Resolve the directory, preserving Debian's psql -> pg_wrapper basename.
 client_dir=$(cd -P "$(dirname "$psql")" && pwd -P)
 psql="${client_dir%/}/psql"
+# Hosted Ubuntu images make /usr/share world-writable, including pg_wrapper.
+# The server fixture rejects such programs, so use the versioned client itself.
+case "$(readlink -f "$psql")" in
+    */pg_wrapper)
+        psql=$(find /usr/lib/postgresql -path '*/bin/psql' -type f | sort -V | tail -n 1)
+        test -x "$psql" || { printf '%s\n' 'Install a versioned postgresql-client package first.' >&2; exit 2; }
+        ;;
+esac
 
 endpoint=${DOCKER_HOST:-}
 if [ -z "$endpoint" ]; then endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}'); fi
