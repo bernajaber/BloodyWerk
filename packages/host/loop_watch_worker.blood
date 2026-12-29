@@ -1,0 +1,108 @@
+/// A host pulse grants a short, local observation window. The private pipe
+/// carries only a single-use registration ID. A detached observer holds the
+/// profile lease and reopens both the registration and bot grants as it runs.
+namespace host
+
+priv const COMMIT_PULSE_MS: u64 = 75000
+
+priv fn commit_registration(home: Home, now: u64) -> str needs { std.sys.Fs } {
+    let path = std.path.join(home.root,"git-commits.json")
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,512) ?? return "null"
+    let row = data.to_str() ?? return "null"
+    if !bw.unique_json(row) || (try std.Uuid.parse(bw.text(row,"id"))).is_err() { return "null" }
+    let at = bw.num(row,"at")
+    if at == 0 || at > now || now - at >= COMMIT_PULSE_MS { return "null" }
+    row
+}
+
+priv fn observer_lease(home: Home) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    std.sys.Fs.try_lock_path(std.path.join(home.root,"git-commits.active")) ?? .None
+}
+
+priv fn commit_pulse(home: Home, enabled: bool, now: u64) -> str needs { std.sys.Fs, std.sys.Random } {
+    let path = std.path.join(home.root,"git-commits.json")
+    if !enabled && !(std.sys.Fs.exists(path) ?? false) { return "" }
+    let .Some(lock) = std.sys.Fs.try_lock_path("$path.guard") catch { std.sys.IoError { .. } => return "" } else { return "" }
+    defer std.sys.Fs.Lock.release(move lock)
+    if !enabled {
+        let _ = bw.save(path,"{}")
+        return ""
+    }
+    let prior = commit_registration(home,now)
+    if prior != "null" {
+        if !bw.flag(prior,"claimed") && now.saturating_sub(bw.num(prior,"at")) < 5000 { return "" }
+        let held = observer_lease(home)
+        if move held is .Some(free) { std.sys.Fs.Lock.release(move free) }
+        else {
+            if bw.flag(prior,"claimed") { let _ = bw.save(path,bw.put(prior,"at","$now")) }
+            return ""
+        }
+    }
+    let id = bw.id()
+    if id.is_empty() || !bw.save(path,"{\"id\":${bw.q(id)},\"at\":$now,\"claimed\":false}") { return "" }
+    id
+}
+
+priv fn claim_commit_watch(home: Home, id: str, now: u64) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    if home.root != home.cwd || !bw.local_path(home.root) || (try std.Uuid.parse(id)).is_err() { return .None }
+    let path = std.path.join(home.root,"git-commits.json")
+    if bw.text(commit_registration(home,now),"id") != id { return .None }
+    let .Some(guard) = std.sys.Fs.try_lock_path("$path.guard") catch { std.sys.IoError { .. } => return .None } else { return .None }
+    defer std.sys.Fs.Lock.release(move guard)
+    let pending = commit_registration(home,now)
+    if bw.text(pending,"id") != id || bw.raw(pending,"claimed") != "false" { return .None }
+    let .Some(lease) = observer_lease(home) else { return .None }
+    if !bw.save(path,bw.put(pending,"claimed","true")) {
+        std.sys.Fs.Lock.release(move lease)
+        return .None
+    }
+    .Some(move lease)
+}
+
+priv fn watching_commits(home: Home, id: str, now: u64) -> bool needs { std.sys.Fs } {
+    let current = commit_registration(home,now)
+    bw.flag(current,"claimed") && bw.text(current,"id") == id
+}
+
+priv fn commit_watch_sources(home: Home) -> Vec<gitops.CommitSource> needs { Services } {
+    if !has_tasks(home) || tasks.commit_watch_bots(home.root).is_empty() { return [] }
+    let catalog = bw.raw(workspace.task_catalog(home.root),"value")
+    commit_routes(home,catalog).map { route => route.source.clone() }
+}
+
+priv fn wake_commit_watch(home: Home) needs { Services } {
+    // Only the local CLI implements the private host worker entry point.
+    if std.os.windows() || !has_tasks(home) { return }
+    let binary = std.sys.Process.self_path() ?? ""
+    if !bw.local_path(binary) || (std.path.file_name(binary) ?? "") != "werk" { return }
+    let enabled = !commit_watch_sources(home).is_empty()
+    let id = commit_pulse(home,enabled,bw.now())
+    if id.is_empty() { return }
+    let payload = "{\"kind\":\"git-commits\",\"id\":${bw.q(id)}}"
+    launch_worker(at_home(home.root,home.root),payload) catch { Problem { .. } => task_delivery_error(home,"git.committed") }
+}
+
+priv fn commit_watch_worker(home: Home, request: str) -> u8 needs { Services } {
+    if std.os.windows() || bw.keys(request).len() != 4 || bw.text(request,"kind") != "git-commits" { return 2 }
+    let id = bw.text(request,"id")
+    let .Some(lease) = claim_commit_watch(home,id,bw.now()) else { return 1 }
+    defer std.sys.Fs.Lock.release(move lease)
+    let watch = gitops.open_commit_watch()
+    defer gitops.close_commit_watch(move watch)
+    let refresh: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= refresh {
+            if !watching_commits(home,id,bw.now()) { return 0 }
+            let sources = commit_watch_sources(home)
+            if sources.is_empty() { return 0 }
+            gitops.refresh_commit_watch(mut watch,sources)
+            refresh = now.saturating_add(1_000_000_000)
+        }
+        for entry in gitops.poll_commit_watch(mut watch) {
+            if !watching_commits(home,id,bw.now()) { return 0 }
+            let _ = observed_commit(home,entry)
+        }
+        std.sys.Clock.sleep(std.time.millis(75))
+    }
+}

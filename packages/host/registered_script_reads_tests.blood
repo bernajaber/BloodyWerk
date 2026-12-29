@@ -1,0 +1,172 @@
+/// Supply a read-only script tool to a model turn, like the upstream
+/// loadTools callback. Only the fixture chooses the sibling directory.
+/// The regular host has no implicit outside-folder registration.
+namespace host
+
+priv layer SelectedScriptReads(reads: scriptkit.ScriptReads, approve: bool, outputs: TurnOutputs):
+    Foreground needs { Runtime } {
+    fn execute(home: Home, mut r: Run, call: core.Call, _scripts: scriptkit.SessionState) -> bool fails { Problem } {
+        if call.name != "run_script" || call.id != "c1" || !core.offers(r.tools, call.name) {
+            fail problem("Expected one foreground read script.")
+        }
+        core.begin_tool(mut r.turn, bw.now())
+        publish(home, mut r)?
+        let events = std.sync.Channel.unbounded<str>()
+        defer events.release()
+        let answers = std.sync.Channel.unbounded<bool>()
+        defer answers.release()
+        let input = call.input.clone()
+        let selected = reads.clone()
+        let review_error = ""
+        let result = scope {
+            let reader = fork {
+                let reply = scriptkit.execute_read_script(input, .Some(selected.clone())) { event =>
+                    if events.send(event.clone()).is_err() { return false }
+                    if bw.text(event, "type") != "approval.request" { return true }
+                    let .Ok(ok) = answers.recv_timeout(5_000_000_000) else { return false }
+                    ok
+                }
+                let _ = events.send("")
+                reply
+            }
+            loop {
+                let .Ok(event) = events.recv_timeout(8_000_000_000) else {
+                    review_error = "Missing script read result."
+                    let _ = answers.send(false)
+                    break
+                }
+                if event.is_empty() { break }
+                // Forward the actual sandbox events before the decision.
+                // The host supplies only the session and sequence.
+                let fields: Vec<str> = []
+                for key in bw.keys(event) {
+                    if key != "type" { fields.push("${bw.q(key)}:${bw.raw(event,key)}") }
+                }
+                let kind = bw.text(event, "type")
+                core.emit(mut r.turn, kind, std.text.join(fields, ","))
+                if (try publish(home, mut r)).is_err() {
+                    review_error = "Could not publish the script review."
+                    let _ = answers.send(false)
+                    break
+                }
+                if kind == "approval.request" {
+                    if approve { std.sys.Clock.sleep(std.time.millis(50)) }
+                    if answers.send(approve).is_err() { review_error = "Could not answer the script reader."; break }
+                }
+            }
+            reader.join_ok()
+        }
+        if !review_error.is_empty() { fail problem(review_error) }
+        complete_tool(home, mut r, call, result, bw.now(), outputs)
+        true
+    }
+}
+
+priv fn drive_selected_reads(h: Home, mut run: Run, outputs: TurnOutputs, access: scriptkit.ScriptReads, allow: bool)
+    needs { Runtime } fails { Problem } {
+    provide { SelectedScriptReads(access, allow, outputs) } { drive_with_outputs(h, mut run, outputs)? }
+}
+
+priv fn model_folder_read(h: Home, sibling: str, code: str, allow: bool) -> RecoveredStream
+    needs { Runtime, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let policy = if allow { "auto" } else { "ask" }
+    let prompt = if allow { "Read the notes" } else { "Read the other file" }
+    let title = if allow { "read notes" } else { "read outside workspace" }
+    let opts = bw.put(loop_prompt(std.sys.Net.local_port(listener)?, prompt), "policy", bw.q(policy))
+    let id = new_thread(h, opts)?
+    let run = prepare(h, id, normalize_options(opts)?, bw.id())?
+    run.tools = scriptkit.definitions(policy, false)
+    run.system_prompt = context.system(run.options, h.cwd, "{}", run.tools)
+    let ctx = sandbox.FileContext { cwd: h.cwd.clone(), policy }
+    let selected = sandbox.WorkspaceMount { name: "sibling", path: sibling.clone() }
+    let .Some(access) = scriptkit.script_reads(ctx, [selected], "c1") else { fail problem("Could not select sibling.") }
+    let outputs = turn_outputs(.None)
+    defer close_turn_outputs(move outputs)
+    let input = "{\"title\":${bw.q(title)},\"code\":${bw.q(code)}}"
+    let replies: Vec<str> = [tool_reply("run_script", input, "c1"), text_reply("done")]
+    let done = std.sync.Atomic.new<u32>(0)
+    let (attempt, requests) = scope {
+        let server = fork { serve_steps(listener, replies, done) }
+        let attempt = try {
+            drive_selected_reads(h, mut run, outputs, access, allow)?
+            finalize_run(h, mut run)?
+        }
+        done.store(1, std.sync.Ordering.Release)
+        (attempt, server.join_ok())
+    }
+    let reply = match attempt { .Ok(result) => result, .Err(e) => fail e }
+    assert bw.text(reply, "status") == "completed" && requests.len() == 2
+    assert core.offers(bw.raw(request_body(requests[0]), "tools"), "run_script")
+    let saved = session_events(h, id, selected_session(h,id)?)?
+    assert saved == bw.raw(reply, "events")
+    let asks = repaired_events(reply, "approval.request")
+    let answers = repaired_events(reply, "approval.resolved")
+    let finishes = repaired_events(reply, "tool.finished")
+    assert asks.len() == 1 && answers.len() == 1 && finishes.len() == 1
+    let key = bw.text(asks[0], "requestId")
+    assert !key.is_empty() && key == bw.text(answers[0], "requestId")
+    assert bw.text(asks[0], "callId") == "c1" && bw.text(finishes[0], "callId") == "c1"
+    let action = bw.raw(asks[0], "action")
+    assert bw.text(action, "kind") == "external" && bw.text(action, "directory") == sibling
+    assert bw.flag(answers[0], "approved") == allow && bw.flag(finishes[0], "ok") == allow
+    assert bw.num(asks[0], "seq") < bw.num(answers[0], "seq") && bw.num(answers[0], "seq") < bw.num(finishes[0], "seq")
+    RecoveredStream { run: reply, requests, live: run.turn.events.clone(), saved, history: core.array(run.turn.messages) }
+}
+
+test "Three simultaneous script reads wait on one folder card and deliver all approved notes in the next model request" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("model-script-read-group")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let base = std.sys.Fs.resolve(tmp.path())?
+            let h = isolated_home(base)?
+            let notes = "$base/notes"
+            std.sys.Fs.make_dir_all(notes)?
+            let files: Vec<str> = []
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                files.push("$notes/$name")
+                std.sys.write_text("$notes/$name", "notes in $name")?
+            }
+            let code = "return await Promise.all(${std.json.encode(files)}.map(f => fs.read(f)));"
+            let turn = model_folder_read(h, notes, code, true)?
+            let event = repaired_events(turn.run, "tool.finished")[0]
+            let values = bw.raw(bw.text(event, "output"), "result")
+            assert values == r#"["notes in a.txt","notes in b.txt","notes in c.txt"]"#
+            let prompt = request_body(turn.requests[1])
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                assert prompt.contains("notes in $name") && turn.history.contains("notes in $name")
+            }
+            assert bw.text(bw.raw(repaired_events(turn.run, "approval.request")[0], "action"), "path") == files[0]
+            // The grant belongs to this one invocation only.
+            let plain = sandbox.read_text(files[0], h.cwd, "auto", false, 1, 0)
+            assert !bw.flag(plain, "ok") && !plain.contains("notes in a.txt")
+        }
+    }
+}
+
+test "An outside script read rejected in a model turn finishes unsuccessfully without the sibling file body" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("model-script-read-denied")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let base = std.sys.Fs.resolve(tmp.path())?
+            let h = isolated_home(base)?
+            let other = "$base/other"
+            std.sys.Fs.make_dir_all(other)?
+            let name = "$other/example.txt"
+            let body = "unselected sibling note"
+            std.sys.write_text(name, body)?
+            let code = "return await fs.read(${bw.q(name)});"
+            let turn = model_folder_read(h, other, code, false)?
+            let card = repaired_events(turn.run, "approval.request")[0]
+            assert bw.text(bw.raw(card, "action"), "path") == name
+            let event = repaired_events(turn.run, "tool.finished")[0]
+            assert bw.text(event, "output").contains("didn't allow access")
+            assert !turn.saved.contains(body) && !turn.history.contains(body)
+            for request in turn.requests { assert !request.contains(body) }
+            assert std.sys.Fs.read_text(name)? == body
+        }
+    }
+}

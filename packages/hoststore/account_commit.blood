@@ -1,4 +1,4 @@
-/// A normal save, unlike recovery, leaves the running journal intact.
+/// A normal save leaves the running journal intact.
 /// The prepared record row and thread data become visible in one commit.
 namespace hoststore
 
@@ -25,40 +25,93 @@ priv fn conversation_change(store: Storage, before: Head, change: workspace.Host
     }
 }
 
-priv fn publish_account_thread(account: AccountWorkspace, change: workspace.HostThreadWrite, now: u64)
-    needs { std.sys.Fs, std.sys.Process } fails { Failure } {
-    let store = account.records.store
-    let guard = authorize_write(store,true)?
-    defer release_write(move guard)
-    let record = thread_record_change(account,change)?
-    let key = thread_key(bw.text(change.metadata,"id"))?
+priv enum AccountChange {
+    Write(workspace.HostThreadWrite)
+    Control(ThreadControl)
+}
+
+priv struct AccountTransaction {
+    key: str
+    revision: u64
+    record: Option<Replacement> = .None
+    change: AccountChange
+    at: Option<u64> = .None
+}
+
+priv fn conversation_edit(store: Storage, tx: AccountTransaction, before: Head) -> Option<Replacement>
+    needs { std.sys.Clock } fails { Failure } {
+    // Sample lease time after acquiring the backend lock. Waiting behind
+    // an earlier write must not reduce the lease duration we grant.
+    let now = tx.at ?? bw.now()
+    match tx.change {
+        .Write(change) => .Some(conversation_change(store,before,change,now)?)
+        .Control(control) => control_change(before,control,now)?
+    }
+}
+
+/// The caller retains its profile activation guard throughout. Lease and
+/// journal operations check the same catalog stamp as a two-row save, even
+/// though they leave thread metadata and its revision unchanged.
+priv fn commit_account_stamp(store: Storage, tx: AccountTransaction) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let key = tx.key
     let hash = storage_key(key)?
     match store.backend {
         .Files(root) => {
             let lock = file_lock(root)?
             defer lock.release()
+            if tx.record.is_none() && file_head(root,RECORD_KEY,storage_key(RECORD_KEY)?)?.stamp != tx.revision {
+                fail conflict()
+            }
             let before = file_head(root,key,hash)?
-            let conversation = conversation_change(store,before,change,now)?
-            // file_stage checks both expected stamps before the durable
-            // intent. Reopening finishes either head if a process stopped.
-            let _ = publish_file_batch(root,[record,conversation])?
+            let .Some(conversation) = conversation_edit(store,tx,before)? else { return .None }
+            if tx.record is .Some(record) {
+                // file_stage verifies both stamps before the durable intent.
+                let _ = publish_file_batch(root,[record.clone(),conversation])?
+            } else {
+                // The account lock is already held. Publish one head as in
+                // file_publish so a lease renewal never reads message bodies.
+                let next = file_stage(root,hash,before,conversation.next,conversation.tails)?
+                save_file("$root/$hash.head",std.json.encode(next),262144)?
+                discard_old(root,hash,before,next)
+            }
+            .Some(before.stamp+1)
         }
         .Postgres(db) => {
             let sql = pg_begin(db)?
             defer pg_close(move sql)
             pg_lock(mut sql,"bloodywerk:host:transfer:${db.account}")?
             let stamp: u64 = 0
-            let before = Head { id: key.clone() }
+            let before = Head { id:key.clone() }
             for head in scan_pg_heads(mut sql,[RECORD_KEY.clone(),key.clone()])? {
                 if head.id == RECORD_KEY { stamp = head.stamp }
                 else if head.id == key { before = head.clone() }
                 else { fail corruption() }
             }
-            if stamp != record.before.stamp { fail conflict() }
-            let conversation = conversation_change(store,before,change,now)?
-            let _ = pg_stage(mut sql,record.before,record.next,record.tails)?
+            if stamp != tx.revision { fail conflict() }
+            let .Some(conversation) = conversation_edit(store,tx,before)? else { return .None }
+            if tx.record is .Some(record) { let _ = pg_stage(mut sql,record.before,record.next,record.tails)? }
             let _ = pg_stage(mut sql,before,conversation.next,conversation.tails)?
             pg_commit(mut sql)?
+            .Some(conversation.next.stamp)
         }
     }
+}
+
+priv fn commit_account_transaction(store: Storage, tx: AccountTransaction) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    commit_account_stamp(store,tx)?.is_some()
+}
+
+priv fn publish_account_thread(account: AccountWorkspace, change: workspace.HostThreadWrite, now: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let store = account.records.store
+    let guard = authorize_write(store,true)?
+    defer release_write(move guard)
+    let record = thread_record_change(account,change)?
+    let tx = AccountTransaction {
+        key:thread_key(bw.text(change.metadata,"id"))?, revision:record.before.stamp,
+        record:.Some(record), change:.Write(change.clone()), at:.Some(now)
+    }
+    if !commit_account_transaction(store,tx)? { fail conflict() }
 }

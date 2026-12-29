@@ -108,9 +108,80 @@ chmod 700 "$tmp/bin/git"
 # same verified runtime as the test runner, including inside bubblewrap.
 if [ "$platform" = linux ]; then
     ln -s /runtime/node "$tmp/bin/node"
+    # initdb and Git resolve the unprivileged namespace user by ID. Do
+    # not expose host accounts or any other account database.
+    printf 'test:x:%s:%s:Fixture:/tmp/h:/bin/sh\n' "$(id -u)" "$(id -g)" > "$tmp/passwd"
+    printf 'test:x:%s:\n' "$(id -g)" > "$tmp/group"
 else
     ln -s "$node" "$tmp/bin/node"
 fi
+# Keep the network limited to in-process fixtures and loopback. Stock Werk's
+# persistence tests require fdatasync, which Node --permission disables.
+run_reference() (
+    local folder=$1 source_file=$2
+    shift 2
+    # The original MCP replacement test creates an ordinary file and
+    # expects the process default of 0644. Only this private child gets
+    # that default. Its profile and output files were opened under 077.
+    if [ "$source_file" = packages/mcp/test/mcp.test.ts ]; then umask 022; fi
+    if [ "$platform" = macos ]; then
+        env -i ${tsx_env[@]+"${tsx_env[@]}"} HOME="$folder/h" TMPDIR="$folder/t" USER=test LC_ALL=C TZ=UTC PATH="$tmp/bin:/usr/bin:/bin" \
+            GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 \
+            /usr/bin/sandbox-exec -D BIN="$tmp/bin" -D BASE="$tmp" -D REF="$tmp/ref" -D RUN="$folder" -D NODE="$node" \
+            -f "$root/scripts/reference-macos.sb" "$node" "$@"
+    else
+        # Bubblewrap brings up only loopback in this network namespace.
+        # The runtime, pinned repository and Git are read-only. The home and
+        # temporary filesystem are private even if a child clears its env.
+        /usr/bin/bwrap --die-with-parent --new-session --unshare-all --unshare-user \
+            --disable-userns --cap-drop ALL --clearenv --ro-bind /usr /usr \
+            --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /bin /bin \
+            --dev /dev --tmpfs /dev/shm --proc /proc --ro-bind /etc/hosts /etc/hosts \
+            --ro-bind "$tmp/passwd" /etc/passwd --ro-bind "$tmp/group" /etc/group \
+            --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
+            --ro-bind "$tmp/bin" /runtime/bin --ro-bind "$node" /runtime/node --ro-bind "$tmp/ref" /ref --chdir /ref \
+            --bind "$folder" /tmp --setenv HOME /tmp/h --setenv TMPDIR /tmp/t \
+            ${tsx_mount[@]+"${tsx_mount[@]}"} --setenv PATH /runtime/bin:/usr/bin:/bin --setenv USER test --setenv TZ UTC --setenv LC_ALL C \
+            --setenv GIT_CONFIG_NOSYSTEM 1 --setenv GIT_ALLOW_PROTOCOL file --setenv GIT_TERMINAL_PROMPT 0 \
+            -- /runtime/node "$@"
+    fi
+)
+# Run the selected tools once where the fixtures will run them. A tool that
+# works in the user's shell can still fail there: the sandbox hides libraries
+# in /nix/store, and a relocatable Git started through git.real looks for its
+# templates beside that link, so new repositories have no .git/hooks.
+check_tools() {
+    local folder="$tmp/tools"
+    mkdir "$folder" "$folder/h" "$folder/t"
+    if ! (cd "$tmp/ref" && run_reference "$folder" tools -e '
+        const { spawnSync } = require("node:child_process");
+        const { existsSync } = require("node:fs");
+        const [platform, rg, git] = process.argv.slice(1);
+        const mac = platform === "macos";
+        const run = (name, args) => {
+            const r = spawnSync(name, args, { encoding: "utf8" });
+            const why = r.error?.message ?? r.signal ?? "exit " + r.status;
+            return { ok: r.status === 0, why: (why + "\n" + (r.stderr ?? "")).trim() };
+        };
+        const reject = (text, why) => { console.error(text + "\n" + why); process.exitCode = 1; };
+        const search = run("rg", ["--version"]);
+        if (!search.ok) reject("ripgrep from " + rg + " cannot run in the reference sandbox. " + (mac
+            ? "Install it with: brew install ripgrep. A Nix build does not work here. Put the new rg first in PATH."
+            : "Install the ripgrep package of this distribution and put its rg first in PATH."), search.why);
+        const repo = process.env.TMPDIR + "/repo";
+        const init = run("git", ["init", "-q", repo]);
+        if (!init.ok || !existsSync(repo + "/.git/hooks")) reject("Git from " + git + (init.ok
+            ? " creates repositories without .git/hooks in the reference sandbox. "
+            : " cannot run in the reference sandbox. ") + (mac
+            ? "Install it with: brew install git."
+            : "Reinstall the git package of this distribution, including its templates."), init.why);
+    ' "$platform" "$rg_bin" "$git_bin" < /dev/null > "$folder/log" 2>&1); then
+        cat "$folder/log" >&2
+        echo 'The reference tools failed their check. No tests ran. See "Reference tools" in tools/pairwerk/README.md.' >&2
+        exit 1
+    fi
+}
+check_tools
 runtime_info() {
         if [ "$platform" = linux ]; then printf '%s %s\n' "$(id -u)" "$(id -g)"; fi
         shasum -a 256 < "$node"
@@ -144,10 +215,13 @@ if [ "$mode" != --from-build ]; then
         ./scripts/linux/setup.sh
         export BLOOD_CC="$root/.local/linux-wgpu/bin/clang"
     fi
-    # Keep the CLI and its small helper builds on one machine ticket.
+    # The remote-storage burst case starts the actual server as well.
     ./scripts/build-queue.sh ./scripts/build.sh cli
+    ./scripts/build-queue.sh ./scripts/build.sh server
 fi
 test -x build/bin/werk
+test -x build/bin/bloodywerk-terminal
+test -x build/bin/bloodywerk-server
 # Do not propagate the local npm config, a CI token or the user's profile.
 install_reference() {
     env -i HOME="$tmp/home" TMPDIR="$tmp/tmp" CI=true PATH="$PATH" "$@"
@@ -208,10 +282,6 @@ if [ "$platform" = linux ]; then
     if [ -s "$scheduled" ] && [ "$(uname -m)" = x86_64 ]; then
         prepare_linux_postgres "$tmp/ref/node_modules/.pnpm/@embedded-postgres+linux-x64@17.12.0-beta.19/node_modules/@embedded-postgres/linux-x64/native"
     fi
-    # initdb and Git resolve the unprivileged namespace user by ID. Do
-    # not expose host accounts or any other account database.
-    printf 'test:x:%s:%s:Fixture:/tmp/h:/bin/sh\n' "$(id -u)" "$(id -g)" > "$tmp/passwd"
-    printf 'test:x:%s:\n' "$(id -g)" > "$tmp/group"
 elif [ -s "$scheduled" ]; then
     # Werk connects to its ephemeral database over loopback. Keep initdb
     # from creating a second listener and lock file in the shared /tmp.
@@ -226,37 +296,6 @@ elif [ -s "$scheduled" ]; then
 fi
 verify_reference
 
-# Keep the network limited to in-process fixtures and loopback. Stock Werk's
-# persistence tests require fdatasync, which Node --permission disables.
-run_reference() (
-    local folder=$1 source_file=$2
-    shift 2
-    # The original MCP replacement test creates an ordinary file and
-    # expects the process default of 0644. Only this private child gets
-    # that default. Its profile and output files were opened under 077.
-    if [ "$source_file" = packages/mcp/test/mcp.test.ts ]; then umask 022; fi
-    if [ "$platform" = macos ]; then
-        env -i ${tsx_env[@]+"${tsx_env[@]}"} HOME="$folder/h" TMPDIR="$folder/t" USER=test LC_ALL=C TZ=UTC PATH="$tmp/bin:/usr/bin:/bin" \
-            GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 \
-            /usr/bin/sandbox-exec -D BIN="$tmp/bin" -D BASE="$tmp" -D REF="$tmp/ref" -D RUN="$folder" -D NODE="$node" \
-            -f "$root/scripts/reference-macos.sb" "$node" "$@"
-    else
-        # Bubblewrap brings up only loopback in this network namespace.
-        # The runtime, pinned repository and Git are read-only. The home and
-        # temporary filesystem are private even if a child clears its env.
-        /usr/bin/bwrap --die-with-parent --new-session --unshare-all --unshare-user \
-            --disable-userns --cap-drop ALL --clearenv --ro-bind /usr /usr \
-            --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /bin /bin \
-            --dev /dev --tmpfs /dev/shm --proc /proc --ro-bind /etc/hosts /etc/hosts \
-            --ro-bind "$tmp/passwd" /etc/passwd --ro-bind "$tmp/group" /etc/group \
-            --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
-            --ro-bind "$tmp/bin" /runtime/bin --ro-bind "$node" /runtime/node --ro-bind "$tmp/ref" /ref --chdir /ref \
-            --bind "$folder" /tmp --setenv HOME /tmp/h --setenv TMPDIR /tmp/t \
-            ${tsx_mount[@]+"${tsx_mount[@]}"} --setenv PATH /runtime/bin:/usr/bin:/bin --setenv USER test --setenv TZ UTC --setenv LC_ALL C \
-            --setenv GIT_CONFIG_NOSYSTEM 1 --setenv GIT_ALLOW_PROTOCOL file --setenv GIT_TERMINAL_PROMPT 0 \
-            -- /runtime/node "$@"
-    fi
-)
 run_module() {
     local module=$1 key source pattern profile test_isolation started=$SECONDS count=0
     printf 'Starting %s reference fixtures\n' "$module"
@@ -339,8 +378,29 @@ export BLOODYWERK_HOME="$tmp/native-profile"
 export BLOODYWERK_TEST_BIN="$root/build/bin/werk"
 export BLOODYWERK_TEST_WORKER="$BLOODYWERK_TEST_BIN"
 export BLOODYWERK_TERMINAL_WORKER="$root/build/bin/bloodywerk-terminal"
+export BLOODYWERK_SERVER_TEST_BIN="$root/build/bin/bloodywerk-server"
+# Do not accept a connection to an existing cluster. The two scratchpad
+# groups require separate memory, file and real PostgreSQL observations.
+unset BLOODYWERK_CLOUDSTORE_TEST_PSQL BLOODYWERK_CLOUDSTORE_TEST_CA BLOODYWERK_CLOUDSTORE_TEST_PASSWORD
+unset BLOODYWERK_CLOUDSTORE_TEST_PORT BLOODYWERK_CLOUDSTORE_TEST_HYBRID
+runner=(./scripts/test-native.sh)
+if [ -n "${BLOODYWERK_HOSTSTORE_EMBEDDED_BIN:-}" ] || [ -n "${BLOODYWERK_HOSTSTORE_EMBEDDED_PSQL:-}" ]; then
+    test -x "${BLOODYWERK_HOSTSTORE_EMBEDDED_BIN:?}/initdb"
+    test -x "$BLOODYWERK_HOSTSTORE_EMBEDDED_BIN/postgres"
+    test -x "${BLOODYWERK_HOSTSTORE_EMBEDDED_PSQL:?}"
+elif [ "$platform" = macos ] && [ -x /opt/homebrew/opt/postgresql@17/bin/postgres ]; then
+    export BLOODYWERK_HOSTSTORE_EMBEDDED_BIN=/opt/homebrew/opt/postgresql@17/bin
+    export BLOODYWERK_HOSTSTORE_EMBEDDED_PSQL="$BLOODYWERK_HOSTSTORE_EMBEDDED_BIN/psql"
+elif [ "$platform" = linux ] && [ -x /usr/lib/postgresql/17/bin/postgres ]; then
+    export BLOODYWERK_HOSTSTORE_EMBEDDED_BIN=/usr/lib/postgresql/17/bin
+    export BLOODYWERK_HOSTSTORE_EMBEDDED_PSQL="$BLOODYWERK_HOSTSTORE_EMBEDDED_BIN/psql"
+elif command -v docker >/dev/null && command -v psql >/dev/null; then
+    runner=(./packages/cloudstore/scripts/test-postgres.sh --paired-native)
+else
+    echo 'Missing disposable PostgreSQL 17 fixture. Paired scratchpad cases will remain incomplete.' >&2
+fi
 native_exit=0
-./scripts/build-queue.sh ./scripts/test-native.sh "$@" > "$tmp/run/native.json" || native_exit=$?
+./scripts/build-queue.sh "${runner[@]}" "$@" > "$tmp/run/native.json" || native_exit=$?
 check_checkout
 
 # Only sanitized records are published. Keep the raw logs outside build/.

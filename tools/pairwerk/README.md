@@ -2,6 +2,17 @@
 
 Run `./scripts/parity.sh` from a clean checkout for a full comparison. Use this mode for consolidated releases and shared CI. On a trusted local checkout, `./scripts/parity.sh incremental` reuses successful Werk invocations and schedules only missing reference files. Every reported comparison still needs a new native Blood verdict.
 
+## Reference tools
+
+Every mode except `verify` needs Node 24.22.3, ripgrep and Git that work inside the reference sandbox. Before any dependency installation or test, the launcher runs `rg --version` and `git init` there and stops with exit code 1 if either tool is unsuitable.
+
+| Tool | Requirement | macOS | Linux |
+| --- | --- | --- | --- |
+| ripgrep | The first `rg` in `PATH` must load only libraries the sandbox can read | `brew install ripgrep` or the official release binary | Distribution package |
+| Git | `git init` must create `.git/hooks` | `brew install git` | Distribution package at `/usr/bin/git` |
+
+A Nix build of ripgrep aborts because the sandbox hides `/nix/store`. macOS uses Homebrew Git from `/opt/homebrew/opt/git` when available and otherwise tries Apple Command Line Tools. Apple's Git derives its installation prefix from the path used to start it. The launcher starts it through a link in a temporary directory, so it cannot find its templates and creates no `hooks` directory. The hook fixtures in `packages/host/test/worktrees.test.ts` need that directory.
+
 ## Reference review
 
 Each entry in `parity/reference.tsv` records the test path and reviewed blob. A reviewed file may have specific exceptions in `parity/exclusions.tsv`. Each exception must name the platform or `all`, the exact scenario ID, path, line, blob and reason. A changed pin, moved test, overlapping exception or unmapped ID fails validation when the stored identity no longer matches. The plan command without a platform selects the common subset.
@@ -19,6 +30,10 @@ The reference file runs fresh even in incremental mode. It must produce exactly 
 The schema 3 evidence preserves the reviewed assertions, titles, resolved source lines, digests, execution states and run identity. The TSV points to the first native declaration and the shared evidence file. A registration has no implicit contract credit.
 
 ## Database fixtures
+
+The native scratchpad comparisons require all three storage backends on Linux and macOS. Each PostgreSQL test starts a private PostgreSQL 17 cluster with a new TLS certificate, restricted role and disposable account. The launcher detects Homebrew PostgreSQL 17 under `/opt/homebrew` and the Linux installation under `/usr/lib/postgresql/17`. To select another installation, set `BLOODYWERK_HOSTSTORE_EMBEDDED_BIN` to the absolute directory containing `initdb` and `postgres` and `BLOODYWERK_HOSTSTORE_EMBEDDED_PSQL` to the absolute path to `psql`. The programs must be trusted local binaries.
+
+With no such installation, a local Docker engine, cached `postgres:17-alpine` image, OpenSSL and `psql` enable the marked [container fixture](../../packages/cloudstore/README.md). Its credentials are generated after the reference processes exit. The launcher ignores existing database connection settings. Missing native fixture observations leave the affected groups pending and fail the comparison. The 50-thread remote storage measurement also requires the server built from the same revision.
 
 The reviewed host database tests create their own PostgreSQL cluster from the pinned optional dependency. They connect on loopback and never use a developer database. On macOS the launcher disables the unused Unix socket in the disposable installation’s configuration sample before initdb runs. It replaces the file to avoid changing a hard-linked pnpm store entry. The shared system temporary directory stays read-only. Linux gives each file a private temporary directory and shared memory mount, plus synthetic user and group records for the unprivileged runner. The runtime digest includes the numeric IDs on Linux.
 
@@ -40,7 +55,7 @@ pairwerk compare PLATFORM REVISION SCRATCH build/OUTPUT [.local/reference-cache]
 3. Execute the required references with the same frozen dependencies, reviewed isolation profile and disposable fixtures as a full run. Reverify the extracted tree. Store the new outcomes only after verification. Calling store without restore refreshes the entire selection. A full run can also omit store to avoid accessing any cache.
 4. Execute the original native selection with the native engine and Blood's verdict cache disabled. Supply the cache argument to compare only after restore. Compare rechecks the current plan, environment and every restored receipt. A changed or missing receipt stops the comparison. Start again with a fresh scratch directory.
 
-The runtime file has one tab-separated row with a final LF. Its seven fields, in order, are the platform (`macos` or `linux`), machine architecture, OS kernel release, SHA-256 of the Node runtime, pnpm version (`12.4.2`), isolation tool (`sandbox-exec` or `bwrap`) and SHA-256 of that executable. The launcher fingerprints Node 24.22.3, its shared runtime where applicable, and the Git and ripgrep executables and versions used inside the isolated reference profile. Install ripgrep before running the paired tests. macOS uses Homebrew Git when available and otherwise prefers Apple Command Line Tools. The runner enables Node module mocks only for preview, review drafts and the two voice fixtures. The latter three use the pinned desktop renderer’s TypeScript path aliases.
+The runtime file has one tab-separated row with a final LF. Its seven fields, in order, are the platform (`macos` or `linux`), machine architecture, OS kernel release, SHA-256 of the Node runtime, pnpm version (`12.4.2`), isolation tool (`sandbox-exec` or `bwrap`) and SHA-256 of that executable. The launcher fingerprints Node 24.22.3, its shared runtime where applicable, and the Git and ripgrep executables and versions used inside the isolated reference profile. The runner enables Node module mocks only for preview, review drafts and the two voice fixtures. The latter three use the pinned desktop renderer’s TypeScript path aliases.
 
 ## Validation and trust
 

@@ -1,0 +1,163 @@
+/// A caller that already opted into account synchronization can also
+/// subscribe a native storage handle to invalidations. Polling never
+/// uploads a snapshot or replays an edit. It only expires cached reads.
+namespace remote
+
+pub struct StorageWatch {
+    priv connection: Client
+    priv pipe: Option<std.sys.PipeChild>
+    priv schedule: Schedule = Schedule {}
+    priv stream: EventStream = EventStream {}
+    priv seen: u64 = 0
+    priv stopped: bool = false
+}
+
+priv service StorageStream {
+    fn connect(config: str) -> std.sys.PipeChild from {} fails { Error }
+}
+
+priv fn start_storage_pipe(cmd: std.sys.Command, config: str) -> std.sys.PipeChild
+    needs { std.sys.Process } fails { Error }
+{
+    let pipe = std.sys.spawn_stdin(cmd) catch { _ => fail problem(NETWORK_ERROR) }
+    pipe.write_all(config) catch {
+        std.sys.IoError { .. } => {
+            pipe.abort()
+            fail problem(NETWORK_ERROR)
+        }
+    }
+    pipe.close_stdin()
+    move pipe
+}
+
+priv layer SecureStream: StorageStream needs { std.sys.Process } {
+    fn connect(config: str) -> std.sys.PipeChild fails { Error } {
+        start_storage_pipe(stream_command(),config)?
+    }
+}
+
+priv fn close_storage_pipe(move value: Option<std.sys.PipeChild>) needs { std.sys.Process } {
+    if move value is .Some(pipe) { pipe.abort() }
+}
+
+pub fn close_storage_watch(move watch: StorageWatch) needs { std.sys.Process } {
+    close_storage_pipe(move watch.pipe)
+}
+
+priv fn storage_opt_in(store: RemoteStorage) -> StorageWatch
+    needs { std.sys.Fs, std.sys.Env, Desktop } fails { StorageFailure }
+{
+    let config = read_config(store.dir) catch { Error { .. } => fail storage_expired() }
+    let c = authorized_client(store.dir,config,store.origin) catch { Error { .. } => fail StorageFailure {
+        code: "STORAGE_WATCH", message: "Enable automatic sync for this login before watching remote changes."
+    } }
+    if !c.config.synced || !live_binding(c) || storage_identity(c) != store.account { fail storage_expired() }
+    StorageWatch { connection: c, pipe: .None }
+}
+
+pub fn open_storage_watch(store: RemoteStorage) -> StorageWatch
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { StorageFailure }
+{
+    provide { DesktopLive } { storage_opt_in(store)? }
+}
+
+priv fn storage_watch_live(store: RemoteStorage, watch: StorageWatch) -> bool needs { std.sys.Fs } {
+    !watch.stopped && store.origin == watch.connection.origin && live_binding(watch.connection)
+}
+
+priv fn storage_watch_stop(store: RemoteStorage, mut watch: StorageWatch) needs { std.sys.Process } {
+    close_storage_pipe(std.mem.replace(mut watch.pipe,.None))
+    watch.stopped = true
+    watch.schedule.notices = Notices {}
+    invalidate_remote_storage(store)
+}
+
+priv fn storage_open_pipe(mut watch: StorageWatch, now: u64) needs { StorageStream, std.sys.Process } {
+    if watch.pipe.is_some() || watch.schedule.reconnect_at > now { return }
+    let conf = stream_config(watch.connection,watch.schedule.legacy) catch {
+        Error { .. } => { watch.stopped = true; return }
+    }
+    let pipe = StorageStream.connect(conf) catch {
+        Error { .. } => { reconnect(mut watch.schedule,now); return }
+    }
+    watch.seen = now
+    watch.stream = EventStream {}
+    close_storage_pipe(std.mem.replace(mut watch.pipe,.Some(move pipe)))
+}
+
+priv fn storage_notice_chunk(mut watch: StorageWatch, mut pipe: std.sys.PipeChild, now: u64) -> bool
+    needs { std.sys.Process }
+{
+    let chunk = std.bytes.Bytes.new()
+    let n = pipe.read_within(mut chunk,5_000_000) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => {
+            let limit: u64 = if watch.stream.connected { 90_000 } else { 15_000 }
+            return now.saturating_sub(watch.seen) < limit
+        }
+        std.sys.IoError { .. } => return false
+    }
+    if n == 0 { return false }
+    watch.seen = now
+    let connected = watch.stream.connected
+    decode_stream(watch.connection,mut watch.stream,mut watch.schedule.notices,chunk.view_of(),now) catch {
+        Error { .. } => return false
+    }
+    if !connected && watch.stream.connected { stream_connected(mut watch.schedule,now) }
+    true
+}
+
+priv fn storage_watch_step(mut watch: StorageWatch, now: u64) needs { std.sys.Process, StorageStream } {
+    storage_open_pipe(mut watch,now)
+    let prior: Option<std.sys.PipeChild> = std.mem.replace(mut watch.pipe,.None)
+    let .Some(pipe) = move prior else { return }
+    if storage_notice_chunk(mut watch,mut pipe,now) {
+        close_storage_pipe(std.mem.replace(mut watch.pipe,.Some(move pipe)))
+        return
+    }
+    pipe.abort()
+    if watch.stream.status == 401 || watch.stream.status == 403 {
+        watch.stopped = true
+    } else if watch.stream.status == 404 && !watch.schedule.legacy {
+        watch.schedule.legacy = true
+        watch.schedule.reconnect_at = now
+    } else {
+        reconnect(mut watch.schedule,now)
+    }
+}
+
+priv fn storage_poll(store: RemoteStorage, mut watch: StorageWatch) -> Option<StorageScope>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, StorageStream } fails { StorageFailure }
+{
+    if !storage_watch_live(store,watch) {
+        storage_watch_stop(store,mut watch)
+        fail storage_expired()
+    }
+    let now = monotonic_ms()
+    storage_watch_step(mut watch,now)
+    if !storage_watch_live(store,watch) {
+        storage_watch_stop(store,mut watch)
+        fail storage_expired()
+    }
+    if watch.schedule.fallback_at != 0 && now >= watch.schedule.fallback_at {
+        hint(mut watch.schedule.notices,.All,now)
+        watch.schedule.fallback_at = now.saturating_add(FALLBACK_REFRESH)
+    }
+    if now < watch.schedule.notices.due { return .None }
+    let .Some(change) = std.mem.replace(mut watch.schedule.notices.pending,.None) else { return .None }
+    let scope: StorageScope = match change {
+        .Thread(id) => .Thread(id.clone())
+        .Workspace => .Workspace
+        .Documents => .Documents
+        _ => .All
+    }
+    invalidate_remote_storage(store,scope)
+    .Some(move scope)
+}
+
+/// Poll from the owner's event loop. When disconnected, retries use the
+/// same capped backoff and reconnect catch-up as the account sync engine.
+pub fn poll_storage_watch(store: RemoteStorage, mut watch: StorageWatch) -> Option<StorageScope>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StorageFailure }
+{
+    provide { SecureStream } { storage_poll(store,mut watch)? }
+}

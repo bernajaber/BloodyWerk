@@ -1,0 +1,150 @@
+/// Adapted from Werk packages/host/src/auto-gate.ts (Apache-2.0).
+/// A trusted host may supply a classifier for discretionary review. Its
+/// opinion is never an execution grant. Keep the provider and this bounded
+/// cache outside serializable turns, tool inputs and user preferences.
+namespace host
+
+pub enum AutoDecision { Allow, Ask(str) }
+
+/// Implementations observe their own cancellation signal during the
+/// request and enforce timeout_ms. Late answers are discarded on return.
+pub service AutoClassifier {
+    fn cancelled() -> bool
+    fn resolve(session_id: str) -> Option<DecisionModel> from {}
+    fn classify(model: DecisionModel, action: str, timeout_ms: u64) -> Result<AutoDecision,str> from {}
+}
+
+/// The local host keeps its deterministic command policy by default. It
+/// never sends command text or connector input to another provider.
+pub layer NoAutoClassifier: AutoClassifier {
+    fn cancelled() -> bool { false }
+    fn resolve(session_id: str) -> Option<DecisionModel> { .None }
+    fn classify(model: DecisionModel, action: str, timeout_ms: u64) -> Result<AutoDecision,str> {
+        .Err("No decision model is configured.")
+    }
+}
+
+pub struct AutoGateFacts {
+    pub read_only: bool = false
+    pub needs_user: bool = false
+    pub bot: bool = false
+}
+
+priv struct AutoEntry {
+    key: str
+    result: AutoDecision
+}
+
+pub struct AutoGate {
+    priv session: str = ""
+    priv cache: Vec<AutoEntry> = []
+}
+
+pub fn auto_gate() -> AutoGate { AutoGate {} }
+
+priv fn auto_target(action: str, kind: str) -> str {
+    if kind == "exec" {
+        if !one_of(["false","null"],bw.raw(action,"outsideSandbox")) { return "" }
+        let command = protocol.trimmed(bw.text(action,"command")).to_owned()
+        if command.is_empty() || command.len() > 16384 || sandbox.decide_exec("read-only",command) == "allow" {
+            return ""
+        }
+        return "{\"kind\":\"exec\",\"command\":${bw.q(command)}}"
+    }
+    let server = bw.text(action,"server")
+    let tool = bw.text(action,"tool")
+    let input = bw.raw(action,"input")
+    if server.is_empty() || tool.is_empty() || server.len() > 256 || tool.len() > 256 ||
+        !input.starts_with("{") { return "" }
+    "{\"kind\":\"mcp\",\"server\":${bw.q(server)},\"tool\":${bw.q(tool)},\"input\":$input}"
+}
+
+priv fn auto_reason(raw: str) -> str {
+    if raw.len() > 4096 { return "" }
+    let trimmed = protocol.trimmed(raw).to_owned()
+    let line = protocol.trimmed(trimmed[0..(trimmed.find("\n") ?? trimmed.len())].clone()).to_owned()
+    for c in line.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 0x2028 && c <= 0x202e) ||
+            (c >= 0x2066 && c <= 0x2069) { return "" }
+    }
+    protocol.clip_display_text(line,160)
+}
+
+priv fn apply_auto(mut gate: core.ToolGate, answer: AutoDecision) {
+    match answer {
+        .Allow => { gate.decision = "allow" }
+        .Ask(why) => {
+            gate.decision = "ask"
+            if !why.is_empty() { gate.action = bw.put(gate.action,"reason",bw.q(why)) }
+        }
+    }
+}
+
+priv fn auto_fallback(mut gate: core.ToolGate, kind: str) -> bool {
+    if kind != "mcp" { return false }
+    gate.decision = "ask"
+    true
+}
+
+/// False leaves the caller's gate untouched. An answer may change a soft
+/// decision in either direction, never a refusal or mandatory input. The
+/// caller enforces its independent sandbox, grant and review requirements.
+pub fn AutoGate.review(mut state: AutoGate, call: core.ToolCallInfo, mut gate: core.ToolGate,
+    facts: AutoGateFacts = AutoGateFacts {}) -> bool needs { AutoClassifier } {
+    if call.policy != "auto" || !call.saved_rule.is_empty() || facts.needs_user ||
+        (gate.decision != "ask" && gate.decision != "allow") || gate.action.len() > 65536 ||
+        !gate.action.starts_with("{") || !bw.unique_json(gate.action) { return false }
+    let kind = bw.text(gate.action,"kind")
+    if kind != "exec" && kind != "mcp" { return false }
+    if kind == "mcp" && (facts.bot || facts.read_only) { return false }
+    let target = auto_target(gate.action,kind)
+    if target.is_empty() || call.session_id.is_empty() || call.session_id.len() > 200 ||
+        AutoClassifier.cancelled() { return auto_fallback(mut gate,kind) }
+    if state.session != call.session_id {
+        state.session = call.session_id.clone()
+        state.cache.clear()
+    }
+    // Hash the full target. A common prefix must not let a different MCP
+    // input reuse an answer. Cache only the digest and the card decision.
+    let key = std.enc.hex_32(std.crypto.sha256(target))
+    for entry in state.cache {
+        if entry.key == key {
+            apply_auto(mut gate,entry.result)
+            return true
+        }
+    }
+    let .Some(model) = AutoClassifier.resolve(call.session_id) else { return auto_fallback(mut gate,kind) }
+    if AutoClassifier.cancelled() { return auto_fallback(mut gate,kind) }
+    let .Ok(answer) = AutoClassifier.classify(model,target,10_000) else { return auto_fallback(mut gate,kind) }
+    if AutoClassifier.cancelled() { return auto_fallback(mut gate,kind) }
+    let result = if answer is .Ask(reason) { AutoDecision.Ask(auto_reason(reason)) } else { AutoDecision.Allow }
+    if state.cache.len() >= 200 { let _ = try state.cache.remove(0) }
+    apply_auto(mut gate,result)
+    state.cache.push(AutoEntry { key,result })
+    true
+}
+
+/// Select the ordinary host card after saved denials and specialized app,
+/// connector and question handling. The advisory result can add a card or
+/// explain one. The native sandbox's mandatory decision always wins.
+priv fn tool_review_card(mut state: AutoGate, r: Run, call: core.Call, rule: str) -> str needs { AutoClassifier } {
+    if r.turn.approved { return "null" }
+    let required = tool_needs_decision(call,r.turn.policy)
+    if call.name != "run_command" || r.turn.policy != "auto" || !rule.is_empty() || call.invalid ||
+        !persistent(r) || !bw.flag(r.options,"interactive") || !script_commands_allowed(r.options) || !app_eligible(r.options) ||
+        app_readonly(r.options) || bw.flag(r.options,"fromBot") ||
+        (!required && !sandbox.requires_approval(call.name,call.input,"ask")) {
+        return if required { core.action_for(call) } else { "null" }
+    }
+    let info = core.ToolCallInfo { session_id:r.turn.id.clone(),call_id:call.id.clone(),tool_name:call.name.clone(),
+        input:call.input.clone(),policy:r.turn.policy.clone(),saved_rule:rule.clone() }
+    let card = core.action_for(call)
+    let gate = core.ToolGate { decision:if required { "ask" } else { "allow" },action:card.clone() }
+    if state.review(info,mut gate) && gate.decision == "ask" {
+        let reason = bw.text(gate.action,"reason")
+        let cwd = bw.text(card,"reason")
+        if !reason.is_empty() && reason != cwd { return bw.put(card,"reason",bw.q("$cwd. $reason")) }
+        return card
+    }
+    if required { card } else { "null" }
+}

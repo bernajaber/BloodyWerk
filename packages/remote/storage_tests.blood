@@ -1,0 +1,213 @@
+namespace remote
+
+priv fn storage_test_login(root: str) -> StorageLogin needs { System, Desktop } fails { Error } {
+    let dir = directory(root,true)?
+    let cfg = Config { server_url: FIXTURE_BASE, synced: true, slot: bw.id(), connection_tag: bw.id() }
+    let s = parse_session(FIXTURE_BASE,LOGIN_REPLY)?
+    Desktop.put(cfg.slot,std.json.encode(s))?
+    save_config(dir,cfg)?
+    StorageLogin { server_url: FIXTURE_BASE, connection_tag: cfg.connection_tag.clone() }
+}
+
+priv fn storage_fixture(root: str, options: StorageOptions = StorageOptions {}) -> RemoteStorage
+    needs { System, Desktop } fails { Error, StorageFailure }
+{
+    let login = storage_test_login(root)?
+    open_storage(root,login,options)?
+}
+
+priv fn storage_failure(store: RemoteStorage, op: str, args: str) -> StorageFailure needs { Access, std.r#test.Asserts } {
+    let result = try storage_call(store,op,args)
+    std.r#test.assert_msg(result.is_err(),"Unexpected success for $op")
+    if result is .Err(err) { return err.clone() }
+    storage_bad_reply()
+}
+
+test "Storage binds every call and cache hit to a synchronized login and never accepts a private or arbitrary operation" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("bw-storage-owner")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let login = storage_test_login(root)?
+        let store = open_storage(root,login,StorageOptions {})?
+        defer close_remote_storage(move store)
+        assert valid_slot(storage_origin(store))
+        let changed = StorageLogin { server_url: FIXTURE_BASE, connection_tag: bw.id() }
+        let wrong = try open_storage(root,changed,StorageOptions {})
+        let unexpected = wrong.is_ok()
+        if move wrong is .Ok(stale) { close_remote_storage(move stale) }
+        assert !unexpected
+        let cfg = read_config(store.dir)?
+        let private = protocol.encode_bytes(std.bytes.of_str("fixture.bearer"))
+        let private_wire = "[\"threads/t/private.bin\",$private]"
+        for (op,input) in [
+            ("accountStatus","[]"), ("scratchpad.restore","[{}]"), ("scratchpad.pruneExpired","[123]"),
+            ("documents.read",r#"["auth.json"]"#), ("documents.write",r#"["../keys","secret"]"#),
+            ("documents.write",r#"["safe.txt","fixt\u0075re.bearer"]"#),
+            ("logs.append",r#"[".ssh/id_rsa",[]]"#), ("logs.replace","[\"log\",[${bw.q(cfg.slot)}]]"),
+            ("blobs.put",private_wire), ("blobs.list",r#"["../"]"#), ("blobs.deletePrefix",r#"[""]"#),
+            ("workspace.load",r#"["developer"]"#), ("threadLog.read",r#"["../outside"]"#),
+            ("threadLog.write",r#"["t",{"history":[],"events":[],"events":[]}]"#)
+        ] { assert storage_failure(store,op,input).code == "STORAGE_ARGUMENT" }
+        assert Fixture.requests().is_empty() && Fixture.vault_size() == 1
+        Fixture.enqueue(200,r#"{"ok":true,"value":"dark"}"#)
+        assert storage_call(store,"documents.read",r#"["prefs.txt"]"#)? == r#""dark""#
+        let first = Fixture.requests()[0]
+        assert first.method == "POST" && first.path == "/api/storage" && first.base == FIXTURE_BASE
+        assert first.token == "fixture.bearer" && first.origin == storage_origin(store)
+        let config = curl_config(first)?
+        assert config.contains("x-loop-origin: ${first.origin}") && !first.json.contains(first.token)
+        assert !std.text.join(curl_command(first.limit).args," ").contains(first.token)
+        assert storage_call(store,"documents.read",r#"["prefs.txt"]"#)? == r#""dark""#
+        let shifted = storage_test_login(root)?
+        assert shifted.connection_tag != login.connection_tag
+        assert storage_failure(store,"documents.read",r#"["prefs.txt"]"#).code == "STORAGE_LOGIN"
+        assert Fixture.requests().len() == 1 && Fixture.gh_reads() == 0
+    }
+}
+
+test "Storage confirms a 401 against the same login before clearing the session and invalidating private cached data" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("bw-storage-login")?
+        defer temp.close_quiet()
+        let store = storage_fixture(temp.path())?
+        defer close_remote_storage(move store)
+        Fixture.enqueue(200,r#"{"ok":true,"value":"cached"}"#)
+        assert storage_call(store,"documents.read",r#"["safe.txt"]"#)? == r#""cached""#
+        Fixture.enqueue(401,"private gateway detail")
+        Fixture.enqueue(200,"{}")
+        let kept = storage_failure(store,"workspace.load",r#"["projects"]"#)
+        assert kept.code == "STORAGE_TRANSPORT" && !kept.message.contains("private")
+        assert Fixture.vault_size() == 1 && !read_config(store.dir)?.expired
+        Fixture.enqueue(401,"")
+        Fixture.enqueue(401,"")
+        let gone = storage_failure(store,"workspace.load",r#"["projects"]"#)
+        assert gone.code == "STORAGE_LOGIN" && read_config(store.dir)?.expired
+        assert Fixture.requests().len() == 5 && Fixture.requests()[4].path == "/api/me"
+        assert Fixture.vault_size() == 0
+        assert storage_failure(store,"documents.read",r#"["safe.txt"]"#).code == "STORAGE_LOGIN"
+        assert Fixture.requests().len() == 5
+    }
+}
+
+test "Storage retries two unavailable idempotent reads but never retries an ambiguous write or exposes diagnostics" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("bw-storage-retry")?
+        defer temp.close_quiet()
+        let store = storage_fixture(temp.path())?
+        defer close_remote_storage(move store)
+        Fixture.enqueue(503,"")
+        Fixture.enqueue(503,"")
+        Fixture.enqueue(200,r#"{"ok":true,"value":["t1","t2"]}"#)
+        assert storage_call(store,"threadLog.ids","[]")? == r#"["t1","t2"]"#
+        let sent = Fixture.requests()
+        assert sent.len() == 3 && sent[0].json == sent[1].json && sent[1].json == sent[2].json
+        Fixture.enqueue(503,"private gateway detail")
+        let problem = storage_failure(store,"documents.write",r#"["first.txt","answer"]"#)
+        assert problem.code == "HTTP_503" && !problem.message.contains("private") && Fixture.requests().len() == 4
+        for bad in [
+            r#"{"ok":true,"value":[],"value":["private"]}"#,
+            r#"{"ok":true,"value":{"name":"private"}}"#,
+            r#"{"ok":true,"value":["fixtu\u0072e.bearer"]}"#,
+            r#"{"ok":false,"error":"private","code":"REV_CONFLICT","kind":"threads","expected":1,"actual":2}"#
+        ] {
+            Fixture.enqueue(200,bad)
+            let err = storage_failure(store,"workspace.load",r#"["threads"]"#)
+            assert !err.message.contains("private") && err.id == "" && err.expected.is_none()
+        }
+        assert Fixture.requests().len() == 8
+    }
+}
+
+test "Storage reconstructs row revision conflicts only for the record and revision supplied by its caller" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("bw-storage-cas")?
+        defer temp.close_quiet()
+        let store = storage_fixture(temp.path())?
+        defer close_remote_storage(move store)
+        let batch = r#"[{"projects":{"put":[{"id":"p1","name":"Stale","rev":2}],"delete":[],"expectedRev":{"p1":1}}}]"#
+        let conflict = r#"{"ok":false,"error":"detail","code":"REV_CONFLICT","kind":"projects","id":"p1","expected":1,"actual":2}"#
+        Fixture.enqueue(200,conflict)
+        let err = storage_failure(store,"workspace.write",batch)
+        assert err.code == "REV_CONFLICT" && err.kind == "projects" && err.id == "p1"
+        assert err.expected == .Some(1) && err.actual == .Some(2) && !err.message.contains("detail")
+        Fixture.enqueue(200,conflict.replace("p1","p2"))
+        let foreign = storage_failure(store,"workspace.write",batch)
+        assert foreign.code == "STORAGE_REJECTED" && foreign.id.is_empty() && foreign.expected.is_none()
+        assert Fixture.requests().len() == 2
+    }
+}
+
+test "Storage compresses a 48 KiB document under one KiB in an exclusive body file and removes it on every exit" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("bw-storage-gzip")?
+        defer temp.close_quiet()
+        let store = storage_fixture(temp.path())?
+        defer close_remote_storage(move store)
+        let content = ""
+        for _ in 0..4000 { content.push("hello world ") }
+        let args = "[\"big.txt\",${bw.q(content)}]"
+        Fixture.enqueue(200,bw.ok("null"))
+        assert storage_call(store,"documents.write",args)? == "null"
+        let first = Fixture.requests()[0]
+        assert first.gzip && first.json.is_empty() && first.upload.starts_with("${store.dir}/outgoing-")
+        assert Fixture.uploaded(0).len() < 1024 && bw.raw(uploaded_json(0)?,"args") == args
+        assert !std.sys.Fs.exists(first.upload)?
+        Fixture.enqueue(200,bw.ok(bw.q(content)))
+        assert storage_call(store,"documents.read",r#"["big.txt"]"#)? == bw.q(content)
+        Fixture.enqueue(500,"rejected")
+        assert storage_failure(store,"documents.write",args).code == "HTTP_500"
+        let failed = Fixture.requests()[2]
+        assert failed.gzip && !std.sys.Fs.exists(failed.upload)? && failed.upload != first.upload
+    }
+}
+
+test "Malformed patches, invalid lease owners, empty pages and out-of-range revisions never reach account storage" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("bw-storage-shapes")?
+        defer temp.close_quiet()
+        let store = storage_fixture(temp.path())?
+        defer close_remote_storage(move store)
+        for (op,input) in [
+            ("workspace.write",r#"[{"projects":{"put":[],"delete":[],"expectedRev":{"p":9007199254740992}}}]"#),
+            ("workspace.write",r#"[{"threads":{"put":[],"delete":["../outside"]}}]"#),
+            ("threadLog.writePatch",r#"["t",{"msgFrom":1,"evtFrom":0,"messages":[],"events":[]}]"#),
+            ("threadLog.writePatch",r#"["t",{"msgFrom":0,"evtFrom":-1,"messages":[],"events":[]}]"#),
+            ("threadLog.writePatch",r#"["t",{"msgFrom":0,"evtFrom":0,"messages":[{"body":null}],"events":[]}]"#),
+            ("threadLog.appendJournal",r#"["t",{"events":[],"checkpoint":{"at":0}}]"#),
+            ("threadLog.acquireLease",r#"["t","../bad",450]"#),
+            ("threadLog.acquireLease",r#"["t","writer",3600001]"#),
+            ("threadLog.readEventsBefore",r#"["t",2,0]"#),
+            ("threadLog.readEventsBySeqs",r#"["t",[3,-1]]"#),
+            ("threadLog.search",r#"[{"query":"text","threadIds":[null]}]"#),
+            ("threadLog.writeBatch",r#"[[{"id":"t","data":{"history":[],"events":[false]}}]]"#)
+        ] { assert storage_failure(store,op,input).code == "STORAGE_ARGUMENT" }
+        assert Fixture.requests().is_empty() && Fixture.vault_size() == 1
+    }
+}
+
+test "Uncompressed large storage writes use private JSON files without changing the sync upload media type" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("bw-storage-plain")?
+        defer temp.close_quiet()
+        let store = storage_fixture(temp.path(),StorageOptions { compress: false })?
+        defer close_remote_storage(move store)
+        let part = ""
+        for _ in 0..1024 { part.push("x") }
+        let text = ""
+        for _ in 0..1025 { text.push(part) }
+        let args = "[\"big.txt\",${bw.q(text)}]"
+        Fixture.enqueue(200,bw.ok("null"))
+        assert storage_call(store,"documents.write",args)? == "null"
+        let request = Fixture.requests()[0]
+        assert request.json == "" && !request.gzip && request.upload.starts_with("${store.dir}/outgoing-")
+        assert !std.sys.Fs.exists(request.upload)?
+        let config = curl_config(request)?
+        assert config.contains("Content-Type: application/json") && !config.contains("Content-Encoding")
+        assert !config.contains(part) && bw.raw(std.bytes.to_str(Fixture.uploaded(0))?,"args") == args
+        let wrong = request.clone()
+        wrong.path = "/api/sync/meta"
+        wrong.storage_timeout_ms = 0
+        assert (try curl_config(wrong)).is_err()
+    }
+}

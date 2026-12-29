@@ -14,8 +14,11 @@ Blood 0.0.25 port of `@n8n-werk/protocol` at `81ba23b4a2e256d3b30e9b628ad0676ee7
 | `schema_names() -> Vec<str>` | All 289 named Zod exports. |
 | `validate_schema(name: str, raw: str) -> str` | Check a single JSON value. Unknown schemas and invalid values return a diagnostic. |
 | `validate_file_diff(args: str) -> str` | Same checks and diagnostics as `validate("getFileDiff", args)`, with only the relevant rules linked. |
+| `validate_interview_request(args: str) -> str` | Same checks and diagnostics as `validate("requestInterview", args)`, with only the relevant rules linked. |
 | `validate_project_icon_input(raw: str) -> str` | Same checks and diagnostics as `validate_schema("ProjectIconInput", raw)`, with only the relevant rules linked. |
 | `parse_schema(name: str, raw: str) -> Result<str, str>` | The normalized JSON value or an error. |
+
+The desktop uses the named validation functions above. Generic lookups can pull entire protocol catalogs into the launcher. To add another desktop input, share its rule and every referenced schema in `desktop_inputs.blood` and compare its diagnostics with the public lookup.
 
 ```blood
 assert protocol.channel("newThread") == "thread:new"
@@ -47,6 +50,8 @@ The schema table uses named references so a lookup builds only the rules it visi
 
 ## Using the helpers
 
+- The desktop MCP listener and `channel("mcpInstallRequested")` share `MCP_INSTALL_REQUESTED_CHANNEL`.
+- Compact history uses `describe_schedule`. The formatter, `next_run_at` and `parse_schema("Schedule", raw)` share the schedule rules, normalization and diagnostics.
 - `RpcPeer.new()` creates an in-memory peer. Send the JSON from `begin`, `reply` or `push` over the caller's transport. Feed incoming frames to `receive`. Pass request events to `handle` for typed arguments, including byte arrays. A handler returning `.Pending` can later use `answer` with the original request ID. `close` cancels outstanding requests once.
 - `HttpHostEndpoint.call_request` and `events_request` prepare the URL, method, headers and body. Use `.None` for omitted arguments and `.Some(.Null)` for explicit null. `call_remote_host` takes a fetch function and a callback for expired sessions or outdated clients. `http_body` and `http_response` remain available for JSON envelopes.
 - Feed text or bytes to `SseDecoder` for push framing. For reconnect handling, drive `EventStream` with `start`, `response`, `feed`, `dropped`, `tick` and `stop`. Pass monotonic milliseconds and act on `SseAction` for connects, retries, expired sessions and outdated clients.

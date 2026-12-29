@@ -1,0 +1,169 @@
+/// An ephemeral IPv4 server speaks the JSON API directly. The test client
+/// sends binary HTTP bodies and a synthetic bearer without reading the host.
+namespace hostdata
+
+priv struct GcsPacket {
+    line: str
+    headers: str
+    data: Vec<u8>
+}
+
+priv struct ObjectFixture {
+    files: Map<str,Vec<u8>> = Map.new()
+    reads: u64 = 0
+    uploads: u64 = 0
+    plain: u64 = 0
+    lists: u64 = 0
+    metadata: u64 = 0
+    deletes: u64 = 0
+    missing: u64 = 0
+}
+
+priv fn object_packet(fd: std.os.Fd, deadline: u64) -> Option<GcsPacket> needs { std.sys.Net, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    let headers = ""
+    let line = ""
+    let body: u64 = 0
+    let size: u64 = 0
+    while std.sys.Clock.now() < deadline && bytes.len() < 1_048_576 {
+        let n = std.sys.Net.recv_upto(fd,mut bytes,65_536) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)); continue }
+                return .None
+            }
+        }
+        if n == 0 { return .None }
+        if body == 0 {
+            let boundary = std.bytes.find(bytes.view_of(),0,bytes.len(),b"\r\n\r\n")
+            if boundary == bytes.len() { continue }
+            body = boundary+4
+            headers = std.bytes.to_str(bytes.view_of()[0..body]) ?? return .None
+            let lines = headers.lines()
+            if lines.is_empty() { return .None }
+            line = lines[0].trim().clone()
+            let found = false
+            for header in lines {
+                if !header.lower().starts_with("content-length:") { continue }
+                if found { return .None }
+                found = true
+                size = std.num.parse_u64(header[15..].trim()) ?? return .None
+            }
+            if !found || size > 1_048_576 { return .None }
+        }
+        if bytes.len() < body+size { continue }
+        let data: Vec<u8> = []
+        data.push_bytes(bytes.view_of()[body..body+size])
+        return .Some(GcsPacket { line, headers, data })
+    }
+    .None
+}
+
+priv layer ObjectLoopback(port: u16): GcsTransport needs { std.sys.Net, std.sys.Clock } {
+    fn send(request: GcsRequest) -> GcsReply fails { Error } {
+        let bad = "Local object fixture did not respond."
+        let deadline = std.sys.Clock.now()+5_000_000_000
+        let timeout = std.os.Timespec { sec: 3, nsec: 0 }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.Some(timeout)) catch { _ => fail problem(bad) }
+        defer std.sys.Net.close_quiet(move fd)
+        let text = "${request.method} ${request.target} HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer test-token\r\n"
+        if !request.media.is_empty() { text.push("Content-Type: ${request.media}\r\n") }
+        text.push("Content-Length: ${request.body.len()}\r\nConnection: close\r\n\r\n")
+        let outgoing = std.bytes.of_str(text)
+        outgoing.push_bytes(request.body)
+        std.sys.Net.send(fd,outgoing) catch { _ => fail problem(bad) }
+        std.sys.Net.set_nonblocking(fd,true) catch { _ => fail problem(bad) }
+        let packet = object_packet(fd,deadline) ?? fail problem(bad)
+        let parts = packet.line.split(" ")
+        require(parts.len() == 3 && parts[0] == "HTTP/1.1",bad)?
+        let status = std.num.parse_u64(parts[1]) ?? fail problem(bad)
+        GcsReply { status, body: move packet.data }
+    }
+}
+
+priv fn object_reply(status: u64, body: [u8] = b"") -> Vec<u8> {
+    let bytes = std.bytes.of_str("HTTP/1.1 $status Fixture\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    bytes.push_bytes(body)
+    bytes
+}
+
+priv fn object_page(mut state: ObjectFixture, query: str) -> Vec<u8> {
+    let prefix = std.url.query_param(query,"prefix") ?? ""
+    let fields = std.url.query_param(query,"fields") ?? ""
+    let metadata = fields == "nextPageToken,items(name,size,md5Hash)"
+    if !metadata && fields != "nextPageToken,items(name)" { return object_reply(400) }
+    let start = std.num.parse_u64(std.url.query_param(query,"pageToken") ?? "0") ?? return object_reply(400)
+    let names: Vec<str> = []
+    for key in state.files.keys_view() { if key.starts_with(prefix) { names.push(key.clone()) } }
+    names.sort()
+    if start > names.len() { return object_reply(400) }
+    if metadata { state.metadata += 1 } else { state.lists += 1 }
+    let end = std.num.min(start+(if metadata { 2 } else { 1_000 }),names.len())
+    let items: Vec<str> = []
+    for i in start..end {
+        let name = names[i]
+        let value = state.files.get(name) ?? return object_reply(500)
+        let digest = std.enc.base64_str(std.crypto.md5(value),.Standard)
+        items.push("{\"name\":${bw.q(name)},\"size\":\"${value.len()}\",\"md5Hash\":${bw.q(digest)}}")
+    }
+    let page = "{\"items\":[${std.text.join(items,",")}]}"
+    if end < names.len() { page = bw.put(page,"nextPageToken",bw.q("$end")) }
+    object_reply(200,page)
+}
+
+priv fn object_exchange(mut state: ObjectFixture, packet: GcsPacket) -> Vec<u8> {
+    if !packet.headers.contains("\r\nAuthorization: Bearer test-token\r\n") { return object_reply(401) }
+    let parts = packet.line.split(" ")
+    if parts.len() != 3 || parts[2] != "HTTP/1.1" { return object_reply(400) }
+    let path = parts[1].split("?")
+    if path.is_empty() || path.len() > 2 { return object_reply(400) }
+    let query = if path.len() == 2 { path[1].clone() } else { "" }
+    let collection = "/storage/v1/b/test-bucket/o"
+    if parts[0] == "POST" && path[0] == "/upload$collection" {
+        if (std.url.query_param(query,"uploadType") ?? "") != "media" { return object_reply(400) }
+        if packet.headers.contains("\r\nContent-Type: text/plain\r\n") { state.plain += 1 }
+        else if !packet.headers.contains("\r\nContent-Type: application/octet-stream\r\n") { return object_reply(400) }
+        let name = std.url.query_param(query,"name") ?? return object_reply(400)
+        state.files.insert(name.clone(),packet.data.clone())
+        state.uploads += 1
+        return object_reply(200,bw.put("{}","name",bw.q(name)))
+    }
+    if parts[0] == "GET" && path[0] == collection { return object_page(mut state,query) }
+    if !path[0].starts_with("$collection/") { return object_reply(400) }
+    let encoded = path[0][collection.len()+1..]
+    if encoded.is_empty() || encoded.contains("/") { return object_reply(400) }
+    let key = ""
+    std.url.decode_segment(encoded,mut key) catch { std.Malformed { .. } => return object_reply(400) }
+    if parts[0] == "GET" && query == "alt=media" {
+        state.reads += 1
+        if (try state.files.get(key)) is .Ok(value) { return object_reply(200,value) }
+    } else if parts[0] == "DELETE" && query.is_empty() {
+        state.deletes += 1
+        if state.files.remove(key).is_some() { return object_reply(204) }
+    } else { return object_reply(400) }
+    state.missing += 1
+    object_reply(404)
+}
+
+priv fn object_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 8 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd,true)?
+    move fd
+}
+
+priv fn serve_objects(listener: std.os.Fd, stop: std.sync.Atomic<u32>) -> ObjectFixture
+    needs { std.sys.Net, std.sys.Clock } {
+    let state = ObjectFixture {}
+    let deadline = std.sys.Clock.now()+15_000_000_000
+    while std.sys.Clock.now() < deadline && stop.load(std.sync.Ordering.Acquire) == 0 {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let .Some(packet) = object_packet(fd,deadline) else { continue }
+        let reply = object_exchange(mut state,packet)
+        std.sys.Net.set_nonblocking(fd,false) catch { std.sys.IoError { .. } => continue }
+        std.sys.Net.send(fd,reply) catch { std.sys.IoError { .. } => continue }
+    }
+    state
+}

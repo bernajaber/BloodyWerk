@@ -1,0 +1,166 @@
+namespace sandbox
+
+// Materialize the two tiny guest files in a disposable Git repository.
+// Blood creates its only commit. There is no origin access or local
+// configuration, and the only native programs are read-only Git queries
+// through the existing isolated launcher.
+priv fn materialize_branch(base: str, head: str, text: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$base/.git/refs/heads/feat")?
+    std.sys.Fs.make_dir_all("$base/.git/refs/heads/loop")?
+    std.sys.Fs.make_dir_all("$base/.git/refs/tags")?
+    let blob = fixture_object(base, "blob", text)?
+    let tree = std.bytes.Bytes.new()
+    tree.push_str("100644 a.txt\0")
+    tree.push_bytes(blob)
+    let root = std.enc.hex_str(fixture_object(base, "tree", tree.view_of())?)
+    let who = "Local fixture <test@example.invalid> 1234567890 +0000"
+    let commit = "tree $root\nauthor $who\ncommitter $who\n\nfirst\n"
+    let id = std.enc.hex_str(fixture_object(base, "commit", commit)?)
+    std.sys.write_text("$base/.git/HEAD", head)?
+    for branch in ["main", "feat/recovered", "loop/t1"] {
+        std.sys.write_text("$base/.git/refs/heads/$branch", "$id\n")?
+    }
+    std.sys.write_text("$base/a.txt", text)?
+}
+
+// SimulatedRuns supplies only the readable frame queue. The bytes it
+// transports come from the isolated Git executable, never a branch option.
+priv layer FixtureGitProcess(base: str, expected_id: str, view_path: str): BoxProcesses
+    needs { BoxProvider, BoxProcesses, SimulateRun, std.os.Libc, FileSystem, std.sys.Fs, std.sys.Random,
+        std.sys.Clock, std.sys.Process } {
+    fn open(id: str, request: BoxRun) -> u64 fails { BoxError } {
+        if id != expected_id || request.cwd != view_path || request.env.len() != 2 ||
+            (request.env.get("GIT_OPTIONAL_LOCKS") ?? "") != "0" ||
+            (request.env.get("GIT_TERMINAL_PROMPT") ?? "") != "0" { fail invalid_box("Wrong Git scope.") }
+        let .Program { file, args } = request.invocation else { fail invalid_box("Expected an argument vector.") }
+        if file != "git" { fail invalid_box("Expected Git.") }
+        let command = if args == ["rev-parse", "--abbrev-ref", "HEAD"] { "git rev-parse --abbrev-ref HEAD" }
+            else if args == ["branch", "--show-current"] { "git branch --show-current" }
+            else { fail invalid_box("Unexpected arguments.") }
+        let head = box_text(id, "$view_path/.git/HEAD")?
+        let text = box_text(id, "$view_path/a.txt")?
+        if text != "one\n" || (head != "ref: refs/heads/feat/recovered\n" && head != "ref: refs/heads/loop/t1\n") {
+            fail invalid_box("Unexpected checkout.")
+        }
+        materialize_branch(base, head, text) ?? fail invalid_box("Could not prepare Git fixture.")
+        let reply = execute("run_command", project_input(command, ".", request.timeout_ms), base, "read-only", false, true)
+        let value = bw.raw(reply, "value")
+        let meta = bw.raw(value, "meta")
+        if !bw.flag(reply, "ok") || bw.raw(meta, "exitCode") != "0" || bw.flag(meta, "truncated") ||
+            !bw.flag(meta, "snapshot") || bw.text(meta, "phase") != "git" {
+            fail invalid_box("Isolated Git failed.")
+        }
+        let footer = "\n[Local snapshot excludes hidden and private paths.]\n\n[exit code 0]"
+        let stdout = bw.text(value, "output").strip_suffix(footer) ?? fail invalid_box("No snapshot footer.")
+        SimulateRun.plan(ProgramPlan { program: .Frames([.Out(stdout), .Exit(0)]) })
+        BoxProcesses.open(id, request)?
+    }
+    ..
+}
+
+test "A restored cloud view answers rev-parse on its first read using an isolated checkout of the recovered branch" {
+    provide { std.sys.Host, std.os.Libc, FileSession } {
+        let tmp = std.r#test.TempDir.with_prefix("recovered-view")?
+        defer tmp.close_quiet()
+        let root = workspace(tmp.path())?
+        let profile = "$root/profile"
+        let checkout = "$root/recovered"
+        let ctx = FileContext { cwd: "$root/project", policy: "auto" }
+        for dir in [profile.clone(), checkout.clone(), ctx.cwd.clone()] { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+        let path = "/workspace/.worktrees/wt-1/repo"
+        let options = CloudOptions {
+            box_id: .Some("dead-box-id"),
+            repos: [CloudRepo { name: "repo", origin: .Some(BoxOrigin { url: "https://example.test/app.git" }) }],
+            worktrees: [CloudWorktree { repo_name: "repo", path: path.clone(), branch: "feat/recovered", base_branch: "main" }],
+        }
+        provide { DiskBoxes(ctx, profile), ObservedBoxes, SimulatedRuns } {
+            let session = cloud_session(options)?
+            let view = CloudView.Selected([WorkspaceMount { name: "repo", path: path.clone() }])
+            assert cloud_read(mut session, "a.txt", view)? == "one\n"
+            let .Some(id) = cloud_box(session) else { assert false; return }
+            assert id != "dead-box-id" && LifecycleTrace.events().restores.len() == 1
+            if kernel_ready(checkout)? {
+                provide { FixtureGitProcess(checkout, id, path) } {
+                    let branch = cloud_git_branch(mut session, path, .AbbreviatedHead, view)?
+                    assert branch == "feat/recovered"
+                    assert std.sys.Fs.read_text("$checkout/a.txt")? == "one\n"
+                    assert !std.sys.Fs.exists("$checkout/.git/index.lock")?
+                }
+                assert SimulateRun.trace().released.len() == 1 && SimulateRun.trace().chunks.is_empty()
+            } else {
+                assert std.os.linux() && std.sys.Env.var("BW_TEST_REQUIRE_SANDBOX") != .Some("1")
+            }
+            assert cloud_read(mut session, "a.txt", view)? == "one\n" && LifecycleTrace.events().restores.len() == 1
+            destroy_cloud(mut session)?
+        }
+        assert std.sys.Fs.list(profile)?.is_empty()
+    }
+}
+
+test "A selected cloud checkout reports its current branch from an isolated Git query and preserves a dirty file on wake" {
+    provide { std.sys.Host, std.os.Libc, FileSession } {
+        let tmp = std.r#test.TempDir.with_prefix("thread-branch")?
+        defer tmp.close_quiet()
+        let root = workspace(tmp.path())?
+        let profile = "$root/profile"
+        let checkout = "$root/current"
+        let ctx = FileContext { cwd: "$root/project", policy: "auto" }
+        for dir in [profile.clone(), checkout.clone(), ctx.cwd.clone()] { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+        provide { DiskBoxes(ctx, profile), ObservedBoxes, SimulatedRuns } {
+            let options = seeded_cloud("loop/t1")
+            let session = cloud_session(options)?
+            assert LifecycleTrace.events().creates.is_empty()
+            assert resolve_cloud(session, "a.txt")? == "/workspace/app/a.txt"
+            assert cloud_read(mut session, "a.txt")? == "one\n"
+            cloud_write(mut session, "src/b.txt", "two\n")?
+            let .Some(id) = cloud_box(session) else { assert false; return }
+            let path = cloud_mounts(session)[0].path
+            if kernel_ready(checkout)? {
+                provide { FixtureGitProcess(checkout, id, path) } {
+                    assert cloud_git_branch(mut session, path)? == "loop/t1"
+                }
+            } else {
+                assert std.os.linux() && std.sys.Env.var("BW_TEST_REQUIRE_SANDBOX") != .Some("1")
+            }
+            stop_cloud(mut session)?
+            let again = cloud_session(seeded_cloud("loop/t1", .Some(id.clone())))?
+            assert cloud_read(mut again, "src/b.txt")? == "two\n"
+            assert LifecycleTrace.events().creates.len() == 1 && LifecycleTrace.events().checkouts.len() == 1
+            destroy_cloud(mut again)?
+        }
+        assert std.sys.Fs.list(profile)?.is_empty()
+    }
+}
+
+test "Branch inspection validates one selected checkout, detached HEAD semantics and exact bounded replies" {
+    provide { MemoryBoxes, ObservedBoxes, SimulatedRuns } {
+        let session = cloud_session(seeded_cloud("main"))?
+        let root = "/workspace/app"
+        assert (try cloud_git_branch(mut session, "src")).is_err()
+        assert LifecycleTrace.events().creates.is_empty() && SimulateRun.trace().starts.is_empty()
+        for result in ["", "HEAD\n", "feat/view\r\n"] {
+            SimulateRun.plan(ProgramPlan { program: .Frames([.Out(result.clone()), .Exit(0)]) })
+            assert cloud_git_branch(mut session, root)? == result.trim()
+        }
+        for frame in [
+            ProgramPlan { program: .Frames([.Exit(0)]) },
+            ProgramPlan { program: .Frames([.Out("branch\nextra\n"), .Exit(0)]) },
+            ProgramPlan { program: .Frames([.Out("extra\n\n"), .Exit(0)]) },
+            ProgramPlan { program: .Frames([.Out("unavailable"), .Exit(2)]) },
+            ProgramPlan { program: .Frames([.Out("main"), .Err("warning"), .Exit(0)]) },
+            ProgramPlan { program: .Frames([.Out(std.text.repeat("a", 4100)), .Exit(0)]) },
+            ProgramPlan { program: .Frames([.Timeout]) }
+        ] {
+            SimulateRun.plan(frame)
+            let result = try cloud_git_branch(mut session, root, .AbbreviatedHead)
+            assert result.is_err()
+        }
+        assert SimulateRun.trace().chunks.is_empty()
+        assert SimulateRun.trace().starts.len() == SimulateRun.trace().released.len()
+        let scratch = cloud_session(CloudOptions { repos: [CloudRepo { name: "Personal", origin: .None }] })?
+        assert (try cloud_git_branch(mut scratch, "/workspace/Personal")).is_err()
+        assert cloud_box(scratch).is_none()
+        destroy_cloud(mut session)?
+    }
+}

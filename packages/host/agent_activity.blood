@@ -1,0 +1,174 @@
+/// A shell can run sends on a worker while the owner of the port continues
+/// serving control calls and shutdown. Activity is scoped to this host,
+/// independent of any other process using the same data directory.
+namespace host
+
+priv struct ActiveAgent {
+    key: str
+    thread: str = ""
+    working: bool = false
+    stopped: bool = false
+}
+
+priv struct ActivityState {
+    calls: Vec<ActiveAgent> = []
+    closing: bool = false
+    reports: Vec<bool> = []
+    reporting: bool = false
+}
+
+pub struct ActivityHost {
+    priv inner: PortableHost
+    priv book: std.sync.Shared<std.sync.Mutex<ActivityState>>
+}
+
+pub struct AgentRequest {
+    priv home: Home
+    priv attempts: std.sync.Atomic<u64>
+    priv id: u64
+    priv name: str
+    priv args: str
+    priv book: std.sync.Shared<std.sync.Mutex<ActivityState>>
+}
+
+pub fn observe_agents(move host: PortableHost) -> ActivityHost {
+    ActivityHost { inner: move host, book: std.sync.Shared.new_mutex<ActivityState>(ActivityState {}) }
+}
+
+pub fn ActivityHost.mcp_timer(mut built: ActivityHost, ticket: str) -> bool needs { HostLifecycle } {
+    built.inner.mcp_timer(ticket)
+}
+
+priv enum ActivityChange {
+    Published { thread: str, working: bool }
+    Removed(str)
+    End
+    Shutdown
+}
+
+priv fn any_working(state: ActivityState) -> bool {
+    for call in state.calls { if call.working { return true } }
+    false
+}
+
+priv fn record_work(mut state: ActivityState, key: str, change: ActivityChange) -> bool {
+    let was = any_working(state)
+    match change {
+        .Published { thread, working } => {
+            for call in mut state.calls {
+                if call.key != key || call.stopped { continue }
+                call.thread = thread.clone()
+                call.working = working
+            }
+        }
+        .Removed(id) => {
+            for call in mut state.calls {
+                if id == call.thread { call.working = false; call.stopped = true }
+            }
+        }
+        .End => state.calls.retain { call => call.key != key }
+        .Shutdown => {
+            state.closing = true
+            state.calls.clear()
+        }
+    }
+    let now = any_working(state)
+    if now == was { return false }
+    state.reports.push(now)
+    if state.reporting { return false }
+    state.reporting = true
+    true
+}
+
+/// The first caller to change the aggregate drains the notifications.
+/// Never hold the state lock across an embedding shell callback.
+priv fn agent_change(book: std.sync.Shared<std.sync.Mutex<ActivityState>>, key: str, change: ActivityChange) needs { HostLifecycle } {
+    let notify = std.sync.Shared.with_mutex<ActivityState, bool>(book, |mut state: ActivityState| {
+        record_work(mut state, key, change)
+    })
+    if !notify { return }
+    while true {
+        let entry = std.sync.Shared.with_mutex<ActivityState, Option<bool>>(book, |mut state: ActivityState| {
+            if state.reports.is_empty() { state.reporting = false; return .None }
+            .Some(state.reports.remove(0) ?? false)
+        })
+        let .Some(value) = entry else { return }
+        HostLifecycle.agents_working(value)
+    }
+}
+
+priv layer WorkingAgent(book: std.sync.Shared<std.sync.Mutex<ActivityState>>, key: str): Progress needs { HostLifecycle } {
+    fn event(json: str) {
+        let kind = bw.text(json, "type")
+        let working = kind == "turn.started" || kind == "approval.resolved"
+        if !working && kind != "turn.finished" && kind != "approval.request" { return }
+        let thread = bw.text(json, "sessionId")
+        if identifier(thread) { agent_change(book, key, .Published { thread, working }) }
+    }
+    fn cancelled() -> bool {
+        std.sync.Shared.with_mutex<ActivityState, bool>(book, |mut state: ActivityState| {
+            for call in state.calls { if call.key == key { return call.stopped } }
+            true
+        })
+    }
+}
+
+/// A prepared request owns just the validated invocation and the activity
+/// lease. It cannot access the host's port after the shell disposes it.
+pub fn ActivityHost.prepare_send(mut built: ActivityHost, frame: str) -> Option<AgentRequest> {
+    let .Request { id, name, args } = accept_port_call(mut built.inner, frame) else { return .None }
+    agent_request(built, id, name, args)
+}
+
+priv fn agent_request(built: ActivityHost, id: u64, name: str, args: str) -> Option<AgentRequest> {
+    if !one_of(["sendMessage","send","sendToThread","messageThread","startThread","runTurn","runQueuedMessage"], name) {
+        return .None
+    }
+    .Some(AgentRequest { home: built.inner.home.clone(), id, name: name.clone(), args: args.clone(),
+        attempts: std.sync.Atomic.new<u64>(0), book: built.book.share() })
+}
+
+pub fn close_agent_request(move request: AgentRequest) {
+    let AgentRequest { book, .. } = move request
+    std.sync.Shared.release_mutex(move book)
+}
+
+/// The worker borrows the prepared call. A second attempt must not
+/// duplicate a send, even if two workers start at the same time.
+pub fn AgentRequest.run(request: AgentRequest) -> str needs { Services, HostLifecycle } {
+    if request.attempts.fetch_add(1, std.sync.Ordering.Relaxed) != 0 { return "" }
+    let key = bw.id()
+    let admitted = std.sync.Shared.with_mutex<ActivityState, bool>(request.book, |mut state: ActivityState| {
+        if state.closing || key.is_empty() { return false }
+        state.calls.push(ActiveAgent { key: key.clone() })
+        true
+    })
+    if !admitted { return "" }
+    defer agent_change(request.book, key, .End)
+    let response = provide { WorkingAgent(request.book, key) } {
+        call_with_progress(request.home, request.name, request.args, true)
+    }
+    portable_reply(protocol.RpcPeer.new(), request.id, response)
+}
+
+pub fn ActivityHost.receive(mut built: ActivityHost, frame: str) -> str needs { Services, HostLifecycle } {
+    let .Request { id, name, args } = accept_port_call(mut built.inner, frame) else { return "" }
+    if move agent_request(built, id, name, args) is .Some(request) {
+        defer close_agent_request(move request)
+        return request.run()
+    }
+    let reply = provide { Quiet } { serve_port_call(mut built.inner, id, name, args) }
+    if name == "deleteThread" && !reply.is_empty() && bw.raw(reply, "error") == "null" {
+        let removed = bw.unquote(bw.at(args, 0))
+        if identifier(removed) { agent_change(built.book, "", .Removed(removed)) }
+    }
+    reply
+}
+
+pub fn dispose_active_host(move built: ActivityHost, timeout_ms: u64 = 1000) -> bool
+    needs { HostLifecycle, std.sys.Clock } {
+    let ActivityHost { inner, book } = move built
+    defer std.sync.Shared.release_mutex(move book)
+    agent_change(book, "", .Shutdown)
+    inner.dispose(timeout_ms)
+}

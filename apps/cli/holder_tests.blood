@@ -1,0 +1,139 @@
+namespace werkcli
+
+priv fn mark_holder(root: str, pid: u64) -> str needs { std.sys.Fs, std.r#test.Asserts } {
+    let lock = "{\"pid\":$pid,\"boot\":28765432}"
+    assert bw.save("$root/profile/host.lock", lock)
+    lock
+}
+
+test "CLI can reopen a profile left by a dead process without claiming or deleting its legacy files" {
+    if std.os.windows() { return }
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-dead")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let cmd = std.sys.command("/usr/bin/true")
+        cmd.env = .Some(["HOME=$root/home", "PATH=/usr/bin:/bin"])
+        cmd.cwd = "$root/runner"
+        let child = std.sys.spawn_stdin(cmd)?
+        let pid = child.pid().to_u64()
+        assert child.close_exit()? == .Code(0)
+        let lock = mark_holder(root, pid)
+        let socket = "$root/profile/host.sock"
+        assert bw.save(socket, "")
+        let run = local_cli(root, ["--data-dir", "$root/profile", "settings", "set", "policy", "read-only"])?
+        assert run.code == 0 && run.out.contains("policy          read-only")
+        assert bw.text(desktop_fixture(root, "getSettings", "[]")?, "policy") == "read-only"
+        assert std.sys.Fs.read_text("$root/profile/host.lock")? == lock
+        assert std.sys.Fs.read_text(socket)? == ""
+    }
+}
+
+test "CLI reports the live process and silent host socket before any local profile edits" {
+    if std.os.windows() { return }
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-held")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let profile = "$root/profile"
+        let pid = std.sys.Process.pid().to_u64()
+        let lock = mark_holder(root, pid)
+        assert bw.save("$profile/telemetry-disabled", "1\n")
+        let started = std.sys.Clock.now()
+        let run = local_cli(root, ["--local", "--data-dir", profile.clone(), "settings", "set", "policy", "auto"])?
+        let elapsed = std.sys.Clock.now() - started
+        assert elapsed >= 250_000_000 && elapsed < 15_000_000_000
+        assert run.code == 1 && run.out.is_empty() && run.err.contains("process $pid) is using $profile")
+        assert run.err.contains("doesn't answer on host.sock") && run.err.contains("quit it and run werk again")
+        let methods = local_cli(root, ["rpc", "methods"])?
+        assert methods.code == 0 && bw.flag(methods.out, "ok") && methods.out.contains("\"getWorkspace\"")
+        assert std.sys.Fs.read_text("$profile/host.lock")? == lock && std.sys.Fs.list(profile)?.len() == 2
+        std.sys.Fs.remove("$profile/host.lock")?
+        let released = local_cli(root, ["settings", "set", "policy", "auto"])?
+        assert released.code == 0 && std.sys.Fs.exists("$profile/settings/settings.json")?
+    }
+}
+
+priv fn send_hello(listener: std.os.Fd, stop: std.sync.Atomic<u32>, frame: str)
+    -> bool needs { std.sys.Net, std.sys.Clock } {
+    let end = std.sys.Clock.now().saturating_add(12_000_000_000)
+    let .Some(peer) = move accept_fixture(listener, stop, end) else { return false }
+    defer std.sys.Net.close_quiet(move peer)
+    if !frame.is_empty() {
+        let _ = std.sys.Net.send(peer, frame) ?? return false
+        std.sys.Clock.sleep(std.time.millis(1))
+        let _ = std.sys.Net.send(peer, "\n") ?? return false
+    }
+    peer_closed(peer, end)
+}
+
+priv fn hello_run(root: str, listener: std.os.Fd, frame: str) -> Run
+    needs { host.Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new<u32>(0)
+    scope {
+        let server = fork { send_hello(listener, stop, frame) }
+        let result = try local_cli(root, ["rpc", "updateSettings", r#"[{"policy":"auto"}]"#])
+        stop.store(2, .Release)
+        let quiet = server.join_ok()
+        let run = result?
+        std.r#test.assert_msg(quiet, "Expected one connection with no forwarded request. ${run.out}")
+        assert run.code == 2 && run.err.is_empty() && !bw.flag(run.out, "ok")
+        run
+    }
+}
+
+test "CLI checks a local host greeting and identifies which side needs an update" {
+    if std.os.windows() { return }
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Keep the path within sockaddr_un even on macOS with a long TMPDIR.
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bw-hello")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let profile = "$root/profile"
+        let lock = mark_holder(root, std.sys.Process.pid().to_u64())
+        let listener = std.os.unix_listen_with_mode("$profile/host.sock", 4, 0o600)?
+        defer std.os.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        for (payload, expected) in [
+            (r#"{"version":1,"minClient":1}"#, "Update the app"),
+            (r#"{"version":99,"minClient":99}"#, "Update werk"),
+            (r#"{"version":2,"minClient":2}"#, "choose another --data-dir"),
+            (r#"{"version":1,"version":2,"minClient":1}"#, "invalid hostHello"),
+            (r#"{"version":2,"minClient":"1","note":"private-marker"}"#, "invalid hostHello"),
+        ] {
+            let run = hello_run(root, listener, push_fixture("hostHello", payload))?
+            std.r#test.assert_msg(bw.text(run.out, "error").contains(expected), run.out)
+            assert !run.out.contains("private-marker")
+        }
+        let timeout = hello_run(root, listener, "")?
+        assert bw.text(timeout.out, "error").contains("did not send a complete hostHello")
+        assert std.sys.Fs.read_text("$profile/host.lock")? == lock && std.sys.Fs.list(profile)?.len() == 2
+    }
+}
+
+test "CLI refuses malformed or linked host state and does not follow socket links" {
+    if std.os.windows() { return }
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cli-lock-invalid")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let profile = "$root/profile"
+        let path = "$profile/host.lock"
+        for raw in ["{}", r#"{"pid":-1,"boot":17}"#, r#"{"pid":1,"pid":3,"boot":17}"#, std.text.repeat(" ", 4097)] {
+            assert bw.save(path, raw)
+            let run = local_cli(root, ["rpc", "getSettings", "[]"])?
+            assert run.code == 2 && bw.text(run.out, "error").contains("host.lock")
+            assert std.sys.Fs.read_text(path)? == raw && std.sys.Fs.list(profile)?.len() == 1
+        }
+        let saved = mark_holder(root, std.sys.Process.pid().to_u64())
+        let other = "$root/other"
+        std.sys.Fs.rename(path, other)?
+        std.sys.Fs.symlink(other, path)?
+        assert local_cli(root, ["settings"])?.err.contains("host.lock")
+        std.sys.Fs.remove(path)?
+        assert bw.save(path, saved)
+        std.sys.Fs.symlink(other, "$profile/host.sock")?
+        assert local_cli(root, ["settings"])?.err.contains("host.sock")
+        assert std.sys.Fs.read_text(other)? == saved && std.sys.Fs.list(profile)?.len() == 2
+    }
+}

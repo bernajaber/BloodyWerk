@@ -4,6 +4,8 @@ Blood implementation of the Werk settings store, request validation, model selec
 
 ## RPC boundary
 
+`settings.get_settings(root)` returns the same JSON envelope as a valid `getSettings` call with no arguments. Both use the store lock, initialize missing settings and project the same public fields. The voice process can read that view without linking the mutation and sign-in handlers.
+
 `settings.methods()` advertises the 17 methods below. `settings.call(name, args, root, cwd)` needs `std.sys.Fs`, `Env`, `Clock`, `Random`, `Process` and `Net`. Pass an absolute private state directory as `root`, an absolute working directory as `cwd`, and a JSON array string as `args`. It returns `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. Method names are case sensitive. Malformed tuples, duplicate keys, unknown fields and out-of-range values are rejected.
 
 | Method | Positional arguments | Success value |

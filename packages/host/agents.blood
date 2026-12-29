@@ -10,7 +10,7 @@ priv fn agent_options(parent: Run, input: str) -> str fails { Problem } {
     let spec = bw.text(parent.options,"modelSpec")
     if model != parent.turn.model {
         let enabled = std.json.decode<Vec<str>>(bw.raw(parent.options,"enableModels")) ?? []
-        if !enabled.contains(model) { fail problem("The selected model is not enabled for this agent.") }
+        if !enabled.contains(model) { fail problem("No enabled model matches \"$model\".") }
         spec = model.clone()
     }
     let fields = "{\"prompt\":${bw.q(prompt)},\"model\":${bw.q(model)},\"modelSpec\":${bw.q(spec)}"
@@ -29,7 +29,7 @@ priv fn agent_record(mut parent: Run, child: Run, base: str, duration: u64, usag
     let tools = Map.new<str, str>()
     for event in child.turn.events {
         let kind = bw.text(event,"type")
-        if kind == "context.updated" {
+        if kind == "context.updated" && bw.raw(event,"step") != "null" {
             core.emit(mut parent.turn,"agent.step","$base,\"step\":${bw.raw(event,"step")}")
         }
         if kind == "tool.started" || kind == "tool.finished" {
@@ -57,36 +57,160 @@ priv fn agent_record(mut parent: Run, child: Run, base: str, duration: u64, usag
     core.emit(mut parent.turn,"agent.finished","$base,\"status\":${bw.q(child.turn.status)},\"usage\":$stats,\"durationMs\":$duration")
 }
 
-priv fn spawn_read_only(home: Home, mut r: Run, call: core.Call) -> str needs { Runtime } fails { Problem } {
-    let defaults = agent_options(r,call.input) catch { Problem { message } => return bw.err(message) }
-    let options = app_agent_options(home,r,call.input,defaults) catch { Problem { message } => return bw.err(message) }
-    let id = bw.id()
-    if id == "" { return bw.err("Could not allocate an agent ID.") }
-    let task = bw.text(options,"prompt")
-    let (system_prompt,tools) = prompt_for(home,options,"[]") catch { Problem { message } => return bw.err(message) }
-    let begin = bw.now()
-    let turn = core.start(id,r.turn.project,options,"[]",core.role_message("user",task),0,begin)
-    let child = Run { turn, options, cwd: r.cwd.clone(), tools, grants: "[]", system_prompt, prior_events: "[]",
-        owner: r.owner.clone(), token: r.token.clone() }
+priv layer AgentDeadline(stop: std.sync.Atomic<u32>, start: u64, limit: u64): Progress needs { std.sys.Clock } {
+    fn event(_json: str) {}
+    fn cancelled() -> bool { stop.load(std.sync.Ordering.Acquire) != 0 || elapsed(start) >= limit }
+}
+
+priv fn agent_time_note(mut r: Run) needs { std.sys.Clock } {
+    if bw.num(r.options,"agentDepth") == 0 || r.turn.steps == 0 || bw.flag(r.options,"agentWarned") { return }
+    let note = core.agent_time_warning(bw.num(r.options,"agentTime"),elapsed(r.turn.start))
+    if note.is_empty() { return }
+    core.append_reminder(mut r.turn,note)
+    r.options = bw.put(r.options,"agentWarned","true")
+}
+
+priv struct AgentJob {
+    record: AgentRecord
+    child: Run
+    base: str
+    limit: u64
+    duration: u64 = 0
+    timed_out: bool = false
+    user_stopped: bool = false
+}
+
+priv enum AgentStart {
+    Ready(AgentJob)
+    Done(str)
+}
+
+priv fn agent_history(saved: str) -> str {
+    let rows = bw.items(saved)
+    let snapshots: Vec<str> = []
+    for i in 0..rows.len() {
+        let kind = bw.text(rows[i],"type")
+        if kind == "turn.finished" && bw.flag(rows[i],"withdrawn") { let _ = snapshots.pop() ?? "null" }
+        if kind != "turn.started" { continue }
+        snapshots.push(bw.raw(rows[i],"agentContext"))
+        let prompt = bw.text(rows[i],"agentPrompt")
+        if !prompt.is_empty() { rows[i] = bw.put(rows[i],"text",bw.q(prompt)) }
+    }
+    let history = context.history(core.array(rows))
+    if snapshots.is_empty() { return history }
+    let messages = bw.items(history)
+    let at = 0u64
+    for i in 0..messages.len() {
+        if at >= snapshots.len() { break }
+        if bw.text(messages[i],"role") != "user" || bw.flag(messages[i],"steered") { continue }
+        if snapshots[at] != "null" { messages[i] = restore_agent_context(messages[i],snapshots[at]) }
+        at += 1
+    }
+    core.array(messages)
+}
+
+priv fn agent_description(record: AgentRecord, base: str) -> str {
+    let data = "$base,\"agent\":${bw.q(record.kind)},\"description\":${bw.q(record.description)},\"task\":${bw.q(record.task)}"
+    if !record.model.is_empty() { data.push(",\"model\":${bw.q(record.model)}") }
+    if record.events != "[]" { data.push(",\"resumed\":true") }
+    data
+}
+
+/// Construct and publish the child before handing it to a worker. No
+/// worker can select a sibling's connection or write the parent's events.
+priv fn start_agent(home: Home, mut parent: Run, call: core.Call, limits: core.AgentLimits, active: Vec<str>) -> AgentStart
+    needs { Runtime } fails { Problem } {
+    if bw.num(parent.options,"agentDepth") != 0 { return .Done(bw.err("A subagent cannot delegate another task.")) }
+    let brief = agent_brief(call.input) catch { Problem { message } => return .Done(bw.err(message)) }
+    let record = choose_agent(home,parent,brief,call,active) catch { Problem { message } => return .Done(bw.err(message)) }
+    let options = agent_route(home,parent,call.input,brief) catch { Problem { message } => return .Done(bw.err(message)) }
+    let id = record.id.clone()
     let base = "\"callId\":${bw.q(call.id)},\"agentId\":${bw.q(id)}"
-    let desc = context.truncate_middle(first(bw.text(call.input,"description"),task),160)
-    let details = "$base,\"agent\":\"general\",\"description\":${bw.q(desc)},\"task\":${bw.q(task)},\"model\":${bw.q(child.turn.model)}"
-    core.emit(mut r.turn,"agent.started",details)
-    publish(home,mut r)?
-    let started = r.turn.events[r.turn.events.len() - 1].clone()
-    if persistent(r) && !bw.flag(files.save_agent_record(home.root,started,core.array(child.turn.events)),"ok") {
-        core.terminate(mut child.turn,"failed","Could not save the agent transcript.")
-    } else {
-        work(home,mut child) catch { Problem { message } => core.terminate(mut child.turn,"failed",message) }
+    if record.status == "completed" && core.agent_key(brief.task) == core.agent_key(record.task) {
+        core.emit(mut parent.turn,"agent.started",agent_description(record,base))
+        core.emit(mut parent.turn,"agent.finished","$base,\"status\":\"completed\",\"usage\":{\"inputTokens\":0,\"outputTokens\":0},\"durationMs\":0")
+        return .Done(agent_result(record,"completed",agent_report(record.events),"",false,record.events,true))
     }
-    let duration = elapsed(begin)
-    let usage = ledger.total(core.array(child.turn.rows))
-    core.finish(mut child.turn,usage,duration)
-    agent_record(mut r,child,base,duration,usage)
-    if persistent(r) {
-        let saved = files.save_agent_record(home.root,started,core.array(child.turn.events))
-        if !bw.flag(saved,"ok") { return bw.err("Could not save the agent transcript.") }
+    if cancelled(home.root,parent.owner,parent.token) { return .Done(bw.err("Cancelled before the subagent started.")) }
+    let history = agent_history(record.events)
+    let prompt = core.continued_task(brief,record.task,record.status,history)
+    if record.status == "completed" {
+        record.task = brief.task.clone()
+        record.description = brief.description.clone()
+        record.attempts = 0
     }
-    if child.turn.status != "completed" { return bw.err(first(child.turn.error,child.turn.status)) }
-    bw.ok(bw.q(child.turn.text))
+    record.model = bw.text(options,"agentModelName")
+    options = bw.put(options,"maxSteps","${std.num.min(parent.turn.max_steps,limits.steps)}")
+    options = bw.put(options,"agentTime","${limits.timeout_ms}")
+    options = bw.put(options,"prompt",bw.q(record.task))
+    let context_plan = agent_prompt(home,options) catch { Problem { message } => return .Done(bw.err(message)) }
+    let begin = bw.now()
+    let turn = core.start(id,parent.turn.project,options,history,core.role_message("user",prompt),bw.items(record.events).len(),begin)
+    if context_plan.workspace is .Some(source) { let _ = context.announce_workspace(mut turn,source) }
+    let marker = bw.put(turn.events[0],"agentParentSeq","${parent.turn.sequence}")
+    marker = bw.put(marker,"agentOwner",bw.q(parent.turn.id))
+    let model_id = bw.text(options,"agentModelId")
+    if !model_id.is_empty() { marker = bw.put(marker,"agentModelId",bw.q(model_id)) }
+    marker = bw.put(marker,"agentWorktree",bw.q(bw.text(parent.options,"worktreeId")))
+    if record.attempts > 0 { marker = bw.put(marker,"autoResumes","${record.attempts}") }
+    if prompt != record.task { marker = bw.put(marker,"agentPrompt",bw.q(prompt)) }
+    turn.events[0] = agent_context_marker(marker,turn)
+    core.emit(mut parent.turn,"agent.started",agent_description(record,base))
+    publish(home,mut parent)?
+    if persistent(parent) {
+        options = bw.put(options,"agentStarted",parent.turn.events[parent.turn.events.len()-1])
+    }
+    let child = Run { turn, options, cwd: parent.cwd.clone(), tools:context_plan.tools, grants: "[]",
+        system_prompt:context_plan.system, prior_events: record.events.clone(),
+        owner: parent.owner.clone(), token: parent.token.clone() }
+    agent_checkpoint(home,child) catch { Problem { message } => core.terminate(mut child.turn,"failed",message) }
+    .Ready(AgentJob { child, record, base, limit: limits.timeout_ms })
+}
+
+priv fn run_agent(home: Home, mut job: AgentJob, stop: std.sync.Atomic<u32>) needs { Runtime } {
+    if job.child.turn.status != "running" { return }
+    let start = job.child.turn.start
+    let limit = job.limit
+    provide { AgentDeadline(stop,start,limit) } {
+        resume_agent_memory(home,mut job.child) catch { Problem { message } => core.terminate(mut job.child.turn,"failed",message) }
+        if job.child.turn.status == "running" {
+            work(home,mut job.child) catch { Problem { message } => core.terminate(mut job.child.turn,"failed",message) }
+        }
+    }
+    job.duration = elapsed(start)
+    job.user_stopped = cancelled(home.root,job.child.owner,job.child.token)
+    job.timed_out = job.child.turn.status == "cancelled" && job.duration >= limit && !job.user_stopped
+}
+
+priv fn finish_agent(home: Home, mut parent: Run, mut job: AgentJob) -> str needs { Runtime, AgentObserver } {
+    let duration = job.duration
+    let timed_out = job.timed_out
+    let usage = ledger.total(core.array(job.child.turn.rows))
+    core.finish(mut job.child.turn,usage,duration)
+    if timed_out || job.user_stopped {
+        let i = job.child.turn.events.len()-1
+        let key = if timed_out { "agentTimedOut" } else { "agentUserStopped" }
+        job.child.turn.events[i] = bw.put(job.child.turn.events[i],key,"true")
+    }
+    agent_record(mut parent,job.child,job.base,duration,usage)
+    AgentObserver.finished(AgentFinish { model_name: job.record.model.clone(), effort: bw.text(job.child.options,"effort") })
+    agent_checkpoint(home,job.child) catch { Problem { message } => return bw.err(message) }
+    agent_result(job.record,job.child.turn.status,job.child.turn.text,job.child.turn.error,timed_out,core.array(job.child.turn.events))
+}
+
+priv fn execute_agent(home: Home, mut parent: Run, call: core.Call, limits: core.AgentLimits) -> str
+    needs { Runtime, AgentObserver } fails { Problem } {
+    match start_agent(home,mut parent,call,limits,[])? {
+        .Done(reply) => reply
+        .Ready(job) => {
+            let worker = agent_worker(home,job)?
+            let results = join_agents(home,parent,[worker])
+            finish_agent(home,mut parent,mut results[0])
+        }
+    }
+}
+
+priv fn spawn_read_only(home: Home, mut r: Run, call: core.Call) -> str needs { Runtime } fails { Problem } {
+    let limits = agent_limits(home,r)?
+    provide { IgnoreAgentFinish } { execute_agent(home,mut r,call,limits)? }
 }

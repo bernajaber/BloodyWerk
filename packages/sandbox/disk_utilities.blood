@@ -1,0 +1,139 @@
+/// A host can opt private disk boxes into a single supervised utility at
+/// a time. No shell is involved. Files are addressed by guest name and
+/// the launcher only receives an already-checked immutable block name.
+namespace sandbox
+
+priv struct DiskOrigin {
+    generation: u64
+    source: Option<SavedOutput> = .None
+}
+
+priv struct DiskLaunch {
+    command: std.sys.Command
+    origin: DiskOrigin
+    timeout_ms: u64
+}
+
+// The process adapter cannot resolve arbitrary host paths or choose its
+// own working directory. Only the provider that owns the volume can plan
+// a command and verify its continued attachment.
+priv service DiskCommandSource {
+    fn prepare(id: str, request: BoxRun) -> DiskLaunch fails { BoxError }
+    fn attached(id: str, origin: DiskOrigin) -> bool
+}
+
+priv fn unsupported_utility() -> BoxError {
+    invalid_box("This operation is unavailable in the private file provider.")
+}
+
+priv fn box_utility(request: BoxRun, ctx: FileContext, timeout: u64) -> Invocation fails { BoxError } {
+    if request.cwd != MEMORY_WORKDIR || !(request.shell is .Sh) || !request.env.is_empty() || ctx.folders.is_some() {
+        fail unsupported_utility()
+    }
+    let argv: Vec<str> = []
+    let text = match request.invocation {
+        .Command(line) => line.clone()
+        .Program { file, args } => {
+            argv.push(file.clone())
+            for arg in args { argv.push(arg.clone()) }
+            script_command_line(argv)
+        }
+    }
+    let input = "{\"command\":${bw.q(text)},\"timeout_ms\":$timeout}"
+    let plan = script_utility(input, argv, ctx.policy, ctx.review) ?? fail unsupported_utility()
+    // Never apply a previous call's approval to a later process.
+    if plan.approval { fail unsupported_utility() }
+    let call = plan.call
+    match call.program {
+        "cat" => if call.args.len() != 1 || call.paths.len() != 1 { fail unsupported_utility() }
+        "echo" | "printf" | "true" | "false" | "sleep" => {}
+        _ => fail unsupported_utility(),
+    }
+    call.clone()
+}
+
+priv fn disk_launch(boxed: DiskBox, ctx: FileContext, request: BoxRun) -> DiskLaunch
+    needs { std.os.Libc } fails { BoxError } {
+    let _ = run_size(request)?
+    let timeout: u64 = if request.timeout_ms == 0 { 600000 } else { request.timeout_ms }
+    if timeout > 600000 { fail box_limit() }
+    let call = box_utility(request, ctx, timeout)?
+    let origin = DiskOrigin { generation: boxed.generation }
+    if call.program == "cat" {
+        let path = "$MEMORY_WORKDIR/${call.paths[0]}"
+        if !box_path(MEMORY_WORKDIR, path) { fail unsupported_utility() }
+        let saved = disk_entry(boxed, path)?
+        call.paths = [saved.leaf.clone()]
+        call.args = [saved.leaf.clone()]
+        origin.source = .Some(saved)
+    }
+    let base = boxed.storage.files.base
+    let cmd = utility_command(boxed.storage.files.root, base, ".", call, timeout) ?? fail disk_failure()
+    DiskLaunch { command: cmd, origin, timeout_ms: timeout }
+}
+
+priv struct DiskChild {
+    handle: u64
+    id: str
+    origin: DiskOrigin
+    feed: UtilityFeed
+}
+
+priv fn release_child(move child: DiskChild) needs { std.sys.Process } {
+    let DiskChild { feed, .. } = move child
+    close_feed(move feed)
+}
+
+priv fn close_disk_processes(move slot: std.sync.Mutex<Vec<DiskChild>>) needs { std.sys.Process } {
+    let children = std.sync.Mutex.into_inner(move slot)
+    std.Vec.drain_with(move children) { move child => release_child(move child) }
+}
+
+priv fn release_utility(slot: std.sync.Mutex<Vec<DiskChild>>, handle: u64) needs { std.sys.Process } {
+    slot.with { mut children =>
+        if children.is_empty() || children[0].handle != handle { return }
+        let child = children.remove(0) catch { NotFound {} => return }
+        release_child(move child)
+    }
+}
+
+/// Optional companion to DiskBoxes. The process service must be supplied
+/// by its host. Busy providers refuse a second launch. Cancellation,
+/// release and provider teardown close exactly the child they own.
+pub layer DiskUtilities: BoxProcesses needs { DiskCommandSource, std.sys.Process, std.sys.Clock } {
+    let slot: std.sync.Mutex<Vec<DiskChild>> = std.sync.Mutex.new<Vec<DiskChild>>(Vec.new_linear<DiskChild>())
+    defer close_disk_processes(move slot)
+
+    fn open(id: str, request: BoxRun) -> u64 fails { BoxError } {
+        if std.tasks.scope_cancelled() { fail aborted_run() }
+        slot.with { mut children =>
+            if !children.is_empty() { fail box_limit() }
+            let plan = DiskCommandSource.prepare(id, request)?
+            let deadline = std.sys.Clock.now().saturating_add(plan.timeout_ms * 1_000_000)
+            if !DiskCommandSource.attached(id, plan.origin) || std.tasks.scope_cancelled() { fail aborted_run() }
+            let handle = std.sync.next_unique_id()
+            let feed = open_feed(plan.command, deadline, plan.origin.source.is_some())?
+            children.push_linear(DiskChild { id: id.clone(), handle, origin: plan.origin, feed: move feed })
+            handle
+        }
+    }
+
+    fn poll(handle: u64, budget_ms: u64) -> BoxFrame fails { BoxError } {
+        errdefer release_utility(slot, handle)
+        slot.with { mut children =>
+            if children.is_empty() || children[0].handle != handle { fail invalid_box("Unknown utility handle.") }
+            if !DiskCommandSource.attached(children[0].id, children[0].origin) || std.tasks.scope_cancelled() {
+                fail aborted_run()
+            }
+            let next = utility_frame(mut children[0].feed, budget_ms)?
+            if !DiskCommandSource.attached(children[0].id, children[0].origin) || std.tasks.scope_cancelled() {
+                fail aborted_run()
+            }
+            next
+        }
+    }
+
+    fn cancel(handle: u64) { release_utility(slot, handle) }
+    fn release(handle: u64) { release_utility(slot, handle) }
+    fn now_ms() -> u64 { std.sys.Clock.now() / 1_000_000 }
+}

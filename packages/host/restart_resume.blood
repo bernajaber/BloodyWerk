@@ -1,0 +1,217 @@
+/// The updater records only active, user-owned turns. A private startup
+/// worker consumes the note once, before looking up a model or starting a
+/// continuation. An ordinary quit never writes this file.
+namespace host
+
+priv const RESTART_LIMIT_MS: u64 = 15 * 60 * 1000
+priv const RESTART_DELAY_MS: u64 = 1500
+priv const RESTART_MAX_THREADS: u64 = 128
+
+@derive(std.Json)
+priv struct RestartNote {
+    at: u64
+    threadIds: Vec<str>
+    bindings: Vec<str>
+}
+
+priv fn restart_path(root: str) -> str { std.path.join(root, "resume-after-restart.json") }
+
+priv fn restart_digest(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }
+
+priv fn restart_note(root: str) -> str needs { std.sys.Fs } {
+    if !checked_turns(root) { return "" }
+    let path = restart_path(root)
+    let info = std.sys.Fs.stat(path) ?? return ""
+    if info.len == 0 || info.len > 65536 { return "" }
+    local_marker(path, info.len)
+}
+
+priv fn noted_for_restart(root: str, id: str) -> bool needs { std.sys.Fs } {
+    let note = std.json.decode<RestartNote>(restart_note(root)) ?? return false
+    note.threadIds.contains(id)
+}
+
+/// Viewing a thread clears the interrupted badge. The last turn boundary
+/// and its exact opening, independent of that badge, determine eligibility.
+priv fn restart_opening(events: str, running: bool) -> str {
+    let rows = bw.items(events)
+    let i = rows.len()
+    let closed = false
+    while i > 0 {
+        i -= 1
+        let event = rows[i]
+        let kind = bw.text(event, "type")
+        if kind == "turn.finished" {
+            if running || closed || bw.text(event, "status") != "interrupted" { return "" }
+            closed = true
+        }
+        if kind == "turn.started" {
+            if (!running && !closed) || bw.raw(event, "intent") != "null" ||
+                bw.raw(event, "queueId") != "null" { return "" }
+            return restart_digest(event)
+        }
+    }
+    ""
+}
+
+priv fn restart_binding(h: Home, id: str, owner: str, at: u64, running: bool) -> str
+    needs { Services } fails { Problem } {
+    if !identifier(id) || owner.is_empty() || !missing_local_marker(pause_file(h, id)) ||
+        !missing_local_marker(turn_path(h.root, id, "cancel")) ||
+        !missing_local_marker(turn_path(h.root, id, "dispatch")) { return "" }
+    let info = selected_session(h, id)?
+    let project = bw.text(info, "projectId")
+    let status = if running { "running" } else { "idle" }
+    if bw.text(info, "threadId") != id || bw.text(info, "status") != status ||
+        bw.text(info, "placement") != "local" || bw.raw(info, "archivedAt") != "null" ||
+        bw.raw(info, "privateTo") != "null" || bw.raw(info, "startedBy") != "null" || bw.flag(info, "fromBot") ||
+        !identifier(project) || is_bot_project(h, project) { return "" }
+    let opening = restart_opening(session_events(h, id, info)?, running)
+    if opening.is_empty() { return "" }
+    if running {
+        let active = local_marker(turn_path(h.root, id, "active"), 36)
+        let uuid = std.Uuid.parse(active) catch { std.Malformed { .. } => return "" }
+        if uuid.text() != active || local_marker(turn_path(h.root, id, "recovery"), 129) !=
+            local_run_stamp(owner, id, active, opening) { return "" }
+    } else if !missing_local_marker(turn_path(h.root, id, "active")) { return "" }
+    let model = bw.text(info, "modelId")
+    if model.is_empty() { return "" }
+    let chosen = effective_options(h, "{}", info)?
+    let config = checked_connection(h, chosen)?
+    if bw.text(config, "id") != model || bw.text(chosen, "modelSpec") != model { return "" }
+    let path = folder_for(h, bw.q(id))?
+    let folder = std.sys.Fs.resolve(path) ?? return ""
+    if app_is_bot_path(h, h.root, path) || app_is_bot_path(h, h.root, folder) { return "" }
+    let scope = copy_into(info, ["workspaceGroupId","threadNetwork","threadFast","threadSubagentModelId",
+        "threadSubagentEffort","memoryOff","mcpServers"], "{}")
+    let runtime = copy_into(chosen, ["policy","effort","contextLimit","network"], "{}")
+    let route = review_route(ReviewTarget { session: info, config, spec: model })
+    let fields: Vec<str> = ["restart-v1", owner.clone(), h.root.clone(), "$at", id.clone(), opening,
+        app_file_key(folder)?, scope, runtime, route]
+    restart_digest(std.json.encode(fields))
+}
+
+priv fn restart_work(h: Home) -> str needs { Services } {
+    unwrap(platform.call("updateRunningWork", "[]", h.root, h.cwd)) ?? "null"
+}
+
+/// Trusted in-process staged update shutdown only. This is deliberately
+/// absent from the host methods, remote dispatcher and desktop RPC surface.
+pub fn keep_for_restart(root: str, cwd: str) -> u64 needs { Services } {
+    if !checked_turns(root) { return 0 }
+    let dir = std.sys.Fs.resolve(root) ?? return 0
+    let h = at_home(dir, cwd)
+    let guard = std.sys.Fs.lock_path_within("$dir/turns/restart.lock", std.time.millis(200)) catch {
+        std.sys.IoError { .. } => return 0
+    }
+    defer std.sys.Fs.Lock.release(move guard)
+    let owner = settings.local_run_owner(dir)
+    if owner.is_empty() { return 0 }
+    let note = RestartNote { at: bw.now(), threadIds: [], bindings: [] }
+    for agent in bw.items(bw.raw(restart_work(h), "agents")) {
+        if note.threadIds.len() >= RESTART_MAX_THREADS { break }
+        let id = bw.text(agent, "threadId")
+        if bw.flag(agent, "waiting") || note.threadIds.contains(id) { continue }
+        let binding = restart_binding(h, id, owner, note.at, true) ?? ""
+        if binding.is_empty() { continue }
+        note.threadIds.push(id)
+        note.bindings.push(binding)
+    }
+    if note.threadIds.is_empty() { return 0 }
+    let path = restart_path(dir)
+    if !missing_local_marker(path) && restart_note(dir).is_empty() { return 0 }
+    std.sys.Fs.write_durable(path, std.json.encode(note), .Stable) catch { std.sys.IoError { .. } => return 0 }
+    note.threadIds.len()
+}
+
+priv fn current_restart(at: u64, now: u64) -> bool { at <= now && now - at < RESTART_LIMIT_MS }
+
+priv fn take_restart(root: str, ticket: str) -> Option<RestartNote> needs { std.sys.Fs, std.sys.Clock } {
+    if !checked_turns(root) || ticket.len() != 64 { return .None }
+    let guard = std.sys.Fs.lock_path_within("$root/turns/restart.lock", std.time.millis(200)) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Fs.Lock.release(move guard)
+    let raw = restart_note(root)
+    if raw.is_empty() || restart_digest(raw) != ticket { return .None }
+    std.sys.Fs.remove(restart_path(root)) catch { std.sys.IoError { .. } => return .None }
+    if !bw.unique_json(raw) { return .None }
+    let note = std.json.decode<RestartNote>(raw) ?? return .None
+    if !current_restart(note.at, bw.now()) || note.threadIds.is_empty() ||
+        note.threadIds.len() > RESTART_MAX_THREADS || note.threadIds.len() != note.bindings.len() { return .None }
+    .Some(note)
+}
+
+priv fn start_continuation(h: Home, note: RestartNote, i: u64, owner: str)
+    -> (bool, Option<Run>) needs { Runtime } fails { Problem } {
+    let id = note.threadIds[i]
+    if !identifier(id) || note.bindings[i].len() != 64 || !current_restart(note.at, bw.now()) { return (false, .None) }
+    let lock = lock_thread(h, id)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if restart_binding(h, id, owner, note.at, false)? != note.bindings[i] { return (false, .None) }
+    let msg = "{\"threadId\":${bw.q(id)},\"text\":${bw.q(protocol.RESUME_MESSAGE)},\"attachments\":[],\"intent\":{\"kind\":\"resume\"},\"interactive\":true}"
+    let options = normalize_options(msg)?
+    let selected = rooted(h, options, id)?
+    defer { if !std.os.windows() { after_git_turn(selected, id) } }
+    let (_, follow) = run_locked_collect(selected, options, id)?
+    (true, move follow)
+}
+
+priv fn continue_interrupted(h: Home, note: RestartNote, i: u64, owner: str) -> bool
+    needs { Runtime } {
+    let (started, follow) = start_continuation(h, note, i, owner) catch { Problem { .. } => return false }
+    if !started { return false }
+    if move follow is .Some(completed) {
+        let selected = at_home(h.root, completed.cwd)
+        let run = move completed
+        settle_observation(selected, mut run)
+    }
+    let _ = drain_queue(h, note.threadIds[i])
+    true
+}
+
+priv fn resume_pending(h: Home, note: RestartNote, owner: str, cursor: std.sync.Atomic<u64>)
+    -> u64 needs { Runtime } {
+    let count: u64 = 0
+    while true {
+        let i = cursor.fetch_add(1, std.sync.Ordering.Relaxed)
+        if i >= note.threadIds.len() { break }
+        if continue_interrupted(h, note, i, owner) { count += 1 }
+    }
+    count
+}
+
+priv fn resume_after_restart(h: Home, ticket: str) -> u64 needs { Runtime } {
+    let .Some(note) = take_restart(h.root, ticket) else { return 0 }
+    let owner = settings.local_run_owner(h.root)
+    if owner.is_empty() { return 0 }
+    if note.threadIds.len() == 1 { return if continue_interrupted(h, note, 0, owner) { 1 } else { 0 } }
+    // A held response must not block all the other interrupted threads.
+    // Bound simultaneous model calls even for a large workspace.
+    let cursor = std.sync.Atomic.new<u64>(0)
+    scope {
+        let other = fork { resume_pending(h, note, owner, cursor) }
+        let here = resume_pending(h, note, owner, cursor)
+        here + other.join_ok()
+    }
+}
+
+priv fn restart_worker(h: Home, request: str) -> u8 needs { Services } {
+    let ticket = bw.text(request, "id")
+    if !bw.local_path(h.root) || h.root != h.cwd || bw.keys(request).len() != 4 ||
+        ticket.len() != 64 || !std.enc.is_lower_hex(ticket) { return 2 }
+    std.sys.Clock.sleep(std.time.millis(RESTART_DELAY_MS.to_i64()))
+    provide { Quiet } { let _ = resume_after_restart(h, ticket) }
+    0
+}
+
+priv fn schedule_restart(h: Home) needs { Services } {
+    let root = std.sys.Fs.resolve(h.root) ?? return
+    let raw = restart_note(root)
+    if raw.is_empty() { return }
+    let binary = std.sys.Process.self_path() ?? ""
+    let name = std.path.file_name_in(std.path.host_flavor(), binary) ?? ""
+    if !one_of(["werk","werk.exe","werkcli","werkcli.exe","bloodywerk","bloodywerk.exe"], std.text.lower(name)) { return }
+    let request = "{\"kind\":\"resume-after-restart\",\"id\":${bw.q(restart_digest(raw))}}"
+    launch_worker(at_home(root, root), request) catch { Problem { .. } => return }
+}

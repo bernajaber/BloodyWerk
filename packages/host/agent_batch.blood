@@ -1,0 +1,113 @@
+/// Admission and result delivery stay in call order on the foreground.
+/// Workers only receive their own read-only turn and provider environment.
+/// A parent cancellation stops both in-flight and not-yet-started calls.
+namespace host
+
+priv struct AgentWorker {
+    job: AgentJob
+    environment: std.sys.EnvMap
+}
+
+priv layer AgentStop(stop: std.sync.Atomic<u32>): Progress {
+    fn cancelled() -> bool { stop.load(std.sync.Ordering.Acquire) != 0 }
+    fn event(_json: str) {}
+}
+
+priv bundle AgentServices = {
+    FileSystem, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks
+}
+
+priv fn agent_worker(home: Home, job: AgentJob) -> AgentWorker needs { Services } fails { Problem } {
+    let conn = checked_connection(home,job.child.options)?
+    AgentWorker { job:job.clone(), environment:models.session_environment(conn) }
+}
+
+priv fn run_agent_worker(home: Home, worker: AgentWorker, stop: std.sync.Atomic<u32>) -> AgentJob from {}
+    needs { AgentServices } {
+    let job = worker.job.clone()
+    let env = worker.environment.clone()
+    provide { std.sys.Env.Fixed(move env), AgentStop(stop) } { run_agent(home,mut job,stop) }
+    job
+}
+
+priv fn agent_group(home: Home, workers: Vec<AgentWorker>, stop: std.sync.Atomic<u32>, done: std.sync.Atomic<u32>)
+    -> Vec<AgentJob> needs { AgentServices } {
+    defer { done.store(1,std.sync.Ordering.Release) }
+    if workers.len() == 1 { return [run_agent_worker(home,workers[0],stop)] }
+    std.tasks.par_map(workers.view_of(), |worker: AgentWorker| -> AgentJob {
+        run_agent_worker(home,worker,stop)
+    })
+}
+
+priv fn join_agents(home: Home, parent: Run, workers: Vec<AgentWorker>) -> Vec<AgentJob> needs { Runtime } {
+    if workers.is_empty() { return [] }
+    let stop = std.sync.Atomic.new<u32>(0)
+    let done = std.sync.Atomic.new<u32>(0)
+    scope {
+        let task = fork { agent_group(home,workers,stop,done) }
+        while done.load(std.sync.Ordering.Acquire) == 0 {
+            if cancelled(home.root,parent.owner,parent.token) { stop.store(1,std.sync.Ordering.Release); break }
+            std.sys.Clock.sleep(std.time.millis(3))
+        }
+        task.join_ok()
+    }
+}
+
+priv fn agent_batch(home: Home, mut r: Run, outputs: TurnOutputs) -> bool needs { Runtime } fails { Problem } {
+    if r.turn.cursor + 1 >= r.turn.calls.len() || r.turn.calls[r.turn.cursor].name != "spawn_agent" ||
+        bw.num(r.options,"agentDepth") != 0 || r.turn.approved || r.turn.call_started != 0 || !r.turn.pending.is_empty() ||
+        bw.flag(r.options,"appChanged") || !bw.text(r.options,"taskRoute").is_empty() || r.mcp_question.is_some() ||
+        !bw.text(r.options,"dispatchId").is_empty() || !bw.text(r.options,"botId").is_empty() || app_bot_turn(r.options) {
+        return false
+    }
+    let limits = agent_limits(home,r)?
+    let calls: Vec<core.Call> = []
+    for i in r.turn.cursor..r.turn.calls.len() {
+        if calls.len() >= limits.concurrent || calls.len() >= core.MAX_PARALLEL_CALLS { break }
+        let call = r.turn.calls[i]
+        if call.name != "spawn_agent" || call.invalid || call.input.is_empty() || !app_offered(r.tools,call) ||
+            !bw.unique_json(call.input) || tool_needs_decision(call,r.turn.policy) { break }
+        calls.push(call.clone())
+    }
+    if calls.len() < 2 { return false }
+    if r.turn.cursor == 0 { clean_app_batch(mut r.turn,r.options) }
+    if !core.begin_tool_group(mut r.turn,calls.len(),bw.now()) { return false }
+    publish(home,mut r)?
+    check_task_scope(home,r.options)?
+    let pending: Vec<AgentWorker> = []
+    let active: Vec<str> = []
+    let immediate: Vec<str> = []
+    for call in calls {
+        if cancelled(home.root,r.owner,r.token) {
+            immediate.push(bw.err("Cancelled before the subagent started."))
+            continue
+        }
+        let reason = suppress_action(home,mut r,call)
+        if !reason.is_empty() { immediate.push(reason); continue }
+        match start_agent(home,mut r,call,limits,active)? {
+            .Done(reply) => immediate.push(reply)
+            .Ready(job) => {
+                active.push(job.record.id.clone())
+                pending.push(agent_worker(home,job)?)
+                immediate.push("")
+            }
+        }
+    }
+    let results = join_agents(home,r,pending)
+    let cursor = 0u64
+    for i in 0..calls.len() {
+        let reply = immediate[i].clone()
+        r.turn.execution_started = 0
+        if reply == "deny" { deny_by_rule(mut r); continue }
+        if reply == "recall" { defer_for_memory(mut r); continue }
+        if reply.is_empty() {
+            r.turn.execution_started = results[cursor].child.turn.start
+            reply = provide { IgnoreAgentFinish } { finish_agent(home,mut r,mut results[cursor]) }
+            cursor += 1
+        }
+        complete_tool(home,mut r,calls[i],agent_tool_output(reply),bw.now(),outputs)
+    }
+    let _ = check_cancel(home,mut r)
+    true
+}

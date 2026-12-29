@@ -10,11 +10,23 @@ The command prints the path to a local `build/ui-pair/werk-ui.*/README.md` with 
 
 | Exit | Meaning |
 |---|---|
-| 0 | All 21 pairs were captured and the measured states agreed. |
+| 0 | All 23 pairs were captured and the measured states agreed. |
 | 3 with a report | Both sequences completed. The report lists observed differences. |
-| Other failure | Setup, an action, a geometry or pixel assertion, a test, or cleanup failed. No paired verdict is published. |
+| Other failure | Setup, an action, a required state or pixel check, a test, or cleanup failed. No paired verdict is published. |
 
-The [recorded run](observed.md) on BloodyWerk `6122e0d` matched all 21 measured checkpoints. Command+Shift+E kept Chat alongside Explorer and preserved Forward. Cycling through the temporary picker preserved Forward too. After reload, selecting the first browser and clicking Back restored the second. Both apps retained the resized layout. The native app has a separate workspace toolbar, terminal command field and browser tab list. Those visual differences are outside the state comparison.
+The baseline on BloodyWerk `4af9f426` matched all 21 checkpoints through Back (123 native events). The [recorded run](observed.md) repeated those checks and added two clicks using the same desktop, worker and terminal helper binaries. Both runs kept Chat beside Explorer and preserved Forward through the temporary picker. The native app has a separate workspace toolbar, terminal command field and browser tab list. Those visual differences are outside the state comparison.
+
+### Check Forward after a pane focus change
+
+After reload, select the first browser tab and use the window toolbar's Back button. Both renderers must keep the resized split throughout these steps.
+
+| Action | Selected browser | Focused field | Enabled direction |
+|---|---|---|---|
+| Back | Second | Address | Forward |
+| Click the Chat composer | Second | Message | Forward |
+| Forward | First | Address | Back |
+
+Back and Forward must each redraw both browser labels. In the recorded run, Forward changed 830 pixels across the two labels in Werk and 9,198 in BloodyWerk. This exercises [Werk's pane focus rule](https://github.com/n8n-io/werk/blob/81ba23b4a2e256d3b30e9b628ad0676ee753e8ae/apps/desktop/test/nav-history.test.ts#L48) through the rendered controls. To check the comparison logic alone, run `scripts/build-queue.sh blood --frozen test apps/desktop --engine native -k 'UI pair'` with the pinned compiler on your path.
 
 ## What runs
 
@@ -24,6 +36,6 @@ The [recorded run](observed.md) on BloodyWerk `6122e0d` matched all 21 measured 
 - The two drivers use keyboard shortcuts, visible controls, tab context menus and a pointer drag. They compare Settings history, Explorer placement, input focus, tab ordering and selection. Both must draw terminal above Chat beside a full-height right pane. Browser cycling must redraw both tab labels. The horizontal divider must move exactly 48 logical pixels and stay there across renderer reload.
 - The pinned Node runner executes `pane-layout`, `nav-history`, `app-keys`, `panel-shortcut` and `shortcut-catalog`. Only [pane-layout.test.ts line 52](https://github.com/n8n-io/werk/blob/81ba23b4a2e256d3b30e9b628ad0676ee753e8ae/apps/desktop/test/pane-layout.test.ts#L52) is paired with [the uncached Blood case](../../apps/desktop/pane_layout_tests.blood#L41). Those tests exercise automatic placement beside Chat. In the GUI, the user selects the existing browser before pressing Command+Shift+B. A reload keeps workers alive.
 
-The [shared sequence](../../apps/desktop/ui_evidence_pair_data.blood) lists each key and pointer action. Browser numbers are positions from the left. Reload checks which position is selected and how the panes are arranged.
+The [shared sequence](../../apps/desktop/ui_evidence_pair_data.blood) lists each key and pointer action. Browser numbers are positions from the left. The [stock Node test invocation](../../apps/desktop/ui_evidence_pair_cases.blood) needs the frozen workspace install, including `tsx`, `@n8n-werk/host/raw-loader` and Node 24's `--experimental-test-module-mocks` flag.
 
 The images have different frame sizes and application chrome. The comparison uses each renderer’s control geometry and within-renderer pixel changes. Field focus comes from the Werk accessibility tree and the presented native control tree. This check cannot establish pixel identity, physical keyboard routing, external link handling, live browser content or browser identity after restart.

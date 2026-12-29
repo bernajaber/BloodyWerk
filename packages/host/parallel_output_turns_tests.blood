@@ -1,0 +1,153 @@
+/// The two model sessions share a project and call IDs. Only the original
+/// fixed two-step command needs a fixture binding. Each step goes through
+/// the supervised utility launcher. There is no shell or command splitting.
+namespace host
+
+priv layer SampleInspection(outputs: TurnOutputs): Foreground needs { Runtime } {
+    fn execute(h: Home, mut r: Run, call: core.Call, _scripts: scriptkit.SessionState) -> bool fails { Problem } {
+        if call.name != "run_command" || call.id != "large" { return false }
+        if call.input != r#"{"command":"cat sample && grep missing sample"}"# ||
+            r.turn.policy != "read-only" || !core.offers(r.tools, call.name) || !current_outputs(outputs, h, r) {
+            fail problem("Expected a fixed sample inspection.")
+        }
+        core.begin_tool(mut r.turn, bw.now())
+        publish(h, mut r)?
+        let project = sandbox.WorkspaceMount { name: "project", path: h.cwd.clone() }
+        let boxed = sandbox.local_workspace([project]) catch {
+            sandbox.LocalError { message } => fail problem(message)
+        }
+        let request = sandbox.LocalInspection { commands: ["cat sample", "grep missing sample"] }
+        let options = sandbox.LocalRunOptions { policy: r.turn.policy.clone(), review: true }
+        let reply = provide { sandbox.QuietBoxListener } { sandbox.capture_inspection_output(boxed, request, options) }
+        complete_tool(h, mut r, call, reply, bw.now(), outputs)
+        true
+    }
+}
+
+priv struct SampleTurn {
+    run: str
+    requests: Vec<str>
+    file: str
+    content: str
+}
+
+priv fn drive_sample(h: Home, mut run: Run, outputs: TurnOutputs) needs { Runtime } fails { Problem } {
+    provide { SampleInspection(outputs) } { drive_with_outputs(h, mut run, outputs)? }
+}
+
+priv fn sample_session(h: Home, commands: bool, ready: std.sync.Latch) -> SampleTurn
+    needs { Services } fails { Problem } {
+    provide { Quiet } {
+        model_sample_turn(h, commands, ready) catch {
+            std.sys.IoError { .. } => fail problem("Could not read the model fixture.")
+            _ => ?
+        }
+    }
+}
+
+priv fn model_sample_turn(h: Home, commands: bool, ready: std.sync.Latch) -> SampleTurn
+    needs { Runtime } fails { Problem, std.sys.IoError } {
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let opts = bw.put(loop_prompt(std.sys.Net.local_port(listener)?, "inspect"), "policy", bw.q("read-only"))
+    let id = new_thread(h, opts)?
+    let lock = lock_thread(h, id)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let token = bw.id()
+    let marker = turn_path(h.root, id, "active")
+    if !bw.save(marker, token) { fail problem("Missing active marker.") }
+    defer discard_file(marker)
+    let run = prepare(h, id, normalize_options(opts)?, token)?
+    run.tools = sandbox.definitions(run.turn.policy, false)
+    run.system_prompt = context.system(run.options, h.cwd, "{}", run.tools)
+    let outputs = turn_outputs(output_binding(h, run, true))
+    defer close_turn_outputs(move outputs)
+    publish(h, mut run)?
+    if !current_outputs(outputs, h, run) { fail problem("Expected an active output registry.") }
+    let calls = if commands {
+        batch_reply([
+            batch_call("inline", "run_command", r#"{"command":"head -n 130 sample"}"#),
+            batch_call("large", "run_command", r#"{"command":"cat sample && grep missing sample"}"#)
+        ])
+    } else {
+        batch_reply([
+            batch_call("inline", "search", search_text("sample", 130)),
+            batch_call("large", "search", search_text("sample", 150))
+        ])
+    }
+    let replies: Vec<str> = [calls, text_reply("done")]
+    ready.count_down()
+    if !ready.wait_timeout(std.time.millis(10_000)) { fail problem("The other output turn did not start.") }
+    let done = std.sync.Atomic.new<u32>(0)
+    let (attempt, requests) = scope {
+        let server = fork { serve_steps(listener, replies, done) }
+        let attempt = try {
+            drive_sample(h, mut run, outputs)?
+            finalize_run(h, mut run)?
+        }
+        done.store(1, std.sync.Ordering.Release)
+        (attempt, server.join_ok())
+    }
+    let result = match attempt { .Ok(value) => value, .Err(e) => fail e }
+    let paths = outputs.storage.with { active =>
+        if active.len() == 1 { sandbox.registered_outputs(active[0].files) } else { [] }
+    }
+    if paths.len() != 1 { fail problem("Expected a single saved output.") }
+    let content = std.sys.Fs.read_text(paths[0]) ?? fail problem("Could not read the saved report.")
+    SampleTurn { run: result, requests, file: paths[0].clone(), content }
+}
+
+test "Two parallel model turns with the same call IDs keep the 130 row results inline and deliver separate 150 row files" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("two-project-reports")?
+        defer tmp.close_quiet()
+        let required = std.sys.Env.var("BW_TEST_REQUIRE_SANDBOX") == .Some("1")
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            if !script_kernel(h) { assert !required; return }
+            let rows: Vec<str> = []
+            let matches: Vec<str> = []
+            let tail = std.text.repeat("x", 280)
+            for i in 0..150 {
+                let line = "hit$i $tail"
+                rows.push(line.clone())
+                matches.push("sample:${i+1}:$line")
+            }
+            let text = std.text.join(rows, "\n")
+            let all = std.text.join(matches, "\n")
+            std.sys.write_text("${h.cwd}/sample", text)?
+            let ready = std.sync.Latch.new(2)
+            let (a, b) = scope {
+                let cmd = fork { try sample_session(h, true, ready) }
+                let hits = try sample_session(h, false, ready)
+                (cmd.join_ok(), hits)
+            }
+            let shell = match a { .Ok(result) => result, .Err(e) => fail e }
+            let search = match b { .Ok(result) => result, .Err(e) => fail e }
+            assert shell.file != search.file
+            assert shell.content == "$text\n\n[exit code 1]" && search.content == all
+            let head = std.text.join(rows.slice(0,130), "\n")
+            for session in [shell.clone(), search.clone()] {
+                assert bw.text(session.run, "status") == "completed" && session.requests.len() == 2
+                let calls = repaired_events(session.run, "tool.finished")
+                assert calls.len() == 2 && bw.text(calls[0], "callId") == "inline" && bw.text(calls[1], "callId") == "large"
+                let first = bw.text(calls[0], "output")
+                let last = bw.text(calls[1], "output")
+                assert first.len() > 36_000 && first.len() < 40_000 && !first.contains("saved at ")
+                assert last.len() > 36_000 && last.len() < 40_000 && output_path(last) == session.file
+                let wire = request_body(session.requests[1])
+                assert wire.contains(session.file)
+                if session.file == shell.file {
+                    assert first.contains(head) && bw.raw(calls[0], "exitCode") == "0" && bw.raw(calls[1], "exitCode") == "1"
+                    assert last.starts_with("hit0 ") && last.contains("characters omitted")
+                    assert last.ends_with("${rows[149]}\n\n[exit code 1]") && !wire.contains(search.file)
+                } else {
+                    assert first.ends_with(matches[129]) && last.starts_with(all[0..36_000])
+                    assert !bw.keys(calls[1]).contains("exitCode") && !wire.contains(shell.file)
+                }
+                assert !std.sys.Fs.exists(session.file)?
+            }
+            assert std.sys.Fs.read_text("${h.cwd}/sample")? == text
+        }
+    }
+}

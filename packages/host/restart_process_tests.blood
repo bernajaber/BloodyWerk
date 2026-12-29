@@ -1,0 +1,126 @@
+namespace host
+
+priv fn restart_rpc_child(h: Home, binary: str, name: str, args: str)
+    -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(binary)
+    cmd.cwd = h.cwd.clone()
+    cmd.args = ["rpc", name.clone()]
+    cmd.env = .Some(["HOME=${h.root}", "BLOODYWERK_HOME=${h.root}", "TMPDIR=${h.root}",
+        "PATH=/usr/bin:/bin", "LC_ALL=C", "BLOODYWERK_RECOVER_LOCAL_RUNS=1"])
+    cmd.timeout_ns = 35_000_000_000
+    let child = std.sys.spawn_stdin(cmd)?
+    child.write_all(args) catch { error => { child.abort(); fail error } }
+    child.close_stdin()
+    child
+}
+
+priv fn held_original(h: Home, listener: std.os.Fd, binary: str, mark: bool)
+    -> RestartProbe needs { Services } fails { Problem, std.sys.IoError } {
+    let child = restart_rpc_child(h, binary, "sendMessage", r#"[{"text":"hello","attachments":[]}]"#)?
+    errdefer child.abort()
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    let fd = wait_restart_request(listener, deadline)?
+    defer std.sys.Net.close_quiet(move fd)
+    let request = read_fixture(fd, deadline)
+    let snapshot = RestartProbe { live: selected_session(h, "")?, work: restart_work(h) }
+    snapshot.requests.push(request_body(request))
+    if mark { snapshot.saved = keep_for_restart(h.root, h.cwd) }
+    snapshot.note = restart_note(h.root)
+    // Stop only this fixture's owned command while its request is held.
+    child.abort()
+    snapshot
+}
+
+priv fn recovery_boot(h: Home, binary: str)
+    -> str needs { Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    if binary.is_empty() { return verified(recover_local_workspace(h.root, h.cwd)) }
+    let child = restart_rpc_child(h, binary, "recoverLocalWorkspace", "[]")?
+    let result = child.close()?
+    std.r#test.assert_msg(result.status is .Code(0) && !result.timed_out, "restart boot failed: ${result.stderr}")
+    verified(result.stdout.trim())
+}
+
+priv fn verify_process_boot(h: Home, binary: str, first: RestartProbe, mark: bool)
+    needs { Runtime, std.r#test.Asserts } fails { Problem } {
+    let thread = bw.text(first.live, "threadId")
+    let _ = recovery_boot(h, binary) catch {
+        std.sys.IoError { .. } => fail problem("Unable to run the recovery CLI.")
+    }
+    let idle = selected_session(h, thread)?
+    assert bw.text(idle, "status") == "idle" && bw.flag(run_summary(h, thread)?, "interrupted")
+    let before = bw.items(bw.raw(first.live, "events"))
+    let interrupted = bw.items(bw.raw(idle, "events"))
+    assert interrupted.len() == before.len() + 1
+    for i in 0..before.len() { assert interrupted[i] == before[i] }
+    assert bw.text(interrupted[before.len()], "status") == "interrupted"
+    let _ = workspace_value(h, "openThread", "[${bw.q(thread)}]")?
+    assert !bw.flag(run_summary(h, thread)?, "interrupted")
+    if binary.is_empty() {
+        if mark { assert worker(restart_payload(h, first.note)) == 0 }
+        else { assert resume_after_restart(h, restart_digest("")) == 0 }
+        return
+    }
+    let deadline = std.sys.Clock.now() + (if mark { 12_000_000_000 } else { 2_000_000_000 })
+    while std.sys.Clock.now() < deadline {
+        if bw.text(run_summary(h, thread)?, "lastTurnStatus") == "completed" { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// The packaged variant terminates an owned CLI at its first provider
+/// request. Inline runs exercise the same boot entry and private worker
+/// in-process, keeping the ordinary and staged restart assertions identical.
+test "Local startup continues a held provider request only after a staged update" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, BootShell(false), Quiet } {
+        let binary = std.sys.Env.var_non_empty("BLOODYWERK_TEST_BIN") ?? ""
+        assert binary.is_empty() || std.path.is_abs(binary)
+        provide { std.sys.Env.Empty } {
+            for mark in [false, true] {
+                let dir = std.r#test.TempDir.with_prefix("bw-restart-real-process")?
+                defer dir.close_quiet()
+                let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+                let listener = fixture_listener()?
+                defer std.sys.Net.close_quiet(move listener)
+                let first = if binary.is_empty() {
+                    restart_send(h, listener, if mark { "update" } else { "quit" })?
+                } else {
+                    let server = boot_host(portable_options(h))?
+                    let client = protocol.RpcPeer.new()
+                    restart_project(h, listener, mut server, mut client)?
+                    assert server.dispose(1000)
+                    held_original(h, listener, binary, mark)?
+                }
+                let thread = bw.text(first.live, "threadId")
+                assert identifier(thread) && bw.text(first.live, "status") == "running"
+                assert first.requests.len() == 1 && first.requests[0].contains("hello")
+                assert first.saved == (if mark { 1 } else { 0 }) && first.note.is_empty() == !mark
+                let agents = bw.items(bw.raw(first.work, "agents"))
+                assert agents.len() == 1 && bw.text(agents[0], "threadId") == thread
+                assert bw.num(first.work, "commands") == 0
+                let done = std.sync.Atomic.new<u32>(0)
+                let resumed = scope {
+                    let fixture = fork { restart_server(h, listener, done, "resume") }
+                    let boot = try verify_process_boot(h, binary, first, mark)
+                    done.store(1, std.sync.Ordering.Release)
+                    let snapshot = fixture.join_ok()
+                    if boot is .Err(error) { fail error }
+                    snapshot
+                }
+                assert resumed.requests.len() == (if mark { 1 } else { 0 })
+                assert !std.sys.Fs.exists(restart_path(h.root))? && resumed.note.is_empty()
+                let saved = selected_session(h, thread)?
+                assert bw.text(saved, "status") == "idle"
+                let events = restart_boundaries(bw.raw(saved, "events"))
+                assert events.len() == (if mark { 5 } else { 2 })
+                assert bw.text(events[0], "text") == "hello" && bw.text(events[1], "status") == "interrupted"
+                if mark {
+                    assert bw.text(resumed.live, "status") == "running"
+                    assert bw.raw(events[2], "intent") == r#"{"kind":"resume"}"# && bw.text(events[2], "text") == protocol.RESUME_MESSAGE
+                    assert bw.text(events[3], "text") == "done" && bw.text(events[4], "status") == "completed"
+                }
+                let _ = recovery_boot(h, binary)?
+                assert selected_session(h, thread)? == saved && bw.raw(restart_work(h), "agents") == "[]"
+            }
+        }
+    }
+}

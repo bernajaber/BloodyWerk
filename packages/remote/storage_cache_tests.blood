@@ -1,0 +1,153 @@
+namespace remote
+
+priv layer LaggedStorage(status: u64, payload: str): StorageReader, ParallelTrace needs { std.sys.Clock } {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    fn reads() -> u64 { count.with { n => n } }
+    fn send(request: Request) -> Reply fails { Error } {
+        if request.base != FIXTURE_BASE || request.path != STORAGE_ENDPOINT || request.token != "fixture.bearer" ||
+            !valid_slot(request.origin) || request.method != "POST" { fail gateway_error() }
+        count.with { mut n => n += 1 }
+        std.sys.Clock.sleep(std.time.millis(25))
+        Reply { status, body: std.bytes.of_str(payload) }
+    }
+}
+
+priv fn read_prefs(store: RemoteStorage) -> str needs { Access } {
+    storage_call(store,"documents.read",r#"["settings.json"]"#) ?? "unexpected failure"
+}
+
+test "Five concurrent reads use one RPC, isolate caller mutations and refresh immediately on local and external changes" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bw-storage-cache")?
+        defer temp.close_quiet()
+        let store = storage_fixture(temp.path(),StorageOptions { cache_ttl_ms: 5000 })?
+        defer close_remote_storage(move store)
+        let dark = bw.q(r#"{"theme":"dark"}"#)
+        let light = bw.q(r#"{"theme":"light"}"#)
+        let system = bw.q(r#"{"theme":"system"}"#)
+        let prefs = StorageQuery { op: "documents.read", args: r#"["settings.json"]"# }
+        provide { LaggedStorage(200,bw.ok(dark)) } {
+            let queries: Vec<StorageQuery> = []
+            for _ in 0..5 { queries.push(prefs.clone()) }
+            let results = storage_batch(store,queries)?
+            assert results.len() == 5 && ParallelTrace.reads() == 1 && store.reads.in_flight() == 0
+            for item in results { assert item == dark }
+        }
+        assert read_prefs(store) == dark && Fixture.requests().is_empty()
+        Fixture.enqueue(200,bw.ok("null"))
+        Fixture.enqueue(200,bw.ok(light))
+        assert storage_call(store,"documents.write","[\"settings.json\",$light]")? == "null"
+        assert Fixture.requests().len() == 1 && read_prefs(store) == light && Fixture.requests().len() == 2
+        Fixture.enqueue(200,bw.ok(system))
+        invalidate_remote_storage(store,.Thread("unrelated"))
+        assert read_prefs(store) == light && Fixture.requests().len() == 2
+        invalidate_remote_storage(store)
+        assert read_prefs(store) == system && Fixture.requests().len() == 3
+        let data = r#"{"history":[],"events":[{"seq":0,"type":"turn.started","text":"hi"}]}"#
+        provide { LaggedStorage(200,bw.ok(data)) } {
+            let query = StorageQuery { op: "threadLog.read", args: r#"["t-iso"]"# }
+            let results = storage_batch(store,[query.clone(),query.clone()])?
+            let rows = bw.items(bw.raw(results[0],"events"))
+            rows.push(r#"{"seq":99,"type":"turn.finished"}"#)
+            results[0] = bw.put(results[0],"events",std.json.encode(rows))
+            assert results[0] != data && results[1] == data && ParallelTrace.reads() == 1
+            assert storage_call(store,query.op,query.args)? == data && Fixture.requests().len() == 3
+        }
+    }
+}
+
+test "Read batches reject mutations before dispatch, bound concurrency and confirm a revoked session only on the owner" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory, std.tasks.Tasks = std.tasks.PoolTasks, LaggedStorage(401,"withheld") } {
+        let temp = std.r#test.TempDir.with_prefix("bw-storage-batch")?
+        defer temp.close_quiet()
+        let store = storage_fixture(temp.path())?
+        defer close_remote_storage(move store)
+        let read = StorageQuery { op: "documents.read", args: r#"["settings.json"]"# }
+        let write = StorageQuery { op: "documents.write", args: r#"["settings.json","dark"]"# }
+        assert (try storage_batch(store,[read.clone(),write])).is_err()
+        let queries: Vec<StorageQuery> = []
+        for _ in 0..65 { queries.push(read.clone()) }
+        assert (try storage_batch(store,queries)).is_err()
+        assert ParallelTrace.reads() == 0 && Fixture.requests().is_empty()
+        Fixture.enqueue(401,"private")
+        let result = try storage_batch(store,[read,StorageQuery { op: "threadLog.ids" }])
+        assert result is .Err(e) && e.code == "STORAGE_LOGIN"
+        assert ParallelTrace.reads() == 2 && Fixture.requests().len() == 1 && Fixture.requests()[0].path == "/api/me"
+        assert Fixture.vault_size() == 0 && read_config(store.dir)?.expired
+    }
+}
+
+test "Storage uses a bounded LRU, expires on the monotonic clock and never inserts an earlier generation after invalidation" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("bw-storage-expiry")?
+        defer temp.close_quiet()
+        let store = storage_fixture(temp.path(),StorageOptions { cache_ttl_ms: 20, max_entries: 2 })?
+        defer close_remote_storage(move store)
+        provide { std.sys.Clock.Test } {
+            for value in ["1","2","3","4","5"] { Fixture.enqueue(200,bw.ok(value)) }
+            let a = r#"["a.txt"]"#
+            let b = r#"["b.txt"]"#
+            let c = r#"["c.txt"]"#
+            assert storage_call(store,"documents.version",a)? == "1"
+            assert storage_call(store,"documents.version",b)? == "2"
+            assert storage_call(store,"documents.version",a)? == "1"
+            assert storage_call(store,"documents.version",c)? == "3"
+            assert storage_call(store,"documents.version",a)? == "1"
+            assert storage_call(store,"documents.version",b)? == "4"
+            std.sys.Clock.Test.advance(std.time.millis(20))
+            assert storage_call(store,"documents.version",b)? == "5"
+            let (ticket,_) = storage_cached(store,"old",true,monotonic_ms())
+            invalidate_remote_storage(store,.Documents)
+            storage_remember(store,ticket,StorageRead { scope: .Documents, key: "old", value: "6", at: monotonic_ms() })
+            let (_,late) = storage_cached(store,"old",true,monotonic_ms())
+            assert late.is_none() && Fixture.requests().len() == 5
+        }
+    }
+}
+
+test "Thread writes send a changed suffix, preserve the base across journals and only replace after explicit version drift" {
+    provide { std.sys.Host, std.os.Libc, FixtureMemory } {
+        let temp = std.r#test.TempDir.with_prefix("bw-storage-drift")?
+        defer temp.close_quiet()
+        let store = storage_fixture(temp.path())?
+        defer close_remote_storage(move store)
+        let start = r#"{"role":"user","content":"first"},{"role":"assistant","content":"one"}"#
+        let end = r#"{"role":"user","content":"second"},{"role":"assistant","content":"two"}"#
+        let turns = r#"{"seq":0,"type":"turn.started"},{"seq":1,"type":"turn.finished"}"#
+        let later = r#"{"seq":2,"type":"turn.started"},{"seq":3,"type":"turn.finished"}"#
+        let first = "[\"t1\",{\"history\":[$start],\"events\":[$turns]}]"
+        let next = "[\"t1\",{\"history\":[$start,$end],\"events\":[$turns,$later]}]"
+        Fixture.enqueue(200,bw.ok(r#"{"applied":true,"version":1}"#))
+        Fixture.enqueue(200,bw.ok("null"))
+        Fixture.enqueue(200,bw.ok("null"))
+        Fixture.enqueue(200,bw.ok(r#"{"applied":true,"version":2}"#))
+        Fixture.enqueue(200,bw.ok(r#"{"applied":false}"#))
+        Fixture.enqueue(200,bw.ok(r#"{"applied":true,"version":4}"#))
+        assert storage_call(store,"threadLog.write",first)? == "null"
+        let journal = r#"["t1",{"events":[{"seq":2,"type":"turn.started"}]}]"#
+        assert storage_call(store,"threadLog.appendJournal",journal)? == "null"
+        assert storage_call(store,"threadLog.clearJournal",r#"["t1"]"#)? == "null"
+        assert storage_call(store,"threadLog.write",next)? == "null"
+        assert storage_call(store,"threadLog.write",next)? == "null"
+        let sent = Fixture.requests()
+        assert sent.len() == 6
+        for i in [0u64,3,4,5] { assert bw.text(sent[i].json,"op") == "threadLog.writePatch" }
+        let suffix = bw.at(bw.raw(sent[3].json,"args"),1)
+        assert bw.num(suffix,"baseVersion") == 1 && bw.num(suffix,"msgFrom") == 2 && bw.num(suffix,"evtFrom") == 2
+        assert bw.items(bw.raw(suffix,"messages")).len() == 2 && bw.items(bw.raw(suffix,"events")).len() == 2
+        assert !suffix.contains("first") && suffix.contains("second")
+        let drift = bw.at(bw.raw(sent[4].json,"args"),1)
+        let replacement = bw.at(bw.raw(sent[5].json,"args"),1)
+        assert bw.num(drift,"baseVersion") == 2 && bw.num(drift,"msgFrom") == 4 && bw.num(drift,"evtFrom") == 4
+        assert bw.raw(drift,"messages") == "[]" && bw.raw(drift,"events") == "[]"
+        assert bw.raw(replacement,"baseVersion") == "null" && bw.num(replacement,"msgFrom") == 0
+        assert bw.items(bw.raw(replacement,"messages")).len() == 4 && bw.items(bw.raw(replacement,"events")).len() == 4
+        Fixture.enqueue(503,"ambiguous")
+        assert storage_failure(store,"threadLog.write",next).code == "HTTP_503"
+        assert storage_versions(store,"t1").is_none() && Fixture.requests().len() == 7
+        Fixture.enqueue(200,bw.ok(r#"{"applied":false}"#))
+        let condition = r#"["t1",{"msgFrom":1,"evtFrom":0,"baseVersion":5,"messages":[],"events":[]}]"#
+        let rejected = storage_call(store,"threadLog.writePatch",condition)?
+        assert bw.raw(rejected,"applied") == "false" && Fixture.requests().len() == 8
+    }
+}
