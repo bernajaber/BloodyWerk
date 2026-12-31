@@ -5,8 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
 case "${1:-run}" in
-  verify|run|incremental|--from-build) mode=${1:-run} ;;
-  *) echo 'Usage: ./scripts/parity.sh [verify | run | incremental | --from-build]' >&2; exit 2 ;;
+  verify|run|incremental|reference|--from-build) mode=${1:-run} ;;
+  *) echo 'Usage: ./scripts/parity.sh [verify | run | incremental | reference | --from-build]' >&2; exit 2 ;;
 esac
 case "$(uname -s)" in
   Darwin) platform=macos ;;
@@ -210,7 +210,7 @@ if [ "$mode" = incremental ]; then
 else
     "$tmp/pairwerk" shards "$tmp/run"
 fi
-if [ "$mode" != --from-build ]; then
+if [ "$mode" != --from-build ] && [ "$mode" != reference ]; then
     if [ "$platform" = linux ]; then
         ./scripts/linux/setup.sh
         export BLOOD_CC="$root/.local/linux-wgpu/bin/clang"
@@ -219,9 +219,11 @@ if [ "$mode" != --from-build ]; then
     ./scripts/build-queue.sh ./scripts/build.sh cli
     ./scripts/build-queue.sh ./scripts/build.sh server
 fi
-test -x build/bin/werk
-test -x build/bin/bloodywerk-terminal
-test -x build/bin/bloodywerk-server
+if [ "$mode" != reference ]; then
+    test -x build/bin/werk
+    test -x build/bin/bloodywerk-terminal
+    test -x build/bin/bloodywerk-server
+fi
 # Do not propagate the local npm config, a CI token or the user's profile.
 install_reference() {
     env -i HOME="$tmp/home" TMPDIR="$tmp/tmp" CI=true PATH="$PATH" "$@"
@@ -368,17 +370,45 @@ if [ "$mode" = incremental ]; then
     "$tmp/pairwerk" cache-store "$platform" "$tmp/run" "$cache"
 fi
 
-set -- --json --timeout 180 --engine native --exact --all-reaching
+reference_exit=0
+selected="$tmp/run/native.txt"
+if [ "$mode" = reference ]; then
+    # The test jobs of the same workflow run cover every other selected test.
+    # Only this job has a disposable PostgreSQL, so its tests run here.
+    records="build/evidence/$platform"
+    mkdir -p "$records"
+    "$tmp/pairwerk" save-reference "$platform" "$revision" "$tmp/run" "$records/reference.json" || reference_exit=$?
+    # Print "FILE<TAB>NAMESPACE.TEST" for each selected test beside a fixture.
+    git grep -lE '(pg_fixture|native_fixture|prepare_test_cluster)\(' -- '*_tests.blood' |
+        while IFS= read -r file; do
+            awk -v file="$file" '
+                NR == FNR { selected[$0] = 1; next }
+                /^namespace / { space = $2 }
+                match($0, /^[ \t]*(test|property) "[^"]*"/) {
+                    name = substr($0, RSTART, RLENGTH - 1)
+                    name = space "." substr(name, index(name, "\"") + 1)
+                    if (name in selected) print file "\t" name
+                }' "$tmp/run/native.txt" "$file"
+        done > "$tmp/database-tests"
+    test -s "$tmp/database-tests"
+    selected="$tmp/database-selection"
+    cut -f2 "$tmp/database-tests" > "$selected"
+    set -- --json --timeout 180 --engine native --exact $(cut -f1 "$tmp/database-tests" | sort -u)
+else
+    set -- --json --timeout 180 --engine native --exact --all-reaching
+fi
 while IFS= read -r name; do
     test -n "$name"
     set -- "$@" -k "$name"
-done < "$tmp/run/native.txt"
+done < "$selected"
 export BLOOD_NO_VERDICT_CACHE=1
 export BLOODYWERK_HOME="$tmp/native-profile"
-export BLOODYWERK_TEST_BIN="$root/build/bin/werk"
-export BLOODYWERK_TEST_WORKER="$BLOODYWERK_TEST_BIN"
-export BLOODYWERK_TERMINAL_WORKER="$root/build/bin/bloodywerk-terminal"
-export BLOODYWERK_SERVER_TEST_BIN="$root/build/bin/bloodywerk-server"
+if [ "$mode" != reference ]; then
+    export BLOODYWERK_TEST_BIN="$root/build/bin/werk"
+    export BLOODYWERK_TEST_WORKER="$BLOODYWERK_TEST_BIN"
+    export BLOODYWERK_TERMINAL_WORKER="$root/build/bin/bloodywerk-terminal"
+    export BLOODYWERK_SERVER_TEST_BIN="$root/build/bin/bloodywerk-server"
+fi
 # Do not accept a connection to an existing cluster. The two scratchpad
 # groups require separate memory, file and real PostgreSQL observations.
 unset BLOODYWERK_CLOUDSTORE_TEST_PSQL BLOODYWERK_CLOUDSTORE_TEST_CA BLOODYWERK_CLOUDSTORE_TEST_PASSWORD
@@ -402,6 +432,14 @@ fi
 native_exit=0
 ./scripts/build-queue.sh "${runner[@]}" "$@" > "$tmp/run/native.json" || native_exit=$?
 check_checkout
+if [ "$mode" = reference ]; then
+    "$tmp/pairwerk" save-native "$platform" "$revision" "$tmp/run/native.json" none "$records/native-database.json"
+    if [ "$native_exit" != 0 ] || [ "$reference_exit" != 0 ]; then
+        echo 'A reference file or a database test failed. See the records above.' >&2
+        exit 2
+    fi
+    exit 0
+fi
 
 # Only sanitized records are published. Keep the raw logs outside build/.
 out="build/parity/$platform"
