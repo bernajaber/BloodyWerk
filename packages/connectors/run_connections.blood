@@ -1,0 +1,190 @@
+/// A run keeps one connection to each of its own MCP servers. Discovery
+/// opens it, every later call reuses it and the end of the run closes it, as
+/// in Werk's mcp/run.ts (Apache-2.0). A kept connection is never authority:
+/// each call still checks the receipt, the grant and the listed descriptor.
+namespace connectors
+
+/// A local server answers on one pipe, so a lease is exclusive.
+pub struct RunPipe {
+    priv child: std.sys.IoChild
+    priv pending: std.bytes.Bytes
+    priv version: str
+    priv next_id: u64
+}
+
+/// Requests over HTTP are independent and can share the session token.
+pub struct RunSession {
+    priv launch: Launch
+    priv version: str
+    priv token: str
+    priv next_id: u64
+}
+
+pub enum RunLease {
+    /// Nothing is kept here. The caller opens and closes its own connection.
+    Unshared
+    /// The caller may open the connection and must hand back an outcome.
+    Vacant
+    /// Another call is using the pipe.
+    Busy
+    Pipe(RunPipe)
+    Session(RunSession)
+}
+
+pub enum RunOutcome {
+    Pipe(RunPipe)
+    Session(RunSession)
+    /// The connection failed, never opened or isn't wanted any more.
+    Gone
+}
+
+pub shareable service RunConnections {
+    fn lease(server: str) -> RunLease
+    fn settle(server: str, move outcome: RunOutcome)
+}
+
+/// Discards whatever it's given, so nothing outlives a caller without a run.
+pub layer Unshared: RunConnections needs { std.sys.Process, std.sys.Clock } {
+    fn lease(_server: str) -> RunLease { .Unshared }
+    fn settle(_server: str, move outcome: RunOutcome) { close_outcome(move outcome) }
+}
+
+/// Lends out the connections of one run.
+pub layer KeptConnections(set: RunConnectionSet): RunConnections needs { std.sys.Process, std.sys.Clock } {
+    fn lease(server: str) -> RunLease { lease_connection(set,server) }
+    fn settle(server: str, move outcome: RunOutcome) { settle_connection(set,server,move outcome) }
+}
+
+priv struct RunSlot {
+    server: str
+    leased: bool = false
+    pipe: Option<RunPipe> = .None
+    session: Option<RunSession> = .None
+}
+
+priv struct RunSlots {
+    rows: Vec<RunSlot>
+}
+
+pub struct RunConnectionSet { priv slots: std.sync.Mutex<RunSlots> }
+
+pub fn run_connections() -> RunConnectionSet {
+    RunConnectionSet { slots: std.sync.Mutex.new<RunSlots>(RunSlots { rows: Vec.new_linear<RunSlot>() }) }
+}
+
+priv fn close_pipe(move pipe: RunPipe) needs { std.sys.Process, std.sys.Clock } {
+    let RunPipe { child, .. } = move pipe
+    child.close_stdin()
+    // The abort also reaps a server that ignores the end of its input.
+    let _ = child.wait_within(50_000_000) ?? .None
+    child.abort()
+}
+
+priv fn close_outcome(move outcome: RunOutcome) needs { std.sys.Process, std.sys.Clock } {
+    match move outcome {
+        .Pipe(pipe) => close_pipe(move pipe)
+        .Session(session) => close_http(session.launch,session.token,session.version,true)
+        .Gone => {}
+    }
+}
+
+/// Lend a kept connection. The first caller for a server takes its slot.
+priv fn lease_connection(set: RunConnectionSet, server: str) -> RunLease {
+    set.slots.with { mut slots =>
+        if server.is_empty() { return .Unshared }
+        for i in 0..slots.rows.len() {
+            if slots.rows[i].server != server { continue }
+            if slots.rows[i].session is .Some(kept) {
+                // Calls can overlap here, so each one gets its own ids.
+                let session = kept.clone()
+                slots.rows[i].session = .Some(RunSession { next_id: kept.next_id+LISTING_IDS, ..kept.clone() })
+                return .Session(move session)
+            }
+            if slots.rows[i].leased { return .Busy }
+            slots.rows[i].leased = true
+            if std.mem.take(mut slots.rows[i].pipe) is .Some(pipe) { return .Pipe(move pipe) }
+            return .Vacant
+        }
+        slots.rows.push_linear(RunSlot { server: server.clone(), leased: true })
+        .Vacant
+    }
+}
+
+/// Take a connection back. Whatever a lost server still holds here is closed
+/// once, by the first call that reports it.
+priv fn settle_connection(set: RunConnectionSet, server: str, move outcome: RunOutcome)
+    needs { std.sys.Process, std.sys.Clock } {
+    let rest = set.slots.with { mut slots =>
+        for i in 0..slots.rows.len() {
+            if slots.rows[i].server != server { continue }
+            slots.rows[i].leased = false
+            match move outcome {
+                .Pipe(pipe) => {
+                    let old = std.mem.replace(mut slots.rows[i].pipe,.Some(move pipe))
+                    if move old is .Some(spare) { return RunOutcome.Pipe(move spare) }
+                }
+                .Session(session) => { slots.rows[i].session = .Some(move session) }
+                .Gone => {
+                    if std.mem.take(mut slots.rows[i].session) is .Some(lost) { return RunOutcome.Session(move lost) }
+                    if std.mem.take(mut slots.rows[i].pipe) is .Some(lost) { return RunOutcome.Pipe(move lost) }
+                }
+            }
+            return RunOutcome.Gone
+        }
+        move outcome
+    }
+    close_outcome(move rest)
+}
+
+/// End every connection of the run.
+pub fn close_run_connections(move set: RunConnectionSet) needs { std.sys.Process, std.sys.Clock } {
+    let RunConnectionSet { slots } = move set
+    let RunSlots { rows, .. } = std.sync.Mutex.into_inner(move slots)
+    rows.drain_with { move row =>
+        let RunSlot { pipe, session, .. } = move row
+        if move pipe is .Some(open) { close_pipe(move open) }
+        if session is .Some(open) { close_http(open.launch,open.token,open.version,true) }
+    }
+}
+
+/// Run one exchange for an ephemeral run on the connection it keeps.
+priv fn run_exchange(launch: Launch, server: str, mut x: Exchange, secrets: Vec<str>) -> str
+    needs { std.sys.Clock, std.sys.Process, Cancellation, ToolCheck, RunConnections } fails { Problem } {
+    if launch.url.is_empty() { return kept_stdio(launch,server,mut x,secrets)? }
+    let session = RunSession { launch: launch.clone(), version: "", token: "", next_id: 1+LISTING_IDS }
+    loop {
+        checkpoint()?
+        match RunConnections.lease(server) {
+            .Unshared => return perform_checked(launch,mut x,secrets)?
+            .Pipe(other) => {
+                // One server name can't change its transport within a run.
+                RunConnections.settle(server,.Pipe(move other))
+                return perform_checked(launch,mut x,secrets)?
+            }
+            .Session(kept) => {
+                session = move kept
+                x.phase = .List
+                x.version = session.version.clone()
+                x.id = session.next_id
+            }
+            .Vacant => {}
+            // The call ahead has a deadline of its own, and a stop ends both.
+            .Busy => {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+        }
+        break
+    }
+    x.limit = deadline(launch.server.timeout_ms)
+    let opening = x.phase == .Initialize
+    let result = provide { NoReadRetries } { try checked_http_exchange(launch,mut x,secrets,mut session.token) }
+    let known = match result { .Ok(_) => x.phase == .Done, .Err(error) => error.completed_call }
+    session.version = x.version.clone()
+    if known { if opening { RunConnections.settle(server,.Session(move session)) } }
+    else {
+        if opening { close_http(launch,session.token,session.version) }
+        RunConnections.settle(server,.Gone)
+    }
+    result?
+}
