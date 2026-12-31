@@ -323,7 +323,7 @@ run_module() {
                     set -- --experimental-test-module-mocks --disable-warning=DeprecationWarning
                     ;;
                 apps/desktop/test/preview.test.ts|apps/desktop/test/browser-navigation.test.ts|\
-                apps/desktop/test/cli-install.test.ts|apps/desktop/test/keep-awake.test.ts|apps/desktop/test/updater.test.ts)
+                apps/desktop/test/cli-install.test.ts|apps/desktop/test/dev-data.test.ts|apps/desktop/test/keep-awake.test.ts|apps/desktop/test/updater.test.ts)
                     set -- --experimental-test-module-mocks
                     ;;
                 apps/desktop/test/started-project.test.ts)
