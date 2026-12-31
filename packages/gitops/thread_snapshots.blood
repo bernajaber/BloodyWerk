@@ -1,92 +1,265 @@
-/// An explicit, local host operation. There is intentionally no public RPC,
-/// remote transport, lifecycle trigger or caller-specified destination.
+/// Saves the files of a conversation on private refs of its own repositories,
+/// so they can be rebuilt later. It never changes a branch, the index, the
+/// stash or a working file. There is no public RPC, remote transport or
+/// caller-specified destination.
 namespace gitops
 
 @derive(Copy)
 pub enum SnapshotAction { Capture, Inspect, Rebuild, Drop }
 
 pub const MAX_SNAPSHOT_BYTES: u64 = 50 * 1024 * 1024
+/// The largest changed file that a turn carries in its own patch.
+pub const MAX_SNAPSHOT_FILE: u64 = 1024 * 1024
 pub const MAX_SNAPSHOT_HISTORY: u64 = 1000 * 1024 * 1024
 
 pub struct SnapshotRequest {
     pub project_id: str
     pub thread_id: str
     pub host_id: str
+    /// Zero keeps only the newest snapshot, without the turns before it.
     pub history_bytes: u64
     pub capture_bytes: u64 = MAX_SNAPSHOT_BYTES
+    /// A larger changed file is named in the turn, and its patch leaves it out.
+    pub file_bytes: u64 = MAX_SNAPSHOT_FILE
+    /// The file of names the person ignores in every repository.
+    pub excludes: str = ""
 }
 
-priv fn capture_history(r: Repo, state: str, dir: str, previous: SnapshotHistory, request: SnapshotRequest,
-    read: |str, str, u64| -> Option<(bool, bool, Vec<u8>)>) -> str needs { Access } fails { Problem } {
-    if tip(r, "HEAD") != previous.base || branch(r) != previous.branch {
-        fail problem("The branch or base commit changed. Keep the existing history or explicitly drop it first.")
-    }
-    let tree = working_tree_snapshot(r, state, previous.base, request.capture_bytes, read)?
-    let last = previous.turns.len()
-    if last != 0 && tree == previous.turns[last - 1].tree {
-        return bw.put(std.json.encode(previous), "status", "\"unchanged\"")
-    }
-    let commit = snapshot_commit(r, previous.thread_id, tree, previous.base)?
-    let next = previous.clone()
-    append_snapshot(r, dir, mut next, commit, tree, request.history_bytes)?
-    publish_history(r, dir, previous, next)?
-    bw.put(std.json.encode(next), "status", "\"saved\"")
+/// Trees read from a conversation's repositories, not saved yet.
+pub struct PreparedSnapshot {
+    priv trees: Vec<SnapshotTree> = []
+    /// Why a repository was left out.
+    pub skipped: Vec<str> = []
 }
 
-priv fn run_snapshot(location: Location, request: SnapshotRequest, action: SnapshotAction,
-    read: |str, str, u64| -> Option<(bool, bool, Vec<u8>)>) -> str needs { Access } fails { Problem } {
+priv struct OpenedHistory {
+    r: Repo
+    dir: str
+    before: SnapshotHistory
+    after: SnapshotHistory
+    /// An earlier history without refs, replaced by this one.
+    lost: Vec<SnapshotHistory>
+}
+
+priv struct PublishedSnapshot {
+    saved: Vec<OpenedHistory> = []
+    notes: Vec<str> = []
+}
+
+priv fn checked_request(request: SnapshotRequest) fails { Problem } {
     if std.os.windows() || !snapshot_thread_id(request.thread_id) || request.host_id == "" || request.project_id == "" {
         fail problem("A local thread, project and host identity are required.")
     }
-    if action is .Capture && (request.history_bytes == 0 || request.history_bytes > MAX_SNAPSHOT_HISTORY) {
-        fail problem("Local turn history is disabled or the size limit is invalid.")
-    }
-    let state = state_folder(location.root)?
-    let r = repo(canonical(location.cwd)?)
-    if action is .Capture && (r.dir == state || bw.inside(r.dir, state)) {
+}
+
+priv fn expected_history(request: SnapshotRequest, identity: str, base: str, branch: str) -> SnapshotHistory {
+    SnapshotHistory { project_id: request.project_id.clone(), thread_id: request.thread_id.clone(),
+        host_id: request.host_id.clone(), identity: identity.clone(), base: base.clone(), branch: branch.clone(),
+        latest: SnapshotPoint {} }
+}
+
+priv fn prepared_tree(folder: str, state: str, request: SnapshotRequest, others: Vec<SnapshotTree>,
+    read: |str, str, u64| -> Option<SnapshotFile>) -> SnapshotTree needs { Access } fails { Problem } {
+    let r = repo(canonical(folder)?)
+    if r.dir == state || bw.inside(r.dir, state) {
         fail problem("The checkout contains application data. Move the data folder outside it before capturing a snapshot.")
     }
+    snapshot_checkout(r)?
+    let identity = repo_identity(r)?
+    if identity.is_empty() { fail snapshot_error() }
+    // Two worktrees of one repository would share the same refs.
+    if others.any({ one => one.identity == identity }) {
+        fail problem("Another folder of this conversation is in the same repository. Only the first one is copied.")
+    }
+    let attempt: u64 = 1
+    loop {
+        // Another conversation can be writing to the same checkout. Wait for a
+        // quiet moment twice, then take the files as they are.
+        let base = tip(r, "HEAD")
+        let name = branch(r)
+        let tree = working_tree_snapshot(r, state, base, request.capture_bytes, request.excludes, attempt < 3, read) catch {
+            Problem { message } => {
+                if attempt >= 3 || !message.contains("changed during capture") { fail problem(message) }
+                std.sys.Clock.sleep(std.time.millis(100))
+                attempt += 1
+                continue
+            }
+        }
+        return SnapshotTree { r: r.clone(), identity, base, branch: name, tree }
+    }
+}
+
+/// Read each repository's files without holding a lock, so a large checkout
+/// never delays the person's next message or Git action.
+pub fn prepare_snapshot(root: str, folders: Vec<str>, request: SnapshotRequest,
+    read: |str, str, u64| -> Option<SnapshotFile>) -> PreparedSnapshot
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    provide { std.sys.Env.Empty } {
+        let out = PreparedSnapshot {}
+        let ready = try { checked_request(request)?; state_folder(root)? }
+        let state = match ready {
+            .Ok(path) => path
+            .Err(Problem { message }) => { out.skipped.push(message); return out }
+        }
+        for folder in folders {
+            match try prepared_tree(folder, state, request, out.trees, read) {
+                .Ok(tree) => out.trees.push(tree)
+                .Err(Problem { message }) => out.skipped.push(message)
+            }
+        }
+        out
+    }
+}
+
+priv fn opened_history(state: str, tree: SnapshotTree, request: SnapshotRequest) -> OpenedHistory
+    needs { Access } fails { Problem } {
+    let expected = expected_history(request, tree.identity, tree.base, tree.branch)
+    let found = find_history(tree.r, state, expected)?
+    let dir = if found.is_empty() { history_directory(state, request.thread_id, tree.identity, true)? } else { found }
+    if dir.is_empty() { fail snapshot_error() }
+    let lost = lost_history(tree.r, dir, expected)?
+    let before = if lost.is_empty() { open_history(tree.r, dir, expected)? } else { expected.clone() }
+    let after = before.clone()
+    if after.latest.tree != tree.tree || after.latest.base != tree.base {
+        let commit = snapshot_commit(tree.r, request.thread_id, tree.tree, tree.base)?
+        after.latest = SnapshotPoint { commit, tree: tree.tree.clone(), base: tree.base.clone() }
+    }
+    OpenedHistory { r: tree.r.clone(), dir, before, after, lost }
+}
+
+priv fn last_turn(history: SnapshotHistory) -> u64 {
+    let n = history.turns.len()
+    if n == 0 { 0 } else { history.turns[n - 1].turn }
+}
+
+priv fn changed_history(one: OpenedHistory) -> bool {
+    one.after.latest.commit != one.before.latest.commit || last_turn(one.after) != last_turn(one.before)
+}
+
+priv fn unrecorded(open: OpenedHistory) -> bool {
+    let n = open.after.turns.len()
+    n == 0 || open.after.turns[n - 1].commit != open.after.latest.commit
+}
+
+/// Add the turn and move the refs of one repository. The newest copy moves
+/// even when the turn cannot be recorded, as when its patch is too large.
+/// The next turn is then compared with the last one that was recorded.
+priv fn publish_one(state: str, mut one: OpenedHistory, record: bool, number: u64, limit: u64, file_bytes: u64) -> str
+    needs { Access } fails { Problem } {
+    let note = ""
+    if record {
+        let turns = one.after.turns.clone()
+        let store = SnapshotStore { state: state.clone(), dir: one.dir.clone(), file_bytes }
+        append_snapshot(one.r, store, mut one.after, number, limit) catch {
+            Problem { message } => {
+                one.after.turns = turns
+                note = "The newest copy was saved, but this turn was not added to the history. $message"
+            }
+        }
+    }
+    if changed_history(one) {
+        publish_history(one.r, one.dir, one.before, one.after)?
+        for old in one.lost { remove_old_patches(one.dir, old, one.after) }
+    }
+    note
+}
+
+/// Publish what `prepare_snapshot` read. The caller holds the snapshot gate
+/// and has checked that the conversation still exists. All repositories of a
+/// turn share its number, and a problem in one never holds back another. A
+/// turn that changed nothing adds nothing.
+priv fn publish_snapshot(root: str, prepared: PreparedSnapshot, request: SnapshotRequest) -> PublishedSnapshot
+    needs { Access } fails { Problem } {
+    checked_request(request)?
+    if request.history_bytes > MAX_SNAPSHOT_HISTORY { fail problem("The local turn history limit is invalid.") }
+    let state = state_folder(root)?
+    let out = PublishedSnapshot {}
+    let open: Vec<OpenedHistory> = []
+    let last: u64 = 0
+    let used: u64 = 0
+    let record = false
+    for tree in prepared.trees {
+        let one = opened_history(state, tree, request) catch { Problem { message } => { out.notes.push(message); continue } }
+        last = std.num.max(last, last_turn(one.before))
+        used += snapshot_size(one.before)
+        if request.history_bytes > 0 && unrecorded(one) { record = true }
+        open.push(one)
+    }
+    for opened in open {
+        let one = opened.clone()
+        let others = used - snapshot_size(one.before)
+        let limit = if others < request.history_bytes { request.history_bytes - others } else { 0 }
+        let note = publish_one(state, mut one, record, last + 1, limit, request.file_bytes) catch {
+            Problem { message } => { out.notes.push(message); continue }
+        }
+        if !note.is_empty() { out.notes.push(note) }
+        used = others + snapshot_size(one.after)
+        out.saved.push(one)
+    }
+    out
+}
+
+/// Returns why a repository was left out, or its turn not recorded.
+pub fn save_snapshot(root: str, prepared: PreparedSnapshot, request: SnapshotRequest) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    provide { std.sys.Env.Empty } {
+        let done = publish_snapshot(root, prepared, request) catch { Problem { message } => return bw.err(message) }
+        bw.ok(std.json.encode(done.notes))
+    }
+}
+
+priv fn capture_one(location: Location, request: SnapshotRequest,
+    read: |str, str, u64| -> Option<SnapshotFile>) -> str needs { Access } fails { Problem } {
+    checked_request(request)?
+    let state = state_folder(location.root)?
+    let tree = prepared_tree(location.cwd, state, request, [], read)?
+    let done = publish_snapshot(location.root, PreparedSnapshot { trees: [tree] }, request)?
+    if done.saved.is_empty() { fail problem(done.notes.get(0) ?? "The snapshot was not saved.") }
+    let one = done.saved[0].clone()
+    bw.put(std.json.encode(one.after), "status", if changed_history(one) { "\"saved\"" } else { "\"unchanged\"" })
+}
+
+priv fn run_snapshot(location: Location, request: SnapshotRequest, action: SnapshotAction,
+    read: |str, str, u64| -> Option<SnapshotFile>) -> str needs { Access } fails { Problem } {
+    if action is .Capture { return capture_one(location, request, read)? }
+    checked_request(request)?
+    let state = state_folder(location.root)?
+    let r = repo(canonical(location.cwd)?)
     let lock = lock_repo(r, state)?
     defer std.sys.Fs.Lock.release(move lock)
     snapshot_checkout(r)?
     let identity = repo_identity(r)?
     if identity.is_empty() { fail snapshot_error() }
-    let expected = SnapshotHistory { project_id: request.project_id.clone(), thread_id: request.thread_id.clone(),
-        host_id: request.host_id.clone(), identity, base: tip(r, "HEAD"), branch: branch(r) }
-    let dir = history_directory(state, request.thread_id, action is .Capture)?
+    let expected = expected_history(request, identity, tip(r, "HEAD"), branch(r))
+    let dir = find_history(r, state, expected)?
     if dir.is_empty() {
         if action is .Rebuild { fail problem("There is no local snapshot to rebuild.") }
-        if action is .Capture { fail snapshot_error() }
         return "null"
+    }
+    if action is .Drop {
+        let lost = lost_history(r, dir, expected)?
+        if !lost.is_empty() {
+            for old in lost { remove_old_patches(dir, old, expected) }
+            for leaf in ["index.next.json", "index.json"] { cleanup_file("$dir/$leaf") }
+        }
     }
     let history = open_history(r, dir, expected)?
     match action {
-        .Capture => capture_history(r, state, dir, history, request, read)?
-        .Inspect => if history.turns.is_empty() { "null" } else { std.json.encode(history) }
+        .Inspect => if history.latest.commit.is_empty() { "null" } else { std.json.encode(history) }
         .Rebuild => rebuild_snapshot(r, state, dir, history)?
-        .Drop => {
-            if !history.turns.is_empty() { publish_history(r, dir, history, expected)? }
-            // Only remove an empty directory. Unknown contents stay private.
+        _ => {
+            if !history.latest.commit.is_empty() { publish_history(r, dir, history, expected)? }
+            // Only remove empty directories. Unknown contents stay private.
             std.sys.Fs.remove(dir) ?? ()
+            std.sys.Fs.remove(std.path.parent(dir) ?? dir) ?? ()
             "null"
         }
     }
 }
 
-pub service SnapshotReader {
-    fn read_file(cwd: str, path: str, remaining: u64) -> Option<(bool, bool, Vec<u8>)>
-}
-
-pub fn thread_snapshot(location: Location, request: SnapshotRequest, action: SnapshotAction)
-    -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, SnapshotReader } {
-    thread_snapshot_with(location, request, action) { cwd, path, remaining =>
-        SnapshotReader.read_file(cwd, path, remaining)
-    }
-}
-
 /// Only capture calls the supplied checkout reader. Other actions need no file contents.
 pub fn thread_snapshot_with(location: Location, request: SnapshotRequest, action: SnapshotAction,
-    read: |str, str, u64| -> Option<(bool, bool, Vec<u8>)>) -> str
+    read: |str, str, u64| -> Option<SnapshotFile>) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     provide { std.sys.Env.Empty } {
         let value = run_snapshot(location, request, action, read) catch { Problem { message } => return bw.err(message) }
@@ -95,7 +268,8 @@ pub fn thread_snapshot_with(location: Location, request: SnapshotRequest, action
 }
 
 pub fn has_snapshot(root: str, thread: str) -> bool needs { std.sys.Fs } {
-    if !snapshot_thread_id(thread) { return false }
-    let dir = "$root/gitops/snapshots/${digest(thread)}"
-    exists("$dir/index.json") || exists("$dir/index.next.json")
+    for dir in thread_histories(root, thread) {
+        if exists("$dir/index.json") || exists("$dir/index.next.json") { return true }
+    }
+    false
 }

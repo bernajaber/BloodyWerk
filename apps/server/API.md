@@ -159,7 +159,7 @@ A workspace write checks all `expectedRev` values before changing the index. A f
 
 ## Managed cloud projects
 
-The [operator configuration](README.md#optional-managed-cloud-projects) controls access for individual Google accounts. An eligible account sees `cloudProjects: true`, `cloudWorktreeTransfer: 1` and boolean `cloudExec` and `cloudExecStream` flags in `GET /api/capabilities`. Use the account session bearer. Login and operator bearers cannot run projects.
+The [operator configuration](README.md#optional-managed-cloud-projects) controls access for individual Google accounts. An eligible account sees `cloudProjects: true`, `cloudWorktreeTransfer: 1` and boolean `cloudExec`, `cloudExecStream` and `cloudTerminal` flags in `GET /api/capabilities`. Use the account session bearer. Login and operator bearers cannot run projects.
 
 ### Project calls
 
@@ -231,11 +231,23 @@ Private names, parent traversal and unrecognized selectors fail closed. The serv
 - `readFile`, `readBytes`, `list` and `stat` take a handle and absolute guest path under `/home/daytona/workspace`. `readBytes` returns standard base64. `writeFile` also takes text. Each file is limited to 4 MiB. Reads verify the physical parent and require a regular file with one link. Writes publish a temporary upload in the checked directory. Private paths and Git internals are excluded.
 - A missing file returns `code: "ENOENT"`. A missing stat returns `null`. A stat object contains `size` and `mtimeMs`, plus `dir` when the provider reports the type. Keep the saved machine when an individual file is missing.
 - If the account reports `cloudDirectory: true`, `mkdir` takes a handle and absolute guest directory. It creates missing components with owner-only permissions and succeeds when an ordinary directory already exists. No command permission is needed.
-- `exec` requires the separate operator flag. It takes a handle, guest command and optional `{cwd,timeoutMs,maxOutputBytes}`. The limits are 55 seconds and 1 MiB of combined output, returned as `stdout` with empty `stderr` and the guest `exitCode`. No caller-provided environment or alternate shell is accepted. Interactive PTY routes return 501.
+- `exec` requires the separate operator flag. It takes a handle, guest command and optional `{cwd,timeoutMs,maxOutputBytes}`. The limits are 55 seconds and 1 MiB of combined output, returned as `stdout` with empty `stderr` and the guest `exitCode`. No caller-provided environment or alternate shell is accepted.
 
 If the account reports `cloudExecStream: true`, use `POST /api/cloud-provider/exec-stream` with `{"id":"<direct handle>","command":"<guest command>","opts":{"timeoutMs":30000}}`. Only a direct machine created by the signed-in account is eligible. The service verifies ownership before starting the job. The same output and directory restrictions apply. The optional fields `shell` and `env` accept only `"sh"` and `{}` so a native client can send its defaults. The server supplies the shell itself and ignores the empty environment. The default timeout is 55 seconds. A zero timeout selects the streaming limit of 120 seconds.
 
 Read one JSON object per line. A `chunk` frame contains new text in `data`. A `ping` frame needs no reply. A successful final `result` frame contains `value` with `exitCode`, `stdout`, `stderr` and `timedOut`. The final stdout includes the previous chunks. A timeout reports exit code 137. A provider failure ends with an `error` frame. Output only goes to the requesting socket. Closing the connection or revoking the session cancels the worker and requests cleanup of the guest job. After an interruption, check the machine before retrying. This route returns 404 while direct execution is disabled.
+
+If the account reports `cloudTerminal: true`, `POST /api/cloud-provider/pty/open` starts an interactive login shell on a direct machine that the account created. Send `{"id":"<direct handle>","cwd":"/home/daytona/workspace","cols":100,"rows":30,"env":{"TERM":"xterm-256color"}}`. The folder must exist inside the workspace. `cols` goes up to 2000 and `rows` up to 1000. The optional `env` holds up to 64 plain names and 8 KiB of JSON, and reaches only that shell. Project machines have no terminals.
+
+The reply stays open and carries one JSON object per line. The first is `{"type":"opened","ptyId":"..."}` or a final `error` frame. After that, `data` frames hold output, `ping` needs no reply, and `{"type":"exit","exitCode":5}` ends the stream. The exit code is -1 when the connection to the guest is lost, the machine is stopped or deleted, or cloud is switched off. Control the shell from other requests of the same account.
+
+| Path under `/api/cloud-provider/pty` | Body | Behavior |
+| --- | --- | --- |
+| `/write` | `{"ptyId","data"}` | Sends keys. More than 1 MiB waiting for the guest returns 429. |
+| `/resize` | `{"ptyId","cols","rows"}` | Applies the newest size. |
+| `/kill` | `{"ptyId"}` | Ends the shell and its stream without an `exit` frame. Repeating it is safe. |
+
+The first two return 404 for a shell that ended or belongs to another account. Closing the open request, signing out or stopping the server also ends the shell at the provider. An account can have 16 open terminals and the server 32. Each one holds one of the server's 64 sockets. Opening waits for the one provider slot, so it returns 409 during another cloud operation or turn. Keys, sizes and output do not wait. These routes return 501 while direct execution is disabled.
 
 The disabled provider route returns 503 in account mode. Cloud operation failures use `{ok:false,error,code,status,sandboxError:true}` with a fixed diagnostic. HTTP framing, authentication, busy and rate errors use standard HTTP statuses. The per-account rate is 60 admitted operations per minute. Up to eight machines per account, eight sources per project and 32 worktrees per machine are supported. The worker requests cancellation on disconnect, revocation, shutdown or a 210-second deadline. An in-flight provider request can finish after cancellation. Mutating calls are never automatically replayed.
 
@@ -256,7 +268,7 @@ The server accepts up to 64 concurrent sockets, a 16 KiB request head, a 128 MiB
 | `/api/call`, `/api/sync/blob` | 25 MiB | 25 MiB on calls. Raw blobs require identity encoding. |
 | `/api/storage`, `/api/sync/meta` | 25 MiB | 128 MiB |
 | `/api/cloud-provider` | 10 MiB | 32 MiB |
-| `/api/cloud-provider/exec-stream` | 2 MiB | 2 MiB |
+| `/api/cloud-provider/exec-stream`, `/api/cloud-provider/pty/write` | 2 MiB | 2 MiB |
 | `/api/sync/threads` | 30 MiB | 256 MiB |
 | `/api/sync/threads/fetch` | 1 MiB | 1 MiB |
 | `/api/sync/blobs-batch` | 25 MiB | 64 MiB |

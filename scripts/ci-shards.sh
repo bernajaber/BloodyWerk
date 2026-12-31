@@ -1,7 +1,9 @@
 #!/bin/bash
 # Divide the test files into fixed shards and choose the shards a change needs.
 #   ci-shards.sh all             every shard name
-#   ci-shards.sh files NAME...   the test files of these shards
+#   ci-shards.sh files NAME[:programs | :others]...
+#                                the test files of these shards, all of them or
+#                                only those that start a release program or not
 #   ci-shards.sh select COMMIT   shards affected since COMMIT
 # A shard always runs whole. Blood links tests in batches, and a new subset of
 # files would compile most of its objects again. When a change cannot be
@@ -42,6 +44,13 @@ assign() {
             }
             print shard "\t" $0
         }'
+}
+
+# Print the test files that start a release program. Two packages do so from
+# shared helpers, so their files need not name a program themselves.
+program_files() {
+    git grep -l -E 'BLOODYWERK_([A-Z]+_)?TEST_BIN|BLOODYWERK_TEST_WORKER|BLOODYWERK_TERMINAL_WORKER' -- '*.blood' || true
+    git ls-files 'apps/cli/*.blood' 'packages/terminalhost/*.blood'
 }
 
 everything() {
@@ -147,11 +156,16 @@ case "${1:-}" in
         shift
         [ "$#" -gt 0 ] || { echo 'Name at least one shard.' >&2; exit 2; }
         for name in "$@"; do
-            all_shards | grep -Fxq -- "$name" || { echo "Unknown shard $name" >&2; exit 2; }
+            shard=${name%:programs}
+            shard=${shard%:others}
+            all_shards | grep -Fxq -- "$shard" || { echo "Unknown shard $name" >&2; exit 2; }
         done
-        assign | awk -F'\t' -v wanted="$*" '
-            BEGIN { n = split(wanted, w, " "); for (i = 1; i <= n; i++) want[w[i]] = 1 }
-            $1 in want { print $2 }' ;;
+        assign | awk -F'\t' -v wanted="$*" -v programs="$(program_files | tr '\n' ' ')" '
+            BEGIN {
+                n = split(wanted, w, " "); for (i = 1; i <= n; i++) want[w[i]] = 1
+                n = split(programs, p, " "); for (i = 1; i <= n; i++) starts[p[i]] = 1
+            }
+            $1 in want || ($1 ($2 in starts ? ":programs" : ":others")) in want { print $2 }' ;;
     select) select_shards "${2:?Give the commit to compare with}" ;;
-    *) echo 'Usage: ci-shards.sh all | files NAME... | select COMMIT' >&2; exit 2 ;;
+    *) echo 'Usage: ci-shards.sh all | files NAME[:programs | :others]... | select COMMIT' >&2; exit 2 ;;
 esac

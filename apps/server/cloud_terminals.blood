@@ -1,0 +1,285 @@
+/// Interactive shells on machines that the signed-in account created. The
+/// poll loop owns clients and account checks. Two helpers own the guest side,
+/// so a slow provider never delays an HTTP reply. They meet on one board.
+namespace server
+
+priv const TERMINALS_EACH: u64 = 16
+priv const TERMINALS_ALL: u64 = 32
+priv const TERMINAL_BACKLOG: u64 = 256 * 1024
+priv const TERMINAL_PING_MS: u64 = 15000
+
+/// What the poll loop knows about an open shell. Requests only ever reach a
+/// seat. A stranger's identifier looks exactly like a missing one.
+priv struct TerminalSeat {
+    id: str
+    account: str
+    typed: str = ""
+    waiting: u64 = 0
+    size: Option<(u64, u64)> = .None
+    closing: bool = false
+    ping_at: u64 = 0
+}
+
+priv struct BoardShell {
+    id: str
+    account: str
+    machine: str
+    term: cloudproject.Terminal
+    typed: str = ""
+    shown: str = ""
+    size: Option<(u64, u64)> = .None
+    end: Option<cloudproject.ShellEnd> = .None
+    // Nobody reads this shell anymore. A helper closes it.
+    over: bool = false
+}
+
+priv struct TerminalBoard {
+    shells: Vec<BoardShell> = []
+    stop: bool = false
+}
+
+priv fn terminal_path(path: str) -> bool { path.starts_with("/api/cloud-provider/pty/") }
+
+/// The shape follows Werk's open request. Normalize it to a direct operation,
+/// so admission, rate limits and private lookup stay those of a guest job.
+priv fn terminal_tuple(raw: str) -> str fails { Problem } {
+    for key in bw.keys(raw) {
+        if key != "id" && key != "cwd" && key != "cols" && key != "rows" && key != "env" { fail bad_request() }
+    }
+    let id = bw.text(raw, "id")
+    if !cloudproject.valid_handle(id) { fail bad_request() }
+    let options = "{\"cwd\":${bw.raw(raw, "cwd")},\"cols\":${bw.raw(raw, "cols")},\"rows\":${bw.raw(raw, "rows")}"
+    if bw.keys(raw).contains("env") { options.push(",\"env\":${bw.raw(raw, "env")}") }
+    options.push("}")
+    let _ = cloudproject.shell_options(options) catch { _ => fail bad_request() }
+    "{\"op\":\"openTerminal\",\"args\":[${bw.q(id)},$options]}"
+}
+
+/// Keys, a new size and a close need no provider slot. They must work while
+/// another cloud operation runs.
+priv fn terminal_input(mut state: State, account: str, action: str, raw: str) -> Response fails { Problem } {
+    let id = bw.text(raw, "ptyId")
+    let allowed: Vec<str> = ["ptyId"]
+    if action == "write" { allowed.push("data") }
+    if action == "resize" { allowed.push("cols"); allowed.push("rows") }
+    for key in bw.keys(raw) { if !allowed.contains(key) { fail bad_request() } }
+    if !cloudproject.valid_handle(id) { fail bad_request() }
+    let data = ""
+    let size: Option<(u64, u64)> = .None
+    if action == "write" { data = std.json.decode<str>(bw.raw(raw, "data")) catch { _ => fail bad_request() } }
+    else if action == "resize" {
+        size = cloudproject.valid_size(raw)
+        if size.is_none() { fail bad_request() }
+    } else if action != "kill" { fail not_found() }
+    for seat in mut state.terminals {
+        if seat.id != id || seat.account != account || seat.closing { continue }
+        if action == "kill" { seat.closing = true }
+        else if action == "resize" { seat.size = size }
+        else {
+            if seat.waiting + seat.typed.len() + data.len() > MIB { fail problem(429, "The terminal has too much unsent input.") }
+            seat.typed.push(data)
+        }
+        return json(200, r#"{"ok":true}"#)
+    }
+    // Closing twice is harmless. Anything else needs a shell that still runs.
+    if action == "kill" { return json(200, r#"{"ok":true}"#) }
+    fail problem(404, "Terminal session not found.")
+}
+
+priv fn terminal_route(config: Config, mut state: State, req: Request, who: Principal, raw: str, now: u64) -> Response
+    needs { std.sys.Random } fails { Problem }
+{
+    if !config.cloud_exec { fail problem(501, "Interactive cloud terminals are unavailable.") }
+    let action = req.path["/api/cloud-provider/pty/".len()..].clone()
+    if action != "open" { return terminal_input(mut state, who.account, action, raw)? }
+    queue_cloud(config, mut state, req, who, terminal_tuple(raw)?, now)?
+}
+
+/// Runs on the provider worker after the account and lease checks. The answer
+/// is a fresh public identifier. The provider's own names never leave here.
+priv fn open_shell(bank: ListingBank, lease: cloudproject.Lease, args: str) -> str
+    needs { Projects } fails { Problem, cloudproject.Error }
+{
+    let (mine, all) = bank.terminals.with { board =>
+        let mine: u64 = 0
+        for shell in board.shells { if shell.account == lease.owner { mine += 1 } }
+        (mine, board.shells.len())
+    }
+    if mine >= TERMINALS_EACH {
+        fail project_failure(429, "CLOUD_LIMIT", "Too many open cloud terminals (limit $TERMINALS_EACH). Close an existing terminal first.")
+    }
+    if all >= TERMINALS_ALL { fail project_failure(429, "CLOUD_LIMIT", "The server has too many open cloud terminals. Try again later.") }
+    if bw.items(args).len() != 2 { fail bad_request() }
+    let options = cloudproject.shell_options(bw.at(args, 1))?
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail server_error() }
+    let id = std.enc.hex_str(bytes)
+    let term = cloudproject.open_terminal(lease, options)?
+    bank.terminals.with { mut board =>
+        board.shells.push(BoardShell { id: id.clone(), account: lease.owner.clone(), machine: lease.handle.clone(), term })
+    }
+    bw.q(id)
+}
+
+/// A machine that stops takes its shells along. Their clients still get an
+/// exit instead of a silent stream.
+priv fn retire_shells(bank: ListingBank, account: str, machine: str = "") {
+    bank.terminals.with { mut board =>
+        for shell in mut board.shells {
+            if shell.account == account && (machine == "" || shell.machine == machine) && shell.end.is_none() {
+                shell.end = .Some(cloudproject.ShellEnd { code: -1, clean: false })
+            }
+        }
+    }
+}
+
+priv fn seat_ticket(id: str) -> str { "terminal $id" }
+
+priv fn terminal_peer(peers: Vec<Peer>, id: str) -> Option<u64> {
+    let ticket = seat_ticket(id)
+    for i in 0..peers.len() { if !peers[i].closing && peers[i].turn_ticket == ticket { return .Some(i) } }
+    .None
+}
+
+/// The open request's reply becomes the shell's output stream. If its client
+/// left meanwhile, the seat has no reader and the next exchange closes it.
+priv fn seat_terminal(mut state: State, mut peers: Vec<Peer>, job: CloudJob, reply: Response) needs { std.sys.Clock } {
+    let raw = std.bytes.to_str(reply.body) ?? ""
+    let id = if bw.flag(raw, "ok") { bw.text(raw, "value") } else { "" }
+    if id != "" { state.terminals.push(TerminalSeat { id: id.clone(), account: job.account.clone(), ping_at: bw.now() + TERMINAL_PING_MS }) }
+    let .Some(index) = turn_requester(state.active, peers) else { return }
+    if id != "" {
+        peers[index].tx.push_str("{\"type\":\"opened\",\"ptyId\":${bw.q(id)}}\n")
+        peers[index].turn_ticket = seat_ticket(id)
+    } else {
+        let row = if bw.flag(raw, "sandboxError") { raw } else { bw.err("The terminal could not be opened.") }
+        peers[index].tx.push_str("${bw.put(row, "type", "\"error\"")}\n")
+        peers[index].turn_ticket = ""
+    }
+    peers[index].deadline = bw.now() + TIMEOUT_MS
+}
+
+/// Carry keys to the board and output to the one client that opened the shell.
+/// A client that reads too slowly holds back its own guest and nobody else.
+priv fn exchange_terminals(config: Config, mut state: State, mut peers: Vec<Peer>, bank: ListingBank)
+    needs { std.sys.Clock }
+{
+    if state.terminals.is_empty() { return }
+    let now = bw.now()
+    let seats = std.mem.replace<Vec<TerminalSeat>>(mut state.terminals, [])
+    for seat in mut seats {
+        let peer = terminal_peer(peers, seat.id)
+        let live = !seat.closing && peer.is_some() && config.cloud_exec && cloud_allowed(config, seat.account)
+        let room = if peer is .Some(i) { peers[i].tx.len() < TERMINAL_BACKLOG } else { false }
+        let (text, end) = bank.terminals.with { mut board =>
+            let news = ("", Option<i32>.Some(-1))
+            for shell in mut board.shells {
+                if shell.id != seat.id || shell.account != seat.account { continue }
+                news = ("", .None)
+                if !live { shell.over = true; break }
+                shell.typed.push(std.mem.take(mut seat.typed))
+                seat.waiting = shell.typed.len()
+                if seat.size.is_some() {
+                    shell.size = seat.size
+                    seat.size = .None
+                }
+                if !room { break }
+                let code: Option<i32> = if shell.end is .Some(last) { .Some(last.code) } else { .None }
+                news = (std.mem.take(mut shell.shown), code)
+                if code.is_some() { shell.over = true }
+                break
+            }
+            news
+        }
+        let .Some(i) = peer else { seat.closing = true; continue }
+        if !live {
+            // The client asked for the end. Finish its stream without an exit.
+            peers[i].turn_ticket = ""
+            if peers[i].tx.len() == 0 { peers[i].closing = true }
+            seat.closing = true
+            continue
+        }
+        if !room { continue }
+        if text != "" { peers[i].tx.push_str("{\"type\":\"data\",\"data\":${bw.q(text)}}\n") }
+        if end is .Some(code) {
+            peers[i].tx.push_str("{\"type\":\"exit\",\"exitCode\":$code}\n")
+            peers[i].turn_ticket = ""
+            seat.closing = true
+        } else if now >= seat.ping_at {
+            peers[i].tx.push_str("{\"type\":\"ping\"}\n")
+            seat.ping_at = now + TERMINAL_PING_MS
+        }
+        peers[i].deadline = now + TIMEOUT_MS
+    }
+    seats.retain { seat => !seat.closing }
+    state.terminals = seats
+}
+
+/// Move bytes between the board and the guests. Nothing here waits.
+priv fn pump_shells(bank: ListingBank) -> bool needs { cloudproject.Wire, std.sys.Clock, std.sys.Random } {
+    bank.terminals.with { mut board =>
+        let busy = false
+        for shell in mut board.shells {
+            if shell.over || shell.end.is_some() { continue }
+            let typed = std.mem.take(mut shell.typed)
+            if !shell.term.type_in(typed) { shell.typed = typed }
+            if shell.shown.len() >= TERMINAL_BACKLOG { continue }
+            let news = shell.term.pump()
+            if news.text != "" { busy = true }
+            shell.shown.push(news.text)
+            shell.end = news.end
+        }
+        busy
+    }
+}
+
+/// Requests to the provider run outside the board's lock. Only the newest size
+/// of each shell is worth sending.
+priv fn serve_shells(bank: ListingBank, until: u64 = std.u64.MAX) -> bool needs { cloudproject.Wire, std.sys.Clock } {
+    let sizes: Vec<(cloudproject.ShellRoute, u64, u64)> = []
+    let ended: Vec<cloudproject.ShellRoute> = []
+    bank.terminals.with { mut board =>
+        let i = board.shells.len()
+        while i > 0 {
+            i -= 1
+            if board.shells[i].size is .Some((cols, rows)) {
+                if board.shells[i].end.is_none() && !board.shells[i].over {
+                    sizes.push((board.shells[i].term.route.clone(), cols, rows))
+                }
+                board.shells[i].size = .None
+            }
+            if !board.shells[i].over { continue }
+            let shell = board.shells.remove(i) catch { std.NotFound => break }
+            shell.term.hang_up()
+            let clean = if shell.end is .Some(last) { last.clean } else { false }
+            if !clean { ended.push(shell.term.route.clone()) }
+        }
+    }
+    for (route, cols, rows) in sizes { let _ = cloudproject.resize_shell(route, cols, rows) }
+    for route in ended {
+        if std.sys.Clock.now() >= until { break }
+        let _ = cloudproject.end_shell(route)
+    }
+    !sizes.is_empty() || !ended.is_empty()
+}
+
+priv fn terminals_stopped(bank: ListingBank) -> bool { bank.terminals.with { board => board.stop } }
+
+priv fn terminal_pump(bank: ListingBank) needs { cloudproject.Wire, std.sys.Clock, std.sys.Random } {
+    while !terminals_stopped(bank) {
+        let open = bank.terminals.with { board => !board.shells.is_empty() }
+        if !open { std.sys.Clock.sleep(std.time.millis(25)); continue }
+        if !pump_shells(bank) { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+}
+
+/// On shutdown every remaining shell is ended at the provider, within one
+/// short budget. Their machines keep running.
+priv fn terminal_requests(bank: ListingBank) needs { cloudproject.Wire, std.sys.Clock } {
+    while !terminals_stopped(bank) {
+        if !serve_shells(bank) { std.sys.Clock.sleep(std.time.millis(25)) }
+    }
+    bank.terminals.with { mut board => for shell in mut board.shells { shell.over = true } }
+    let _ = serve_shells(bank, std.sys.Clock.now().saturating_add(8_000_000_000))
+}
+
+priv fn stop_terminals(bank: ListingBank) { bank.terminals.with { mut board => board.stop = true } }
