@@ -115,6 +115,37 @@ if [ "$platform" = linux ]; then
 else
     ln -s "$node" "$tmp/bin/node"
 fi
+# Werk removes the Git refs of squashed turns in the background. Its snapshot
+# test lists those refs at once, so the two Git processes race. Make the list
+# wait for removals that already started. Hide no failure: a ref that stays
+# after its removal ends is still listed, and the original assertion fails.
+cat > "$tmp/bin/settle-turn-refs.mjs" <<'JS'
+import childProcess from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
+import {promisify} from 'node:util';
+
+const execFile = childProcess.execFile;
+const run = execFile[promisify.custom];
+const removals = new Set();
+const wrapped = (...args) => execFile(...args);
+wrapped[promisify.custom] = (file, args, options) => {
+    const turns = file === 'git' && args.at(-1).startsWith('refs/rokura-turns/');
+    if (turns && args.includes('for-each-ref')) {
+        return Promise.allSettled(removals).then(() => run(file, args, options));
+    }
+    const result = run(file, args, options);
+    if (turns && args.includes('update-ref') && args.includes('-d')) {
+        removals.add(result);
+        const settled = () => removals.delete(result);
+        result.then(settled, settled);
+    }
+    return result;
+};
+childProcess.execFile = wrapped;
+syncBuiltinESMExports();
+JS
+if [ "$platform" = linux ]; then settle_turn_refs=/runtime/bin/settle-turn-refs.mjs
+else settle_turn_refs="$tmp/bin/settle-turn-refs.mjs"; fi
 # Keep the network limited to in-process fixtures and loopback. Stock Werk's
 # persistence tests require fdatasync, which Node --permission disables.
 run_reference() (
@@ -327,6 +358,9 @@ run_module() {
                 apps/desktop/test/preview.test.ts|apps/desktop/test/browser-navigation.test.ts|\
                 apps/desktop/test/cli-install.test.ts|apps/desktop/test/dev-data.test.ts|apps/desktop/test/keep-awake.test.ts|apps/desktop/test/updater.test.ts)
                     set -- --experimental-test-module-mocks
+                    ;;
+                packages/host/test/thread-snapshots.test.ts)
+                    set -- --import "$settle_turn_refs"
                     ;;
                 apps/desktop/test/started-project.test.ts)
                     tsx_env=(TSX_TSCONFIG_PATH=apps/desktop/tsconfig.web.json)
