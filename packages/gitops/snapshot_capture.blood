@@ -2,7 +2,7 @@
 /// then supplies bounded file bytes through its descriptor-based reader.
 namespace gitops
 
-priv const MAX_SNAPSHOT_FILES: u64 = 4096
+priv const MAX_SNAPSHOT_FILES: u64 = 20_000
 
 priv fn secret_name(path: str) -> bool {
     for part in path.split("/") {
@@ -15,19 +15,33 @@ priv fn secret_name(path: str) -> bool {
     false
 }
 
+/// What a host reader found at one path. A missing entry is a deletion.
+pub struct SnapshotFile {
+    pub present: bool = false
+    pub mode: str = ""
+    pub data: Vec<u8> = []
+}
+
+/// A repository's working files as one Git tree, with the commit they sit on.
+priv struct SnapshotTree {
+    r: Repo
+    identity: str
+    base: str
+    branch: str
+    tree: str
+}
+
 priv fn snapshot_checkout(r: Repo) needs { Disk } fails { Problem } {
     let local = std.sys.Fs.stat("${r.dir}/.git") catch { _ => fail problem("Select a Git checkout root.") }
     if !(local.kind is .Dir | .File) || canonical(r.dir)? != r.dir || repo_top(r) != r.dir {
         fail problem("Snapshots require the registered Git checkout root.")
     }
-    // Reject configured filters before Git examines working files. Capture
-    // uses literal bytes without a clean filter, and restore cannot rely on
-    // a checkout transformation or a sparse view of the tree.
+    // Reject the repository's own filters before Git examines working files.
+    // A filter such as git-crypt keeps plain text out of the repository, and
+    // capture stores the literal bytes.
     let options = run(r, ["config", "--name-only", "--get-regexp", "^(filter\\.|extensions\\.partialclone$|remote\\..*\\.promisor$)"])?
-    let sparse = run(r, ["config", "--bool", "--get", "core.sparsecheckout"])?
-    if options.status != .Code(1) || (sparse.status != .Code(1) &&
-        (sparse.status != .Code(0) || std.sys.decode_utf8_lossy(sparse.stdout).trim() != "false")) {
-        fail problem("Snapshots require a complete checkout without custom filters or sparse checkout.")
+    if options.status != .Code(1) {
+        fail problem("Snapshots require a complete checkout without custom filters.")
     }
     let replacements = run(r, ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace"])?
     if replacements.status != .Code(0) || !replacements.stdout.is_empty() || !replacements.stderr.is_empty() {
@@ -36,28 +50,42 @@ priv fn snapshot_checkout(r: Repo) needs { Disk } fails { Problem } {
     if tip(r, "HEAD") == "" { fail problem("The repository has no commits yet.") }
 }
 
-priv fn snapshot_feed(r: Repo, args: Vec<str>, input: [u8]) -> str needs { GitIO } fails { Problem } {
-    let child = std.sys.spawn_stdin(command(r, args)) catch { e => fail io_problem(e) }
-    child.write_all(input) catch {
-        e => { std.sys.PipeChild.abort(move child); fail io_problem(e) }
-    }
-    let out = std.sys.PipeChild.close(move child) catch { e => fail io_problem(e) }
-    if out.status != .Code(0) { fail problem("Git could not process the local snapshot.") }
-    line(out.stdout)
+/// The top folder of the repository around a folder, or empty without one.
+pub fn repository_root(folder: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = canonical(folder) catch { Problem { .. } => return "" }
+    let top = repo_top(repo(path))
+    if top.is_empty() { "" } else { canonical(top) ?? "" }
 }
 
-priv fn snapshot_paths(r: Repo) -> Vec<str> needs { Disk } fails { Problem } {
-    let output = git(r, ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all",
-        "--untracked-files=all", "--", "."])?
-    let entries = parse_status(output)
+/// The files the person ignores everywhere, such as .DS_Store. Capture runs
+/// without their Git configuration, so it needs the location of this one.
+pub fn personal_excludes(cwd: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return "" }
+    let chosen = optional(repo(cwd), ["config", "--type=path", "--get", "core.excludesFile"])
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let path = if !chosen.is_empty() { chosen } else if !config.is_empty() { "$config/git/ignore" } else { "$home/.config/git/ignore" }
+    if std.path.is_abs(path) && exists(path) { path } else { "" }
+}
+
+// A type change can leave a tracked name below a link or a file. The reader
+// reports such a name as gone, as Git does, and never follows the link.
+priv fn snapshot_paths(r: Repo, excludes: str) -> Vec<str> needs { Disk } fails { Problem } {
+    let args: Vec<str> = []
+    if !excludes.is_empty() { args.push("-c"); args.push("core.excludesFile=$excludes") }
+    for arg in ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all",
+        "--untracked-files=all", "--", "."] { args.push(arg.clone()) }
     let paths: Vec<str> = []
     let seen = Set.new<str>()
-    for row in entries {
-        if secret_name(row.path) || !seen.insert(row.path.clone()) { continue }
-        if row.path.len() > 4096 || row.path.contains("\\") || paths.len() >= MAX_SNAPSHOT_FILES {
+    for row in parse_status(git(r, args)?) {
+        // Git lists an untracked repository as a folder. It keeps its own history.
+        if row.path.ends_with("/") || secret_name(row.path) || !seen.insert(row.path.clone()) { continue }
+        if row.path.len() > 4096 || paths.len() >= MAX_SNAPSHOT_FILES {
             fail problem("Too many files or an unsupported path in this checkout.")
         }
-        guard_path(r, row.path)?
+        for part in row.path.split("/") {
+            if !component_ok(part) { fail problem("The file is outside the checkout or in Git metadata.") }
+        }
         paths.push(row.path.clone())
     }
     paths.sort()
@@ -70,47 +98,122 @@ priv fn snapshot_revisions(r: Repo, paths: Vec<str>) -> Vec<str> needs { std.sys
     out
 }
 
+// Only literal bytes ever reach attributes that name a filter. Git LFS keeps
+// large files out of the way, so its content is safe to store as it is.
+// Another filter, set up for the whole account, may be there to hide it.
+priv fn guard_filters(r: Repo, paths: Vec<str>) needs { GitIO } fails { Problem } {
+    if paths.is_empty() { return }
+    let fields = feed(r, ["check-attr", "-z", "--stdin", "filter"], "${std.text.join(paths, "\0")}\0")?.split("\0")
+    let i: u64 = 2
+    while i < fields.len() {
+        if fields[i] != "unspecified" && fields[i] != "unset" && fields[i] != "lfs" {
+            fail problem("Snapshots require a complete checkout without custom filters.")
+        }
+        i += 3
+    }
+}
+
+priv fn snapshot_bytes(r: Repo, paths: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    for path in paths {
+        let info = std.sys.Fs.stat("${r.dir}/$path") catch { std.sys.IoError { .. } => continue }
+        if info.kind is .File | .Symlink { total += info.len }
+    }
+    total
+}
+
+/// Write every blob through one Git process. Nothing refers to them until the
+/// tree does, and Git's own cleanup drops them if it never comes to that.
+priv fn snapshot_blobs(temp: Repo, contents: Vec<Vec<u8>>) -> Vec<str> needs { Disk } fails { Problem } {
+    if contents.is_empty() { return [] }
+    let marks = "${temp.index}.marks"
+    defer cleanup_file(marks)
+    let child = std.sys.spawn_stdin(command(temp, ["fast-import", "--quiet", "--export-marks=$marks"])) catch {
+        e => fail io_problem(e)
+    }
+    for i in 0..contents.len() {
+        let data = contents[i].view_of()
+        let sent = try {
+            child.write_all("blob\nmark :${i + 1}\ndata ${data.len()}\n")?
+            child.write_all(data)?
+            child.write_all("\n")?
+        }
+        if sent is .Err(e) { std.sys.PipeChild.abort(move child); fail io_problem(e) }
+    }
+    let out = std.sys.PipeChild.close(move child) catch { e => fail io_problem(e) }
+    if out.status != .Code(0) { fail problem("Git could not process the local snapshot.") }
+    let ids: Vec<str> = []
+    for _ in contents { ids.push("") }
+    let saved = std.sys.Fs.read_text(marks) catch { _ => fail problem("Git could not process the local snapshot.") }
+    for row in saved.lines() {
+        let fields = row.split(" ")
+        if fields.len() != 2 || !fields[0].starts_with(":") { fail problem("Invalid Git snapshot object.") }
+        let at = number(fields[0][1..].clone())
+        if at == 0 || at > ids.len() || !valid_sha(fields[1]) { fail problem("Invalid Git snapshot object.") }
+        ids[at - 1] = fields[1].clone()
+    }
+    if ids.contains("") { fail problem("Invalid Git snapshot object.") }
+    ids
+}
+
 /// Prepare one tree without ever staging to the user's index. The path
 /// checks and byte budget cover staged, unstaged and new files alike.
-priv fn working_tree_snapshot(r: Repo, state: str, base: str, limit: u64,
-    read: |str, str, u64| -> Option<(bool, bool, Vec<u8>)>) -> str needs { Access } fails { Problem } {
-    idle(r)?
-    let paths = snapshot_paths(r)?
+/// A `settled` tree matches the checkout at one moment. Otherwise files may
+/// come from slightly different moments, as in a plain `git add`.
+priv fn working_tree_snapshot(r: Repo, state: str, base: str, limit: u64, excludes: str, settled: bool,
+    read: |str, str, u64| -> Option<SnapshotFile>) -> str needs { Access } fails { Problem } {
+    let paths = snapshot_paths(r, excludes)?
     let revisions = snapshot_revisions(r, paths)
+    let total = snapshot_bytes(r, paths)
+    let allowed = std.num.min(MAX_SNAPSHOT_BYTES, limit)
+    if total > allowed {
+        let mb: u64 = 1024 * 1024
+        fail problem("Uncommitted files take ${(total + mb - 1) / mb} MB, over the ${allowed / mb} MB limit.")
+    }
+    guard_filters(r, paths)?
     let temp = temp_index(r, state)?
     defer cleanup_file(temp.index)
     defer cleanup_file("${temp.index}.lock")
     let _ = git(temp, ["read-tree", base.clone()])?
-    let remaining = std.num.min(MAX_SNAPSHOT_BYTES, limit)
-    let records = ""
+    let remaining = allowed
     let zero = "0".repeat(base.len())
+    let modes: Vec<str> = []
+    let contents: Vec<Vec<u8>> = []
     for path in paths {
-        let .Some((present, executable, data)) = read(r.dir, path, remaining) else {
+        let .Some(file) = read(r.dir, path, remaining) else {
             fail problem("An entry is unsafe, changed during capture, or exceeds the snapshot limit.")
         }
-        if !present {
-            records.push("0 $zero\t$path\0")
-            continue
+        if !file.present { modes.push(""); continue }
+        let known = file.mode == "100644" || file.mode == "100755" || file.mode == "120000"
+        if !known || file.data.len() > remaining {
+            fail problem("Snapshot byte limit exceeded.")
         }
-        if data.len() > remaining { fail problem("Snapshot byte limit exceeded.") }
-        remaining -= data.len()
-        let hash = snapshot_feed(temp, ["hash-object", "-w", "--no-filters", "--stdin"], data)?
-        if !valid_sha(hash) { fail problem("Invalid Git snapshot object.") }
-        let mode = if executable { "100755" } else { "100644" }
-        records.push("$mode $hash\t$path\0")
+        remaining -= file.data.len()
+        modes.push(file.mode.clone())
+        contents.push(move file.data)
+    }
+    let ids = snapshot_blobs(temp, contents)?
+    let records = ""
+    let next: u64 = 0
+    // Deletions first, so a folder can take the place of a file.
+    for i in 0..paths.len() { if modes[i].is_empty() { records.push("0 $zero\t${paths[i]}\0") } }
+    for i in 0..paths.len() {
+        if modes[i].is_empty() { continue }
+        records.push("${modes[i]} ${ids[next]}\t${paths[i]}\0")
+        next += 1
     }
     if !records.is_empty() { let _ = feed(temp, ["update-index", "-z", "--index-info"], records)? }
     let tree = line(git(temp, ["write-tree"])?)
-    if !valid_sha(tree) || tip(r, "HEAD") != base || snapshot_paths(r)? != paths ||
-        snapshot_revisions(r, paths) != revisions {
+    if !valid_sha(tree) || tip(r, "HEAD") != base || (settled &&
+        (snapshot_paths(r, excludes)? != paths || snapshot_revisions(r, paths) != revisions)) {
         fail problem("The checkout changed during capture. Retry when it is idle.")
     }
     tree
 }
 
 priv fn snapshot_commit(r: Repo, thread: str, tree: str, base: str) -> str needs { GitIO } fails { Problem } {
-    let raw = git(r, ["-c", "user.name=Werk", "-c", "user.email=snapshots@werk.invalid",
-        "-c", "commit.gpgsign=false", "commit-tree", tree.clone(), "-p", base.clone(), "-m", "Werk snapshot of thread $thread"])?
+    let raw = git(r, ["-c", "user.name=n8n Werk", "-c", "user.email=snapshots@n8n-werk.invalid",
+        "-c", "commit.gpgsign=false", "commit-tree", tree.clone(), "-p", base.clone(), "-m", "n8n Werk snapshot of thread $thread"])?
     let commit = line(raw)
     if !valid_sha(commit) { fail problem("Invalid snapshot commit.") }
     commit

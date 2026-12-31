@@ -4,7 +4,7 @@ FROM debian:bookworm-slim
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="Bloodywerk server" \
       org.opencontainers.image.revision="$REVISION"
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git postgresql-client \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git openssl postgresql-client \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 bloodywerk \
     && useradd --uid 10001 --gid 10001 --home-dir /var/lib/bloodywerk --no-create-home --shell /usr/sbin/nologin bloodywerk \
