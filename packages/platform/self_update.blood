@@ -5,7 +5,14 @@ namespace platform
 
 priv const INSTALL_TIMEOUT: u64 = 120_000
 
-priv fn saved_restart(path: str, now: u64) -> Option<UpdateRequest> needs { std.sys.Fs } fails { Error } {
+/// A request of another copy that shares this data folder is not ours.
+priv fn saved_restart(path: str, now: u64, target: str) -> Option<UpdateRequest> needs { std.sys.Fs } fails { Error } {
+    let item = any_restart(path, now)?
+    if item is .Some(found) && found.target != target { return .None }
+    item
+}
+
+priv fn any_restart(path: str, now: u64) -> Option<UpdateRequest> needs { std.sys.Fs } fails { Error } {
     let raw = load_json(path, "", 4096)?
     if raw.is_empty() { return .None }
     let item = std.json.decode<UpdateRequest>(raw) catch { std.json.Bad { .. } => fail corrupt() }
@@ -21,7 +28,7 @@ priv fn saved_restart(path: str, now: u64) -> Option<UpdateRequest> needs { std.
 priv fn self_view(dir: str, app: InstalledApp, now: u64) -> str needs { std.sys.Fs } fails { Error } {
     let cache = release_cache("$dir/releases.json")
     let state = stage_progress(dir, app)
-    let request = saved_restart("$dir/manual-update.json", now)?
+    let request = saved_restart("$dir/manual-update.json", now, app.target)?
     let installing = request is .Some(item) && item.status == "installing"
     let current = cache.checkedAt > 0 && !cache.releases.is_empty() && !newer(cache.releases[0].version, VERSION)
     let status = if installing { "installing" }
@@ -44,7 +51,12 @@ priv fn self_view(dir: str, app: InstalledApp, now: u64) -> str needs { std.sys.
     let failed = bw.unquote(load_json("$dir/update-problem.json", "", 4096) ?? "")
     if !failed.is_empty() { view = bw.put(view, "problem", bw.q(failed)) }
     if request is .Some(item) {
-        view = bw.put(view, "manualRequest", std.json.encode(item))
+        // The folder, the process and the ticket stay between host calls.
+        let shown = item.clone()
+        shown.target = ""
+        shown.window = .None
+        shown.ticket = ""
+        view = bw.put(view, "manualRequest", std.json.encode(shown))
         if item.status == "waiting" {
             let restart = "{\"work\":${std.json.encode(idle_report(dir, now))}}"
             if item.idleSince > 0 { restart = bw.put(restart, "at", "${item.idleSince + IDLE_GRACE}") }
@@ -60,6 +72,7 @@ priv fn self_updates(name: str, args: Vec<str>, root: str, app: InstalledApp) ->
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, Http } fails { Error } {
     if !args.is_empty() { fail invalid() }
     let dir = platform_dir(root)?
+    settle_previous(dir, app.target)
     if name == "updateCheck" && !staging(dir) {
         let cache = refresh_releases(dir, bw.now())?
         // A check that worked replaces the last failure.
@@ -105,8 +118,8 @@ priv layer HandToWorker(target: str, id: str): InstallHost needs { PackageTools,
 
 /// Unpack and check while the app is usable. After this returns, the desktop
 /// closes and the detached worker swaps the folders and opens the app again.
-priv fn begin_install(dir: str, path: str, app: InstalledApp, mut request: UpdateRequest, now: u64)
-    needs { std.sys.Fs, std.sys.Random, PackageTools, AppSigning } fails { Error } {
+priv fn begin_install(dir: str, path: str, app: InstalledApp, mut request: UpdateRequest)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PackageTools, AppSigning } fails { Error } {
     let staged = staged_update(dir, app) ?? fail problem("Check for updates again.")
     let owner = PackageTools.desktop(app.target)?
     let payload = staged_payload(dir, staged)
@@ -121,12 +134,17 @@ priv fn begin_install(dir: str, path: str, app: InstalledApp, mut request: Updat
     } }
     errdefer std.sys.Fs.remove_tree(ticket.holder) ?? ()
     ticket.owner = owner
+    request.ticket = ticket.id.clone()
     save_json("$dir/update-install.json", std.json.encode(ticket))?
     let flow = UpdateFlow { policy: app.policy.clone(), progress: UpdateProgress { status: "ready", next: staged.version, percent: 100 }, ready: .Some(payload) }
+    // The worker reads this as soon as it starts, so save it first. The
+    // unpacking may have taken a while. Count from here.
+    request.openingAt = .Some(bw.now())
+    request.status = "installing"
+    save_json(path, std.json.encode(request))?
+    errdefer std.sys.Fs.remove(path) ?? ()
     request.status = "waiting"
     provide { HandToWorker(app.target.clone(), ticket.id.clone()) } { apply_update(mut flow, mut request)? }
-    request.openingAt = .Some(now)
-    save_json(path, std.json.encode(request))?
 }
 
 priv fn self_update(name: str, args: Vec<str>, root: str, app: InstalledApp, review: Option<ReleaseReview> = .None) -> str
@@ -136,11 +154,12 @@ priv fn self_update(name: str, args: Vec<str>, root: str, app: InstalledApp, rev
     let guard = lock(path)?
     defer std.sys.Fs.Lock.release(move guard)
     let now = bw.now()
-    let pending = saved_restart(path, now)?
+    let pending = saved_restart(path, now, app.target)?
     if review is .Some(expected) && !review_current(expected, pending) { fail review_changed() }
     if name == "updateCancelRestart" {
         if !args.is_empty() { fail invalid() }
-        if pending is .Some(item) && item.status == "waiting" {
+        // An installation that still waits for the window to close ends too.
+        if pending.is_some() {
             std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail storage() }
         }
         return "null"
@@ -151,14 +170,27 @@ priv fn self_update(name: str, args: Vec<str>, root: str, app: InstalledApp, rev
     let staged = staged_update(dir, app) ?? return "null"
     if review is .Some(expected) && staged.version != expected.version { fail review_changed() }
     if pending is .Some(old) && (old.status == "installing" || (idle && old.status == "waiting")) { return "null" }
+    let window = PackageTools.desktop(app.target)?
+    if any_restart(path, now)? is .Some(other) && other.target != app.target && !other.target.is_empty() &&
+        PackageTools.alive(other.target, other.window ?? 0) {
+        fail problem("Another copy of BloodyWerk is updating. Try again when it has finished.")
+    }
+    let blocked = blocking_program(PackageTools.others(app.target, window))
+    if !blocked.is_empty() { fail problem(blocked) }
     let starting = idle && (review is .Some(snapshot) && snapshot.running)
     let work: Option<Work> = if starting { .None } else { idle_report(dir, now, idle) }
     // Hurrying a waiting request keeps where it was first asked for.
     let from = if source.is_empty() && pending is .Some(old) { old.source.clone() } else { source }
     let request = update_request(staged.version, idle, from, now, pending)
+    request.target = app.target.clone()
+    request.window = .Some(window)
     let generation = request.generation
-    if handoff_due(mut request, generation, work, now, true, told) { begin_install(dir, path, app, mut request, now)? }
-    else { save_json(path, std.json.encode(request))? }
+    if handoff_due(mut request, generation, work, now, true, told) { begin_install(dir, path, app, mut request)? }
+    else {
+        // The last failure says nothing about this request.
+        std.sys.Fs.remove("$dir/update-problem.json") ?? ()
+        save_json(path, std.json.encode(request))?
+    }
     "null"
 }
 
@@ -170,14 +202,22 @@ priv fn advance_restart(root: str, app: InstalledApp, now: u64) -> Option<str>
     if !exists(path)? { return .None }
     let guard = lock(path)?
     defer std.sys.Fs.Lock.release(move guard)
-    let .Some(request) = saved_restart(path, now)? else { return .None }
+    let .Some(request) = saved_restart(path, now, app.target)? else { return .None }
     if request.status != "waiting" { return .None }
+    // Only the window that asked moves its request on, because that window
+    // closes. Another one takes over once it is gone.
+    let window = PackageTools.desktop(app.target) ?? return .None
+    if request.window != .Some(window) {
+        if PackageTools.alive(app.target, request.window ?? 0) { return .None }
+        request.window = .Some(window)
+    }
     let since = request.idleSince
     let work = idle_report(dir, now)
     // A newer version may be downloading. Wait for that one.
-    let settled: Option<Work> = if stage_progress(dir, app).status == "ready" { work.clone() } else { .None }
+    let ready = stage_progress(dir, app).status == "ready" && blocking_program(PackageTools.others(app.target, window)).is_empty()
+    let settled: Option<Work> = if ready { work.clone() } else { .None }
     let generation = request.generation
-    if handoff_due(mut request, generation, settled, now, false) { begin_install(dir, path, app, mut request, now)? }
+    if handoff_due(mut request, generation, settled, now, false) { begin_install(dir, path, app, mut request)? }
     else if since != request.idleSince { save_json(path, std.json.encode(request))? }
     .Some(std.json.encode(work))
 }
@@ -185,6 +225,6 @@ priv fn advance_restart(root: str, app: InstalledApp, now: u64) -> Option<str>
 /// True right after a call that started the installation of an update.
 pub fn restarting(name: str, root: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if name != "updateInstall" && name != "platformReleaseAction" && name != "platformRunningWork" { return false }
-    let request = saved_restart(std.path.join(root, "platform/manual-update.json"), bw.now()) ?? return false
-    request is .Some(item) && item.status == "installing"
+    let request = any_restart(std.path.join(root, "platform/manual-update.json"), bw.now()) ?? return false
+    request is .Some(item) && !item.target.is_empty() && item.status == "installing"
 }
