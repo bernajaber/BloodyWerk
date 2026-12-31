@@ -48,7 +48,7 @@ The store supplies missing `seq` and `sessionId`. Producers may pass sparse, inc
 | `moveThreadToGroup` | `[projectId,groupId,threadId]` | Assigns a main-checkout thread. Use `default` to clear the group. |
 | `moveWorktreesToGroup` | `[projectId,groupId,worktreeIds]` | Moves the worktrees and their threads together. |
 | `workspaceGroupImpact` | `[projectId,groupId]` | `{name,worktrees,threads,memories,links,revision}`. The revision includes membership and the memory revision. |
-| `deleteWorkspaceGroup` | `[projectId,groupId,revision]` | Requires the current impact revision. Removes unused pinned empty threads and group memory, and unassigns surviving threads and worktrees. |
+| `deleteWorkspaceGroup` | `[projectId,groupId,revision]` | Requires the current impact revision. Removes unused pinned empty threads and group memory, and unassigns surviving threads and worktrees. If the memory cannot be erased, the group is still deleted, the call returns that error, and the next start tries again. |
 
 Project input accepts `name` and either `folders` or Werk's `sources`. A source is `{"kind":"folder","path":"/absolute/path"}` or `{"kind":"repo","url":"https://example.org/team/repo.git","branch":"main"}`. An optional existing `id` retains the source name and identity. Local execution requires an available folder. Repository URLs alone are metadata. Project settings include `icon`, `warnSharedCommits`, `memoryOff`, `worktreeCopy`, `worktreeLocation`, `defaultPlacement` and `machineSize`.
 
