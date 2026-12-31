@@ -1,0 +1,436 @@
+/// The app keeps the local MCP servers of its conversations running from one
+/// message to the next, as Werk's mcp/manager.ts (Apache-2.0) does. Turns run
+/// in processes of their own, so one more process owns the servers and lends
+/// one at a time over an owner-only socket. It starts nothing that the saved
+/// settings don't start: a turn names a server, never a command.
+namespace connectors
+
+priv const GUESTS: u64 = 64
+priv const SOCKET_PATH_LIMIT: u64 = 100
+priv const LINE_LIMIT: u64 = 4096
+
+priv bundle KeeperServices = {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.os.Libc
+}
+
+/// Empty where a socket can't be used. Turns then keep their own servers.
+pub fn keeper_path(root: str) -> str {
+    if std.os.windows() || !bw.local_path(root) { return "" }
+    let path = std.path.join(root,"mcp.sock")
+    if path.len() > SOCKET_PATH_LIMIT || path.contains("\0") { "" } else { path }
+}
+
+/// The process a turn expects: the same program, arguments, folder and
+/// environment. Only a digest leaves the turn.
+priv fn launch_hash(launch: Launch) -> str {
+    let fields: Vec<str> = [launch.cwd.clone(),launch.server.command.clone(),std.json.encode(launch.server.args),std.json.encode(launch.env)]
+    digest("mcp/keeper/1\0${std.json.encode(fields)}")
+}
+
+priv fn keeper_hello(launch: Launch) -> str {
+    "{\"server\":${bw.q(launch.server.name)},\"folder\":${bw.q(launch.cwd)},\"launch\":\"${launch_hash(launch)}\"}\n"
+}
+
+@derive(Copy, Eq)
+priv enum GuestState { Asking, Waiting, Talking, Leaving }
+
+/// One call of one turn.
+priv struct Guest {
+    fd: std.os.Fd
+    received: std.bytes.Bytes
+    sending: Vec<u8>
+    sent: u64 = 0
+    state: GuestState = .Asking
+    closed: bool = false
+    server: str = ""
+    folder: str = ""
+    launch: str = ""
+    pipe: Option<RunPipe> = .None
+    input: Vec<u8> = []
+    fed: u64 = 0
+}
+
+/// One running server, or the place of one that a guest is using.
+priv struct KeptServer {
+    server: str
+    folder: str
+    launch: str
+    config: str
+    lent: bool = false
+    pipe: Option<RunPipe> = .None
+}
+
+priv struct Keeper {
+    root: str
+    servers: Vec<KeptServer>
+    guests: Vec<Guest>
+    checked: u64 = 0
+    settings: str = ""
+}
+
+/// Whoever wants the servers kept. They end with it.
+priv shareable service KeeperOwner { fn gone() -> bool }
+
+/// The owner holds the other end of standard input. Data, the end of the
+/// stream and an error all mean that the app is gone.
+priv layer InputOwner: KeeperOwner needs { std.os.Libc } {
+    fn gone() -> bool {
+        let poll = std.os.poll_batch(0,std.os.POLLIN)
+        let count = std.os.Libc.poll(mut poll,std.ffi.CNfds.from_u64(1),0) catch { std.os.Errno { .. } => return true }
+        count != 0
+    }
+}
+
+/// The saved definition a server came from. A change, a removal, a switch or
+/// a withdrawn trust gives another answer.
+priv fn saved_definition(root: str, folder: str, name: str) -> str needs { std.sys.Fs } {
+    for file in files_for(root,[folder.clone()]) {
+        for entry in file.entries {
+            if entry.server.name != name { continue }
+            return if !file.trusted || entry.disabled { "" } else { digest("${file.path}\0${entry.config}") }
+        }
+    }
+    ""
+}
+
+priv fn settings_stamp(root: str, servers: Vec<KeptServer>) -> str needs { std.sys.Fs } {
+    let paths: Vec<str> = [global_path(root),std.path.join(root,"trusted-mcp.json")]
+    for i in 0..servers.len() { remember(mut paths,std.path.join(servers[i].folder,".mcp.json")) }
+    let stamp = ""
+    for path in paths {
+        let text = document(path,MAX_SETTINGS,true) catch { Problem { message, .. } => message.clone() }
+        stamp.push(digest(text))
+    }
+    stamp
+}
+
+priv fn put_back(mut slot: Option<RunPipe>, move pipe: RunPipe) needs { std.sys.Process, std.sys.Clock } {
+    let old = std.mem.replace(mut slot,.Some(move pipe))
+    if move old is .Some(spare) { close_pipe(move spare) }
+}
+
+priv fn drop_server(mut keeper: Keeper, at: u64) needs { std.sys.Process, std.sys.Clock } {
+    let gone = keeper.servers.remove(at) catch { std.NotFound => return }
+    let KeptServer { pipe, .. } = move gone
+    if move pipe is .Some(open) { close_pipe(move open) }
+}
+
+priv fn server_at(keeper: Keeper, server: str, folder: str) -> Option<u64> {
+    for i in 0..keeper.servers.len() {
+        if keeper.servers[i].server == server && keeper.servers[i].folder == folder { return .Some(i) }
+    }
+    .None
+}
+
+/// Start the server that the settings define now, if it's the one asked for.
+priv fn open_saved(root: str, folder: str, name: str, launch: str) -> RunPipe
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let found = provide { SystemKeyring } { bound(root,folder,name)? }
+    if !found.launch.url.is_empty() || launch_hash(found.launch) != launch { fail inaccessible() }
+    open_pipe(found.launch)?
+}
+
+priv fn say(mut guest: Guest, line: str) { guest.sending.append_move(std.bytes.of_str(line)) }
+
+priv fn read_hello(mut guest: Guest) {
+    let .Some(end) = std.bytes.find_byte_opt(guest.received.view_of(),'\n') else {
+        if guest.received.len() > LINE_LIMIT { guest.closed = true }
+        return
+    }
+    let line = std.bytes.to_str(guest.received.view_of()[..end]) ?? ""
+    guest.received.consume(end+1)
+    if !bw.unique_json(line) { guest.closed = true; return }
+    guest.server = bw.text(line,"server")
+    guest.folder = bw.text(line,"folder")
+    guest.launch = bw.text(line,"launch")
+    if !valid_name(guest.server,false) || !bw.local_path(guest.folder) || guest.folder.contains("\0") ||
+        guest.launch.len() != 64 { guest.closed = true; return }
+    guest.state = .Waiting
+}
+
+/// Lend the server to the guest that has waited longest for it.
+priv fn admit(mut keeper: Keeper, g: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let server = keeper.guests[g].server.clone()
+    let folder = keeper.guests[g].folder.clone()
+    let launch = keeper.guests[g].launch.clone()
+    if server_at(keeper,server,folder) is .Some(at) {
+        if keeper.servers[at].lent { return }
+        // Another program, argument or credential needs another process.
+        if keeper.servers[at].launch != launch || keeper.servers[at].config != saved_definition(keeper.root,folder,server) {
+            drop_server(mut keeper,at)
+        }
+    }
+    if server_at(keeper,server,folder).is_none() {
+        let config = saved_definition(keeper.root,folder,server)
+        let opened = if config.is_empty() { Result<RunPipe, Problem>.Err(inaccessible()) }
+            else { try open_saved(keeper.root,folder,server,launch) }
+        match move opened {
+            .Ok(pipe) => keeper.servers.push_linear(KeptServer { server: server.clone(),folder: folder.clone(),launch,config,pipe: .Some(move pipe) })
+            .Err(_) => {
+                say(mut keeper.guests[g],"{\"ok\":false}\n")
+                keeper.guests[g].state = .Leaving
+                return
+            }
+        }
+    }
+    let .Some(at) = server_at(keeper,server,folder) else { return }
+    let .Some(pipe) = std.mem.take(mut keeper.servers[at].pipe) else { return }
+    keeper.servers[at].lent = true
+    say(mut keeper.guests[g],"{\"ok\":true,\"version\":${bw.q(pipe.version)},\"next\":${pipe.next_id}}\n")
+    put_back(mut keeper.guests[g].pipe,move pipe)
+    keeper.guests[g].state = .Talking
+}
+
+/// Whole lines only, so the next guest never starts inside a message.
+priv fn whole_lines(mut from_server: std.bytes.Bytes) -> Vec<u8> fails { Problem } {
+    let view = from_server.view_of()
+    let end = view.len()
+    while end > 0 && view[end-1] != '\n' { end -= 1 }
+    if end == 0 && view.len() > MAX_MESSAGE + 65536 { fail malformed() }
+    let lines = view[..end].to_vec()
+    from_server.consume(end)
+    lines
+}
+
+/// Read what a server has ready. False means that it's gone.
+priv fn read_server(mut pipe: RunPipe, mut out: Vec<u8>) -> bool {
+    loop {
+        let n = pipe.child.read_stdout_within(mut pipe.pending,0) catch {
+            std.sys.IoError { kind: .TimedOut, .. } | std.sys.IoError { kind: .WouldBlock, .. } => break
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 { return false }
+        let lines = whole_lines(mut pipe.pending) catch { Problem { .. } => return false }
+        out.append_move(move lines)
+        if out.len() > MAX_MESSAGE { break }
+    }
+    true
+}
+
+/// A server may ask whether anyone is there between two calls. Everything
+/// else it says then has no reader, and each call lists the tools again.
+priv fn tend(mut pipe: RunPipe) -> bool {
+    let said: Vec<u8> = []
+    if !read_server(mut pipe,mut said) { return false }
+    let text = std.bytes.to_str(said) catch { std.Malformed { .. } => return false }
+    for line in text.split("\n") {
+        if line.trim().is_empty() { continue }
+        let msg = checked(line.trim(),false) catch { Problem { .. } => return false }
+        if !has(msg,"method") { continue }
+        let answer = server_request(msg) catch { Problem { .. } => return false }
+        if answer.is_empty() { continue }
+        let n = pipe.child.write_some(answer) catch { std.sys.IoError { .. } => return false }
+        if n != answer.len() { return false }
+    }
+    true
+}
+
+priv fn receive_guest(mut guest: Guest) needs { std.sys.Net } {
+    while guest.received.len() <= MAX_MESSAGE + LINE_LIMIT {
+        let n = std.sys.Net.recv_upto(guest.fd,mut guest.received,65536) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { .. } => { guest.closed = true; return }
+        }
+        if n == 0 { guest.closed = true; return }
+    }
+    guest.closed = true
+}
+
+priv fn flush_guest(mut guest: Guest) needs { std.sys.Net } {
+    while guest.sent < guest.sending.len() {
+        let n = std.sys.Net.send_vectored2(guest.fd,guest.sending[guest.sent..],[]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { .. } => { guest.closed = true; return }
+        }
+        if n == 0 { return }
+        guest.sent += n
+    }
+    guest.sending = []
+    guest.sent = 0
+}
+
+priv fn feed_server(mut guest: Guest, mut pipe: RunPipe) -> bool {
+    while guest.fed < guest.input.len() {
+        let n = pipe.child.write_some(guest.input[guest.fed..]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return true
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 { return true }
+        guest.fed += n
+    }
+    guest.input = []
+    guest.fed = 0
+    true
+}
+
+/// Carry one call. The guest settles it when the last reply is complete, and
+/// only then is the server in a known state for the next one.
+priv fn carry(mut keeper: Keeper, g: u64) needs { std.sys.Process, std.sys.Clock } {
+    let settled = ""
+    while keeper.guests[g].state == .Talking {
+        let .Some(end) = std.bytes.find_byte_opt(keeper.guests[g].received.view_of(),'\n') else { break }
+        let line = std.bytes.to_str(keeper.guests[g].received.view_of()[..end]) ?? ""
+        keeper.guests[g].received.consume(end+1)
+        if line.starts_with("=") {
+            settled = line[1..].clone()
+            keeper.guests[g].state = .Leaving
+        } else {
+            keeper.guests[g].input.append_move(std.bytes.of_str(line))
+            keeper.guests[g].input.push('\n')
+        }
+    }
+    let .Some(pipe) = std.mem.take(mut keeper.guests[g].pipe) else { return }
+    if settled.is_empty() {
+        let said: Vec<u8> = []
+        let alive = !keeper.guests[g].closed && feed_server(mut keeper.guests[g],mut pipe) && read_server(mut pipe,mut said)
+        keeper.guests[g].sending.append_move(move said)
+        put_back(mut keeper.guests[g].pipe,move pipe)
+        if !alive { lose(mut keeper,g) }
+        return
+    }
+    let version = bw.text(settled,"version")
+    let next = bw.num(settled,"next")
+    let known = keeper.guests[g].input.is_empty() && bw.unique_json(settled) && !version.is_empty() && next > 0
+    if known && server_at(keeper,keeper.guests[g].server,keeper.guests[g].folder) is .Some(at) {
+        pipe.version = version
+        pipe.next_id = next
+        keeper.servers[at].lent = false
+        put_back(mut keeper.servers[at].pipe,move pipe)
+    } else {
+        put_back(mut keeper.guests[g].pipe,move pipe)
+        lose(mut keeper,g)
+    }
+}
+
+/// A call that ended halfway leaves its server in an unknown state.
+priv fn lose(mut keeper: Keeper, g: u64) needs { std.sys.Process, std.sys.Clock } {
+    if std.mem.take(mut keeper.guests[g].pipe) is .Some(pipe) {
+        close_pipe(move pipe)
+        if server_at(keeper,keeper.guests[g].server,keeper.guests[g].folder) is .Some(at) { drop_server(mut keeper,at) }
+    }
+    keeper.guests[g].state = .Leaving
+}
+
+/// Stop idle servers that ended, or that the settings no longer start.
+priv fn sweep(mut keeper: Keeper) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if keeper.servers.is_empty() || now.saturating_sub(keeper.checked) < 1_000_000_000 { return }
+    keeper.checked = now
+    let stamp = settings_stamp(keeper.root,keeper.servers)
+    let changed = stamp != keeper.settings
+    keeper.settings = stamp
+    let i = keeper.servers.len()
+    while i > 0 {
+        i -= 1
+        if keeper.servers[i].lent { continue }
+        let .Some(pipe) = std.mem.take(mut keeper.servers[i].pipe) else { drop_server(mut keeper,i); continue }
+        let alive = tend(mut pipe)
+        put_back(mut keeper.servers[i].pipe,move pipe)
+        let stale = changed && keeper.servers[i].config != saved_definition(keeper.root,keeper.servers[i].folder,keeper.servers[i].server)
+        if !alive || stale { drop_server(mut keeper,i) }
+    }
+}
+
+priv fn welcome(mut keeper: Keeper, listener: std.os.Fd, mut poller: std.sys.Poller)
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    loop {
+        let fd = std.os.unix_accept(listener) catch { std.os.Errno { .. } => return }
+        let same = match (try std.os.unix_peer(fd)) { .Ok(peer) => std.os.current_euid() == .Some(peer.uid()), .Err(_) => false }
+        if !same || keeper.guests.len() >= GUESTS || (try std.sys.Net.set_nonblocking(fd,true)).is_err() ||
+            (try std.sys.Poll.register_fd(mut poller,fd.borrow(),std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable))).is_err() {
+            std.os.close_quiet(move fd)
+            continue
+        }
+        keeper.guests.push_linear(Guest { fd,received: std.bytes.Bytes.new(),sending: [] })
+    }
+}
+
+priv fn attend(mut keeper: Keeper, mut poller: std.sys.Poller) needs { KeeperServices } {
+    for g in 0..keeper.guests.len() {
+        receive_guest(mut keeper.guests[g])
+        if keeper.guests[g].state == .Asking { read_hello(mut keeper.guests[g]) }
+        if keeper.guests[g].state == .Waiting && !keeper.guests[g].closed { admit(mut keeper,g) }
+        if keeper.guests[g].state == .Talking { carry(mut keeper,g) }
+        flush_guest(mut keeper.guests[g])
+    }
+    let g = keeper.guests.len()
+    while g > 0 {
+        g -= 1
+        let done = keeper.guests[g].closed || (keeper.guests[g].state == .Leaving && keeper.guests[g].sending.is_empty())
+        if !done { continue }
+        lose(mut keeper,g)
+        let _ = try std.sys.Poll.deregister_fd(mut poller,keeper.guests[g].fd.borrow())
+        // Keep the order: the next guest in line has waited longest.
+        let leaving = keeper.guests.remove(g) catch { std.NotFound => continue }
+        let Guest { fd, pipe, .. } = move leaving
+        if move pipe is .Some(open) { close_pipe(move open) }
+        std.os.close_quiet(move fd)
+    }
+}
+
+priv fn close_keeper(move keeper: Keeper) needs { std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let Keeper { servers, guests, .. } = move keeper
+    guests.drain_with { move guest =>
+        let Guest { fd, pipe, .. } = move guest
+        if move pipe is .Some(open) { close_pipe(move open) }
+        std.os.close_quiet(move fd)
+    }
+    servers.drain_with { move server =>
+        let KeptServer { pipe, .. } = move server
+        if move pipe is .Some(open) { close_pipe(move open) }
+    }
+}
+
+/// Only a socket that this user left behind may be replaced. The lock says
+/// that nobody answers on it.
+priv fn clear_socket(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let info = std.os.lstat(path) catch { std.os.Errno { code } => return code == std.os.ENOENT }
+    if std.sys.stat_mode(info) & 0o170000 != 0o140000 || std.os.current_euid() != .Some(std.sys.stat_uid(info)) { return false }
+    (try std.sys.Fs.remove(path)).is_ok()
+}
+
+priv fn serve_guests(root: str, listener: std.os.Fd) needs { KeeperServices, KeeperOwner } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Net.set_nonblocking(listener,true)?
+    std.sys.Poll.register_fd(mut poller,listener.borrow(),std.sys.Token { raw: 0 },std.sys.Interest.of(.Readable))?
+    let keeper = Keeper { root: root.clone(),servers: Vec.new_linear<KeptServer>(),guests: Vec.new_linear<Guest>() }
+    defer close_keeper(move keeper)
+    while !KeeperOwner.gone() {
+        // Server output has no place in the poller, so a live call is looked
+        // at often. With nobody talking there's nothing to hurry for.
+        let wait: u64 = if keeper.guests.is_empty() { 250_000_000 } else { 1_000_000 }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller,mut events,.Some(wait)) catch { e => { if e.is_interrupted() { continue }; fail e } }
+        welcome(mut keeper,listener,mut poller)
+        attend(mut keeper,mut poller)
+        sweep(mut keeper)
+    }
+}
+
+/// Keep the servers of a profile until the owner closes standard input.
+pub fn keep_servers(root: str) -> u8 needs { KeeperServices } {
+    std.sys.Process.ignore_sigpipe()
+    provide { InputOwner } { keep_for_owner(root) }
+}
+
+/// If another process already keeps them, wait and take over when it ends.
+priv fn keep_for_owner(root: str) -> u8 needs { KeeperServices, KeeperOwner } {
+    let path = keeper_path(root)
+    if path.is_empty() || !(std.sys.Fs.exists(root) ?? false) { return 2 }
+    loop {
+        if KeeperOwner.gone() { return 0 }
+        let held = std.sys.Fs.try_lock_path(std.path.join(root,"mcp-keeper.lock")) catch { std.sys.IoError { .. } => return 1 }
+        let .Some(lock) = move held else {
+            std.sys.Clock.sleep(std.time.millis(250))
+            continue
+        }
+        defer std.sys.Fs.Lock.release(move lock)
+        if !clear_socket(path) { return 1 }
+        let listener = std.os.unix_listen_with_mode(path,32,0o600) catch { std.os.Errno { .. } => return 1 }
+        defer std.os.close_quiet(move listener)
+        defer { let _ = clear_socket(path) }
+        serve_guests(root,listener) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+}

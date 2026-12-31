@@ -130,7 +130,7 @@ priv fn stdio_exchange(launch: Launch, mut x: Exchange, secrets: Vec<str>) -> st
     let child = spawn(stdio_command(launch)?)?
     defer child.abort()
     let pending = std.bytes.Bytes.new()
-    let output = converse(launch,mut child,mut pending,mut x,secrets)?
+    let output = converse(launch,mut x,secrets) { line, limit => try on_child(mut child,mut pending,line,limit) }?
     if x.phase != .Done { return output }
     child.close_stdin()
     // The deferred abort also reaps a peer that ignores EOF.
@@ -138,13 +138,25 @@ priv fn stdio_exchange(launch: Launch, mut x: Exchange, secrets: Vec<str>) -> st
     output
 }
 
+/// Send a line. An empty one asks for the next line instead.
+priv fn on_child(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, line: str, limit: u64) -> str
+    needs { std.sys.Clock, Cancellation } fails { Problem } {
+    if line.is_empty() { return next_line(mut child,mut pending,limit)? }
+    send(mut child,line,limit)?
+    ""
+}
+
+priv fn answered(x: Exchange, reply: Result<str, Problem>) -> str fails { Problem } {
+    match reply { .Ok(line) => line.clone(), .Err(error) => fail stdio_failure(x,error) }
+}
+
 /// Carry an exchange to its end over an open pipe. The process stays up.
-priv fn converse(launch: Launch, mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut x: Exchange, secrets: Vec<str>) -> str
+priv fn converse(launch: Launch, mut x: Exchange, secrets: Vec<str>, wire: (str, u64) -> Result<str, Problem>) -> str
     needs { std.sys.Clock, Cancellation, ToolCheck } fails { Problem } {
     while x.phase != .Done {
         if x.phase == .List && x.operation == .Probe { return "[]" }
         if x.phase == .Call { ToolCheck.before_call()? }
-        send(mut child, "${outbound(x)}\n", x.limit) catch { e => fail stdio_failure(x,e) }
+        let _ = answered(x,wire("${outbound(x)}\n",x.limit))?
         if x.phase == .Notify {
             x.phase = .List
             continue
@@ -152,13 +164,13 @@ priv fn converse(launch: Launch, mut child: std.sys.IoChild, mut pending: std.by
         loop {
             checkpoint()?
             let _ = remaining(x.limit)?
-            let line = next_line(mut child, mut pending, x.limit) catch { e => fail stdio_failure(x,e) }
+            let line = answered(x,wire("",x.limit))?
             if line.is_empty() { continue }
             let msg = checked(line, false)?
             if has(msg, "method") {
                 if tools_notification(msg) { x.list_changed = true }
                 let answer = server_request(msg)?
-                if !answer.is_empty() { send(mut child, answer, x.limit)? }
+                if !answer.is_empty() { let _ = wire(answer, x.limit)? }
                 continue
             }
             accept(mut x, launch.server, msg, secrets)?
@@ -172,6 +184,7 @@ priv fn converse(launch: Launch, mut child: std.sys.IoChild, mut pending: std.by
 /// Waiting for a neighbour's call doesn't shorten the time of this one.
 priv fn kept_stdio(launch: Launch, server: str, mut x: Exchange, secrets: Vec<str>) -> str
     needs { std.sys.Clock, std.sys.Process, Cancellation, ToolCheck, RunConnections } fails { Problem } {
+    if app_stdio(launch,server,mut x,secrets)? is .Some(output) { return output }
     loop {
         checkpoint()?
         match RunConnections.lease(server) {
@@ -203,7 +216,7 @@ priv fn kept_stdio(launch: Launch, server: str, mut x: Exchange, secrets: Vec<st
 priv fn on_pipe(launch: Launch, server: str, move open: RunPipe, mut x: Exchange, secrets: Vec<str>) -> str
     needs { std.sys.Clock, std.sys.Process, Cancellation, ToolCheck, RunConnections } fails { Problem } {
     x.limit = deadline(launch.server.timeout_ms)
-    let result = try converse(launch,mut open.child,mut open.pending,mut x,secrets)
+    let result = try converse(launch,mut x,secrets) { line, limit => try on_child(mut open.child,mut open.pending,line,limit) }
     let known = match result { .Ok(_) => x.phase == .Done, .Err(error) => error.completed_call }
     open.version = x.version.clone()
     open.next_id = x.id+1
@@ -221,4 +234,56 @@ priv fn open_pipe(launch: Launch) -> RunPipe needs { std.sys.Process } fails { P
     let command = stdio_command(launch)?
     command.timeout_ns = 0
     RunPipe { child: spawn(command)?, pending: std.bytes.Bytes.new(), version: "", next_id: 1 }
+}
+
+priv fn on_line(line: u64, mut pending: std.bytes.Bytes, text: str, limit: u64) -> str
+    needs { std.sys.Clock, Cancellation, RunConnections } fails { Problem } {
+    let offset: u64 = 0
+    while offset < text.len() {
+        checkpoint()?
+        let left = remaining(limit)?
+        let .Some(n) = RunConnections.put(line,text[offset..]) else { fail transport_error() }
+        if n == 0 { std.sys.Clock.sleep(std.time.nanos(std.num.min(left,1_000_000))) }
+        offset += n
+    }
+    if !text.is_empty() { return "" }
+    let scan: u64 = 0
+    loop {
+        checkpoint()?
+        let left = remaining(limit)?
+        let end = std.bytes.find_byte(pending.view_of(),scan,pending.len(),'\n')
+        if end > MAX_MESSAGE { fail malformed() }
+        if end < pending.len() {
+            let row = std.bytes.to_str(pending.view_of()[0..end]) catch { std.Malformed { .. } => fail malformed() }
+            pending.consume(end+1)
+            return row.trim()
+        }
+        scan = end
+        let .Some(n) = RunConnections.take(line,mut pending) else { fail transport_error() }
+        if n == 0 { std.sys.Clock.sleep(std.time.nanos(std.num.min(left,1_000_000))) }
+    }
+}
+
+/// Use the server that the app keeps between turns. Nothing means that no
+/// app does, or that it would start something else, before any request.
+priv fn app_stdio(launch: Launch, server: str, mut x: Exchange, secrets: Vec<str>) -> Option<str>
+    needs { std.sys.Clock, Cancellation, ToolCheck, RunConnections } fails { Problem } {
+    let .Some(line) = RunConnections.attach(server,keeper_hello(launch)) else { return .None }
+    defer RunConnections.detach(line)
+    let pending = std.bytes.Bytes.new()
+    // The calls ahead have deadlines of their own, and a stop ends the wait.
+    let greeting = on_line(line,mut pending,"",std.u64.MAX) catch { error => { checkpoint()?; let _ = error; return .None } }
+    if !bw.unique_json(greeting) || !bw.flag(greeting,"ok") { return .None }
+    let version = bw.text(greeting,"version")
+    if !version.is_empty() {
+        x.phase = .List
+        x.version = version
+        x.id = bw.num(greeting,"next")
+    }
+    x.limit = deadline(launch.server.timeout_ms)
+    let result = try converse(launch,mut x,secrets) { text, limit => try on_line(line,mut pending,text,limit) }
+    let known = match result { .Ok(_) => x.phase == .Done, .Err(error) => error.completed_call }
+    // Without this word the app stops the server.
+    if known { let _ = try on_line(line,mut pending,"={\"version\":${bw.q(x.version)},\"next\":${x.id+1}}\n",deadline(1000)) }
+    .Some(result?)
 }

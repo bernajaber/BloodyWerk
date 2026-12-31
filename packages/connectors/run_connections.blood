@@ -41,18 +41,101 @@ pub enum RunOutcome {
 pub shareable service RunConnections {
     fn lease(server: str) -> RunLease
     fn settle(server: str, move outcome: RunOutcome)
+    /// Ask the app for its own copy of the server, unless the run has one.
+    /// The answer is a number for the open line.
+    fn attach(server: str, hello: str) -> Option<u64>
+    /// Both answer nothing once the line is lost, and zero to try later.
+    fn put(line: u64, bytes: [u8]) -> Option<u64>
+    fn take(line: u64, mut into: std.bytes.Bytes) -> Option<u64>
+    fn detach(line: u64)
 }
 
 /// Discards whatever it's given, so nothing outlives a caller without a run.
 pub layer Unshared: RunConnections needs { std.sys.Process, std.sys.Clock } {
     fn lease(_server: str) -> RunLease { .Unshared }
     fn settle(_server: str, move outcome: RunOutcome) { close_outcome(move outcome) }
+    fn attach(_server: str, _hello: str) -> Option<u64> { .None }
+    fn put(_line: u64, _bytes: [u8]) -> Option<u64> { .None }
+    fn take(_line: u64, mut _into: std.bytes.Bytes) -> Option<u64> { .None }
+    fn detach(_line: u64) {}
 }
 
-/// Lends out the connections of one run.
-pub layer KeptConnections(set: RunConnectionSet): RunConnections needs { std.sys.Process, std.sys.Clock } {
+/// Lends out the connections of one run, and first those that the app keeps.
+pub layer KeptConnections(set: RunConnectionSet): RunConnections needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc } {
     fn lease(server: str) -> RunLease { lease_connection(set,server) }
     fn settle(server: str, move outcome: RunOutcome) { settle_connection(set,server,move outcome) }
+    fn attach(server: str, hello: str) -> Option<u64> {
+        if set.keeper.is_empty() || holds(set,server) { return .None }
+        let .Some(fd) = call_keeper(set.keeper,hello) else { return .None }
+        set.lines.with { mut lines =>
+            lines.last += 1
+            lines.rows.push_linear(AppLine { id: lines.last,fd })
+            .Some(lines.last)
+        }
+    }
+    fn put(line: u64, bytes: [u8]) -> Option<u64> {
+        set.lines.with { lines =>
+            let .Some(i) = line_at(lines,line) else { return .None }
+            let n = std.sys.Net.send_vectored2(lines.rows[i].fd,bytes,[]) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => return .Some(0)
+                std.sys.IoError { .. } => return .None
+            }
+            .Some(n)
+        }
+    }
+    fn take(line: u64, mut into: std.bytes.Bytes) -> Option<u64> {
+        set.lines.with { lines =>
+            let .Some(i) = line_at(lines,line) else { return .None }
+            let n = std.sys.Net.recv_upto(lines.rows[i].fd,mut into,65536) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => return .Some(0)
+                std.sys.IoError { .. } => return .None
+            }
+            if n == 0 { .None } else { .Some(n) }
+        }
+    }
+    fn detach(line: u64) {
+        set.lines.with { mut lines =>
+            let .Some(i) = line_at(lines,line) else { return }
+            let closed = lines.rows.remove(i) catch { std.NotFound => return }
+            let AppLine { fd, .. } = move closed
+            std.os.close_quiet(move fd)
+        }
+    }
+}
+
+/// A call on a server that the app keeps for every conversation.
+priv struct AppLine {
+    id: u64
+    fd: std.os.Fd
+}
+
+priv struct AppLines {
+    rows: Vec<AppLine>
+    last: u64 = 0
+}
+
+priv fn line_at(lines: AppLines, id: u64) -> Option<u64> {
+    for i in 0..lines.rows.len() { if lines.rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn holds(set: RunConnectionSet, server: str) -> bool {
+    set.slots.with { slots =>
+        for i in 0..slots.rows.len() { if slots.rows[i].server == server { return true } }
+        false
+    }
+}
+
+/// Only a process of this user may keep the servers.
+priv fn call_keeper(path: str, hello: str) -> Option<std.os.Fd> needs { std.sys.Net, std.os.Libc } {
+    let fd = std.os.unix_connect_nonblocking(path) catch { std.os.Errno { .. } => return .None }
+    let same = match (try std.os.unix_peer(fd)) { .Ok(peer) => std.os.current_euid() == .Some(peer.uid()), .Err(_) => false }
+    let sent = if same { std.sys.Net.send_vectored2(fd,hello,[]) ?? 0 } else { 0 }
+    if sent != hello.len() {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    .Some(move fd)
 }
 
 priv struct RunSlot {
@@ -66,10 +149,16 @@ priv struct RunSlots {
     rows: Vec<RunSlot>
 }
 
-pub struct RunConnectionSet { priv slots: std.sync.Mutex<RunSlots> }
+pub struct RunConnectionSet {
+    priv slots: std.sync.Mutex<RunSlots>
+    priv lines: std.sync.Mutex<AppLines>
+    // Where the app keeps servers for longer than the run, if anywhere.
+    priv keeper: str
+}
 
-pub fn run_connections() -> RunConnectionSet {
-    RunConnectionSet { slots: std.sync.Mutex.new<RunSlots>(RunSlots { rows: Vec.new_linear<RunSlot>() }) }
+pub fn run_connections(keeper: str = "") -> RunConnectionSet {
+    RunConnectionSet { keeper: keeper.clone(),lines: std.sync.Mutex.new<AppLines>(AppLines { rows: Vec.new_linear<AppLine>() }),
+        slots: std.sync.Mutex.new<RunSlots>(RunSlots { rows: Vec.new_linear<RunSlot>() }) }
 }
 
 priv fn close_pipe(move pipe: RunPipe) needs { std.sys.Process, std.sys.Clock } {
@@ -137,8 +226,14 @@ priv fn settle_connection(set: RunConnectionSet, server: str, move outcome: RunO
 }
 
 /// End every connection of the run.
-pub fn close_run_connections(move set: RunConnectionSet) needs { std.sys.Process, std.sys.Clock } {
-    let RunConnectionSet { slots } = move set
+pub fn close_run_connections(move set: RunConnectionSet) needs { std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let RunConnectionSet { slots, lines, .. } = move set
+    // Each call detaches its own line, even when it fails.
+    let AppLines { rows: open, .. } = std.sync.Mutex.into_inner(move lines)
+    open.drain_with { move line =>
+        let AppLine { fd, .. } = move line
+        std.os.close_quiet(move fd)
+    }
     let RunSlots { rows, .. } = std.sync.Mutex.into_inner(move slots)
     rows.drain_with { move row =>
         let RunSlot { pipe, session, .. } = move row
