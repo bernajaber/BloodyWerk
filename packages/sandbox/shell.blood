@@ -12,14 +12,22 @@ pub struct ShellTools {
     pub path: Vec<str> = []
     /// Installations the programs above need, such as an nvm Node version.
     pub folders: Vec<str> = []
-    /// The identity Git would use for a commit in this workspace.
-    pub git_name: str = ""
-    pub git_email: str = ""
+    /// Folders in the workspace that hold the user's Git hooks.
+    pub hooks: Vec<str> = []
+    /// Why the host refuses project commands in this workspace, if it does.
+    pub refusal: str = ""
 }
 
 // The outer shell only owns the disposable home. mkdir refuses a directory
 // that somebody else created first. The command is a separate argument.
 priv const SHELL_START: str = "umask 022; mkdir -m 700 -- \"$$HOME\" && mkdir -- \"$$TMPDIR\" || exit 125; trap 'rm -rf -- \"$$HOME\"' EXIT; /bin/bash --noprofile --norc -c \"$$1\""
+
+// macOS has no process namespace. A guard in its own process group waits on a
+// pipe that only the outer shell keeps open. When that shell ends in any way,
+// also when the host kills it, the guard ends every process of this sandbox
+// and removes the disposable home. The profile lets it signal nothing else. The
+// first test proves that: a shell that can reach the host's process never starts.
+priv const MAC_SHELL_START: str = "umask 022; if kill -0 $$PPID 2>/dev/null; then exit 125; fi; mkdir -m 700 -- \"$$HOME\" && mkdir -- \"$$TMPDIR\" && mkfifo -m 600 -- \"$$HOME/.alive\" || exit 125; set -m; { read -r _ < \"$$HOME/.alive\"; rm -rf -- \"$$HOME\"; kill -KILL -1; } </dev/null >/dev/null 2>&1 & set +m; exec 9> \"$$HOME/.alive\"; rm -f -- \"$$HOME/.alive\"; /bin/bash --noprofile --norc -c \"$$1\" 9>&-; code=$$?; rm -rf -- \"$$HOME\"; kill -KILL -1; exit $$code"
 
 priv fn shell_plan(command: str) -> Invocation fails { Refusal } {
     if command.len() > 16384 || command.trim().is_empty() || !printable(command.replace("\t", " ")) {
@@ -71,15 +79,10 @@ priv fn shell_env(home: str, tools: ShellTools) -> Vec<str> {
     for dir in ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
         if !path.contains(dir) { path.push(dir.clone()) }
     }
-    let env: Vec<str> = ["PATH=${std.text.join(path, ":")}", "HOME=$home", "TMPDIR=$home/tmp", "SHELL=/bin/bash",
+    ["PATH=${std.text.join(path, ":")}", "HOME=$home", "TMPDIR=$home/tmp", "SHELL=/bin/bash",
         "LANG=C.UTF-8", "TZ=UTC", "CI=1", "NO_COLOR=1", "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true", "PAGER=cat",
         "npm_config_cache=$home/npm", "npm_config_update_notifier=false",
         "npm_config_store_dir=$home/pnpm-store", "PNPM_CONFIG_STORE_DIR=$home/pnpm-store"]
-    if !tools.git_name.is_empty() && !tools.git_email.is_empty() {
-        for pair in ["GIT_AUTHOR_NAME=${tools.git_name}", "GIT_AUTHOR_EMAIL=${tools.git_email}",
-            "GIT_COMMITTER_NAME=${tools.git_name}", "GIT_COMMITTER_EMAIL=${tools.git_email}"] { env.push(pair.clone()) }
-    }
-    env
 }
 
 // A host folder never replaces the workspace mount or exposes the system root.
@@ -88,29 +91,38 @@ priv fn shell_folder(dir: str, base: str) -> bool {
         dir != base && !dir.starts_with("$base/") && !base.starts_with("$dir/")
 }
 
-@derive(Copy)
-priv struct GitGuard {
-    present: bool = false
-    /// A linked worktree keeps a file that names the real folder.
-    link: bool = false
-    hooks: bool = false
-    config: bool = false
-}
-
 // Git runs hooks and configured programs later, outside this sandbox, when
-// the user commits. An approved command may add commits but never those.
-priv fn git_guard(root: std.os.DirFd) -> GitGuard needs { std.os.Libc } fails { std.os.Errno } {
-    let .Some(st) = entry(root, ".git")? else { return GitGuard {} }
-    if st.kind is .File { return GitGuard { link: true } }
-    if !(st.kind is .Dir) { return GitGuard {} }
-    let git = directory(root, ".git", false)?
-    defer std.os.DirFd.close_quiet(move git)
-    let hooks = if entry(git, "hooks")? is .Some(found) { found.kind is .Dir } else { false }
-    let config = if entry(git, "config")? is .Some(found) { found.kind is .File } else { false }
-    GitGuard { present: true, hooks, config }
+// the user or the app uses it. Many files under .git can name such a program,
+// so an approved command reads that folder and never writes it.
+priv fn has_git(root: std.os.DirFd) -> bool needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let .Some(st) = entry(root, ".git")? else { return false }
+    if !(st.kind is .Dir | .File) { fail refused("The workspace .git is a link. Project commands cannot protect it.") }
+    true
 }
 
-priv fn linux_shell(base: str, path: str, command: str, tools: ShellTools, git: GitGuard, ms: u64) -> std.sys.Command {
+// Hook folders come from the host. Take only real ones inside the workspace.
+priv fn hook_folders(root: std.os.DirFd, tools: ShellTools) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let kept: Vec<str> = []
+    for dir in tools.hooks {
+        let path = inner_folder(dir)
+        if path.is_empty() { continue }
+        let found = directory(root, path, false) catch { std.os.Errno { code } => {
+            if code == std.os.ENOENT { continue }
+            fail refused("The project's Git hook folder is a link. Project commands cannot protect it.")
+        } }
+        std.os.DirFd.close_quiet(move found)
+        kept.push(path)
+    }
+    kept
+}
+
+priv fn inner_folder(dir: str) -> str {
+    if dir.is_empty() || dir == "." || dir.starts_with("/") || !printable(dir) { return "" }
+    for part in dir.split("/") { if part.is_empty() || part == "." || part == ".." { return "" } }
+    dir.clone()
+}
+
+priv fn linux_shell(base: str, path: str, command: str, tools: ShellTools, locked: Vec<str>, ms: u64) -> std.sys.Command {
     let home = "/tmp/home"
     let cmd = process_config("/usr/bin/bwrap", ms)
     cmd.cwd = "/"
@@ -132,19 +144,8 @@ priv fn linux_shell(base: str, path: str, command: str, tools: ShellTools, git: 
         if shell_folder(dir, base) { mount_project(mut args, "--ro-bind-try", dir, dir) }
     }
     mount_project(mut args, "--bind", base, base)
-    if git.present {
-        // A mount point cannot be renamed, so .git cannot be swapped either.
-        mount_project(mut args, "--bind", "$base/.git", "$base/.git")
-        if git.config { mount_project(mut args, "--ro-bind", "$base/.git/config", "$base/.git/config") }
-        if git.hooks { mount_project(mut args, "--ro-bind", "$base/.git/hooks", "$base/.git/hooks") }
-        else {
-            args.push("--tmpfs")
-            args.push("$base/.git/hooks")
-            args.push("--remount-ro")
-            args.push("$base/.git/hooks")
-        }
-    }
-    if git.link { mount_project(mut args, "--ro-bind", "$base/.git", "$base/.git") }
+    // A mount point cannot be renamed either, so none of these can be swapped.
+    for dir in locked { mount_project(mut args, "--ro-bind", "$base/$dir", "$base/$dir") }
     // Without this, a write beside the workspace would appear to work and vanish.
     for word in ["--remount-ro", "/"] { args.push(word.clone()) }
     args.push("--chdir")
@@ -156,7 +157,7 @@ priv fn linux_shell(base: str, path: str, command: str, tools: ShellTools, git: 
 
 // Host paths go through sandbox-exec's parameters as data, never as profile
 // source. Reads outside the workspace are limited to the system and tools.
-priv fn mac_shell(base: str, path: str, command: str, tools: ShellTools, ms: u64, home: str) -> std.sys.Command {
+priv fn mac_shell(base: str, path: str, command: str, tools: ShellTools, locked: Vec<str>, ms: u64, home: str) -> std.sys.Command {
     let cmd = process_config("/usr/bin/sandbox-exec", ms)
     cmd.cwd = if path == "." { base.clone() } else { "$base/$path" }
     cmd.env = .Some(shell_env(home, tools))
@@ -167,10 +168,24 @@ priv fn mac_shell(base: str, path: str, command: str, tools: ShellTools, ms: u64
     profile.push("(allow sysctl-read)\n")
     profile.push("(allow file-read-metadata)\n")
     profile.push("(allow file-read* file-map-executable process-exec (literal \"/\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/usr\") (subpath \"/System\") (subpath \"/Library/Developer\") (subpath \"/Library/Apple\") (subpath \"/Library/Frameworks\") (subpath \"/Applications/Xcode.app\") (subpath \"/opt\") (subpath \"/nix\") (subpath (param \"ROOT\")) (subpath (param \"HOME\")))\n")
-    profile.push("(allow file-read* (subpath \"/private/etc\") (subpath \"/private/var/db/timezone\") (subpath \"/private/var/select\") (literal \"/private/var/db/xcode_select_link\") (subpath \"/dev\") (subpath \"/Library/Preferences\"))\n")
+    profile.push("(allow file-read* (subpath \"/private/etc\") (subpath \"/private/var/db/timezone\") (subpath \"/private/var/select\") (literal \"/private/var/db/xcode_select_link\") (subpath \"/dev/fd\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (literal \"/dev/dtracehelper\") (literal \"/dev/stdin\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (subpath \"/Library/Preferences\"))\n")
     profile.push("(allow file-write* (subpath (param \"ROOT\")) (subpath (param \"HOME\")))\n")
-    profile.push("(allow file-write-data file-ioctl (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (subpath \"/dev/fd\"))\n")
-    profile.push("(deny file-write* (subpath (string-append (param \"ROOT\") \"/.git/hooks\")) (literal (string-append (param \"ROOT\") \"/.git/config\")) (literal (string-append (param \"ROOT\") \"/.git\")))\n")
+    profile.push("(allow file-write-data file-ioctl (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\") (subpath \"/dev/fd\"))\n")
+    // Moving the workspace away would leave its rules behind.
+    profile.push("(deny file-write-unlink file-write-create (literal (param \"ROOT\")))\n")
+    profile.push("(deny file-write* (subpath (string-append (param \"ROOT\") \"/.git\")))\n")
+    for i in 0..locked.len() {
+        args.push("-D")
+        args.push("LOCK$i=$base/${locked[i]}")
+        profile.push("(deny file-write* (subpath (param \"LOCK$i\")))\n")
+    }
+    // Homebrew keeps the data and passwords of local services here.
+    for dir in ["/opt/homebrew/var", "/opt/homebrew/etc", "/usr/local/var", "/usr/local/etc"] {
+        profile.push("(deny file-read-data (subpath \"$dir\"))\n")
+        if dir.ends_with("/etc") {
+            for leaf in ["openssl@3", "ca-certificates", "gitconfig"] { profile.push("(allow file-read* (subpath \"$dir/$leaf\"))\n") }
+        }
+    }
     // Programs that start other applications would leave this sandbox.
     profile.push("(deny process-exec (literal \"/usr/bin/open\") (literal \"/usr/bin/osascript\") (literal \"/bin/launchctl\"))\n")
     profile.push("(allow ipc-posix-sem ipc-posix-shm)\n")
@@ -184,7 +199,7 @@ priv fn mac_shell(base: str, path: str, command: str, tools: ShellTools, ms: u64
     }
     args.push("-p")
     args.push(move profile)
-    for word in ["/bin/bash", "--noprofile", "--norc", "-c", SHELL_START, "werk", command.clone()] { args.push(word.clone()) }
+    for word in ["/bin/bash", "--noprofile", "--norc", "-c", MAC_SHELL_START, "werk", command.clone()] { args.push(word.clone()) }
     cmd.args = args
     cmd
 }
@@ -192,13 +207,15 @@ priv fn mac_shell(base: str, path: str, command: str, tools: ShellTools, ms: u64
 /// The descriptor walk rejects links in the workspace path before launch.
 priv fn shell_command(root: std.os.DirFd, base: str, path: str, call: Invocation, tools: ShellTools, ms: u64)
     -> std.sys.Command needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Refusal } {
+    if !tools.refusal.is_empty() { fail refused(tools.refusal) }
     check_descriptors()?
     let dir = directory(root, path, false)?
     defer std.os.DirFd.close_quiet(move dir)
-    let git = git_guard(root)?
+    let locked = hook_folders(root, tools)?
+    if has_git(root)? { locked.push(".git") }
     let cmd = match std.os.target() {
-        .MacOs => mac_shell(base, path, call.args[0], tools, ms, "/private/tmp/.bw-shell-${std.sys.Clock.now()}"),
-        .Linux => linux_shell(base, path, call.args[0], tools, git, ms),
+        .MacOs => mac_shell(base, path, call.args[0], tools, locked, ms, "/private/tmp/.bw-shell-${std.sys.Clock.now()}"),
+        .Linux => linux_shell(base, path, call.args[0], tools, locked, ms),
         _ => fail refused("No supported OS sandbox"),
     }
     confirm_cwd(root, dir, base, path)?
