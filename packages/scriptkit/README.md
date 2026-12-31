@@ -68,7 +68,9 @@ The lexer and precedence parser build a bounded tree before any file call.
 The interpreter walks that tree directly. Values are JSON data with an
 internal marker for `undefined`. Locals are scoped to one invocation.
 Use `state.name` or `state[key]` to save a JSON value for a later invocation
-on the same handle. Assigning `undefined` removes a field. State stays in
+on the same handle. Assigning `undefined` removes a field. A script can also
+declare a local named `state`. It hides the saved object in its scope and
+never changes it. State stays in
 memory and is limited to 256 KiB, 512 fields and 256 bytes per field name.
 Uncaught errors and timeouts discard the invocation's state changes.
 Changing the account root, project directory, thread, policy or review
