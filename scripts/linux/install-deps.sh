@@ -16,6 +16,8 @@ if [ "$(id -u)" != 0 ]; then
   exit 2
 fi
 export DEBIAN_FRONTEND=noninteractive
+# Rebuilding the manual index takes longer than unpacking the packages.
+rm -f /var/lib/man-db/auto-update
 # An optional folder keeps the signed package lists and archives between runs.
 # apt still checks every archive against those lists.
 cache=${1:-}
