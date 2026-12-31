@@ -48,6 +48,9 @@ pairwerk plan SCRATCH PLATFORM
 pairwerk cache-restore PLATFORM SCRATCH .local/reference-cache
 pairwerk cache-store PLATFORM SCRATCH .local/reference-cache
 pairwerk compare PLATFORM REVISION SCRATCH build/OUTPUT [.local/reference-cache]
+pairwerk save-reference PLATFORM REVISION SCRATCH RECORD
+pairwerk save-native PLATFORM REVISION VERDICT TEST_FILES|none RECORD
+pairwerk join PLATFORM REVISION build/RECORDS TEST_FILES build/OUTPUT
 ```
 
 1. Verify the full upstream commit, tree, extracted files and scenario inventory. Generate the plan and exact native selection. Record the pinned Node version in `node.txt` and the runner details below in `runtime.tsv`.
@@ -56,6 +59,14 @@ pairwerk compare PLATFORM REVISION SCRATCH build/OUTPUT [.local/reference-cache]
 4. Execute the original native selection with the native engine and Blood's verdict cache disabled. Supply the cache argument to compare only after restore. Compare rechecks the current plan, environment and every restored receipt. A changed or missing receipt stops the comparison. Start again with a fresh scratch directory.
 
 The runtime file has one tab-separated row with a final LF. Its seven fields, in order, are the platform (`macos` or `linux`), machine architecture, OS kernel release, SHA-256 of the Node runtime, pnpm version (`12.4.2`), isolation tool (`sandbox-exec` or `bwrap`) and SHA-256 of that executable. The launcher fingerprints Node 24.22.3, its shared runtime where applicable, and the Git and ripgrep executables and versions used inside the isolated reference profile. The runner enables Node module mocks only for preview, review drafts and the two voice fixtures. The latter three use the pinned desktop renderer’s TypeScript path aliases.
+
+## Records between jobs
+
+The hosted validation measures one platform in several jobs. `save-reference` checks the raw TAP on the runner that produced it and keeps each file's cache key, state, digest and the state of every selected title. `save-native` keeps the fields of a Blood verdict that the comparison reads, with the list of whole test files that ran. It drops process output and refusal texts, and prints them in the job log.
+
+`join` recreates the plan, the reference inputs and every key from the checkout and refuses a record that differs. The native records must cover every test file of the revision exactly once and use one compiler. A selected test needs exactly one observation. If every run skipped it, it counts as not passed. The verdict digest of a joined run covers the digests of all its records.
+
+Records travel only as artifacts of one workflow run. They are not reference receipts and never enter the local cache.
 
 ## Validation and trust
 
