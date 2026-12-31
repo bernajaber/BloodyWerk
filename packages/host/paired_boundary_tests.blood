@@ -1,0 +1,138 @@
+/// Werk packages/host/test/host.test.ts, approval-recovery.test.ts and
+/// port-server.test.ts (Apache-2.0), at the edges of the native host.
+namespace host
+
+test "A refused interview sign-up counts nothing and keeps the contact details out of the telemetry file" {
+    provide { GitTestHost, Quiet } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-interview-refused")?
+        defer tmp.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+        local_counts(h,true)
+        let refused = call("requestInterview",r#"[{"name":"Ada","email":"not-an-email","submissionId":"x"}]"#,h.root,h.cwd)
+        assert !bw.flag(refused,"ok") && ledger.telemetry_counts(h.root) == "{}"
+        assert !bw.flag(call("renameThread",r#"["t1",42]"#,h.root,h.cwd),"ok") && ledger.telemetry_counts(h.root) == "{}"
+        let saved = bw.load(counter_file(h),"")
+        for hidden in ["Ada","not-an-email"] { assert !saved.contains(hidden) && !refused.contains(hidden) }
+    }
+}
+
+/// Append the resolved approval to a second journal only once released, as a
+/// slow disk would. The caller polls it through the host's own wait.
+priv struct SlowJournal { begun: bool = false, release: bool = false, written: bool = false, returned: bool = false }
+
+priv layer WriteApproval(state: std.sync.Mutex<SlowJournal>, dir: str, row: str): ApprovalJournal, Progress
+    needs { std.sys.Fs, std.sys.Process } {
+    fn event(_row: str) {}
+    fn cancelled() -> bool { false }
+    fn begin(_request_id: str) -> bool fails { JournalError } {
+        state.with { mut s => s.begun = true }
+        false
+    }
+    fn settled(_request_id: str) -> bool fails { JournalError } {
+        if !(state.with { s => s.release }) { return false }
+        let store = hoststore.file_store(dir,"local") catch { _ => fail JournalError {} }
+        let log = hoststore.thread_log(store)
+        log.append_journal("t1","{\"events\":[$row]}") catch { _ => fail JournalError {} }
+        state.with { mut s => s.written = true }
+        true
+    }
+}
+
+/// Answer an approval while the disk is slow, and tell whether the answer waited.
+priv fn slow_approval(state: std.sync.Mutex<SlowJournal>, dir: str, row: str) -> (str,bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    provide { WriteApproval(state,dir,row) } {
+        scope {
+            let probe = fork {
+                let until = std.sys.Clock.now()+5_000_000_000
+                while !(state.with { s => s.begun }) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+                std.sys.Clock.sleep(std.time.millis(25))
+                state.with { mut s =>
+                    let waiting = s.begun && !s.written && !s.returned
+                    s.release = true
+                    waiting
+                }
+            }
+            let answer = notify_approval("",row)
+            state.with { mut s => s.returned = true }
+            (answer,probe.join_ok())
+        }
+    }
+}
+
+test "An approved call waits for its journal entry and a crash after it recovers as interrupted" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-approval-journal")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let part = r#"{"type":"tool-call","toolCallId":"call-1","toolName":"run_command","input":{"command":"echo append >> data.log"}}"#
+        let checkpoint = "{\"at\":0,\"messages\":[{\"role\":\"user\",\"content\":\"run the migration\"},{\"role\":\"assistant\",\"content\":[$part]}],\"pending\":[]}"
+        let opening = r#"{"type":"turn.started","sessionId":"t1","seq":1,"text":"run the migration"},{"type":"approval.request","sessionId":"t1","seq":2,"requestId":"req-42","callId":"call-1","action":{"kind":"exec","command":"echo append >> data.log"}}"#
+        let store = hoststore.file_store(dir,"local")?
+        let log = hoststore.thread_log(store)
+        log.append_journal("t1","{\"checkpoint\":$checkpoint,\"events\":[$opening]}")?
+        let row = r#"{"type":"approval.resolved","sessionId":"t1","seq":3,"requestId":"req-42","approved":true}"#
+        let state = std.sync.Mutex.new<SlowJournal>(SlowJournal {})
+        let (answer,held) = slow_approval(state,dir,row)
+        let ended = state.into_inner()
+        assert held && bw.flag(answer,"approved") && ended.written
+        let restarted = hoststore.thread_log(hoststore.file_store(dir,"local")?)
+        let result = restarted.recover("t1",100)?
+        assert result.recovered && core.array(result.data.history).contains("Interrupted:")
+        assert !core.array(result.data.history).contains("Not run:")
+    }
+}
+
+test "A window served over a port runs a turn with its attachment intact and stops answering once closed" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("stored-window")?
+        defer temp.close_quiet()
+        let root = std.sys.Fs.resolve(temp.path())?
+        let data = "$root/data"
+        let work = "$data/project"
+        std.sys.Fs.make_dir_all(work)?
+        provide { std.sys.Env.Empty, BootShell(false) } {
+            let profile = hostdata.memory_profile()
+            let session = open_storage(profile,data,root,work)?
+            let cache = session.state.clone()
+            let owner = storage_owner(move session,move profile)
+            defer release_storage_owner(move owner)
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = owner.boot()?
+            let client = StorageClient { peer: protocol.RpcPeer.new(), root: data.clone() }
+            let (main,helper,_) = app_fixture_models(port.host.home,std.sys.Net.local_port(listener)?)
+            let prefs = "{\"defaultModelId\":${bw.q(main)},\"smallModelId\":${bw.q(helper)},\"policy\":\"read-only\",\"network\":\"off\"}"
+            let _ = verified(call("updateSettings","[$prefs]",cache,work,true))
+            let _ = storage_request(owner,mut port,mut client,"createProject","[{\"name\":\"demo\",\"sources\":[{\"kind\":\"folder\",\"path\":${bw.q(work)}}]}]")?
+            let text = "line one\nline two, with ünïcödé\n"
+            let input = "[{\"text\":\"read this\",\"attachments\":[{\"name\":\"notes.txt\",\"mediaType\":\"text/plain\",\"data\":${protocol.encode_bytes(text)}}]}]"
+            let done = std.sync.Atomic.new<u32>(0)
+            let sent = scope {
+                let fixture = fork { serve_steps(listener,[text_reply("ok!"),title_reply(r#"{"title":"Notes"}"#)],done) }
+                let result = try storage_request(owner,mut port,mut client,"sendMessage",input)
+                done.store(1,std.sync.Ordering.Release)
+                let _ = fixture.join_ok()
+                result
+            }
+            assert sent is .Ok(raw) && raw == "true" && client.finished == 1
+            let current = storage_request(owner,mut port,mut client,"getSession")?
+            assert current.contains("ok!")
+            let file = ""
+            for event in bw.items(bw.raw(current,"events")) {
+                for item in bw.items(bw.raw(event,"attachments")) { if bw.text(item,"name") == "notes.txt" { file = bw.raw(item,"id") } }
+            }
+            assert !file.is_empty()
+            // The stored port serves no attachment reads, so ask the host for the saved bytes.
+            let saved = verified(call("attachmentText","[${bw.raw(current,"threadId")},$file]",cache,work,true))
+            assert bw.unquote(saved) == text
+            let unknown = owner.receive(mut port,r#"{"t":"call","id":90,"name":"noSuchCall","args":[]}"#)?
+            assert unknown.reply.contains("unavailable on the stored port") && unknown.pushes.is_empty()
+            // Once the port is closed no reply or push reaches it.
+            assert owner.dispose(mut port)?
+            let after = owner.receive(mut port,r#"{"t":"call","id":91,"name":"getWorkspace","args":[]}"#)?
+            assert after.reply.is_empty() && after.pushes.is_empty()
+            let _ = owner.result()?
+        }
+    }
+}
