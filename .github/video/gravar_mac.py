@@ -30,7 +30,7 @@ print(ent('tela'))
 app = subprocess.Popen([f"{binarios}/BloodyWerk", "--project", projeto], env=env, cwd=projeto, stdout=log, stderr=log); filhos.append(app)
 marcas = {}
 try:
-    time.sleep(8); print(ent("janelas"))
+    time.sleep(8); print(ent("janelas")); ent("arvore", "BloodyWerk")
     video = None
     if plano.get("segundos"):
         video = subprocess.Popen(["screencapture", "-v", "-x", "-V", str(plano["segundos"]), f"{saida}/gravacao.mov"], stdin=subprocess.PIPE); time.sleep(2)
@@ -39,6 +39,7 @@ try:
         if "marca" in ac: marcas[ac["marca"]] = round(time.time() - inicio, 3)
         for k in ("clicar", "mover", "clicar_em", "mover_em"):
             if k in ac: print(ent(k, *ac[k]).strip())
+        if "rolar" in ac: ent("rolar", ac["rolar"])
         if "digitar" in ac: ent("digitar", ac["digitar"])
         if "tecla" in ac: ent("tecla", ac["tecla"])
         if "respostas" in ac:

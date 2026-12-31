@@ -27,7 +27,7 @@ func find(_ app: String, _ text: String) -> CGPoint? {
     var best: CGPoint?
     for e in apps(app) { seen = 0; _ = walk(e, 0) { n, _ in
         let f = frame(n)
-        if words(n).contains(text) && f.width > 4 && f.width < 400 && f.height < 90 { best = CGPoint(x: f.midX, y: f.midY) }
+        if words(n).contains(text) && f.minY > 30 && f.width > 4 && f.width < 400 && f.height < 90 { best = CGPoint(x: f.midX, y: f.midY) }
         return false } }
     return best
 }
@@ -56,6 +56,8 @@ case "clicar", "mover", "clicar_em", "mover_em":
         post(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left)); usleep(60_000)
         post(CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left))
     }
+case "rolar":
+    for _ in 0..<abs(Int(a[2])!) { post(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: Int32(a[2])! < 0 ? -12 : 12, wheel2: 0, wheel3: 0)) }
 case "digitar":
     for c in a[2] {
         let u = Array(String(c).utf16)
