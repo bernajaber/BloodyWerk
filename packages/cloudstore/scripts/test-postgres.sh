@@ -141,6 +141,7 @@ fixture_suite() {
 fixture_suite packages/cloudstore/postgres_fixture_tests.blood 2
 fixture_suite packages/knowledge/postgres_fixture_tests.blood 3
 fixture_suite packages/hoststore/postgres_fixture_tests.blood 8
+fixture_suite packages/hoststore/postgres_paired_tests.blood 13
 fixture_suite packages/hoststore/postgres_race_tests.blood 3
 fixture_suite packages/hoststore/postgres_account_tests.blood 2
 fixture_suite packages/hoststore/postgres_selection_tests.blood 1
