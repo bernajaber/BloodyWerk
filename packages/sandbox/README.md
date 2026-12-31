@@ -401,8 +401,12 @@ review mode refuse it.
   command you do not trust. BloodyWerk does not add such a folder to the
   project. The other is an ordinary project file that a hook or a Git setting
   runs, such as `./tools/clean.sh` or a file in `node_modules`: a command can
-  change it like any other file. Git commands do not work in a linked worktree
-  yet.
+  change it like any other file. In a folder without its
+  own `.git` a command can also leave files that look like a bare repository.
+  BloodyWerk's Git ignores them and no
+  further command starts until they are gone. Your own Git does too with
+  `git config --global safe.bareRepository explicit`. Git commands do not work
+  in a linked worktree yet.
 * **Leftovers:** everything the command started ends with it. On macOS a program
   written to escape can outlive it, still in this sandbox: without network and
   limited to the workspace.
