@@ -81,6 +81,6 @@ A second cache holds the Ubuntu packages, because the mirror sometimes takes ten
 
 Only pushes to `main` and manual runs save these caches. Pull requests only restore them. The fast checks save the Linux test shards. The full validation saves the release programs and the macOS tests, one cache per job. A `v*` tag restores no compiled objects, so a release is built from zero. GitHub also limits a manual run on a branch to that branch's cache. Without a cache the same checks run and take longer.
 
-GitHub keeps 10 GB for the repository. After each run on `main`, `scripts/ci-trim-caches.sh` deletes the older copies of each cache.
+GitHub keeps 10 GB for the repository. After each run on `main`, [trim-caches.yml](../.github/workflows/trim-caches.yml) deletes the older copies of each cache. No other workflow may delete one.
 
 Each test run prints a profile. `check` is the compiler reading and type checking the program. It takes 40 to 60% of a run that reuses every object, and no cache shortens it. `emit` and `link` build the test programs, and `test_run` is the tests themselves.
