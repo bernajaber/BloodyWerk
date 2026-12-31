@@ -1,0 +1,287 @@
+/// One approved project command, run by a real shell inside the OS sandbox.
+/// The strict planner keeps every command it understands. Anything else, such
+/// as `npm test` or `./check.sh`, needs a person's approval for this exact
+/// text and then sees only the workspace, installed programs and a private,
+/// disposable home. It has no network and none of the user's credentials.
+namespace sandbox
+
+/// Chosen by the trusted host. The model, the project and saved rules cannot
+/// add a folder. Every folder is mounted or opened read-only.
+pub struct ShellTools {
+    /// Directories searched for programs, in order.
+    pub path: Vec<str> = []
+    /// Installations the programs above need, such as an nvm Node version.
+    pub folders: Vec<str> = []
+    /// Paths in the workspace that hold the user's Git hooks and settings.
+    pub locked: Vec<str> = []
+    /// Why the host refuses project commands in this workspace, if it does.
+    pub refusal: str = ""
+}
+
+// The outer shell only owns the disposable home. mkdir refuses a directory
+// that somebody else created first. The command is a separate argument.
+priv const SHELL_START: str = "umask 022; mkdir -m 700 -- \"$$HOME\" && mkdir -- \"$$TMPDIR\" || exit 125; trap 'rm -rf -- \"$$HOME\"' EXIT; /bin/bash --noprofile --norc -c \"$$1\""
+
+// A folder without a repository gets an empty, read-only .git while a command
+// runs. Otherwise the command could create one there with settings that the
+// app's own Git would obey. This runs outside the sandbox. The lock keeps the
+// folder until the last command in it ends, then it is removed if still empty.
+priv const EMPTY_GIT: str = "/bin/mkdir -- \"$$1\" 2>/dev/null; exec 9< \"$$1\" && /usr/bin/flock -s -w 5 9 && [ \"$$1\" -ef /dev/fd/9 ] || exit 125; place=$$1; shift; \"$$@\" 9<&-; code=$$?; /usr/bin/flock -xn 9 && /bin/rmdir -- \"$$place\" 2>/dev/null; exit $$code"
+
+// macOS has no process namespace. A guard in its own process group waits on a
+// pipe that only the outer shell keeps open. When that shell ends in any way,
+// also when the host kills it, the guard ends every process of this sandbox
+// and removes the disposable home. It ends itself last, so the outer shell
+// must be gone by then to keep its exit code. The profile lets it signal
+// nothing outside this one launch, not even another command of the same kind. The
+// first test proves that: a shell that can reach the host's process never starts.
+priv const MAC_SHELL_START: str = "umask 022; if kill -0 $$PPID 2>/dev/null; then exit 125; fi; mkdir -m 700 -- \"$$HOME\" && mkdir -- \"$$TMPDIR\" && mkfifo -m 600 -- \"$$HOME/.alive\" || exit 125; set -m; { read -r _ < \"$$HOME/.alive\"; rm -rf -- \"$$HOME\"; kill -KILL -1; } </dev/null >/dev/null 2>&1 & set +m; exec 9> \"$$HOME/.alive\" || exit 125; rm -f -- \"$$HOME/.alive\"; /bin/bash --noprofile --norc -c \"$$1\" 9>&-; exit $$?"
+
+priv fn shell_plan(command: str) -> Invocation fails { Refusal } {
+    if command.len() > 16384 || command.trim().is_empty() || !printable(command.replace("\t", " ")) {
+        fail refused("Invalid command length or display characters")
+    }
+    Invocation { program: shell_program(command), args: [command.clone()], access: .Project, activity: .Shell }
+}
+
+// Display only. Results name the first word, never the whole command line.
+priv fn shell_program(command: str) -> str {
+    let first = ""
+    for word in std.text.words_views(command) { first = "$word"; break }
+    clip(first, 64)
+}
+
+// The user may let a project read its own settings, but a plain utility has no
+// reason to show or replace a credential file. Its name stays refused.
+priv fn names_private_file(command: str) -> bool {
+    for part in chain_parts(command) {
+        let words = shell_words(part) ?? continue
+        if words.is_empty() || !plain_utility(words[0]) { continue }
+        for i in 1..words.len() {
+            for leaf in words[i].split("/") { if protected(leaf) { return true } }
+        }
+    }
+    false
+}
+
+priv fn plain_utility(name: str) -> bool {
+    match name {
+        "cat" | "head" | "tail" | "grep" | "wc" | "sort" | "uniq" | "diff" | "cmp" | "cut" | "nl" | "od" | "sed" |
+            "mkdir" | "touch" | "cp" | "mv" | "rm" => true,
+        _ => false,
+    }
+}
+
+/// The strict plan wins, so a supported build keeps its disposable snapshot.
+/// A read-only sequence needs no approval. It must never reach a real shell.
+priv fn project_command(command: str) -> Invocation fails { Refusal } {
+    let reason = try { return command_plan(command)? } catch { Refusal { message } => message }
+    if sequenced(command) && !(try sequence_plan(command)).is_err() { fail refused("Use run_command for a read-only sequence.") }
+    if names_private_file(command) { fail refused(reason) }
+    shell_plan(command)?
+}
+
+priv fn shell_env(home: str, tools: ShellTools) -> Vec<str> {
+    let path: Vec<str> = []
+    for dir in tools.path { path.push(dir.clone()) }
+    for dir in ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        if !path.contains(dir) { path.push(dir.clone()) }
+    }
+    ["PATH=${std.text.join(path, ":")}", "HOME=$home", "TMPDIR=$home/tmp", "SHELL=/bin/bash",
+        "LANG=C.UTF-8", "TZ=UTC", "CI=1", "NO_COLOR=1", "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true", "PAGER=cat",
+        "npm_config_cache=$home/npm", "npm_config_update_notifier=false",
+        "npm_config_store_dir=$home/pnpm-store", "PNPM_CONFIG_STORE_DIR=$home/pnpm-store"]
+}
+
+// A host folder never replaces the workspace mount or exposes the system root.
+priv fn shell_folder(dir: str, base: str) -> bool {
+    dir.starts_with("/") && dir.len() > 1 && dir.len() <= MAX_PATH && printable(dir) && !dir.contains("/../") &&
+        dir != base && !dir.starts_with("$base/") && !base.starts_with("$dir/")
+}
+
+// Git runs hooks and configured programs later, outside this sandbox, when
+// the user or the app uses it. Many files under .git can name such a program,
+// so an approved command reads that folder and never writes it.
+priv fn has_git(root: std.os.DirFd) -> bool needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let .Some(st) = entry(root, ".git")? else { return false }
+    if st.kind is .File { return true }
+    if !(st.kind is .Dir) { fail refused("The workspace .git is a link. Project commands cannot protect it.") }
+    let dir = directory(root, ".git", false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    entry(dir, "HEAD")?.is_some()
+}
+
+// These come from the host's own reading of the repository. A link or a missing
+// one could be replaced by the command, so neither can be protected.
+priv fn locked_paths(root: std.os.DirFd, tools: ShellTools) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let kept: Vec<str> = []
+    for path in tools.locked {
+        let parent = std.path.parent(path) ?? "."
+        let leaf = std.path.file_name(path) ?? ""
+        if inner_folder(path).is_empty() { fail refused("A Git folder of this project has a name that project commands cannot protect.") }
+        let dir = directory(root, parent, false) catch { std.os.Errno { .. } => fail unprotected(path) }
+        defer std.os.DirFd.close_quiet(move dir)
+        let .Some(st) = entry(dir, leaf)? else { fail unprotected(path) }
+        if !(st.kind is .Dir | .File) { fail unprotected(path) }
+        kept.push(path.clone())
+    }
+    kept
+}
+
+priv fn unprotected(path: str) -> Refusal {
+    refused("Git uses \"$path\" in this project, but it is missing or a link. Project commands cannot protect it.")
+}
+
+// Renaming a parent would put a new folder where the protected one was.
+priv fn parents(paths: Vec<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    for path in paths {
+        for i in 0..path.len() {
+            if path.byte(i) == '/' && !found.contains(path[..i]) { found.push(path[..i].clone()) }
+        }
+    }
+    found.sort_by { a, b => a.len().cmp(b.len()) }
+    found
+}
+
+priv fn inner_folder(dir: str) -> str {
+    if dir.is_empty() || dir == "." || dir.starts_with("/") || !printable(dir) { return "" }
+    for part in dir.split("/") { if part.is_empty() || part == "." || part == ".." { return "" } }
+    dir.clone()
+}
+
+priv fn linux_shell(base: str, path: str, command: str, tools: ShellTools, locked: Vec<str>, ms: u64) -> std.sys.Command {
+    let home = "/tmp/home"
+    let cmd = process_config("/usr/bin/bwrap", ms)
+    cmd.cwd = "/"
+    let args: Vec<str> = ["--die-with-parent", "--new-session", "--unshare-all", "--unshare-user",
+        "--disable-userns", "--cap-drop", "ALL", "--clearenv", "--seccomp", "0"]
+    for pair in shell_env(home, tools) {
+        let split = pair.find("=") ?? continue
+        args.push("--setenv")
+        args.push(pair[0..split].clone())
+        args.push(pair[split + 1..pair.len()].clone())
+    }
+    for dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/nix",
+        "/etc/ld.so.cache", "/etc/alternatives", "/etc/ssl", "/etc/ca-certificates", "/etc/passwd", "/etc/group",
+        "/etc/nsswitch.conf", "/etc/hosts", "/etc/localtime", "/etc/mime.types"] {
+        mount_project(mut args, "--ro-bind-try", dir, dir)
+    }
+    for word in ["--proc", "/proc", "--dev", "/dev", "--size", "1073741824", "--tmpfs", "/tmp"] { args.push(word.clone()) }
+    for dir in tools.folders {
+        if shell_folder(dir, base) { mount_project(mut args, "--ro-bind-try", dir, dir) }
+    }
+    mount_project(mut args, "--bind", base, base)
+    // A mount point cannot be renamed, so neither these nor their parents can be
+    // swapped. The parents come first, or they would cover a read-only mount.
+    for dir in parents(locked) { mount_project(mut args, "--bind", "$base/$dir", "$base/$dir") }
+    for dir in locked { mount_project(mut args, "--ro-bind", "$base/$dir", "$base/$dir") }
+    // Without this, a write beside the workspace would appear to work and vanish.
+    for word in ["--remount-ro", "/"] { args.push(word.clone()) }
+    args.push("--chdir")
+    args.push(if path == "." { base.clone() } else { "$base/$path" })
+    for word in ["--", "/bin/bash", "--noprofile", "--norc", "-c", SHELL_START, "werk", command.clone()] { args.push(word.clone()) }
+    cmd.args = args
+    cmd
+}
+
+// Host paths go through sandbox-exec's parameters as data, never as profile
+// source. Reads outside the workspace are limited to the system and tools.
+priv fn mac_shell(base: str, path: str, command: str, tools: ShellTools, locked: Vec<str>, ms: u64, home: str) -> std.sys.Command {
+    let cmd = process_config("/usr/bin/sandbox-exec", ms)
+    cmd.cwd = if path == "." { base.clone() } else { "$base/$path" }
+    cmd.env = .Some(shell_env(home, tools))
+    let args: Vec<str> = ["-D", "ROOT=$base", "-D", "HOME=$home"]
+    let profile = "(version 1)\n(deny default (with no-log))\n"
+    profile.push("(allow process-fork)\n(allow process-info* (target same-sandbox))\n")
+    profile.push("(allow signal (target same-sandbox))\n")
+    profile.push("(allow sysctl-read)\n")
+    profile.push("(allow file-read-metadata)\n")
+    profile.push("(allow file-read* file-map-executable process-exec (literal \"/\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/usr\") (subpath \"/System\") (subpath \"/Library/Developer\") (subpath \"/Library/Apple\") (subpath \"/Library/Frameworks\") (regex #\"^/Applications/Xcode[^/]*[.]app/\") (subpath \"/opt\") (subpath \"/nix\") (subpath (param \"ROOT\")) (subpath (param \"HOME\")))\n")
+    profile.push("(allow file-read* (subpath \"/private/etc\") (subpath \"/private/var/db/timezone\") (subpath \"/private/var/select\") (literal \"/private/var/db/xcode_select_link\") (subpath \"/dev/fd\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (literal \"/dev/dtracehelper\") (literal \"/dev/stdin\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (subpath \"/Library/Preferences\"))\n")
+    profile.push("(allow file-write* (subpath (param \"ROOT\")) (subpath (param \"HOME\")))\n")
+    profile.push("(allow file-write-data file-ioctl (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\") (subpath \"/dev/fd\"))\n")
+    // Moving the workspace away would leave its rules behind.
+    profile.push("(deny file-write-unlink file-write-create (literal (param \"ROOT\")))\n")
+    // The usual Mac disk ignores letter case, so every spelling is the same folder.
+    for name in [".git", ".Git", ".gIt", ".giT", ".GIt", ".GiT", ".gIT", ".GIT"] {
+        profile.push("(deny file-write* (subpath (string-append (param \"ROOT\") \"/$name\")))\n")
+    }
+    for i in 0..locked.len() {
+        args.push("-D")
+        args.push("LOCK$i=$base/${locked[i]}")
+        profile.push("(deny file-write* (subpath (param \"LOCK$i\")))\n")
+    }
+    let above = parents(locked)
+    for i in 0..above.len() {
+        args.push("-D")
+        args.push("ABOVE$i=$base/${above[i]}")
+        profile.push("(deny file-write-unlink file-write-create (literal (param \"ABOVE$i\")))\n")
+    }
+    // Homebrew keeps the data and passwords of local services here.
+    for dir in ["/opt/homebrew/var", "/opt/homebrew/etc", "/usr/local/var", "/usr/local/etc"] {
+        profile.push("(deny file-read-data (subpath \"$dir\"))\n")
+        if dir.ends_with("/etc") {
+            for leaf in ["openssl@3", "ca-certificates", "gitconfig"] { profile.push("(allow file-read* (subpath \"$dir/$leaf\"))\n") }
+        }
+    }
+    // Programs that start other applications would leave this sandbox.
+    profile.push("(deny process-exec (literal \"/usr/bin/open\") (literal \"/usr/bin/osascript\") (literal \"/bin/launchctl\"))\n")
+    profile.push("(allow ipc-posix-sem ipc-posix-shm)\n")
+    profile.push("(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.system.logger\") (global-name \"com.apple.system.notification_center\"))\n")
+    for i in 0..tools.folders.len() {
+        let dir = tools.folders[i]
+        if !shell_folder(dir, base) { continue }
+        args.push("-D")
+        args.push("TOOL$i=$dir")
+        profile.push("(allow file-read* file-map-executable process-exec (subpath (param \"TOOL$i\")))\n")
+    }
+    args.push("-p")
+    args.push(move profile)
+    for word in ["/bin/bash", "--noprofile", "--norc", "-c", MAC_SHELL_START, "werk", command.clone()] { args.push(word.clone()) }
+    cmd.args = args
+    cmd
+}
+
+/// The descriptor walk rejects links in the workspace path before launch.
+priv fn shell_command(root: std.os.DirFd, base: str, path: str, call: Invocation, tools: ShellTools, ms: u64)
+    -> std.sys.Command needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Refusal } {
+    if !tools.refusal.is_empty() { fail refused(tools.refusal) }
+    check_descriptors()?
+    let dir = directory(root, path, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let locked = locked_paths(root, tools)?
+    let repository = has_git(root)?
+    if !locked.contains(".git") { locked.push(".git") }
+    let cmd = match std.os.target() {
+        .MacOs => mac_shell(base, path, call.args[0], tools, locked, ms, "/private/tmp/.bw-shell-${std.sys.Clock.now()}"),
+        .Linux => {
+            let run = linux_shell(base, path, call.args[0], tools, locked, ms)
+            if !repository {
+                let args: Vec<str> = ["-c", EMPTY_GIT, "werk", "$base/.git", run.program.clone()]
+                for arg in run.args { args.push(arg.clone()) }
+                run.program = "/bin/sh"
+                run.args = args
+            }
+            run
+        },
+        _ => fail refused("No supported OS sandbox"),
+    }
+    confirm_cwd(root, dir, base, path)?
+    cmd
+}
+
+/// Bubblewrap reads the seccomp program from stdin. Seatbelt needs none.
+priv fn shell_filter() -> Vec<u8> fails { Refusal } {
+    if !(std.os.target() is .Linux) { return [] }
+    let .Some(arch) = std.os.host_arch_raw() else { fail refused("No supported Linux syscall policy") }
+    linux_filter(arch, true, true)
+}
+
+/// Lets the host look up installed programs only for a call that needs them.
+pub fn runs_project_shell(input: str) -> bool {
+    let command = bw.text(input, "command")
+    if sequenced(command) && !(try sequence_plan(command)).is_err() { return false }
+    let call = project_command(command) ?? return false
+    call.activity is .Shell
+}
