@@ -327,3 +327,142 @@ test "MCP a saved conversation reads resources and prompts from the server it ke
         assert bw.load(run.log,"") == "start\nend\nstart\nstart\nend\nend\n"
     }
 }
+
+priv struct SharedPeer {
+    stop: std.sync.Atomic<u32>
+    hung: std.sync.Atomic<u32>
+    waiting: std.sync.Atomic<u32>
+    cut: std.sync.Atomic<u32>
+    release: std.sync.Atomic<u32>
+    starts: std.sync.Atomic<u32>
+    closes: std.sync.Atomic<u32>
+}
+
+priv fn shared_peer() -> SharedPeer {
+    SharedPeer { stop: std.sync.Atomic.new<u32>(0),hung: std.sync.Atomic.new<u32>(0),waiting: std.sync.Atomic.new<u32>(0),
+        cut: std.sync.Atomic.new<u32>(0),release: std.sync.Atomic.new<u32>(0),starts: std.sync.Atomic.new<u32>(0),closes: std.sync.Atomic.new<u32>(0) }
+}
+
+priv fn drop_peers(move held: Vec<std.os.Fd>) needs { std.sys.Net } {
+    held.drain_with { move peer => std.sys.Net.close_quiet(move peer) }
+}
+
+/// Never answers "hang", drops it when the test says so and holds "slow" until the test releases it. The end
+/// of the session drops both, as in a real server.
+priv fn serve_shared(listener: std.os.Fd, state: SharedPeer) needs { std.sys.Net, std.sys.Clock } {
+    let hang = Vec.new_linear<std.os.Fd>()
+    let slow = Vec.new_linear<std.os.Fd>()
+    let slow_id: u64 = 0
+    let until = deadline(25000)
+    while recorded(state.stop) == 0 && std.sys.Clock.now() < until {
+        if recorded(state.cut) == 1 { drop_peers(std.mem.replace(mut hang,Vec.new_linear<std.os.Fd>())) }
+        if recorded(state.release) == 1 {
+            let ready = std.mem.replace(mut slow,Vec.new_linear<std.os.Fd>())
+            ready.drain_with { move peer =>
+                let packet = reply(slow_id,r#"{"content":[{"type":"text","text":"slow done"}]}"#)
+                let _ = try std.sys.Net.send(peer,fixture_http("200 OK","Content-Type: application/json\r\n",packet))
+                std.sys.Net.close_quiet(move peer)
+            }
+        }
+        let peer = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        let raw = fixture_read(peer)
+        let body = if raw.contains("\r\n\r\n") { raw.split("\r\n\r\n")[1].clone() } else { "" }
+        let tool = bw.text(bw.raw(body,"params"),"name")
+        if tool == "hang" { hang.push_linear(move peer); change(state.hung,1); continue }
+        if tool == "slow" {
+            slow_id = bw.num(body,"id")
+            slow.push_linear(move peer)
+            change(state.waiting,1)
+            continue
+        }
+        if raw.starts_with("DELETE ") {
+            let _ = bump(state.closes)
+            drop_peers(std.mem.replace(mut hang,Vec.new_linear<std.os.Fd>()))
+            drop_peers(std.mem.replace(mut slow,Vec.new_linear<std.os.Fd>()))
+        }
+        let _ = try std.sys.Net.send(peer,shared_reply(raw,body,state))
+        std.sys.Net.close_quiet(move peer)
+    }
+    drop_peers(move hang)
+    drop_peers(move slow)
+}
+
+priv fn shared_reply(raw: str, body: str, state: SharedPeer) -> str {
+    if raw.starts_with("DELETE ") { return fixture_http("204 Closed","","") }
+    let header = "Content-Type: application/json\r\n"
+    let result = match bw.text(body,"method") {
+        "initialize" => {
+            header.push("Mcp-Session-Id: shared-${bump(state.starts)}\r\n")
+            initialized()
+        }
+        "notifications/initialized" => return fixture_http("202 Accepted","",""),
+        "tools/list" => r#"{"tools":[{"name":"hang","inputSchema":{"type":"object"}},{"name":"slow","inputSchema":{"type":"object"}}]}"#,
+        _ => return fixture_http("405 Invalid","","")
+    }
+    fixture_http("200 OK",header,reply(bw.num(body,"id"),result))
+}
+
+priv fn shared_run(root: str, listener: std.os.Fd, timeout: u64) -> CountingRun
+    needs { std.sys.Fs, std.sys.Net, std.r#test.Asserts } {
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let config = std.path.join(root,"run.json")
+    let tools = r#"{"hang":{"access":"read"},"slow":{"access":"read"}}"#
+    assert port != 0 && bw.save(config,manifest("{\"url\":\"http://127.0.0.1:$port/mcp\",\"required\":true,\"timeoutMs\":$timeout,\"tools\":$tools}"))
+    CountingRun { root: root.clone(),config,log: "" }
+}
+
+test "MCP a remote call that fails doesn't end the session another call is waiting on" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, Uninterrupted, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-run-shared")?
+        defer dir.close_quiet()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let run = shared_run(dir.path(),listener,8000)
+        let state = shared_peer()
+        scope {
+            let server = fork { serve_shared(listener,state) }
+            defer { change(state.stop,1); let _ = std.tasks.Task.join_ok(move server) }
+            provide { ScopedConnections } {
+                let _ = counted(run,[])
+                let first = fork { worker_call(run,"hang") }
+                let hung = await_request(state.hung)
+                let second = fork { worker_call(run,"slow") }
+                let waiting = await_request(state.waiting)
+                change(state.cut,1)
+                let broken = std.tasks.Task.join_ok(move first)
+                let closed = recorded(state.closes)
+                change(state.release,1)
+                let answer = std.tasks.Task.join_ok(move second)
+                assert hung && waiting && broken == transport_error().message
+                assert answer == "slow done" && closed == 0
+                // The server stays stopped for later calls of this run.
+                assert count_call(run,"slow") == denied().message
+            }
+            assert recorded(state.starts) == 1 && recorded(state.closes) == 1
+        }
+    }
+}
+
+test "MCP a remote call that times out leaves its session open until the run ends" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, Uninterrupted, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-run-late")?
+        defer dir.close_quiet()
+        let listener = fixture_socket()?
+        defer std.sys.Net.close_quiet(move listener)
+        let run = shared_run(dir.path(),listener,1000)
+        let state = shared_peer()
+        scope {
+            let server = fork { serve_shared(listener,state) }
+            defer { change(state.stop,1); let _ = std.tasks.Task.join_ok(move server) }
+            provide { ScopedConnections } {
+                let seen = counted(run,["hang"])
+                assert seen[0].contains("timed out") && recorded(state.hung) == 1 && recorded(state.closes) == 0
+            }
+            assert recorded(state.starts) == 1 && recorded(state.closes) == 1
+        }
+    }
+}
