@@ -16,7 +16,7 @@ Blood implementation of the Werk settings store, request validation, model selec
 | `addCredential` | `[credential]` | AppSettings |
 | `updateCredential` | `[credentialId, update]` | AppSettings |
 | `removeCredential` | `[credentialId]` | AppSettings |
-| `testCredential` | `[credentialId]` | AppSettings with the completed check |
+| `testCredential` | `[credentialId]` | AppSettings with the completed check. If the connection changed during the test, it fails, unless a check of the new connection is running |
 | `addModels` | `[models]` | AppSettings |
 | `updateModel` | `[modelId, update]` | AppSettings |
 | `removeModel` | `[modelId]` | AppSettings |
