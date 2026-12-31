@@ -120,6 +120,7 @@ try {
         & $Blood --frozen check werkcli.main desktop.main desktop.verify.main desktop.ui_evidence.main web.main
         & $Blood --frozen test --engine native packages/bw packages/protocol packages/winfiles @(
             'packages/sandbox/host_paths_tests.blood', 'packages/files/host_paths_tests.blood',
+            'packages/connectors/windows_tests.blood',
             'apps/web/boundary_tests.blood', 'apps/web/views_tests.blood', 'apps/web/http_tests.blood',
             'apps/web/loopback_tests.blood', 'apps/web/recovery_tests.blood'
         )
