@@ -114,7 +114,7 @@ The updater tests run offline. They exercise staged replacement, error reporting
 
 ## Self-update
 
-The extracted Linux package replaces itself like Werk's AppImage does. A source checkout, a macOS build and any folder with other entries beside the package keep the manual release page. The macOS app needs a Developer ID signature first. Without one, nothing can prove that a new bundle comes from the same publisher.
+The extracted Linux package replaces itself like Werk's AppImage does. A source checkout, a macOS build and any folder with other entries beside the package keep the manual release page. A macOS app does the same only from the Applications folder and only with a Developer ID signature. See [macOS](#macos). The ad-hoc build that `scripts/package-macos.sh` writes keeps the manual page.
 
 1. The desktop checks GitHub 15 seconds after it starts, every 30 minutes and when **Updates** opens. A newer release needs `BloodyWerk-linux-<arch>.tar.gz` and its `.sha256` file, both complete on the same tag.
 2. A detached worker downloads the package to `platform/updates`. The desktop shows the progress. The package stays ready after a restart or a failed newer transfer.
@@ -132,6 +132,16 @@ The extracted Linux package replaces itself like Werk's AppImage does. A source 
 | Files of the person | If the old folder holds a file that the new package lacks, it stays beside the app as `<name>-<version>`. |
 
 The checksum and the package come from the same release, as in Werk's Linux build. They detect damage and a replaced file in storage. They do not protect against someone who can publish releases in the repository. A publisher signature would.
+
+### macOS
+
+Werk uses Squirrel, which installs a new app only if it meets the designated requirement of the running one. This package applies [the same rule](update_mac.blood) with `codesign`.
+
+1. The running app must be complete, in `/Applications` or `~/Applications`, and valid under its own requirement. That requirement must name this app, Apple's anchor, the Developer ID mark and one team. Anything else keeps the manual page.
+2. The new app must meet that same requirement and hold the version that the release names. The host checks this before the app closes and again right before the swap.
+3. Unlike the Linux checksum, this protects against someone who can publish in the repository but cannot sign.
+
+The published package is `BloodyWerk.zip` with its line in `SHA256SUMS`. It must be signed with a Developer ID, which only the owner of an Apple developer account can do. No signed release exists yet, so this path has only fixture tests. `ditto`, `codesign`, `plutil`, `ps` and `open` have not run against a signed copy.
 
 ## Source and verification
 
