@@ -426,11 +426,11 @@ commands, as in `git add -A && git commit -m "Fix the total" && git status`.
   It writes only inside `.git`, and never its configuration, hooks or modules.
 * **Author:** the name and address that Git has for the person here. Without
   them the command is refused.
-* **What stays out:** a new file that looks private, such as `.env`, unless Git
-  ignores it. The commit is refused, and nothing is added in silence. The person's own
-  ignore file counts too.
-* **Refused:** another repository inside the project, a project that uses a Git
-  filter such as Git LFS, a linked worktree, and a merge or rebase in progress.
+* **What stays out:** a file that looks private, such as `.env`, new or already
+  tracked, unless Git ignores it. The command is refused, and nothing is left out
+  in silence. The person's own ignore file counts too.
+* **Refused:** another repository inside the project, files that use a Git
+  filter such as Git LFS, a project with changed submodules, a linked worktree, and a merge or rebase in progress.
   Amend, reset, branches and push stay with the person or with the app's Git page.
 
 ### Approved project builds and tests

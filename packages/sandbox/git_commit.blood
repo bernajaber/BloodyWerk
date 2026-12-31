@@ -4,6 +4,7 @@
 /// that can name a program for a later Git command stay read-only.
 namespace sandbox
 
+priv const LIST_LIMIT: u64 = 8_388_608
 priv const COMMIT_ONLY: str = "Only git add and git commit -m can change the repository here. Use -- before paths."
 
 priv fn commit_path(arg: str) -> bool {
@@ -99,8 +100,11 @@ priv fn commit_locks(root: std.os.DirFd) -> Vec<str> needs { std.os.Libc } fails
         if !(st.kind is .File | .Dir) { fail refused("The repository's .git/$leaf is a link.") }
         kept.push(".git/$leaf")
     }
-    for leaf in ["index.lock", "MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
-        if entry(git, leaf)?.is_some() { fail refused("The repository has a merge, a rebase or another Git command in progress. Finish it first.") }
+    if entry(git, "index.lock")?.is_some() {
+        fail refused("Another Git command is changing this repository, or one was interrupted. If none is running, delete .git/index.lock and try again.")
+    }
+    for leaf in ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+        if entry(git, leaf)?.is_some() { fail refused("The repository has a merge, a rebase or another operation in progress. Finish it first.") }
     }
     kept
 }
@@ -155,9 +159,12 @@ priv fn mac_commit(base: str, path: str, args: Vec<str>, tools: ShellTools, deve
     cmd
 }
 
-priv fn run_git(root: std.os.DirFd, base: str, path: str, args: Vec<str>, tools: ShellTools, writes: bool, ms: u64)
-    -> std.sys.BytesOutput needs { std.os.Libc, std.sys.Process } fails { std.os.Errno, Refusal } {
+priv fn run_git(root: std.os.DirFd, base: str, path: str, args: Vec<str>, tools: ShellTools, writes: bool, end: u64)
+    -> std.sys.BytesOutput needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { std.os.Errno, Refusal } {
     check_descriptors()?
+    let now = std.sys.Clock.now()
+    if now >= end { fail refused("The Git command reached its time limit") }
+    let ms = std.num.max<u64>((end - now) / 1_000_000, 1)
     let locked = commit_locks(root)?
     let filter: Vec<u8> = []
     let cmd = match std.os.target() {
@@ -169,54 +176,102 @@ priv fn run_git(root: std.os.DirFd, base: str, path: str, args: Vec<str>, tools:
         },
         _ => fail refused("No supported OS sandbox"),
     }
-    capture(cmd, HARD_OUTPUT, ms, filter)?
+    // A warning must never become part of a list of names.
+    if !writes { cmd.stderr = .Null }
+    capture(cmd, if writes { HARD_OUTPUT } else { LIST_LIMIT }, ms, filter)?
 }
 
-// New files the command names, as paths from the workspace root. "." is all.
-priv fn added_paths(call: Invocation, path: str) -> Vec<str> fails { Refusal } {
-    let found: Vec<str> = []
-    if !call.args.contains("add") || call.args.contains("-u") || call.args.contains("--update") { return found }
-    if call.args.contains("-A") || call.args.contains("--all") { found.push("."); return found }
-    let named = false
-    for arg in call.args {
-        if !named { named = arg == "--"; continue }
-        let parts: Vec<str> = []
-        for part in "$path/$arg".split("/") { if !part.is_empty() && part != "." { parts.push("$part") } }
-        found.push(if parts.is_empty() { "." } else { std.text.join(parts, "/") })
-    }
-    found
+// Names from Git, separated by NUL. Any other form quotes or splits some names.
+priv fn listed(root: std.os.DirFd, base: str, path: str, args: Vec<str>, tools: ShellTools, end: u64)
+    -> Vec<str> needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { std.os.Errno, Refusal } {
+    let argv: Vec<str> = ["--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+        "-c", "core.untrackedCache=false", "-c", "submodule.recurse=false"]
+    for arg in args { argv.push(arg.clone()) }
+    let found = run_git(root, base, path, argv, tools, false, end)?
+    if found.status != .Code(0) || found.truncated { fail refused("Git could not list the files that this command would save, or there are too many. Commit them yourself.") }
+    let names: Vec<str> = []
+    for name in std.text.from_utf8_lossy(found.stdout.view_of()).split("\0") { if !name.is_empty() { names.push(name.clone()) } }
+    names
 }
 
-priv fn covers(dir: str, line: str) -> bool {
-    !line.is_empty() && (dir == "." || line == dir || line.starts_with("$dir/") || "$dir/" == line || dir.starts_with(line))
-}
-
-// Read what the next step could add before anything is written.
-priv fn check_staging(root: std.os.DirFd, base: str, path: str, call: Invocation, tools: ShellTools, ms: u64)
-    needs { std.os.Libc, std.sys.Process } fails { std.os.Errno, Refusal } {
-    let add = call.args.contains("add")
-    if !add && !call.args.contains("-a") && !call.args.contains("--all") && !call.args.contains("-am") &&
-        !call.args.contains("-qam") && !call.args.contains("-aqm") { return }
-    let wanted = added_paths(call, path)?
-    let quiet: Vec<str> = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=true"]
-    let list = quiet.clone()
-    for word in ["ls-files", "--others", "--exclude-standard"] { list.push(word.clone()) }
-    let found = run_git(root, base, ".", list, tools, false, ms)?
-    if found.status != .Code(0) || found.truncated { fail refused("Git could not list the new files of this repository.") }
-    for line in std.text.from_utf8_lossy(found.stdout.view_of()).split("\n") {
-        if !wanted.any({ dir => covers(dir, line) }) { continue }
-        if line.ends_with("/") { fail refused("The folder ${clip(line, 120)} is another Git repository. Adding it here could run its settings later. Ignore it or add it yourself.") }
-        for part in line.split("/") {
-            if protected(part) { fail refused("${clip(line, 120)} looks like a private file and is not ignored. Add it to .gitignore or commit yourself.") }
+priv fn refuse_private(names: Vec<str>, state: str) fails { Refusal } {
+    for name in names {
+        for part in name.split("/") {
+            if protected(part) { fail refused("${clip(name, 160)} looks like a private file and $state. Ignore it or commit it yourself.") }
         }
     }
+}
+
+// Work out what the step would save before anything is written.
+priv fn check_staging(root: std.os.DirFd, base: str, path: str, call: Invocation, tools: ShellTools, end: u64)
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { std.os.Errno, Refusal } {
+    let add = call.args.contains("add")
+    let tracked = call.args.contains("-u") || call.args.contains("--update")
+    if !add {
+        // Files that reached the index since, or that the person added there.
+        refuse_private(listed(root, base, ".", ["diff", "--cached", "--name-only", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--diff-filter=ACM", "--ignore-submodules=all", "-z"], tools, end)?, "is ready to be committed")?
+        if !call.args.contains("-a") && !call.args.contains("--all") && !call.args.contains("-am") &&
+            !call.args.contains("-qam") && !call.args.contains("-aqm") { return }
+    }
+    // Git resolves the paths itself, so letter case and links mean the same here.
+    let scope: Vec<str> = ["--"]
+    let named = false
+    for arg in call.args {
+        if named { scope.push(arg.clone()) }
+        if add && arg == "--" { named = true }
+    }
+    if !named { scope.push(":/") }
+    let changed = names_in(root, base, path, "--modified", scope, tools, end)?
+    refuse_private(changed, "has changes")?
+    let wanted = changed.clone()
+    if add && !tracked {
+        let fresh = names_in(root, base, path, "--others", scope, tools, end)?
+        for name in fresh {
+            if name.ends_with("/") { fail refused("The folder ${clip(name, 160)} is another Git repository. Adding it here could run its settings later. Ignore it or add it yourself.") }
+        }
+        refuse_private(fresh, "is not ignored")?
+        for name in fresh { wanted.push(name.clone()) }
+    }
     // A filter, such as Git LFS, is a program. Without it Git would store the
-    // wrong content, so leave those repositories to the user.
-    let rules = quiet.clone()
-    for word in ["ls-files", "--cached", "--others", "--exclude-standard", "--", ".", ":(exclude,attr:!filter)", ":(exclude,attr:-filter)"] { rules.push(word.clone()) }
-    let filtered = run_git(root, base, ".", rules, tools, false, ms)?
-    if filtered.status != .Code(0) || !filtered.stdout.is_empty() {
-        fail refused("This repository stores some files through a Git filter, such as Git LFS. Commit it yourself.")
+    // wrong content, so leave those files to the user.
+    let batch: Vec<str> = []
+    let size: u64 = 0
+    for i in 0..wanted.len() {
+        batch.push(wanted[i].clone())
+        size += wanted[i].len() + 1
+        if size < 65536 && i + 1 < wanted.len() { continue }
+        let query: Vec<str> = ["check-attr", "-z", "filter", "--"]
+        for name in batch { query.push(name.clone()) }
+        let fields = listed(root, base, ".", query, tools, end)?
+        let at: u64 = 2
+        while at < fields.len() {
+            if fields[at] != "unspecified" && fields[at] != "unset" {
+                fail refused("${clip(fields[at - 2], 160)} is stored through a Git filter, such as Git LFS. Commit it yourself.")
+            }
+            at += 3
+        }
+        batch = []
+        size = 0
+    }
+}
+
+priv fn names_in(root: std.os.DirFd, base: str, path: str, kind: str, scope: Vec<str>, tools: ShellTools, end: u64)
+    -> Vec<str> needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { std.os.Errno, Refusal } {
+    let args: Vec<str> = ["ls-files", "-z", "--full-name", "--exclude-standard", kind.clone()]
+    for arg in scope { args.push(arg.clone()) }
+    listed(root, base, path, args, tools, end)?
+}
+
+// The command always acts on the workspace's own repository. In a folder with
+// a repository of its own, the person would expect that one.
+priv fn own_repository(root: std.os.DirFd, path: str) needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let at = path.clone()
+    while !at.is_empty() && at != "." {
+        let dir = directory(root, at, false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        if entry(dir, ".git")?.is_some() { fail refused("${clip(at, 160)} is another Git repository. Commits work only in the workspace's own one.") }
+        at = std.path.parent(at) ?? ""
     }
 }
 
@@ -226,10 +281,7 @@ priv fn run_commit(root: std.os.DirFd, base: str, path: str, call: Invocation, t
         fail refused("Git has no author name and e-mail on this computer. Set user.name and user.email first.")
     }
     let end = std.sys.Clock.now().saturating_add(ms * 1_000_000)
-    let dir = directory(root, path, false)?
-    std.os.DirFd.close_quiet(move dir)
-    check_staging(root, base, path, call, tools, ms)?
-    let now = std.sys.Clock.now()
-    if now >= end { fail refused("Command timed out after $ms ms") }
-    run_git(root, base, path, call.args, tools, true, std.num.max<u64>((end - now) / 1_000_000, 1))?
+    own_repository(root, path)?
+    check_staging(root, base, path, call, tools, end)?
+    run_git(root, base, path, call.args, tools, true, end)?
 }
