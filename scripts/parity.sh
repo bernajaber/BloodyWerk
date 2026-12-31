@@ -101,6 +101,13 @@ ln -s "$git_bin" "$tmp/bin/git.real"
 cat > "$tmp/bin/git" <<'SH'
 #!/bin/sh
 export GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0
+# Werk deletes the refs of squashed turns without waiting for Git
+# (turn-history.ts, cleanup), and thread-snapshots.test.ts lists the turns
+# right after. On a busy machine the list can win and still show the old ref.
+# Let the deletion finish before listing. The assertions stay as they are.
+case " $* " in
+    *' for-each-ref '*' refs/rokura-turns/'*) sleep 1 ;;
+esac
 exec "${0%/*}/git.real" "$@"
 SH
 chmod 700 "$tmp/bin/git"
