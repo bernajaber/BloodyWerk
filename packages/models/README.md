@@ -19,8 +19,13 @@ pub fn complete_cancellable(request: str) -> str
 pub fn complete_streaming(request: str) -> str
     needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, Cancellation, Deltas }
 
+pub service PlanRenewal { fn renewable() -> bool; fn renew(rejected: str) -> str }
+
+pub fn complete_renewable(request: str) -> str
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, Cancellation, Deltas, PlanRenewal }
+
 pub fn stream_side_question(request: str) -> str
-    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, Cancellation, Deltas }
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, Cancellation, Deltas, PlanRenewal }
 ```
 
 These calls take one JSON object encoded as a string. The side-question worker uses `stream_side_question` with `oneShot:true`, `stream:true`, no session turn and an empty tools list. It selects minimal reasoning and can finish without text when the provider explicitly reports a normal stop. An empty reply without that finish, a refusal or an unexpected tool call still fails.
@@ -132,7 +137,7 @@ Eligible open-source clients can use [Sign in with ChatGPT for models and infere
 - Only `GET /v1/models` and `POST /v1/responses` on `https://api.openai.com` receive the bearer. The adapter never consults environment credentials or follows redirects for a plan. A `models` list preserves server order, uses `slug` and `display_name`, and includes only entries with `visibility:"list"`. If the account sends only `data`, its IDs must exactly match OpenAI catalog entries. An unavailable or empty account catalog stays unavailable or empty.
 - The [preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) require `store:false`, `stream:true` and full inline history. System messages become developer instructions. `stream:false` suppresses callbacks while still reading SSE through `response.completed`. A failure, incomplete event or missing terminal event rejects the turn. Priority mode and `max_output_tokens` are omitted. Plan usage is priced at equivalent ordinary API rates for the host's ledger.
 - Only declared client functions in the `werk` namespace are accepted. Names with dots, names over 64 characters and names using the reserved encoding prefix receive bounded wire aliases. The host authorizes and executes every call. This package starts no coding agent or model-selected command and enables no hosted tool.
-- Expiry is checked before each send. An expired grant or HTTP 401 returns a reconnect error to the host. Only settings can replace the grant. The adapter maps streamed plan errors to numeric status codes and retains numeric retry and remaining-request hints for session callers. Provider messages, request IDs and arbitrary error codes are withheld. Recognized eligibility, usage, permission and capability failures include recovery guidance.
+- Expiry is checked before each send. An expired grant returns a reconnect error to the host. Only settings can replace the grant. `complete_renewable` and `stream_side_question` ask the host’s `PlanRenewal` service for one replacement after an HTTP 401, drop the rejected response without reading its body and repeat the identical request once. The other entry points, or a renewal that yields no new token, return the reconnect error. The adapter maps streamed plan errors to numeric status codes and retains numeric retry and remaining-request hints for session callers. Provider messages, request IDs and arbitrary error codes are withheld. Recognized eligibility, usage, permission and capability failures include recovery guidance.
 
 Anthropic's [credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) preclude third-party model routing through personal Claude plan credentials. This adapter returns an actionable error for `claude-subscription` and `claude-cli`. Use an Anthropic API key here or run the official Claude Code application directly. The adapter never reads a CLI login, session file or private relay.
 
