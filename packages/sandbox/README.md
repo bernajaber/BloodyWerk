@@ -389,8 +389,8 @@ review mode refuse it.
 * **Network:** none. Linux gives it an empty network of its own, where a test can
   start a server and call it. macOS refuses every connection, also to itself.
   Installing packages and `git push` therefore fail.
-* **Git:** a command can read the repository. It cannot change `.git`, so
-  `git add` and `git commit` fail. Git runs hooks and other programs named by its
+* **Git:** a command can read the repository. It cannot change `.git`.
+  The next section covers `git add` and `git commit`. Git runs hooks and other programs named by its
   settings later, outside this sandbox. The hook folder, included settings files,
   separate Git folders and submodules inside the workspace therefore stay
   read-only too. When one of them is missing or a link, the command does not
@@ -415,6 +415,23 @@ review mode refuse it.
 * **Limits:** the deadline and the 1 MiB output budget of every command apply.
   A script can start one with `sh()` after the same approval, and Stop ends it
   with everything it started.
+
+### Commits
+
+`git add` with plain paths, `-A` or `-u`, and `git commit -m "message"`, run after
+the person approves the exact text. Both can be combined with the read-only
+commands, as in `git add -A && git commit -m "Fix the total" && git status`.
+
+* **What runs:** Git alone, without a shell, hooks, filters, signing or network.
+  It writes only inside `.git`, and never its configuration, hooks or modules.
+* **Author:** the name and address that Git has for the person here. Without
+  them the command is refused.
+* **What stays out:** a file that looks private, such as `.env`, new or already
+  tracked, unless Git ignores it. The command is refused, and nothing is left out
+  in silence. The person's own ignore file counts too.
+* **Refused:** another repository inside the project, files that use a Git
+  filter such as Git LFS, a project with changed submodules, a linked worktree, and a merge or rebase in progress.
+  Amend, reset, branches and push stay with the person or with the app's Git page.
 
 ### Approved project builds and tests
 
