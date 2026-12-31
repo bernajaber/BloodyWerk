@@ -77,7 +77,7 @@ Cloning is a bounded import of portable entries from the original Werk data layo
 | `platformPagePreview` | `[html]` | Renders up to 1 MiB of inline project HTML to a 1280 × 800 JPEG data URL in an isolated one-shot helper. No network, linked files, scripts or project path are available. |
 | `platformPageWindow` | `[previewUrl,{title,width,mode,kit}]` | Opens a saved page in its own window with its scripts running and returns `"shown"`, or `"raised"` when it is open already. The host collects the page's files. macOS on Apple Silicon only. |
 | `platformPagePicture` | `[previewUrl,{title,width,mode,kit}]` | Draws the same page out of sight and returns `{errors,issues,text,image}`, with Werk's page check and a picture up to 960 pixels wide. |
-| `linkPreview` | `[httpsUrl]` | Returns the upstream `ok`, `unsupported`, `not-found` or `error` result for a supported item. |
+| `linkPreview` | `[httpsUrl]` | Returns the upstream `ok`, `unsupported`, `not-found` or `error` result for a supported item. A connected app's failure adds its reason in `error`, on one line and with configured secrets redacted. |
 
 The macOS helper renders passive HTML, inline styles and SVG with a nonpersistent WebKit data store. Browser pages may also include bounded same-origin stylesheets and raster images. Only a user navigation, history action or page link can start an anonymous GET. Redirects cannot switch between public and loopback addresses or downgrade HTTPS. Public connections require globally routable addresses on ports 80 or 443. Local requests permit only `localhost`, `127.0.0.1` and `[::1]`. The helper refuses external launch of local pages. Embedded credentials and common authentication and signature parameters are refused. Avoid sensitive queries and paths.
 

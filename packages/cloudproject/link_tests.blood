@@ -1,0 +1,136 @@
+/// A disposable authority and OpenSSL's own test server on loopback. No
+/// provider, public name or saved certificate takes part.
+namespace cloudproject
+
+priv const LINK_KEY: str = "fixture-operator-key-000000000000"
+priv const LINK_NAME: str = "guest.example.test"
+
+priv fn make_certificate(dir: str) needs { std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/usr/bin/openssl")
+    cmd.env = .Some(["HOME=$dir", "PATH=/usr/bin:/bin"])
+    cmd.args = [
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=$LINK_NAME",
+        "-addext", "subjectAltName=DNS:$LINK_NAME", "-keyout", "$dir/key.pem", "-out", "$dir/cert.pem"
+    ]
+    cmd.timeout_ns = 30_000_000_000
+    let made = std.sys.Process.run(cmd)?
+    assert made.status == .Code(0)
+}
+
+priv fn read_until(mut server: std.sys.IoChild, mut seen: std.bytes.Bytes, wanted: str) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        if std.bytes.find(seen.view_of(), 0, seen.len(), wanted) < seen.len() { return true }
+        let n = server.read_stdout_within(mut seen, 100_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 { return false }
+    }
+    false
+}
+
+priv fn open_server(dir: str) -> (std.sys.IoChild, str) needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.NotFound }
+{
+    let cmd = std.sys.command("/usr/bin/openssl")
+    cmd.env = .Some(["HOME=$dir"])
+    cmd.args = ["s_server", "-accept", "127.0.0.1:0", "-naccept", "1", "-cert", "$dir/cert.pem", "-key", "$dir/key.pem"]
+    cmd.timeout_ns = 40_000_000_000
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let server = std.sys.spawn_io(cmd, options)?
+    let seen = std.bytes.Bytes.new()
+    let ready = read_until(mut server, mut seen, "ACCEPT 127.0.0.1:") && read_until(mut server, mut seen, "\n")
+    let text = std.text.from_utf8_lossy(seen.view_of())
+    let at = text.find("127.0.0.1:") catch { e => { std.sys.IoChild.abort(move server); fail e } }
+    let address = text[at..].clone().split("\n")[0].trim()
+    if !ready { std.sys.IoChild.abort(move server); fail std.NotFound {} }
+    (move server, address)
+}
+
+/// Collect until the wanted text arrives. False means that the link ended.
+priv fn link_says(mut link: TlsLink, mut seen: std.bytes.Bytes, wanted: str) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        match read_tls(mut link) {
+            .Gone => return false
+            .Waiting => std.sys.Clock.sleep(std.time.millis(5))
+            .Bytes(data) => seen.push_bytes(data)
+        }
+        if std.bytes.find(seen.view_of(), 0, seen.len(), wanted) < seen.len() { return true }
+    }
+    false
+}
+
+test "The shell link gives the operator key only to a peer whose certificate matches the pinned host" {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host } {
+            let temp = std.r#test.TempDir.with_prefix("bw-shell-link")?
+            defer temp.close_quiet()
+            let dir = temp.path()
+            make_certificate(dir)?
+            let head = "GET / HTTP/1.1\r\nAuthorization: Bearer $LINK_KEY\r\n\r\n"
+            let authority = "$dir/cert.pem"
+            // Another host name, and a peer that no trusted authority signed.
+            for (name, trusted) in [("other.example.test", authority.clone()), (LINK_NAME.clone(), "")] {
+                let (server, address) = open_server(dir)?
+                defer std.sys.IoChild.abort(move server)
+                let link = open_tls(TlsPeer { address, name: name.clone(), authority: trusted.clone() }, head, LINK_KEY)?
+                let nothing = std.bytes.Bytes.new()
+                let answered = link_says(mut link, mut nothing, "anything")
+                close_tls(move link)
+                let seen = std.bytes.Bytes.new()
+                let leaked = read_until(mut server, mut seen, LINK_KEY)
+                assert !answered && !leaked && nothing.len() == 0
+            }
+            let (server, address) = open_server(dir)?
+            defer std.sys.IoChild.abort(move server)
+            let link = open_tls(TlsPeer { address, name: LINK_NAME.clone(), authority }, head, LINK_KEY)?
+            let seen = std.bytes.Bytes.new()
+            let received = read_until(mut server, mut seen, LINK_KEY)
+            server.write_all("guest output\n") ?? ()
+            let shown = std.bytes.Bytes.new()
+            let answered = link_says(mut link, mut shown, "guest output\n")
+            // OpenSSL's one-letter commands stay off, so a line of keys that
+            // starts with one is still only data.
+            let sent = write_tls(mut link, "Q\nR\nstill here\n") ?? 0
+            let kept = read_until(mut server, mut seen, "Q\nR\nstill here\n")
+            // Repeating the key ends the link, even across two reads.
+            server.write_all("x ${LINK_KEY[0..12]}") ?? ()
+            let half = link_says(mut link, mut shown, LINK_KEY[0..12].clone())
+            server.write_all("${LINK_KEY[12..]}\n") ?? ()
+            let echoed = link_says(mut link, mut shown, "\n\n\n")
+            close_tls(move link)
+            assert received && answered && sent == 15 && kept && half && !echoed
+            assert !std.text.from_utf8_lossy(shown.view_of()).contains(LINK_KEY)
+        }
+    } else {
+        // Other systems ship no OpenSSL 3. The same options then fail closed.
+        assert tls_command(TlsPeer { address: "a:443", name: "a" }).args.contains("-verify_hostname")
+    }
+}
+
+test "A shell request pins its toolbox, keeps the key off the command line and names every field once" {
+    let config = Config { key_file: "/private/key", toolboxes: [PROXY.clone()] }
+    let upgrade = Upgrade {
+        base: PROXY.clone(), guest: BOX.clone(), session: "werk-1", cwd: "$WORKDIR/demo app", cols: 80, rows: 24,
+        env: r#"{"TERM":"xterm"}"#, nonce: "dGhlIHNhbXBsZSBub25jZQ=="
+    }
+    assert trusted_upgrade(upgrade, config)
+    let head = head_for(upgrade, "sandbox.example.test", LINK_KEY)
+    assert head.starts_with("GET /proxy/$BOX/process/pty/create-connect?id=werk-1&cols=80&rows=24&cwd=%2Fhome%2Fdaytona%2Fworkspace%2Fdemo%20app HTTP/1.1\r\nHost: sandbox.example.test\r\n")
+    assert head.contains("Sec-WebSocket-Protocol: X-Daytona-Pty-Envs~eyJURVJNIjoieHRlcm0ifQ, X-Daytona-Pty-Exit-Control\r\n")
+    assert head.contains("\r\nAuthorization: Bearer $LINK_KEY\r\n") && head.ends_with("\r\n\r\n")
+    let cmd = tls_command(TlsPeer { address: "sandbox.example.test:443", name: "sandbox.example.test" })
+    assert cmd.program == "/usr/bin/openssl" && cmd.env == .Some([]) && !cmd.args.contains("-CAfile")
+    for item in cmd.args { assert !item.contains(LINK_KEY) }
+    for bad in [
+        Upgrade { base: "https://sandbox.example.test/other", ..upgrade.clone() }, Upgrade { base: "http://127.0.0.1", ..upgrade.clone() },
+        Upgrade { guest: "a/b", ..upgrade.clone() }, Upgrade { session: "a\r\nX: y", ..upgrade.clone() },
+        Upgrade { cwd: "/etc", ..upgrade.clone() }, Upgrade { cols: 0, ..upgrade.clone() },
+        Upgrade { nonce: "short", ..upgrade.clone() }, Upgrade { env: "[]", ..upgrade.clone() }
+    ] { assert !trusted_upgrade(bad, config) }
+    let project = guest_path(upgrade.cwd)
+    assert project
+}
