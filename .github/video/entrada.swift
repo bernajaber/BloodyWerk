@@ -38,7 +38,7 @@ case "tela":
     let all = (CGDisplayCopyAllDisplayModes(d, [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary) as? [CGDisplayMode] ?? [])
     print(all.map { "\($0.width)x\($0.height)/\($0.pixelWidth)" })
     let pick = all.filter { $0.width <= 1920 && $0.width >= 1280 }.max { ($0.pixelWidth, $0.width) < ($1.pixelWidth, $1.width) }
-    if let m = pick { print("escolhida", m.width, m.height, m.pixelWidth, CGDisplaySetDisplayMode(d, m, nil).rawValue); sleep(3) }
+    if let m = pick { print("escolhida", m.width, m.height, m.pixelWidth, { () -> Int32 in var c: CGDisplayConfigRef?; CGBeginDisplayConfiguration(&c); CGConfigureDisplayWithDisplayMode(c, d, m, nil); return CGCompleteDisplayConfiguration(c, .permanently).rawValue }()); sleep(3) }
 case "arvore":
     for e in apps(a[2]) { seen = 0; _ = walk(e, 0) { n, d in let t = words(n); if !t.isEmpty { print(String(repeating: " ", count: d), attr(n, "AXRole") as? String ?? "", String(t.prefix(70)), frame(n)) }; return false } }
 case "clicar", "mover", "clicar_em", "mover_em":
