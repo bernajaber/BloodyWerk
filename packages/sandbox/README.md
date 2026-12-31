@@ -269,6 +269,13 @@ relative to it and appear after options.
   most 32 MiB for commands that read contents. Metadata operations have a
   process deadline. Directory tools can reveal names and sizes that native
   discovery filters omit.
+* `grep -r` and `grep -R` search a folder, or the working directory when none is
+  named, without approval in every mode, as in Werk. Options may follow the
+  operands. `--include=*.ts` and `--include=*.{ts,js}` need no quotes. Pattern
+  files (`-f`, `--exclude-from`) are refused. The sandbox stops a search at the
+  workspace boundary, also behind a link. **As in Werk, a search does not skip
+  `.env`, keys or `.git`, so the model can see secrets stored in the project.**
+  Naming such a file as an operand is still refused.
 * `echo`, `printf`, `basename`, `dirname`, `true`, `false`, `yes` and argument-free
   `env` also run with inspection permissions. `printf` accepts bounded widths and
   precisions. `head`, `tail` and `cut` counts have at most six digits.
@@ -322,6 +329,9 @@ operators stay data.
   needs approval and also works in read-only and review mode.
 * Each step is parsed, checked and sandboxed like a single command. The host
   carries piped bytes between the processes. No shell runs.
+* A `grep -r` step can discard or merge its output with `>/dev/null`,
+  `2>/dev/null`, `&>/dev/null` and `2>&1`. Every other redirect, and a redirect
+  on another command, refuses the line.
 * `cd` takes one folder inside the workspace and applies to later steps. It
   cannot leave the workspace, follow a link or take part in a pipe.
 * `&&` and `||` follow the exit code of the last command that ran. A pipe reports
