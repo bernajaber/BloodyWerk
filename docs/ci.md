@@ -4,7 +4,7 @@ Two workflows check this repository. **Green fast checks are not a validated rel
 
 | | [Fast checks](../.github/workflows/ci.yml) | [Full validation](../.github/workflows/full.yml) |
 | --- | --- | --- |
-| Starts on | pushes to any branch, pull requests, manual | pushes to `main`, manual, `v*` tags |
+| Starts on | pull requests, pushes to `main`, manual | pushes to `main`, manual, `v*` tags |
 | Systems | Linux | Linux, macOS, Windows |
 | Runs | check, lint, parity inventory, affected test shards | every fast check and shard, release builds, the suite with release programs, UI, packages, size and runtime budgets, storage, infrastructure, parity, dashboard |
 
@@ -64,7 +64,7 @@ A selected native test runs once per platform, in its test shard. The parity com
 
 `scripts/ci-shards.sh` divides the test files into 16 fixed shards. A selected shard always runs whole.
 
-In the fast checks, a push is compared with the last green push of the same branch. A pull request is compared with its base. The selection includes changed packages, every package that depends on them, packages whose source names a changed file, and all tools. Changes to shared files such as `package.lock`, scripts or workflows select every shard. So does any change the script cannot attribute to a package.
+In the fast checks, a pull request is compared with its base and a push to `main` with the last green push. A branch without a pull request starts no check: open a draft to test it. The selection includes changed packages, every package that depends on them, packages whose source names a changed file, and all tools. Changes to shared files such as `package.lock`, scripts or workflows select every shard. So does any change the script cannot attribute to a package.
 
 Most packages depend on `bw`, so changing it selects every shard. `scripts/ci-shards.tsv` places the slowest files to balance the shards. Other files, including new ones, get a shard from a hash of their path.
 
@@ -79,4 +79,4 @@ The cache holds compiled objects and fetched packages. Its key contains the syst
 
 A second cache holds the Ubuntu packages, because the mirror sometimes takes ten minutes. Its key contains the runner image version and the hash of `scripts/linux/install-deps.sh`. `apt` checks each archive against the stored package lists. It verifies the signature of those lists only when it downloads them, so the cache is trusted as much as the runs allowed to save it.
 
-Only full runs on `main` and manual runs save these caches. Fast checks on pushes and pull requests only restore them. GitHub also limits a manual run on a branch to that branch's cache. Without a cache the same checks run and take longer.
+Only full runs on `main` and manual runs save these caches. The fast checks only restore them. GitHub also limits a manual run on a branch to that branch's cache. Without a cache the same checks run and take longer.
