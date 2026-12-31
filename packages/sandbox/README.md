@@ -506,7 +506,8 @@ cannot run after a host crash or an external kill.
   writable ancestors. Project-local and home installations are never selected.
   The host must trust the complete contents of installed runtime and tool
   directories. Hosts must keep all unrelated descriptors close-on-exec.
-  A preflight refuses inheritable descriptors above stderr, but a concurrent
+  A preflight refuses inheritable descriptors above stderr that stay for a tenth
+  of a second. A shorter one is the pipe of another launch on macOS. A concurrent
   opener could still race between the check and process creation.
 
 ## Upstream mapping and verification
