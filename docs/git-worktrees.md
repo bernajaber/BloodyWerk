@@ -33,6 +33,21 @@ Carry supports up to 200 ordinary files with up to 64 MiB of working data, inclu
 
 Git saves the edits as a named `werk-carry-…` stash and applies the recorded commit with `--index`. The thread moves only after the host verifies the destination. **The backup remains in the shared stash list even on success.** The result identifies its commit. Inspect it with `git stash list --format='%H %gs'` and `git stash show --include-untracked <commit>`. If application fails, the host attempts to restore the original files only when the source still matches the original clean checkout. Inspect both folders before recovering anything manually. A failed application may leave partial changes in the destination. A new worktree made for the move remains available.
 
+## Copies after each turn
+
+After every finished turn the host saves a copy of the conversation's files in the repositories it works in. A turn stopped by closing the window gets one too. The copy includes staged, unstaged and new files. It leaves out ignored files, including those the person ignores in every repository, and names that commonly hold secrets, such as `.env` and `*.pem`.
+
+- `refs/rokura/<thread>` is the newest copy. Its parent is the commit the checkout was on.
+- `refs/rokura-turns/<thread>/<turn>` keeps the copy from each turn that changed something. `git diff refs/rokura-turns/<thread>/3 refs/rokura-turns/<thread>/4` shows what turn four did, and `git restore --source=refs/rokura/<thread> -- path` brings back one file.
+
+The copy never changes a branch, HEAD, the index, the stash or a working file. It uses a private index in the application data folder. Commits, pulls, branch switches and an unfinished merge between turns need no action. A conversation in Local shares the project's folders, so its copy holds whatever was there at the end of the turn. A project with several repositories gets one copy in each, under the same turn number.
+
+A detached process saves the copy, so the next message and other Git actions do not wait for it. `turnHistoryMB` limits the saved changes of a conversation. Older turns are folded together above the limit. With zero only the newest copy is updated, and turns already recorded stay. A changed file over 1 MB is named in its turn, and the turn's ref keeps its contents. When the changes of a turn are too large to record, the newest copy is still saved and the next turn is compared with the last recorded one. Deleting a conversation deletes its copies. If all of a conversation's refs were deleted by hand, the next turn starts a new history. If only some changed, the app leaves them alone and saves nothing there. A failure never reaches the turn. The last one is in `workspace/last-git-error.json` with the event `threadSnapshot`.
+
+There is no copy of a repository without commits, a partial clone, a repository with its own content filters or replacement objects, or a checkout with more than 50 MB of uncommitted files. Changed files with more than one hard link also stop it. An untracked repository inside the checkout is skipped. When two folders of a project are worktrees of one repository, only the first is copied. A problem in one repository does not hold back the others. Git LFS files are stored with their full contents.
+
+Copies stay on this computer. With **Push thread snapshots** on in Settings (`pushSnapshots`, off by default), the host also replaces the newest copy, `refs/rokura/<thread>`, on the repository's `origin` whenever it changes. Everyone who can read that repository can then fetch these files, including uncommitted ones, and the unpushed commits below them. Turning the setting off, or deleting the conversation, does not remove what was already pushed. `git push origin --delete refs/rokura/<thread>` does.
+
 ## Busy turns and Git jobs
 
 Running turns and pending approvals hold their checkouts. A sync waits for its own checkout, a pull waits for Local, and a named merge holds both. Operations sharing a checkout run in request order. An unrelated worktree can proceed. Repeated waiting pulls share a job ID. Swap and removal fail if a required checkout is busy or has earlier work.
