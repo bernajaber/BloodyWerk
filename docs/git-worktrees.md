@@ -44,7 +44,9 @@ The copy never changes a branch, HEAD, the index, the stash or a working file. I
 
 A detached process saves the copy, so the next message and other Git actions do not wait for it. `turnHistoryMB` limits the saved changes of a conversation. Older turns are folded together above the limit, and zero keeps only the newest copy. Deleting a conversation deletes its copies. A failure never reaches the turn. The last one is in `workspace/last-git-error.json` with the event `threadSnapshot`.
 
-There is no copy of a repository without commits, a partial clone, a repository with its own content filters or replacement objects, or a checkout with more than 50 MB of uncommitted files. Changed files with more than one hard link also stop it. An untracked repository inside the checkout is skipped. Git LFS files are stored with their full contents. Copies are not pushed anywhere, and `pushSnapshots` has no effect yet.
+There is no copy of a repository without commits, a partial clone, a repository with its own content filters or replacement objects, or a checkout with more than 50 MB of uncommitted files. Changed files with more than one hard link also stop it. An untracked repository inside the checkout is skipped. Git LFS files are stored with their full contents.
+
+Copies stay on this computer. With `pushSnapshots` on, the host also replaces the newest copy, `refs/rokura/<thread>`, on the repository's `origin` whenever it changes. Everyone who can read that repository can then fetch these files, including uncommitted ones. Turning the setting off, or deleting the conversation, does not remove what was already pushed. `git push origin --delete refs/rokura/<thread>` does.
 
 ## Busy turns and Git jobs
 
