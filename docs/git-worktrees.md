@@ -35,7 +35,7 @@ Git saves the edits as a named `werk-carry-…` stash and applies the recorded c
 
 ## Copies after each turn
 
-After every finished turn the host saves a copy of the conversation's files in the repositories it works in. A turn stopped by closing the window gets one too. The copy includes staged, unstaged and new files. It leaves out ignored files, including those the person ignores in every repository, and names that commonly hold secrets, such as `.env`, `*.pem`, `id_ecdsa`, `.git-credentials`, `credentials.json` and `secrets.yaml`.
+After every finished turn the host saves a copy of the conversation's files in the repositories it works in. A turn stopped by closing the window gets one too. The copy includes staged, unstaged and new files. It leaves out ignored files, including those the person ignores in every repository, and names that commonly hold secrets, such as `.env`, `*.env`, `*.pem`, `*.keystore`, `*.tfstate`, `id_ecdsa`, `.git-credentials`, `credentials.json` and `secrets.yaml`. Source files with a similar name, such as `credentials.ts`, are included.
 
 - `refs/rokura/<thread>` is the newest copy. Its parent is the commit the checkout was on.
 - `refs/rokura-turns/<thread>/<turn>` keeps the copy from each turn that changed something. `git diff refs/rokura-turns/<thread>/3 refs/rokura-turns/<thread>/4` shows what turn four did, and `git restore --source=refs/rokura/<thread> -- path` brings back one file.
