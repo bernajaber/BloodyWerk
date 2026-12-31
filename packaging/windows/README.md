@@ -5,6 +5,11 @@ The desktop uses Blood UI with Direct3D 12 and DirectWrite. Keep the three
 executables together. The desktop starts its sibling `werk.exe` for local
 requests. The separate web client only starts when you launch it.
 
+This build does not yet include the drawing libraries and the font that agent
+pages use (Mermaid, ELK and Inter). Pages keep their text and layout, but a
+page exported to one file has no diagram library and uses the system font.
+macOS and Linux packages include them.
+
 ## Run the portable ZIP
 
 The executables use the Microsoft Visual C++ x64 runtime. If Windows reports
