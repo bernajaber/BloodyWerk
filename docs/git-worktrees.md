@@ -35,7 +35,7 @@ Git saves the edits as a named `werk-carry-…` stash and applies the recorded c
 
 ## Copies after each turn
 
-After every finished turn the host saves a copy of the conversation's files in the repositories it works in. A turn stopped by closing the window gets one too. The copy includes staged, unstaged and new files. It leaves out ignored files, including those the person ignores in every repository, and names that commonly hold secrets, such as `.env` and `*.pem`.
+After every finished turn the host saves a copy of the conversation's files in the repositories it works in. A turn stopped by closing the window gets one too. The copy includes staged, unstaged and new files. It leaves out ignored files, including those the person ignores in every repository, and names that commonly hold secrets, such as `.env`, `*.pem`, `credentials.json` and `secrets.yaml`.
 
 - `refs/rokura/<thread>` is the newest copy. Its parent is the commit the checkout was on.
 - `refs/rokura-turns/<thread>/<turn>` keeps the copy from each turn that changed something. `git diff refs/rokura-turns/<thread>/3 refs/rokura-turns/<thread>/4` shows what turn four did, and `git restore --source=refs/rokura/<thread> -- path` brings back one file.
@@ -46,7 +46,7 @@ A detached process saves the copy, so the next message and other Git actions do 
 
 There is no copy of a repository without commits, a partial clone, a repository with its own content filters, hooks named in its configuration or replacement objects, or a checkout with more than 50 MB of uncommitted files. Changed files with more than one hard link also stop it. An untracked repository inside the checkout is skipped. When two folders of a project are worktrees of one repository, only the first is copied. A problem in one repository does not hold back the others. Git LFS files are stored with their full contents.
 
-Copies stay on this computer. With **Push thread snapshots** on in Settings (`pushSnapshots`, off by default), the host also replaces the newest copy, `refs/rokura/<thread>`, on the repository's `origin` whenever it changes. Everyone who can read that repository can then fetch these files, including uncommitted ones, and the unpushed commits below them. Turning the setting off, or deleting the conversation, does not remove what was already pushed. `git push origin --delete refs/rokura/<thread>` does.
+Copies stay on this computer. With **Push thread snapshots** on in Settings (`pushSnapshots`, off by default), the host also replaces the newest copy, `refs/rokura/<thread>`, on the repository's `origin` whenever it changes. Everyone who can read that repository can then fetch these files, including uncommitted ones, and the unpushed commits below them. A `pre-push` hook does not run for this push, and submodules are not pushed. When the push fails, the copy stays on this computer and the reason is in `workspace/last-git-error.json`. Turning the setting off, or deleting the conversation, does not remove what was already pushed. `git push origin --delete refs/rokura/<thread>` does.
 
 ## Busy turns and Git jobs
 
