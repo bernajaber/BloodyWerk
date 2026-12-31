@@ -375,6 +375,47 @@ network protocols are disabled. Results can differ from a configured checkout.
 Linked worktrees, submodule inspection, partial clones requiring fetches,
 nonstandard object formats and external repositories are unsupported.
 
+### Other project commands
+
+Any other command, such as `npm test`, `pytest -q` or `./scripts/check.sh > log.txt`,
+runs in a real shell after the person approves that exact text. A saved rule can refuse it but never approve it. Read-only and
+review mode refuse it.
+
+* **Files:** the command sees and changes the workspace itself, not a copy. It
+  can read installed programs and system files. Its home and temporary folder
+  are private and deleted at the end. Nothing else in the person's home is
+  visible on Linux. On macOS reading it is refused, although a file's name and
+  size stay visible.
+* **Network:** none. Linux gives it an empty network of its own, where a test can
+  start a server and call it. macOS refuses every connection, also to itself.
+  Installing packages and `git push` therefore fail.
+* **Git:** a command can read the repository. It cannot change `.git`, so
+  `git add` and `git commit` fail. Git runs hooks and other programs named by its
+  settings later, outside this sandbox. The hook folder, included settings files,
+  separate Git folders and submodules inside the workspace therefore stay
+  read-only too. When one of them is missing or a link, the command does not
+  start and the reason says which. In a folder without a repository an
+  empty, read-only `.git` stands there while a command runs, and disappears
+  afterwards. Two things are not protected. One is a separate repository in a
+  folder of the workspace that is not a submodule: do not run Git there after a
+  command you do not trust. BloodyWerk does not add such a folder to the
+  project. The other is an ordinary project file that a hook or a Git setting
+  runs, such as `./tools/clean.sh` or a file in `node_modules`: a command can
+  change it like any other file. In a folder without its
+  own `.git` a command can also leave files that look like a bare repository.
+  BloodyWerk's Git ignores them and no
+  further command starts until they are gone. Your own Git does too with
+  `git config --global safe.bareRepository explicit`. Git commands do not work
+  in a linked worktree yet.
+* **Leftovers:** everything the command started ends with it. On macOS a program
+  written to escape can outlive it, still in this sandbox: without network and
+  limited to the workspace.
+* **Programs:** the host adds the person's own installations, such as nvm, Cargo
+  or mise, read-only. A folder inside the workspace is never on the search path.
+* **Limits:** the deadline and the 1 MiB output budget of every command apply.
+  A script can start one with `sh()` after the same approval, and Stop ends it
+  with everything it started.
+
 ### Approved project builds and tests
 
 The selected `cwd` is the whole project scope. Choose its smallest useful
