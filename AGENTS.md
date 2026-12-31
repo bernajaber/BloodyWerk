@@ -106,6 +106,7 @@ Stop and ask the owner before you do one of these:
 - Change `parity/baseline.tsv`. The exception for the port covers this.
 - Increase a size or runtime budget.
 - Change the rule for project commands: the user approves the command in the app, and it runs isolated and without internet.
+- Change these rules: `AGENTS.md`, `CLAUDE.md` or `.mcp.json`.
 - Change real cloud resources, for example with `terraform apply`, `terraform destroy`, `gcloud` or an image push. Show the plan and the cost. See [the Google Cloud guide](infra/gcp/README.md).
 - Use a live account, a real credential or a paid model provider.
 - Delete or change data in `~/.bloodywerk`, original Werk data, or work that is not yours, such as the changes or the worktree of another session.
@@ -122,6 +123,6 @@ The one conversation that coordinates the port may merge a pull request, and cha
 - The fast checks passed on the commit that is merged.
 - The pull request lists each change to `parity/baseline.tsv` with its reason.
 
-If a merged change breaks the full validation, the coordinating conversation reverts it.
+If a merged change breaks the full validation, the coordinating conversation reverts it with a pull request, under the same conditions.
 
 Other conversations open pull requests and do not merge them. All other items in the list above still need the owner.
