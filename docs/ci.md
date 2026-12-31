@@ -4,7 +4,7 @@ Two workflows check this repository. **Green fast checks are not a validated rel
 
 | | [Fast checks](../.github/workflows/ci.yml) | [Full validation](../.github/workflows/full.yml) |
 | --- | --- | --- |
-| Starts on | pushes to any branch, pull requests, manual | daily, manual, `v*` tags |
+| Starts on | pull requests, pushes to `main`, manual | pushes to `main`, manual, `v*` tags |
 | Systems | Linux | Linux, macOS, Windows |
 | Runs | check, lint, parity inventory, affected test shards | every fast check and shard, release builds, the suite with release programs, UI, packages, size and runtime budgets, storage, infrastructure, parity, dashboard |
 
@@ -16,13 +16,55 @@ The fast checks aim to finish within 120 seconds. The last job prints the elapse
 - Tests that need a release program. They report a skip and run in the full workflow.
 - UI evidence, packages, size and runtime budgets, storage, infrastructure and paired parity.
 
-The daily full run also omits the Windows protocol comparison, because its launcher accepts only pushes and manual runs. Tags and manual runs require it.
+Every change that lands on `main` starts a full run. Runs on `main` go one at a time. A change that lands during a run waits, and a newer one takes its place in the queue, so the last revision is always validated but an intermediate one may not be.
+
+The Windows protocol comparison is part of every full run. The parity baseline has Windows pairs, so a run without that comparison reports all of them as lost.
+
+## Full validation
+
+The run is divided so that nothing waits for a step it does not need. The macOS jobs decide its length, because GitHub runs few of them at a time.
+
+| Job | Starts | Does |
+| --- | --- | --- |
+| build | at once | the release programs. macOS builds them in two jobs: `cli` (what most tests start) and `app` (the rest, with the servers) |
+| test on macOS, early | at once | tests that start no release program: `host-1` to `host-3`, packages and tools |
+| test on macOS | after the `cli` build | the rest of `host`, and desktop |
+| test programs on macOS | after both builds | package and tool tests that start a program |
+| test on Linux | after the Linux build, one job per shard | every test, with the compiled objects of the fast checks |
+| reference | at once | the pinned Werk tests and the native tests that need PostgreSQL |
+| ui, package | after the build, on macOS also after the reference | interface evidence, packages, size and runtime budgets |
+| dashboard | after the tests and references | joins the records and compares them with the baseline |
+
+`scripts/ci-shards.sh` marks a test file as one that starts a program when it names a release program variable, or belongs to `apps/cli` or `packages/terminalhost`. `host-1:programs` means those files of the shard and `host-1:others` the remaining ones. The early jobs point the variables at a path that does not exist, so a test that needs a program and runs too early fails instead of skipping.
+
+In a macOS job, a space separates compiler runs and a plus sign joins shards in one. Compiling dominates the time, and it depends on how many tests one run holds. Measured on macos-15 with an empty store:
+
+| One compiler run over | Tests | Time |
+| --- | --- | --- |
+| one `host` shard | 157 to 232 | 155 to 601 s, the first of a job is the slowest |
+| two `host` shards | 357 and 393 | 485 and 586 s |
+| four `host` shards | 750 | 1180 s |
+| all packages and tools, early part | 5276 | 835 to 1000 s |
+| both desktop shards | 1969 | 395 to 625 s |
+
+The same tests took up to 2 times longer from one run to the next, so compare several runs before regrouping.
+
+### Parity records
+
+A selected native test runs once per platform, in its test shard. The parity comparison reads that same verdict instead of compiling and running the test again. Each compiler run writes `build/evidence/PLATFORM/native-NAME-N.json` and each reference job writes `reference.json`. `scripts/parity-join.sh` joins them.
+
+- Records hold test names, states, counts and digests. Raw output stays on the runner.
+- The join lists every test file of the revision. If one has no run, or two, it stops with an error, so a lost shard cannot shrink the counts.
+- Records of another revision, platform, compiler or reference input are refused.
+- The two scratchpad tests that need PostgreSQL skip in their shard. Their result comes from the reference job.
+
+`./scripts/parity.sh` still measures one platform alone, on one machine.
 
 ## Test selection
 
 `scripts/ci-shards.sh` divides the test files into 16 fixed shards. A selected shard always runs whole.
 
-A push is compared with the last green push of the same branch. A pull request is compared with its base. The selection includes changed packages, every package that depends on them, packages whose source names a changed file, and all tools. Changes to shared files such as `package.lock`, scripts or workflows select every shard. So does any change the script cannot attribute to a package.
+In the fast checks, a pull request is compared with its base and a push to `main` with the last green push. A branch without a pull request starts no check: open a draft to test it. The selection includes changed packages, every package that depends on them, packages whose source names a changed file, and all tools. Changes to shared files such as `package.lock`, scripts or workflows select every shard. So does any change the script cannot attribute to a package.
 
 Most packages depend on `bw`, so changing it selects every shard. `scripts/ci-shards.tsv` places the slowest files to balance the shards. Other files, including new ones, get a shard from a hash of their path.
 
@@ -37,4 +79,4 @@ The cache holds compiled objects and fetched packages. Its key contains the syst
 
 A second cache holds the Ubuntu packages, because the mirror sometimes takes ten minutes. Its key contains the runner image version and the hash of `scripts/linux/install-deps.sh`. `apt` checks each archive against the stored package lists. It verifies the signature of those lists only when it downloads them, so the cache is trusted as much as the runs allowed to save it.
 
-Only daily and manual runs save these caches. Pushes and pull requests only restore them. GitHub also limits a manual run on a branch to that branch's cache. Without a cache the same checks run and take longer.
+Only full runs on `main` and manual runs save these caches. The fast checks only restore them. GitHub also limits a manual run on a branch to that branch's cache. Without a cache the same checks run and take longer.

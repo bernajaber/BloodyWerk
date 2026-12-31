@@ -1,0 +1,152 @@
+/// The client half of RFC 6455 for one toolbox socket. This file only turns
+/// bytes into messages and back. It opens nothing and knows no credential.
+namespace cloudproject
+
+priv const SOCKET_MESSAGE: u64 = 1_048_576
+priv const SOCKET_HEAD: u64 = 16_384
+priv const SOCKET_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+priv const SOCKET_BINARY: u8 = 2
+priv const SOCKET_CLOSE: u8 = 8
+priv const SOCKET_PONG: u8 = 10
+
+priv enum SocketMessage {
+    Text(str)
+    Binary(Vec<u8>)
+    Ping(Vec<u8>)
+    Closed { code: u64, reason: str }
+}
+
+priv struct SocketReader {
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    // The kind and bytes of a message still missing its last frame.
+    kind: u8 = 0
+    parts: Vec<u8> = []
+}
+
+/// The first complete reply head, or nothing while more bytes are needed.
+priv fn socket_head(mut raw: std.bytes.Bytes) -> Option<str> fails { Error } {
+    let end = std.bytes.find(raw.view_of(), 0, raw.len(), b"\r\n\r\n")
+    if end > SOCKET_HEAD { fail failed() }
+    if end == raw.len() { return .None }
+    let head = std.bytes.to_str(raw.view_of()[0..end]) catch { _ => fail failed() }
+    raw.consume(end + 4)
+    .Some(head)
+}
+
+/// A proxy that merely answers 101 must also prove that it read this key.
+/// It may leave out the subprotocol, but never pick one that was not offered.
+priv fn socket_accepted(head: str, nonce: str, offered: Vec<str>) -> bool {
+    let lines = head.split("\r\n")
+    if !lines[0].starts_with("HTTP/1.1 101") { return false }
+    let digest = std.crypto.sha1("$nonce$SOCKET_GUID")
+    let wanted = std.enc.base64_str(digest, .Standard)
+    let upgraded = false
+    let accepted = false
+    for i in 1..lines.len() {
+        let at = lines[i].find(":") ?? return false
+        let name = std.text.ascii_lower_str(lines[i][..at].clone())
+        let value = lines[i][at + 1..].trim()
+        match name {
+            "upgrade" => upgraded = std.text.ascii_lower_str(value) == "websocket"
+            "sec-websocket-accept" => accepted = value == wanted
+            "sec-websocket-protocol" => if !offered.contains(value) { return false }
+            "sec-websocket-extensions" => return false
+            _ => ()
+        }
+    }
+    upgraded && accepted
+}
+
+/// Every client frame is final and masked with a fresh key.
+priv fn socket_frame(mut out: std.bytes.Bytes, kind: u8, data: [u8]) needs { std.sys.Random } fails { Error } {
+    let mask = std.sys.Random.bytes(4) catch { _ => fail failed() }
+    out.push_byte(128 | kind)
+    if data.len() < 126 { out.push_byte(128 | data.len().to_u8()) }
+    else if data.len() < 65536 {
+        out.push_byte(254)
+        out.push_u16_be(data.len().to_u16())
+    } else {
+        out.push_byte(255)
+        out.push_u64_be(data.len())
+    }
+    out.push_bytes(mask)
+    for i in 0..data.len() { out.push_byte(data[i] ^ mask[i % 4]) }
+}
+
+priv fn socket_closed(data: [u8]) -> SocketMessage {
+    if data.len() < 2 { return .Closed { code: 1005, reason: "" } }
+    let code = data[0].to_u64() * 256 + data[1].to_u64()
+    .Closed { code, reason: std.text.from_utf8_lossy(data[2..]) }
+}
+
+/// Take one message. Servers never mask, so a masked or reserved frame means
+/// that the peer is not a WebSocket and nothing after it can be trusted.
+priv fn next_message(mut reader: SocketReader) -> Option<SocketMessage> fails { Error } {
+    loop {
+        let raw = reader.raw.view_of()
+        if raw.len() < 2 { return .None }
+        let kind = raw[0] & 15
+        let last = raw[0] >= 128
+        if (raw[0] & 112) != 0 || raw[1] >= 128 { fail failed() }
+        let size = raw[1].to_u64()
+        let start: u64 = if size == 126 { 4 } else if size == 127 { 10 } else { 2 }
+        if raw.len() < start { return .None }
+        if size >= 126 {
+            size = 0
+            for i in 2..start {
+                if size > SOCKET_MESSAGE { fail too_big() }
+                size = size * 256 + raw[i].to_u64()
+            }
+        }
+        if size + reader.parts.len() > SOCKET_MESSAGE { fail too_big() }
+        let control = kind >= 8
+        if control && (!last || size > 125) { fail failed() }
+        if !control && kind > 2 { fail failed() }
+        // A continuation needs an open message, and a new one needs none.
+        if !control && (kind == 0) != (reader.kind != 0) { fail failed() }
+        if raw.len() < start + size { return .None }
+        let data = raw[start..start + size]
+        if control {
+            let message: Option<SocketMessage> = match kind {
+                8 => .Some(socket_closed(data))
+                9 => .Some(.Ping(data.to_vec()))
+                10 => .None
+                _ => fail failed()
+            }
+            reader.raw.consume(start + size)
+            if message.is_some() { return message }
+            continue
+        }
+        reader.parts.push_bytes(data)
+        if kind != 0 { reader.kind = kind }
+        reader.raw.consume(start + size)
+        if !last { continue }
+        let whole = std.mem.replace<Vec<u8>>(mut reader.parts, [])
+        let text = reader.kind == 1
+        reader.kind = 0
+        if !text { return .Some(.Binary(whole)) }
+        return .Some(.Text(std.text.from_utf8(whole) catch { _ => fail failed() }))
+    }
+}
+
+/// Guest output arrives in arbitrary slices. Hold back a character that is
+/// cut at the end and replace only bytes that can never become one.
+priv fn socket_text(mut carry: Vec<u8>, data: [u8]) -> str {
+    carry.push_bytes(data)
+    let end = carry.len()
+    let back: u64 = 1
+    while back <= 3 && back <= carry.len() {
+        let byte = carry[carry.len() - back]
+        if byte >= 192 {
+            let need: u64 = if byte >= 240 { 4 } else if byte >= 224 { 3 } else { 2 }
+            if need > back { end = carry.len() - back }
+            break
+        }
+        if byte < 128 { break }
+        back += 1
+    }
+    let text = std.text.from_utf8_lossy(carry[0..end])
+    carry = carry.slice(end, carry.len())
+    text
+}
