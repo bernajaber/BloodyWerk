@@ -5,7 +5,8 @@ param()
 . "$PSScriptRoot/common.ps1"
 Assert-WindowsHost
 if ($env:GITHUB_HEAD_REF -or $env:GITHUB_REF -like 'refs/pull/*' -or
-    (($env:GITHUB_ACTIONS -or $env:GITHUB_EVENT_NAME) -and $env:GITHUB_EVENT_NAME -cnotin 'push', 'workflow_dispatch')) {
+    (($env:GITHUB_ACTIONS -or $env:GITHUB_EVENT_NAME) -and $env:GITHUB_EVENT_NAME -cnotin 'push', 'workflow_dispatch' -and
+     !($env:GITHUB_EVENT_NAME -ceq 'schedule' -and $env:GITHUB_REF -ceq 'refs/heads/main'))) {
     throw 'Do not execute the reference runner on pull requests or other unreviewed events.'
 }
 
