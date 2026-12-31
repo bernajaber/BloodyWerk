@@ -45,6 +45,12 @@ check_tree
 if [ "$phase" = inventory ]; then
     ./scripts/ci-shards-test.sh
     ./scripts/parity.sh verify
+    # A call that Windows lacks fails only when code for Windows is generated.
+    # This finds it in a pull request, without a Windows machine or a linker.
+    mkdir -p build
+    windows=$(mktemp -d "$PWD/build/windows.XXXXXXXX")
+    queued_blood build werkcli.main --dev --emit ir --target x86_64-pc-windows-msvc -o "$windows/werk"
+    rm -rf -- "$windows"
     check_tree
     exit 0
 fi
