@@ -1,16 +1,23 @@
-/// The caller supplies a local thread ID, never a filesystem path to capture
-/// or a destination to overwrite. Neither this method nor its reader is an
-/// RPC, a model tool or an implicit turn/shutdown hook.
+/// Keeps a copy of a conversation's files after each finished turn, on
+/// private refs of its own repositories. The registry decides which folders
+/// are read. Neither this operation nor its reader is an RPC or a model tool.
 namespace host
 
-priv fn checkout_entry(cwd: str, path: str, remaining: u64)
-    -> Option<(bool, bool, Vec<u8>)> needs { std.sys.Fs, std.os.Libc } {
-    let .Some(entry) = files.snapshot_entry(cwd, path, remaining) else { return .None }
-    .Some((entry.present, entry.executable, entry.bytes))
+priv struct SnapshotPlace {
+    project: str
+    /// Top folders of the conversation's repositories, each one once.
+    roots: Vec<str>
 }
 
-priv fn snapshot_gate(root: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
-    std.sys.Fs.lock_path_within(std.path.join(root, "thread-snapshots.lock"), std.time.millis(5000)) catch {
+priv fn checkout_entry(cwd: str, path: str, remaining: u64)
+    -> Option<gitops.SnapshotFile> needs { std.sys.Fs, std.os.Libc } {
+    let .Some(entry) = files.snapshot_entry(cwd, path, remaining) else { return .None }
+    let mode = if entry.link { "120000" } else if entry.executable { "100755" } else { "100644" }
+    .Some(gitops.SnapshotFile { present: entry.present, mode: mode.clone(), data: entry.bytes })
+}
+
+priv fn snapshot_gate(root: str, wait: i64 = 5000) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    std.sys.Fs.lock_path_within(std.path.join(root, "thread-snapshots.lock"), std.time.millis(wait)) catch {
         _ => fail problem("Another local snapshot operation is in progress. Try again when it finishes.")
     }
 }
@@ -22,44 +29,95 @@ priv fn snapshot_request(root: str, project: str, thread: str)
         host_id: policy.host_id.clone(), history_bytes: policy.history_bytes }
 }
 
-priv fn local_thread_snapshot(home: Home, id: str, action: gitops.SnapshotAction,
-    max_history: u64 = gitops.MAX_SNAPSHOT_HISTORY, max_capture: u64 = gitops.MAX_SNAPSHOT_BYTES)
-    -> str needs { Services } fails { Problem } {
+priv fn repository_roots(folders: Vec<str>) -> Vec<str> needs { Services } {
+    let roots: Vec<str> = []
+    for folder in folders {
+        let top = gitops.repository_root(folder)
+        if !top.is_empty() && !roots.contains(top) { roots.push(top) }
+    }
+    roots
+}
+
+priv fn snapshot_place(home: Home, id: str) -> SnapshotPlace needs { Services } fails { Problem } {
     if std.os.windows() || !identifier(id) || !bw.local_path(home.root) || home.root == "/" {
         fail problem("Snapshots require a local profile and thread.")
     }
+    let found = unwrap(workspace.snapshot_folders(home.root, id))?
+    let folders = std.json.decode<Vec<str>>(bw.raw(found, "folders")) catch {
+        std.json.Bad { .. } => fail problem("Cannot verify the conversation's folders.")
+    }
+    SnapshotPlace { project: bw.text(found, "projectId"), roots: repository_roots(folders) }
+}
+
+/// Read first, with nothing locked. The gate covers only the short step that
+/// moves the refs, together with a check that the conversation still exists.
+priv fn take_snapshot(home: Home, id: str) -> Vec<str> needs { Services } fails { Problem } {
+    let where = snapshot_place(home, id)?
+    if where.roots.is_empty() { return [] }
+    let request = snapshot_request(home.root, where.project, id)?
+    request.excludes = gitops.personal_excludes(where.roots[0])
+    let prepared = gitops.prepare_snapshot(home.root, where.roots, request) { cwd, rel, remaining =>
+        checkout_entry(cwd, rel, remaining)
+    }
+    let gate = snapshot_gate(home.root, 60_000)?
+    defer std.sys.Fs.Lock.release(move gate)
+    let now = snapshot_place(home, id)?
+    if now.project != where.project || now.roots != where.roots { fail problem("The conversation moved during its snapshot.") }
+    let saved = unwrap(gitops.save_snapshot(home.root, prepared, request))?
+    let notes = std.json.decode<Vec<str>>(saved) catch { std.json.Bad { .. } => fail problem("Invalid snapshot result.") }
+    for skipped in prepared.skipped { notes.push(skipped.clone()) }
+    notes
+}
+
+/// One at a time for each conversation. The next one waits, so an older state
+/// of the files is never saved over a newer one. A failure is noted and never
+/// reaches the turn.
+priv fn snapshot_after_turn(home: Home, id: str) needs { Services } {
+    let notes = try {
+        std.sys.Fs.make_dir_all(std.path.join(home.root, "turns")) catch { _ => fail problem("Could not open the local turn directory.") }
+        let turn = std.sys.Fs.lock_path_within(turn_path(home.root, id, "snapshot"), std.time.millis(600_000)) catch {
+            _ => fail problem("An earlier snapshot of this conversation is still running.")
+        }
+        defer std.sys.Fs.Lock.release(move turn)
+        take_snapshot(home, id)?
+    }
+    match notes {
+        .Ok(skipped) => for note in skipped { git_notice(home, "threadSnapshot", note) }
+        // A conversation deleted in the meantime has nothing left to save.
+        .Err(Problem { message }) => if message != "Thread not found." { git_notice(home, "threadSnapshot", message) }
+    }
+}
+
+/// A turn waiting for an approval has not finished. The command line's own
+/// process outlives the window, so closing the app cannot lose the copy.
+priv fn request_snapshot(home: Home, id: str) needs { Services } {
+    if std.os.windows() || !identifier(id) || (std.sys.Fs.exists(pause_file(home, id)) ?? true) { return }
+    let folders = bw.raw(unwrap(workspace.snapshot_folders(home.root, id)) ?? "null", "folders")
+    if folders == "null" || folders == "[]" { return }
+    let binary = std.path.file_name(std.sys.Process.self_path() ?? "") ?? ""
+    if binary == "werk" || binary == "werkcli" || binary == "bloodywerk" {
+        let job = "{\"kind\":\"thread-snapshot\",\"threadId\":${bw.q(id)},\"id\":${bw.q(bw.id())}}"
+        if (try launch_worker(home, job)).is_ok() { return }
+    }
+    snapshot_after_turn(home, id)
+}
+
+priv fn snapshot_worker(home: Home, thread: str) -> u8 needs { Services } {
+    snapshot_after_turn(home, thread)
+    0
+}
+
+priv fn local_thread_snapshot(home: Home, id: str, action: gitops.SnapshotAction,
+    max_history: u64 = gitops.MAX_SNAPSHOT_HISTORY, max_capture: u64 = gitops.MAX_SNAPSHOT_BYTES)
+    -> str needs { Services } fails { Problem } {
     let gate = snapshot_gate(home.root)?
     defer std.sys.Fs.Lock.release(move gate)
-    let ref = bw.q(id)
-    let where = bound_git(home, ref)?
-    let lock = git_lock(where, 5000)?
-    defer run_git_wake(where)
-    defer std.sys.Fs.Lock.release(move lock)
-    verify_binding(where, ref)?
-    let session = selected_session(home, id)?
-    if bw.text(session, "placement") != "local" || bw.text(session, "projectId") != where.project ||
-        bw.text(session, "worktreeId") != where.tree {
-        fail problem("The snapshot thread is no longer in this local checkout.")
-    }
-    let project = unwrap(workspace.local_project(home.root, where.project))?
-    let sources = bw.items(bw.raw(project, "sources"))
-    if sources.len() != 1 || bw.text(sources[0], "kind") != "folder" ||
-        bw.text(sources[0], "path") != where.local.cwd {
-        fail problem("Snapshots require a single registered local repository.")
-    }
-    require_released(where)?
-    let view = git_view(where, false)?
-    let busy = if where.tree.is_empty() { !view.local_busy.is_empty() } else { !view.tree_busy.is_empty() }
-    if busy { fail problem("Finish the active turns before using this checkout's snapshots.") }
-    let path = if where.tree.is_empty() { where.local.cwd.clone() } else { view.linked.clone() }
-    if path.is_empty() || folder_for(home, ref)? != path ||
-        bw.unquote(unwrap(gitops.primary_folder(where.local.cwd))?) != where.local.cwd {
-        fail problem("Snapshots require a registered local repository root.")
-    }
+    let where = snapshot_place(home, id)?
+    if where.roots.len() != 1 { fail problem("This operation needs a conversation with one local repository.") }
     let request = snapshot_request(home.root, where.project, id)?
     request.history_bytes = std.num.min(max_history, request.history_bytes)
     request.capture_bytes = std.num.min(max_capture, request.capture_bytes)
-    let result = gitops.thread_snapshot_with(git_location(at_home(home.root, path)), request, action) { cwd, rel, remaining =>
+    let result = gitops.thread_snapshot_with(git_location(at_home(home.root, where.roots[0])), request, action) { cwd, rel, remaining =>
         checkout_entry(cwd, rel, remaining)
     }
     unwrap(result)?
