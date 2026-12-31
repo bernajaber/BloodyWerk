@@ -6,6 +6,9 @@ namespace platform
 
 priv const TREE_LIMIT: u64 = 20_000
 priv const CLOSE_WAIT: u64 = 60_000
+priv const QUIET_WAIT: u64 = 10_000
+priv const START_WAIT: u64 = 60_000
+priv const HOLDER: str = ".bloodywerk-update-"
 
 @derive(std.Json)
 priv struct InstallTicket {
@@ -19,6 +22,29 @@ priv struct InstallTicket {
     device: u64
     inode: u64
     keep: bool
+    previous: str = VERSION
+}
+
+/// A program of this folder that is neither the asking window nor something
+/// that this window started.
+priv struct AppProcess { name: str, args: Vec<str> = [] }
+
+/// Terminals and short helpers of this package keep working on their open
+/// file. Anything else would lose the folder that it runs from.
+priv fn blocking_program(list: Vec<AppProcess>) -> str {
+    for item in list {
+        let first = if item.args.is_empty() { "" } else { item.args[0].clone() }
+        let second = if item.args.len() < 2 { "" } else { item.args[1].clone() }
+        match item.name {
+            "BloodyWerk" => return "Another BloodyWerk window is open. Close it, then restart to update."
+            "bloodywerk-server" | "bloodywerk-web" => return "The BloodyWerk server is running from this app. Stop it, then restart to update."
+            "werk" => if first != "rpc" || !second.starts_with("platform") {
+                return "BloodyWerk is still working outside this window. Wait for it to finish, then restart to update."
+            }
+            _ => {}
+        }
+    }
+    ""
 }
 
 /// The operating system boundary of an installation. Tests replace it.
@@ -27,6 +53,8 @@ priv service PackageTools {
     // The desktop of this copy that started the current worker.
     fn desktop(target: str) -> u64 fails { Error }
     fn alive(target: str, pid: u64) -> bool
+    // Programs of this copy, without the caller and what `owner` started.
+    fn others(target: str, owner: u64) -> Vec<AppProcess>
     fn finish(target: str, id: str) fails { Error }
     fn open(target: str) fails { Error }
 }
@@ -47,6 +75,27 @@ priv fn tree_files(root: str, at: str, mut files: Vec<str>, strict: bool) needs 
     }
 }
 
+/// The swap must not reach the disk before the files that it points at.
+priv fn flush_tree(root: str, files: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    let folders: Vec<str> = [root.clone()]
+    for name in files {
+        let path = "$root/$name"
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => fail storage() }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable) catch { std.sys.IoError { .. } => fail storage() }
+        let folder = std.path.parent(path) ?? root.clone()
+        while folder.len() > root.len() && !folders.contains(folder) {
+            folders.push(folder.clone())
+            folder = std.path.parent(folder) ?? root.clone()
+        }
+    }
+    for folder in folders { flush_dir(folder)? }
+}
+
+priv fn flush_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => fail storage() }
+}
+
 /// Return the private sibling with the unpacked and checked copy.
 priv fn prepare_app(app: InstalledApp, payload: UpdatePayload) -> InstallTicket
     needs { std.sys.Fs, std.sys.Random, PackageTools } fails { Error } {
@@ -55,7 +104,7 @@ priv fn prepare_app(app: InstalledApp, payload: UpdatePayload) -> InstallTicket
     let current = std.sys.Fs.lstat(app.target) catch { std.sys.IoError { .. } => fail storage() }
     let parent = std.path.parent(app.target) ?? fail invalid()
     if current.kind != .Dir || !linux_layout(app.target) { fail problem("The application folder changed.") }
-    let holder = std.path.join(parent, ".bloodywerk-update-${new_id()?}")
+    let holder = std.path.join(parent, "$HOLDER${new_id()?}")
     // Creating the sibling also tests the permissions that the swap needs.
     std.sys.Fs.create_dir_mode(holder, 0o700) catch { std.sys.IoError { .. } => {
         fail problem("BloodyWerk cannot write to the folder that contains the app.")
@@ -64,9 +113,10 @@ priv fn prepare_app(app: InstalledApp, payload: UpdatePayload) -> InstallTicket
     PackageTools.unpack(payload.downloaded, holder)?
     let fresh = app.package.replace(".tar.gz", "")
     let top = std.sys.Fs.list(holder) catch { std.sys.IoError { .. } => fail storage() }
-    if top.len() != 1 || top[0].name != fresh || !linux_layout("$holder/$fresh") { fail problem("The package has an unexpected layout.") }
+    if top.len() != 1 || top[0].name != fresh || !package_layout("$holder/$fresh") { fail problem("The package has an unexpected layout.") }
     let next: Vec<str> = []
     tree_files("$holder/$fresh", "", mut next, true)?
+    flush_tree("$holder/$fresh", next)?
     let known = Set.new<str>()
     for name in next { let _ = known.insert(name.clone()) }
     let old: Vec<str> = []
@@ -85,16 +135,29 @@ priv fn same_folder(path: str, ticket: InstallTicket) -> bool needs { std.sys.Fs
     info.kind == .Dir && info.dev == ticket.device && info.inode == ticket.inode
 }
 
+/// Exchange the folders and open the new copy, or put the old one back.
 priv fn swap_app(ticket: InstallTicket) needs { std.sys.Fs, PackageTools } fails { Error } {
     let fresh = "${ticket.holder}/${ticket.fresh}"
-    if !same_folder(ticket.target, ticket) || !linux_layout(fresh) { fail problem("The application folder changed.") }
+    if !same_folder(ticket.target, ticket) || !package_layout(fresh) { fail problem("The application folder changed.") }
     std.sys.Fs.exchange(fresh, ticket.target) catch { std.sys.IoError { .. } => fail problem("Could not replace the application folder.") }
+    flush_dir(std.path.parent(ticket.target) ?? "/") ?? ()
     PackageTools.open(ticket.target) catch { Error { .. } => {
-        if !same_folder(fresh, ticket) || (try std.sys.Fs.exchange(fresh, ticket.target)).is_err() {
-            fail problem("The new version did not open. The previous one is in $fresh.")
-        }
+        swap_back(ticket)?
         fail problem("The new version did not open. The previous one was restored.")
     } }
+}
+
+priv fn swap_back(ticket: InstallTicket) needs { std.sys.Fs } fails { Error } {
+    let old = "${ticket.holder}/${ticket.fresh}"
+    if !same_folder(old, ticket) || (try std.sys.Fs.exchange(old, ticket.target)).is_err() {
+        fail problem("The new version did not open. The previous one is in $old.")
+    }
+}
+
+/// The window can still call the installation off while it is open.
+priv fn still_wanted(dir: str, ticket: InstallTicket) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let request = saved_restart("$dir/manual-update.json", bw.now(), ticket.target) ?? return true
+    request is .Some(item) && item.status == "installing" && item.ticket == ticket.id
 }
 
 /// Only the worker that holds the random ticket gets here. It never signals
@@ -104,36 +167,116 @@ priv fn finish_update(root: str, id: str, wait: u64 = CLOSE_WAIT) -> str needs {
     let path = "$dir/update-install.json"
     let guard = lock(path)?
     defer std.sys.Fs.Lock.release(move guard)
-    let raw = load_json(path, "", 16384)?
-    let ticket = std.json.decode<InstallTicket>(raw) catch { std.json.Bad { .. } => fail corrupt() }
+    let ticket = saved_ticket(path) ?? fail corrupt()
     if !valid_uuid(id) || ticket.id != id || version_parts(ticket.version).is_none() { fail problem("This update was already handled.") }
     // One use. A repeated or interrupted worker cannot swap twice.
     std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail storage() }
     let until = std.sys.Clock.now() + wait * 1_000_000
-    while PackageTools.alive(ticket.target, ticket.owner) {
-        if std.sys.Clock.now() >= until {
+    loop {
+        let open = PackageTools.alive(ticket.target, ticket.owner)
+        // Read this after the check above, so a late cancellation counts.
+        if !still_wanted(dir, ticket) {
             std.sys.Fs.remove_tree(ticket.holder) ?? ()
+            if !open { PackageTools.open(ticket.target) ?? () }
+            return "null"
+        }
+        if !open { break }
+        if std.sys.Clock.now() >= until {
             end_install(dir, "BloodyWerk did not close, so the update was not installed.")
+            std.sys.Fs.remove_tree(ticket.holder) ?? ()
             return "null"
         }
         std.sys.Clock.sleep(std.time.millis(100))
     }
-    swap_app(ticket) catch { Error { message } => {
+    install_ticket(dir, ticket, std.num.min(wait, QUIET_WAIT)) catch { Error { message } => {
+        // The old copy must not read a request that asks it to close again.
+        end_install(dir, message)
+        std.sys.Fs.remove("$dir/$PREVIOUS") ?? ()
         if same_folder(ticket.target, ticket) {
             std.sys.Fs.remove_tree(ticket.holder) ?? ()
             PackageTools.open(ticket.target) ?? ()
         }
-        end_install(dir, message)
         return "null"
     } }
-    let old = "${ticket.holder}/${ticket.fresh}"
-    if ticket.keep {
-        let spare = "${ticket.target}-$VERSION"
-        if !(std.sys.Fs.exists(spare) ?? true) && (try std.sys.Fs.rename(old, spare)).is_ok() { std.sys.Fs.remove(ticket.holder) ?? () }
-    } else { std.sys.Fs.remove_tree(ticket.holder) ?? () }
-    for name in ["update-ready.json", "update-progress.json", "update-problem.json", "manual-update.json"] { std.sys.Fs.remove("$dir/$name") ?? () }
+    for name in ["update-ready.json", "update-progress.json", "update-problem.json"] { std.sys.Fs.remove("$dir/$name") ?? () }
     sweep_updates(dir, "")
     "null"
+}
+
+priv const PREVIOUS: str = "update-previous.json"
+
+/// Swap once nothing else runs from the folder, then keep the old copy until
+/// the new one has answered for itself.
+priv fn install_ticket(dir: str, ticket: InstallTicket, quiet: u64) needs { std.sys.Fs, std.sys.Clock, PackageTools } fails { Error } {
+    let until = std.sys.Clock.now() + quiet * 1_000_000
+    loop {
+        let blocked = blocking_program(PackageTools.others(ticket.target, 0))
+        if blocked.is_empty() { break }
+        if std.sys.Clock.now() >= until { fail problem(blocked) }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    std.sys.Fs.remove("$dir/manual-update.json") ?? ()
+    save_json("$dir/$PREVIOUS", std.json.encode(ticket))?
+    swap_app(ticket)?
+    if !new_copy_started(dir, ticket) {
+        swap_back(ticket)?
+        fail problem("The new version closed while it was opening. The previous one was restored.")
+    }
+}
+
+priv fn started(dir: str, ticket: InstallTicket) -> bool needs { std.sys.Fs } {
+    !(saved_ticket("$dir/$PREVIOUS") is .Some(kept) && kept.id == ticket.id)
+}
+
+/// The new copy says that it works through `settle_previous`. One that is
+/// still open after a minute keeps running, and the old folder stays.
+priv fn new_copy_started(dir: str, ticket: InstallTicket) -> bool needs { std.sys.Fs, std.sys.Clock, PackageTools } {
+    let begin = std.sys.Clock.now()
+    let seen = false
+    while std.sys.Clock.now() < begin + START_WAIT * 1_000_000 {
+        let open = false
+        for item in PackageTools.others(ticket.target, 0) { if item.name == "BloodyWerk" { open = true } }
+        // Its answer may arrive just before it closes.
+        if started(dir, ticket) { return true }
+        if seen && !open { return false }
+        if open { seen = true }
+        else if std.sys.Clock.now() >= begin + QUIET_WAIT * 1_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    true
+}
+
+priv fn saved_ticket(path: str) -> Option<InstallTicket> needs { std.sys.Fs } {
+    let ticket = std.json.decode<InstallTicket>(load_json(path, "", 16384) ?? "") ?? return .None
+    // A path from this file is removed later. It has to be the private
+    // sibling that `prepare_app` makes.
+    let name = std.path.file_name(ticket.holder) ?? ""
+    if !name.starts_with(HOLDER) || !valid_uuid(name[HOLDER.len()..]) || ticket.fresh.is_empty() || ticket.fresh.contains("/") || ticket.fresh == ".." ||
+        (std.path.parent(ticket.holder) ?? "") != (std.path.parent(ticket.target) ?? "/") { return .None }
+    .Some(ticket)
+}
+
+/// The first answer of the new copy. Renaming the record first tells the
+/// waiting worker, which then never swaps back to a folder that is going.
+priv fn settle_previous(dir: str, target: str, version: str = VERSION) needs { std.sys.Fs } {
+    let old = "$dir/update-old.json"
+    if saved_ticket("$dir/$PREVIOUS") is .Some(ticket) && ticket.target == target && ticket.version == version {
+        std.sys.Fs.rename("$dir/$PREVIOUS", old) ?? ()
+    }
+    let .Some(ticket) = saved_ticket(old) else { return }
+    if ticket.target != target { return }
+    let folder = "${ticket.holder}/${ticket.fresh}"
+    if ticket.keep && same_folder(folder, ticket) {
+        let spare = "${ticket.target}-${ticket.previous}"
+        if version_parts(ticket.previous).is_none() || (std.sys.Fs.exists(spare) ?? true) ||
+            (try std.sys.Fs.rename(folder, spare)).is_err() {
+            // The files of the person stay in the private folder.
+            std.sys.Fs.remove(old) ?? ()
+            return
+        }
+    }
+    std.sys.Fs.remove_tree(ticket.holder) ?? ()
+    std.sys.Fs.remove(old) ?? ()
 }
 
 /// The downloaded package stays ready, so the person can try again.
@@ -155,19 +298,28 @@ priv layer NativePackages: PackageTools needs { std.sys.Fs, std.sys.Process, std
     fn unpack(archive: str, into: str) fails { Error } { untar(archive, into)? }
 
     fn desktop(target: str) -> u64 fails { Error } {
-        let status = std.sys.Fs.read_text("/proc/self/status") catch { _ => fail problem("Could not identify the running app.") }
-        for line in status.lines() {
-            if !line.starts_with("PPid:") { continue }
-            let pid = std.num.parse_u64(line[5..].trim()) ?? 0
-            let program = std.sys.Fs.read_link("/proc/$pid/exe") ?? ""
-            if pid >= 2 && program == "$target/bin/BloodyWerk" { return pid }
-        }
+        let pid = parent_process(std.sys.Process.pid().to_u64())
+        let program = std.sys.Fs.read_link("/proc/$pid/exe") ?? ""
+        if pid >= 2 && program == "$target/bin/BloodyWerk" { return pid }
         fail problem("Restart the update from the BloodyWerk window.")
     }
 
     // A closed process that nobody has collected yet has no program, and a
     // process that got the same number later has another one.
     fn alive(target: str, pid: u64) -> bool { (std.sys.Fs.read_link("/proc/$pid/exe") ?? "") == "$target/bin/BloodyWerk" }
+
+    fn others(target: str, owner: u64) -> Vec<AppProcess> {
+        let found: Vec<AppProcess> = []
+        let own = std.sys.Process.pid().to_u64()
+        for item in std.sys.Fs.list("/proc") ?? [] {
+            let pid = std.num.parse_u64(item.name) ?? continue
+            let program = std.sys.Fs.read_link("/proc/$pid/exe") ?? continue
+            if pid == own || !program.starts_with("$target/bin/") || (owner != 0 && started_by(pid, owner)) { continue }
+            let args = (std.sys.Fs.read_text("/proc/$pid/cmdline") ?? "").split("\0")
+            found.push(AppProcess { name: std.path.file_name(program) ?? "", args: args.slice(1, std.num.min<u64>(args.len(), 3)) })
+        }
+        found
+    }
 
     fn finish(target: str, id: str) fails { Error } {
         // Inherit the desktop's own environment. The new copy opens with it.
@@ -181,6 +333,22 @@ priv layer NativePackages: PackageTools needs { std.sys.Fs, std.sys.Process, std
         cmd.cwd = std.sys.home_dir() ?? "/"
         launch_gui(cmd)?
     }
+}
+
+priv fn parent_process(pid: u64) -> u64 needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/$pid/status") ?? ""
+    for line in status.lines() { if line.starts_with("PPid:") { return std.num.parse_u64(line[5..].trim()) ?? 0 } }
+    0
+}
+
+priv fn started_by(pid: u64, owner: u64) -> bool needs { std.sys.Fs } {
+    let at = pid
+    for _ in 0..64 {
+        if at == owner { return true }
+        if at < 2 { return false }
+        at = parent_process(at)
+    }
+    false
 }
 
 /// An ordinary start leaves a stopped turn alone. This one says that the app

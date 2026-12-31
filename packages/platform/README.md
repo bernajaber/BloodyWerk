@@ -118,17 +118,19 @@ The extracted Linux package replaces itself like Werk's AppImage does. A source 
 
 1. The desktop checks GitHub 15 seconds after it starts, every 30 minutes and when **Updates** opens. A newer release needs `BloodyWerk-linux-<arch>.tar.gz` and its `.sha256` file, both complete on the same tag.
 2. A detached worker downloads the package to `platform/updates`. The desktop shows the progress. The package stays ready after a restart or a failed newer transfer.
-3. Nothing is unpacked or installed before the person chooses **Restart** or **Restart when done**. The second waits for the same ten quiet seconds as a manual request, without the one-hour limit. **Cancel** stops it. Unsent or unsaved text in the window needs its own answer, and holds a waiting restart.
-4. The host hashes the package again and unpacks it into a private folder beside the app. It checks the layout, then hands a one-use ticket to a second worker. The desktop closes, the worker exchanges the two folders atomically and opens the app. Running turns [continue](../host/restart_resume.blood) after the restart.
+3. Nothing is unpacked or installed before the person chooses **Restart** or **Restart when done**. The second waits for the same ten quiet seconds as a manual request, without the one-hour limit. **Cancel** stops it. Unsent or unsaved text in the window needs its own answer, and holds a waiting restart. The answer covers only the text that was there. Text typed later asks again, also while the host unpacks.
+4. The host hashes the package again and unpacks it into a private folder beside the app. It checks the layout, then hands a one-use ticket to a second worker. The files reach the disk first. The desktop closes, the worker exchanges the two folders atomically and opens the app. Running turns [continue](../host/restart_resume.blood) after the restart.
+5. The old folder stays beside the app as `.bloodywerk-update-<id>` until the new copy answers its first update call. If the new copy closes before that, the worker puts the old one back.
 
 | Risk | Control |
 | --- | --- |
 | Another origin | Fixed addresses for the release list and the files. One redirect at a time, only to GitHub's two file storage hosts, only over HTTPS. No RPC argument, setting, environment variable or release note selects an address. |
 | Changed or partial file | The published SHA-256, GitHub's own digest when it lists one, and the published size must all match. The host repeats the check before it unpacks. |
 | Older version | Only a higher stable version than the running one. |
-| Unexpected contents | Exactly the package's folders and programs. Regular files only, no links, no special permission bits and no files that others can write. |
-| Wrong target | Only the folder that contains the running `werk`, and only for a request from the desktop inside it. |
-| Failure during the swap | An atomic exchange. If the new copy does not open, the worker restores and opens the old one. If the desktop stays open for a minute, nothing changes. The worker never signals a process. |
+| Unexpected contents | One folder with the desktop and the `werk` program. A later version may add files. Regular files only, no links, no special permission bits and no files that others can write. |
+| Wrong target | Only the folder that contains the running `werk`, and only for a request from the desktop inside it. Other copies that share the data folder ignore that request. |
+| Programs that still run | A second window, a server or background work from the same folder stops the update with a message, before the window closes and again before the swap. Terminals keep working on their open file. |
+| Failure during the swap | An atomic exchange. If the new copy does not open or closes while it opens, the worker restores and opens the old one. If the desktop stays open for a minute, nothing changes. The worker never signals a process. |
 | Files of the person | If the old folder holds a file that the new package lacks, it stays beside the app as `<name>-<version>`. |
 
 The checksum and the package come from the same release, as in Werk's Linux build. They detect damage and a replaced file in storage. They do not protect against someone who can publish releases in the repository. A publisher signature would.
