@@ -26,6 +26,7 @@ plano = json.load(open(acoes))
 json.dump({**plano["janela"], "maximized": False}, open(f"{tmp}/perfil/window-bounds.json", "w"))
 def ent(*a): return subprocess.run([entrada, *map(str, a)], capture_output=True, text=True).stdout
 log = open(f"{saida}/app.log", "w")
+print(ent('tela'))
 app = subprocess.Popen([f"{binarios}/BloodyWerk", "--project", projeto], env=env, cwd=projeto, stdout=log, stderr=log); filhos.append(app)
 marcas = {}
 try:
@@ -36,8 +37,8 @@ try:
     inicio = time.time()
     for i, ac in enumerate(plano["acoes"]):
         if "marca" in ac: marcas[ac["marca"]] = round(time.time() - inicio, 3)
-        for k in ("clicar", "mover"):
-            if k in ac: ent(k, *ac[k])
+        for k in ("clicar", "mover", "clicar_em", "mover_em"):
+            if k in ac: print(ent(k, *ac[k]).strip())
         if "digitar" in ac: ent("digitar", ac["digitar"])
         if "tecla" in ac: ent("tecla", ac["tecla"])
         if "respostas" in ac:
@@ -45,7 +46,8 @@ try:
             while sum(1 for l in open(reg) if json.loads(l)["pedido"].get("tools")) < ac["respostas"] and time.time() < fim: time.sleep(0.1)
         time.sleep(ac.get("pausa", 0.5))
         if ac.get("foto"):
-            subprocess.run(["screencapture", "-x", f"{saida}/{i:02}.png"]); print(i, ent("janelas"))
+            subprocess.run(["screencapture", "-x", f"{saida}/{i:02}.png"]); print(i, ent('janelas') if i == 0 else '')
+        if ac.get('arvore'): print(ent('arvore', ac['arvore'])[:9000])
         if app.poll() is not None: raise SystemExit("O aplicativo fechou.")
     marcas["fim"] = round(time.time() - inicio, 3)
     if video: video.wait(plano["segundos"] + 60); marcas["fim_do_video"] = round(time.time() - inicio, 3)
