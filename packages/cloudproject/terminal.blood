@@ -1,0 +1,242 @@
+/// One interactive shell on a machine the caller created directly. A socket to
+/// the guest's toolbox carries keys and output. Size changes and the end of a
+/// shell are ordinary requests. The session name is ours and stays private.
+namespace cloudproject
+
+priv const KEEPALIVE_NS: u64 = 20_000_000_000
+priv const CONNECT_NS: u64 = 15_000_000_000
+priv const TYPED_LIMIT: u64 = 1_048_576
+
+pub struct ShellOptions {
+    priv cwd: str
+    priv cols: u64
+    priv rows: u64
+    priv env: str
+}
+
+/// Enough to resize or end a shell without holding its socket.
+pub struct ShellRoute {
+    priv guest: Guest
+    priv session: str
+}
+
+pub struct Terminal {
+    pub route: ShellRoute
+    priv link: u64
+    priv reader: SocketReader = SocketReader {}
+    priv carry: Vec<u8> = []
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv ping_at: u64 = 0
+    priv early: str = ""
+    priv ended: Option<ShellEnd> = .None
+}
+
+/// `clean` means that the guest itself reported the end. After a lost
+/// connection the shell may still run and has to be ended by request.
+@derive(Copy)
+pub struct ShellEnd {
+    pub code: i32
+    pub clean: bool
+}
+
+pub struct ShellNews {
+    pub text: str = ""
+    pub end: Option<ShellEnd> = .None
+}
+
+priv fn terminal_size(cols: u64, rows: u64) -> bool { cols >= 1 && cols <= 2000 && rows >= 1 && rows <= 1000 }
+
+/// The names reach the caller's own shell and nothing else. The bound keeps
+/// them inside one request header.
+priv fn terminal_env(raw: str) -> bool {
+    if raw.len() > 8192 || !raw.starts_with("{") || !bw.unique_json(raw) { return false }
+    let names = bw.keys(raw)
+    if names.len() > 64 { return false }
+    for name in names {
+        if name.is_empty() || name.len() > 128 || std.text.is_ascii_digit(name.byte(0)) { return false }
+        for i in 0..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return false } }
+        let value = bw.raw(raw, name)
+        if !value.starts_with("\"") || bw.unquote(value).contains("\0") { return false }
+    }
+    true
+}
+
+pub fn valid_size(raw: str) -> Option<(u64, u64)> {
+    let cols = std.json.decode<u64>(bw.raw(raw, "cols")) ?? 0
+    let rows = std.json.decode<u64>(bw.raw(raw, "rows")) ?? 0
+    if terminal_size(cols, rows) { .Some((cols, rows)) } else { .None }
+}
+
+pub fn shell_options(raw: str) -> ShellOptions fails { Error } {
+    if !fields(raw, ["cwd", "cols", "rows", "env"]) { fail invalid() }
+    let cwd = bw.text(raw, "cwd")
+    let .Some((cols, rows)) = valid_size(raw) else { fail invalid() }
+    let env = if bw.keys(raw).contains("env") { bw.raw(raw, "env") } else { "{}" }
+    if !guest_path(cwd) || !terminal_env(env) { fail invalid() }
+    ShellOptions { cwd, cols, rows, env }
+}
+
+priv fn terminal_slow() -> Error { problem(504, "CLOUD_TERMINAL", "The machine's shell didn't answer in time.") }
+priv fn terminal_refused() -> Error { problem(502, "CLOUD_TERMINAL", "The machine refused the shell.") }
+priv fn terminal_failed() -> Error { problem(502, "CLOUD_TERMINAL", "The machine's shell couldn't start.") }
+
+priv fn control_message(text: str) -> bool {
+    text.starts_with("{") && text.len() <= 4096 && bw.unique_json(text) && bw.text(text, "type") == "control"
+}
+
+priv fn exit_code(raw: str, fallback: i32) -> i32 { std.json.decode<i32>(bw.raw(raw, "exitCode")) ?? fallback }
+
+/// Apply every whole message that has arrived. Before the guest acknowledged
+/// the shell nothing counts as its output or its exit.
+priv fn read_messages(mut term: Terminal, mut text: str) -> bool needs { std.sys.Random } fails { Error } {
+    let connected = false
+    while term.ended.is_none() {
+        let .Some(message) = next_message(mut term.reader)? else { break }
+        match message {
+            .Ping(data) => socket_frame(mut term.out, SOCKET_PONG, data)?
+            .Binary(data) => text.push(socket_text(mut term.carry, data))
+            .Text(data) => {
+                if !control_message(data) { text.push(data); continue }
+                match bw.text(data, "status") {
+                    "connected" => connected = true
+                    "exited" => term.ended = .Some(ShellEnd { code: exit_code(data, 0), clean: true })
+                    "error" => fail terminal_failed()
+                    _ => ()
+                }
+            }
+            .Closed { code, reason } => {
+                let normal = code == 1000
+                let fallback: i32 = if normal { 0 } else { -1 }
+                let clean = normal || (reason.starts_with("{") && bw.raw(reason, "exitCode") != "null")
+                let status = if reason.starts_with("{") && bw.unique_json(reason) { exit_code(reason, fallback) } else { fallback }
+                term.ended = .Some(ShellEnd { code: status, clean })
+            }
+        }
+    }
+    connected
+}
+
+priv fn receive_all(mut term: Terminal) -> bool needs { Wire } fails { Error } {
+    // One busy shell must not keep the others waiting.
+    for _ in 0..8 {
+        match Wire.receive(term.link)? {
+            .Waiting => return true
+            .Gone => return false
+            .Bytes(data) => term.reader.raw.push_bytes(data)
+        }
+    }
+    true
+}
+
+priv fn send_waiting(mut term: Terminal) needs { Wire } fails { Error } {
+    while term.out.len() > 0 {
+        let n = Wire.transmit(term.link, term.out.view_of())?
+        if n == 0 { return }
+        term.out.consume(n)
+    }
+}
+
+priv fn connect_shell(mut term: Terminal, upgrade: Upgrade) needs { Lifecycle, std.sys.Random } fails { Error } {
+    let end = std.sys.Clock.now().saturating_add(CONNECT_NS)
+    let upgraded = false
+    while true {
+        checkpoint()?
+        let open = receive_all(mut term)?
+        if !upgraded {
+            if socket_head(mut term.reader.raw)? is .Some(head) {
+                if !socket_accepted(head, upgrade.nonce, upgrade_protocols(upgrade)) { fail terminal_refused() }
+                upgraded = true
+            }
+        }
+        if upgraded {
+            let early = ""
+            let connected = read_messages(mut term, mut early)?
+            term.early.push(early)
+            if connected { return }
+            if term.ended.is_some() { fail terminal_refused() }
+            send_waiting(mut term)?
+        }
+        if !open { fail terminal_unreachable() }
+        if std.sys.Clock.now() >= end { fail terminal_slow() }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Wake and verify the caller's machine, check the folder, then start a login
+/// shell there. A failed start leaves neither a socket nor a shell behind.
+pub fn open_terminal(lease: Lease, options: ShellOptions) -> Terminal needs { Access } fails { Error } {
+    if !lease.project.is_empty() { fail denied() }
+    let guest = start(lease)?
+    checkpoint()?
+    if GuestOps.run(guest, .CheckDirectory, options.cwd, [options.cwd.clone()])?.code != 0 { fail direct_missing() }
+    let key = std.sys.Random.bytes(16) catch { _ => fail failed() }
+    let upgrade = Upgrade {
+        base: guest.base.clone(), guest: guest.id.clone(), session: "werk-${opaque()?}", cwd: options.cwd.clone(),
+        cols: options.cols, rows: options.rows, env: options.env.clone(), nonce: std.enc.base64_str(key, .Standard)
+    }
+    let link = Wire.dial(upgrade)?
+    let term = Terminal { link, route: ShellRoute { guest, session: upgrade.session.clone() } }
+    let opened = try connect_shell(mut term, upgrade)
+    if opened is .Err(err) {
+        Wire.hang_up(link)
+        let _ = end_shell(term.route)
+        fail err
+    }
+    term.ping_at = std.sys.Clock.now().saturating_add(KEEPALIVE_NS)
+    term
+}
+
+/// Queue keys for the guest. False means that the shell does not keep up.
+pub fn Terminal.type_in(mut term: Terminal, data: str) -> bool needs { std.sys.Random } {
+    if term.ended.is_some() || data.is_empty() { return true }
+    if term.out.len() + data.len() > TYPED_LIMIT + 65536 { return false }
+    (try socket_frame(mut term.out, SOCKET_BINARY, data)).is_ok()
+}
+
+/// Move whatever is ready in both directions without waiting. An empty frame
+/// now and then keeps the proxy in front of the guest from closing the socket.
+pub fn Terminal.pump(mut term: Terminal) -> ShellNews needs { Wire, std.sys.Clock, std.sys.Random } {
+    let news = ShellNews { text: std.mem.take(mut term.early) }
+    if term.ended.is_none() {
+        let moved = try {
+            let now = std.sys.Clock.now()
+            if now >= term.ping_at {
+                if term.out.len() == 0 { socket_frame(mut term.out, SOCKET_BINARY, [])? }
+                term.ping_at = now.saturating_add(KEEPALIVE_NS)
+            }
+            let open = receive_all(mut term)?
+            let _ = read_messages(mut term, mut news.text)?
+            if !open && term.ended.is_none() { fail terminal_unreachable() }
+            if open { send_waiting(mut term)? }
+        }
+        if moved.is_err() && term.ended.is_none() { term.ended = .Some(ShellEnd { code: -1, clean: false }) }
+    }
+    if term.ended is .Some(end) {
+        if !term.carry.is_empty() {
+            news.text.push(std.text.from_utf8_lossy(term.carry))
+            term.carry.clear()
+        }
+        news.end = .Some(end)
+    }
+    news
+}
+
+pub fn Terminal.hang_up(term: Terminal) needs { Wire } { Wire.hang_up(term.link) }
+
+priv fn shell_request(route: ShellRoute, suffix: str, method: str, body: str) -> bool needs { Wire, std.sys.Clock } {
+    let req = toolbox(route.guest, "/process/pty/${route.session}$suffix")
+    req.method = method.clone()
+    req.body = body.clone()
+    req.limit = 65536
+    req.deadline = std.sys.Clock.now().saturating_add(5_000_000_000)
+    let reply = Wire.send(req) catch { Error { .. } => return false }
+    reply.status >= 200 && reply.status < 300
+}
+
+pub fn resize_shell(route: ShellRoute, cols: u64, rows: u64) -> bool needs { Wire, std.sys.Clock } {
+    terminal_size(cols, rows) && shell_request(route, "/resize", "POST", "{\"cols\":$cols,\"rows\":$rows}")
+}
+
+pub fn end_shell(route: ShellRoute) -> bool needs { Wire, std.sys.Clock } {
+    shell_request(route, "", "DELETE", "")
+}
