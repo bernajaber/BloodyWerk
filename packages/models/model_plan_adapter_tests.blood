@@ -15,7 +15,7 @@ priv fn expected_plan_affinity(wire: str, session: str, thread: str, request: st
     assert !wire.contains("\r\nsession_id:") && !wire.contains("\r\nconversation_id:")
 }
 
-test "Model plan wire sends only the bearer, bounded affinity and stateless Responses fields" {
+test "Model plan wire renews a denied bearer once and sends only bounded affinity and stateless Responses fields" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, Quiet } {
         let content = r#"[{"type":"text","text":"<context>shared</context>","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"text","text":"mentions prompt_cache_breakpoint in text"}]"#
         let messages = "[{\"role\":\"user\",\"content\":$content}]"
@@ -26,11 +26,15 @@ test "Model plan wire sends only the bearer, bounded affinity and stateless Resp
         req = bw.put(req, "prompt_cache_breakpoint", r#"{"mode":"explicit"}"#)
         req = bw.put(req, "prompt_cache_retention", bw.q("24h"))
         req = bw.put(req, "prompt_cache_options", r#"{"foo":1}"#)
-        let (result, seen) = serve_plan(req, [fixture_reply(200, events([PLAN_COMPLETED]))])?
+        let served = serve_renewable(req, PLAN_FRESH, [denied_reply(), fixture_reply(200, events([PLAN_COMPLETED]))])?
+        let (result, seen) = (served.reply.clone(), served.requests.clone())
         assert bw.flag(result, "ok") && bw.text(bw.raw(result, "value"), "text") == "ok"
-        assert seen.len() == 1 && seen[0].contains("Authorization: Bearer synthetic.plan-grant")
-        expected_plan_affinity(seen[0], "workspace-key-123", "workspace-key-123", "workspace-key-123")
-        let body = request_body(seen[0])
+        assert served.rejected == ["synthetic.plan-grant"] && seen.len() == 2
+        assert seen[0].contains("Authorization: Bearer synthetic.plan-grant")
+        assert seen[1].contains("Authorization: Bearer synthetic.fresh-grant") && !seen[1].contains("plan-grant")
+        for wire in seen { expected_plan_affinity(wire, "workspace-key-123", "workspace-key-123", "workspace-key-123") }
+        let body = request_body(seen[1])
+        assert body == request_body(seen[0])
         for key in ["max_output_tokens", "temperature", "prompt_cache_retention", "prompt_cache_options", "prompt_cache_breakpoint"] {
             assert !bw.keys(body).contains(key)
         }
@@ -45,7 +49,7 @@ test "Model plan wire sends only the bearer, bounded affinity and stateless Resp
         assert bw.text(parts[1], "text") == "mentions prompt_cache_breakpoint in text"
         assert bw.flag(body, "stream") && bw.raw(body, "store") == "false"
         assert bw.raw(body, "include") == r#"["reasoning.encrypted_content"]"#
-        assert !body.contains("synthetic.plan-grant")
+        assert !body.contains("synthetic.")
     }
 }
 
@@ -94,21 +98,29 @@ test "Model plan resolution uses a ChatGPT subscription without consulting unrel
     }
 }
 
-test "Model plan wire rejects foreign origins and redirects and returns reconnect guidance on authorization failure" {
+test "Model plan wire rejects foreign origins and redirects and returns reconnect guidance when a denied grant cannot be renewed" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, Quiet } {
         let req = plan_input("gpt-5")
         let origin = bw.q("https://evil.example/v1")
         let foreign = bw.put(bw.put(req, "baseUrl", origin), "baseURL", origin)
-        assert (try plan_target(foreign, split_model("openai/gpt-5")?)).is_err()
+        let .Err(refused) = try plan_target(foreign, split_model("openai/gpt-5")?) else { fail problem("Accepted a foreign origin.") }
+        assert refused.message.contains("https://api.openai.com") && !refused.message.contains("evil.example")
         assert !curl_command(15).args.contains("--location")
         let redirect = fixture_reply(302, "").replace("Connection:", "Location: https://evil.example/\r\nConnection:")
-        let (blocked, redirected) = serve_plan(req, [redirect])?
+        let (blocked, redirected) = serve_plan(req, [redirect.clone()])?
         assert redirected.len() == 1 && !bw.flag(blocked, "ok") && bw.num(blocked, "statusCode") == 302
         assert !blocked.contains("evil.example")
         let (denied, requests) = serve_plan(req, [fixture_reply(401, "unauthorized")])?
         assert requests.len() == 1 && !bw.flag(denied, "ok") && bw.num(denied, "statusCode") == 401
         assert bw.text(denied, "error").contains(PLAN_RECONNECT) && !denied.contains("synthetic.plan-grant")
         assert !bw.flag(denied, "isRetryable")
+        // Settings could not renew the account, so the request is not repeated.
+        let unrenewed = serve_renewable(req, "", [denied_reply()])?
+        assert unrenewed.rejected == ["synthetic.plan-grant"] && unrenewed.requests.len() == 1
+        assert !bw.flag(unrenewed.reply, "ok") && bw.num(unrenewed.reply, "statusCode") == 401
+        assert bw.text(unrenewed.reply, "error").contains("Reconnect your ChatGPT subscription")
+        let moved = serve_renewable(req, PLAN_FRESH, [redirect])?
+        assert moved.rejected.is_empty() && moved.requests.len() == 1 && bw.num(moved.reply, "statusCode") == 302
     }
 }
 
@@ -167,7 +179,7 @@ test "Model plan discovery intersects account IDs with the local OpenAI catalog 
     }
 }
 
-test "Model plan failed responses map to a rate limit without replaying a denied bearer or sending blocked fields" {
+test "Model plan failed responses map to a rate limit after one renewal that abandons the denied body, without blocked fields" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, NeverCancelled, Quiet } {
         let config = bw.put(plan_input("gpt-5"), "effort", bw.q("medium"))
         config = bw.put(bw.put(config, "maxTokens", "999"), "temperature", "0.7")
@@ -176,9 +188,12 @@ test "Model plan failed responses map to a rate limit without replaying a denied
         let sent = request_body(stale[0])
         assert bw.raw(sent, "temperature") == "null" && bw.raw(sent, "max_output_tokens") == "null"
         assert bw.raw(sent, "include") == r#"["reasoning.encrypted_content"]"#
-        let (refused, later) = serve_plan(config, [fixture_reply(200, events([PLAN_RATE_LIMIT]))])?
-        assert later.len() == 1 && bw.num(refused, "statusCode") == 429
-        assert bw.text(refused, "code") == "rate_limit_exceeded" && bw.flag(refused, "isRetryable")
+        let served = serve_renewable(config, PLAN_FRESH, [UNFINISHED_DENIAL, fixture_reply(200, events([PLAN_RATE_LIMIT]))])?
+        assert served.rejected == ["synthetic.plan-grant"] && served.abandoned && served.requests.len() == 2
+        assert served.requests[1].contains("Authorization: Bearer synthetic.fresh-grant")
+        for wire in served.requests { assert request_body(wire) == sent }
+        assert bw.num(served.reply, "statusCode") == 429
+        assert bw.text(served.reply, "code") == "rate_limit_exceeded" && bw.flag(served.reply, "isRetryable")
     }
 }
 
