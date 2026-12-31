@@ -330,6 +330,8 @@ operators stay data.
   writes more than 1 MiB into a pipe refuses the line, because the next command
   would count or sort incomplete data. `yes | head` is one such case.
 * Git can start a pipe but cannot read from one.
+* Stop ends the running command and starts no other. Git is the exception: a Git
+  step finishes or reaches the deadline first, as a single Git command does.
 * `meta.steps` holds the number of steps. A saved deny rule that matches any step
   still refuses the line.
 

@@ -95,43 +95,104 @@ priv fn sequence_plan(command: str) -> Vec<SequenceStep> fails { Refusal } {
     steps
 }
 
+/// Any other chain goes to the project shell, which needs approval.
+pub fn is_sequence(command: str) -> bool { sequenced(command) && !(try sequence_plan(command)).is_err() }
+
+/// A chain that the host can stop while it runs. It makes the same checks
+/// as every other run_command call.
+pub fn run_command_sequence(input: str, ctx: FileContext, cancelled: () -> bool) -> str
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSession } {
+    checked_call("run_command", input, ctx) { req =>
+        let reply = try {
+            if ctx.folders.is_some() { fail refused("Only file tools are available in selected folders") }
+            let base = workspace(ctx.cwd)?
+            let location = tool_location("run_command", req, base, [])?
+            let root = open_selected(base, [])?
+            defer std.os.DirFd.close_quiet(move root)
+            bw.ok(run_sequence(root, base, location.path, req, ctx.capture_command, cancelled)?)
+        } catch {
+            Refusal { message } => bw.err(message),
+            std.os.Errno { code } => workspace_error(code),
+        }
+        .Some(reply)
+    }
+}
+
 /// The single source for the approval decision of one command line.
 priv fn command_access(command: str) -> Access fails { Refusal } {
     if sequenced(command) && !(try sequence_plan(command)).is_err() { return .Inspect }
     project_command(command)?.access
 }
 
-priv fn drain(mut child: std.sys.IoChild, input: Vec<u8>, limit: u64, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes)
-    needs { std.sys.Process } fails { std.sys.IoError } {
-    // head can finish before reading all of its input. That is not an error.
-    let open = try { child.write_all(input.view_of())?; true } catch {
-        std.sys.IoError { kind: .BrokenPipe, .. } => false,
-        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+/// How often a chain looks at Stop while a command is silent.
+priv const STEP_POLL: u64 = 50_000_000
+
+// Offer the input a little at a time and read the output in between. A
+// reader that never takes its input can then neither block the chain nor
+// fill memory: the output limit, the deadline and Stop hold in every round.
+priv fn drain(mut child: std.sys.IoChild, input: Vec<u8>, limit: u64, deadline: u64, cancelled: () -> bool,
+    mut out: std.bytes.Bytes, mut err: std.bytes.Bytes)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Refusal } {
+    let sent: u64 = 0
+    let open = true
+    loop {
+        if cancelled() { fail refused("Command cancelled") }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.IoError { kind: .TimedOut, path: "" } }
+        let wait = std.num.min(deadline - now, STEP_POLL)
+        if open {
+            let end = std.num.min(sent + 65536, input.len())
+            if sent < end {
+                let n = child.write_some(input.view_of()[sent..end]) catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                    // head can finish before reading all of its input. That is not an error.
+                    std.sys.IoError { kind: .BrokenPipe, .. } => { sent = input.len(); 0 },
+                    std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+                }
+                sent += n
+                // Only a full pipe is worth waiting for.
+                wait = if n > 0 { 0 } else { std.num.min<u64>(wait, 2_000_000) }
+            }
+            if sent >= input.len() { child.close_stdin(); open = false }
+        }
+        let read = child.read_stdout_within(mut out, wait) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            std.sys.IoError { kind, path } => {
+                if cancelled() { fail refused("Command cancelled") }
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        if out.len() > limit { return }
+        if read == 0 { break }
     }
     if open { child.close_stdin() }
-    while out.len() <= limit { if child.read_stdout_some(mut out)? == 0 { break } }
-    if out.len() > limit { return }
     while err.len() <= HARD_OUTPUT { if child.read_stderr_some(mut err)? == 0 { break } }
 }
 
 // A step feeding a pipe keeps its diagnostics apart, as a shell does. The
 // others merge them in order, like a command that runs by itself.
-priv fn capture_step(cmd: std.sys.Command, limit: u64, input: Vec<u8>, feeds: bool) -> std.sys.BytesOutput
-    needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn capture_step(cmd: std.sys.Command, limit: u64, input: Vec<u8>, feeds: bool, deadline: u64, cancelled: () -> bool)
+    -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Refusal } {
     let opts = std.sys.SpawnOptions.piped()
     opts.stderr = if feeds { .Capture } else { .MergeStdout }
     let child = std.sys.spawn_io(cmd, opts)?
     let out = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
+    let stopped = ""
     let broken: Option<std.sys.IoError> = try {
-        drain(mut child, input, limit, mut out, mut err)?
+        drain(mut child, input, limit, deadline, cancelled, mut out, mut err)?
         .None
     } catch {
         std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+        Refusal { message } => { stopped = message; .None },
     }
     if broken is .Some(error) {
         std.sys.IoChild.abort(move child)
         fail error
+    }
+    if !stopped.is_empty() {
+        std.sys.IoChild.abort(move child)
+        fail refused(stopped)
     }
     if out.len() > limit || err.len() > HARD_OUTPUT {
         std.sys.IoChild.abort(move child)
@@ -141,8 +202,8 @@ priv fn capture_step(cmd: std.sys.Command, limit: u64, input: Vec<u8>, feeds: bo
     std.sys.BytesOutput { stdout: std.bytes.Bytes.into_vec(move out), stderr: std.bytes.Bytes.into_vec(move err), status }
 }
 
-priv fn run_step(root: std.os.DirFd, base: str, path: str, call: Invocation, ms: u64, limit: u64, input: Vec<u8>, feeds: bool)
-    -> std.sys.BytesOutput
+priv fn run_step(root: std.os.DirFd, base: str, path: str, call: Invocation, ms: u64, limit: u64, input: Vec<u8>, feeds: bool,
+    deadline: u64, cancelled: () -> bool) -> std.sys.BytesOutput
     needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.os.Errno, Refusal } {
     if call.activity is .Git {
         let _ = visible_path(path, true)?
@@ -154,7 +215,8 @@ priv fn run_step(root: std.os.DirFd, base: str, path: str, call: Invocation, ms:
         return result
     }
     let cmd = utility_command(root, base, path, call, ms)?
-    let result = capture_step(cmd, limit, input, feeds) catch {
+    let result = capture_step(cmd, limit, input, feeds, deadline, cancelled) catch {
+        Refusal { message } => fail refused(message),
         std.sys.IoError { kind: .TimedOut, .. } => fail refused("Command timed out"),
         std.sys.IoError { .. } => fail refused("Could not start the OS sandbox. No unsandboxed retry."),
     }
@@ -164,7 +226,8 @@ priv fn run_step(root: std.os.DirFd, base: str, path: str, call: Invocation, ms:
     result
 }
 
-priv fn run_sequence(root: std.os.DirFd, base: str, path: str, req: Request, capture_command: bool) -> str
+priv fn run_sequence(root: std.os.DirFd, base: str, path: str, req: Request, capture_command: bool,
+    cancelled: () -> bool) -> str
     needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.os.Errno, Refusal } {
     let steps = sequence_plan(req.command)?
     let began = std.sys.Clock.now()
@@ -192,13 +255,14 @@ priv fn run_sequence(root: std.os.DirFd, base: str, path: str, req: Request, cap
             status = .Code(0)
             continue
         }
+        if cancelled() { fail refused("Command cancelled") }
         let now = std.sys.Clock.now()
         if now >= deadline { fail refused("Command timed out after ${req.timeout_ms} ms") }
         let ms = std.num.max<u64>((deadline - now) / 1_000_000, 1)
         let feeds = i + 1 < steps.len() && steps[i + 1].link is .Pipe
         if call.activity is .Git { git = true }
         let limit = if feeds { HARD_OUTPUT } else { HARD_OUTPUT - output.len() }
-        let result = run_step(root, base, here, call, ms, limit, input, feeds)?
+        let result = run_step(root, base, here, call, ms, limit, input, feeds, deadline, cancelled)?
         output.push_bytes(result.stderr.view_of())
         if feeds {
             // A cut stream would make wc or sort report a wrong answer.
