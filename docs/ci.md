@@ -27,9 +27,9 @@ The run is divided so that nothing waits for a step it does not need. The macOS 
 | Job | Starts | Does |
 | --- | --- | --- |
 | build | at once | the release programs. macOS builds them in two jobs: `cli` (what most tests start) and `app` (the rest, with the servers) |
-| test on macOS, early | at once | tests that start no release program: `host-1` to `host-3`, packages and tools |
-| test on macOS | after the `cli` build | the rest of `host`, and desktop |
-| test programs on macOS | after both builds | package and tool tests that start a program |
+| test on macOS, early | at once | tests that start no release program: `host-1`, packages and tools |
+| test on macOS | after the `cli` build | the longest of the rest: desktop, `host-5` and `host-6` |
+| test programs on macOS | after both builds | package and tool tests that start a program, and `host-2` to `host-4` |
 | test on Linux | after the Linux build, one job per shard | every test, with the compiled objects of the fast checks |
 | reference | at once | the pinned Werk tests and the native tests that need PostgreSQL |
 | ui, package | after the build, on macOS also after the reference | interface evidence, packages, size and runtime budgets |
@@ -48,6 +48,8 @@ In a macOS job, a space separates compiler runs and a plus sign joins shards in 
 | both desktop shards | 1969 | 395 to 625 s |
 
 The same tests took up to 2 times longer from one run to the next, so compare several runs before regrouping.
+
+Each `host` shard has its own macOS job, so a free runner always finds a short job. macOS jobs of other workflows take the same five runners. In three runs on `main` they used 16 to 24 minutes of runner time, so do not start one during a full run.
 
 ### Parity records
 
@@ -79,7 +81,7 @@ The cache holds compiled objects and fetched packages. Its key contains the syst
 
 A second cache holds the Ubuntu packages, because the mirror sometimes takes ten minutes. Its key contains the runner image version and the hash of `scripts/linux/install-deps.sh`. `apt` checks each archive against the stored package lists. It verifies the signature of those lists only when it downloads them, so the cache is trusted as much as the runs allowed to save it.
 
-Only pushes to `main` and manual runs save these caches. Pull requests only restore them. The fast checks save the Linux test shards. The full validation saves the release programs and the macOS tests, one cache per job. A `v*` tag restores no compiled objects, so a release is built from zero. GitHub also limits a manual run on a branch to that branch's cache. Without a cache the same checks run and take longer.
+Only pushes to `main` and manual runs save these caches. Pull requests only restore them. The fast checks save the Linux test shards. The full validation saves the release programs and the macOS package and tool tests, one cache per job. The macOS `host` and desktop tests save none: with a cache, two runs on `main` reused 43 of 549 and 1 of 1908 of their objects, and all caches together pushed the repository over the limit below, which evicted useful ones. A `v*` tag restores no compiled objects, so a release is built from zero. GitHub also limits a manual run on a branch to that branch's cache. Without a cache the same checks run and take longer.
 
 GitHub keeps 10 GB for the repository. After each run on `main`, [trim-caches.yml](../.github/workflows/trim-caches.yml) deletes the older copies of each cache. No other workflow may delete one.
 
