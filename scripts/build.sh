@@ -28,26 +28,29 @@ case "${BLOODYWERK_BUILD_MODE:-}" in
   *) echo 'BLOODYWERK_BUILD_MODE can be --dev or empty' >&2; exit 2 ;;
 esac
 mkdir -p build/bin
+build_app() {
+  build desktop.main BloodyWerk
+  if [ "$(uname -s)" = Darwin ]; then build platform.microphone.main bloodywerk-mic; fi
+}
+build_cli() {
+  build werkcli.main werk
+  build terminalhost.worker.main bloodywerk-terminal
+  if [ "$(uname -s)" = Darwin ]; then build webpanel.main bloodywerk-webpanel; fi
+}
 case "${1:-all}" in
-  all|desktop)
-    build desktop.main BloodyWerk
-    build terminalhost.worker.main bloodywerk-terminal
-    if [ "$(uname -s)" = Darwin ]; then
-      build platform.microphone.main bloodywerk-mic
-      build webpanel.main bloodywerk-webpanel
-    fi
-    build werkcli.main werk
-    if [ "${1:-all}" = all ]; then
-      build server.main bloodywerk-server
-      build web.main bloodywerk-web
-    fi
+  app) build_app ;;
+  desktop)
+    build_app
+    build_cli
     ;;
-  cli)
-    build werkcli.main werk
-    build terminalhost.worker.main bloodywerk-terminal
-    if [ "$(uname -s)" = Darwin ]; then build webpanel.main bloodywerk-webpanel; fi
+  all)
+    build_app
+    build_cli
+    build server.main bloodywerk-server
+    build web.main bloodywerk-web
     ;;
+  cli) build_cli ;;
   server) build server.main bloodywerk-server ;;
   web) build web.main bloodywerk-web ;;
-  *) echo 'Usage: scripts/build.sh [desktop|cli|server|web|all]' >&2; exit 2 ;;
+  *) echo 'Usage: scripts/build.sh [app|desktop|cli|server|web|all]' >&2; exit 2 ;;
 esac

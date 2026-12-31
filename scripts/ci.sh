@@ -6,12 +6,19 @@ umask 022
 cd "$(dirname "$0")/.."
 phase=${1:-all}
 [ "$#" -eq 0 ] || shift
+part=
+if [ "$phase" = test ]; then
+    # Before the build ends: only the tests that start no release program.
+    if [ "${1:-}" = --early ]; then part=early; shift; fi
+elif [ "$phase" = build ]; then
+    case "${1:-}" in cli|app) part=$1; shift ;; esac
+fi
 case "$phase" in
-    all|build|ui|package|parity|check|inventory)
+    all|build|ui|package|parity|reference|check|inventory)
         [ "$#" -eq 0 ] || { echo 'Only test and shard accept shard names.' >&2; exit 2; } ;;
-    test) ;;
+    test) [ -z "$part" ] || [ "$#" -gt 0 ] || { echo 'Name the shards to run.' >&2; exit 2; } ;;
     shard) [ "$#" -gt 0 ] || { echo 'Name the shards to run.' >&2; exit 2; } ;;
-    *) echo 'Expected all, build, test, ui, package, parity, check, inventory or shard.' >&2; exit 2 ;;
+    *) echo 'Expected all, build, test, ui, package, parity, reference, check, inventory or shard.' >&2; exit 2 ;;
 esac
 # Shard names contain no spaces. See scripts/ci-shards.sh.
 shards=$*
@@ -50,16 +57,28 @@ if [ "$phase" = all ] || [ "$phase" = check ]; then
     fi
 fi
 if [ "$phase" = all ] || [ "$phase" = build ]; then
-    ./scripts/build.sh all
-    queued_blood build desktop.verify.main -o build/bin/verify-desktop
-    queued_blood build checkwerk.main -o build/bin/checkwerk
+    if [ "$part" = cli ]; then
+        ./scripts/build.sh cli
+    else
+        if [ "$part" = app ]; then
+            ./scripts/build.sh app
+            ./scripts/build.sh server
+            ./scripts/build.sh web
+        else
+            ./scripts/build.sh all
+        fi
+        queued_blood build desktop.verify.main -o build/bin/verify-desktop
+        queued_blood build checkwerk.main -o build/bin/checkwerk
+    fi
     if [ "$phase" = build ]; then
-        ./scripts/ci-artifact.sh save
+        ./scripts/ci-artifact.sh save ${part:-cli app}
         check_tree
         exit 0
     fi
-elif [ "$phase" != shard ]; then
-    ./scripts/ci-artifact.sh restore
+elif [ "$phase" != shard ] && [ "$phase" != reference ] && [ "$part" != early ]; then
+    # Most macOS tests need and download only the cli part.
+    if [ "$phase" = test ] && [ ! -d build/transfer/app ]; then ./scripts/ci-artifact.sh restore cli
+    else ./scripts/ci-artifact.sh restore cli app; fi
 fi
 
 mkdir -p build
@@ -74,11 +93,32 @@ run_tests() {
         ./scripts/build-queue.sh ./scripts/test-native.sh --all-reaching --timeout 180 --slowest 10
         return
     fi
-    ./scripts/ci-shards.sh files $shards > "$tmp/files"
-    test -s "$tmp/files"
-    # Repository paths contain no spaces.
-    ./scripts/build-queue.sh ./scripts/test-native.sh $(cat "$tmp/files") --timeout 180 --slowest 10
+    # Shards joined by a plus sign share one compiler run. Repository paths
+    # contain no spaces.
+    if [ -n "${BW_TEST_RECORD:-}" ]; then queued_blood build pairwerk.main --dev -o "$tmp/pairwerk"; fi
+    failed=0
+    count=0
+    for group in $shards; do
+        count=$((count + 1))
+        names=$(echo "$group" | tr + ' ')
+        if [ "$part" = early ]; then names=$(echo " $names" | sed 's/[^ ][^ ]*/&:others/g'); fi
+        ./scripts/ci-shards.sh files $names > "$tmp/files"
+        test -s "$tmp/files"
+        if [ -z "${BW_TEST_RECORD:-}" ]; then
+            ./scripts/build-queue.sh ./scripts/test-native.sh $(cat "$tmp/files") --timeout 180 --slowest 10 || failed=1
+            continue
+        fi
+        # The parity comparison reads the verdict of this same run. See docs/ci.md.
+        echo "Testing $names"
+        ./scripts/build-queue.sh ./scripts/test-native.sh $(cat "$tmp/files") --json --engine native \
+            --timeout 180 --slowest 10 > "$tmp/verdict.json" || failed=1
+        "$tmp/pairwerk" save-native "$platform" "$(git rev-parse HEAD)" "$tmp/verdict.json" "$tmp/files" \
+            "build/evidence/$platform/native-$BW_TEST_RECORD-$count.json" || failed=1
+    done
+    return "$failed"
 }
+if [ "$(uname -s)" = Darwin ]; then platform=macos; else platform=linux; fi
+mkdir -p "build/evidence/$platform"
 if [ "$phase" = shard ]; then
     # No release programs here. Tests that need one report a skip and run in
     # the test phase of the full workflow.
@@ -86,10 +126,19 @@ if [ "$phase" = shard ]; then
     check_tree
     exit 0
 fi
-export BLOODYWERK_TEST_BIN="$PWD/build/bin/werk"
-export BLOODYWERK_SERVER_TEST_BIN="$PWD/build/bin/bloodywerk-server"
-export BLOODYWERK_WEB_TEST_BIN="$PWD/build/bin/bloodywerk-web"
-export BLOODYWERK_TERMINAL_WORKER="$PWD/build/bin/bloodywerk-terminal"
+if [ "$phase" = reference ]; then
+    ./scripts/parity.sh reference
+    check_tree
+    exit 0
+fi
+bin="$PWD/build/bin"
+# These tests start before the release build ends. A test that needs a program
+# must fail here instead of skipping. See program_files in ci-shards.sh.
+if [ "$part" = early ]; then bin="$PWD/build/no-release-programs-in-this-job"; fi
+export BLOODYWERK_TEST_BIN="$bin/werk"
+export BLOODYWERK_SERVER_TEST_BIN="$bin/bloodywerk-server"
+export BLOODYWERK_WEB_TEST_BIN="$bin/bloodywerk-web"
+export BLOODYWERK_TERMINAL_WORKER="$bin/bloodywerk-terminal"
 
 if [ "$phase" = all ] || [ "$phase" = test ]; then
     run_tests

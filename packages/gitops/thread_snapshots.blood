@@ -34,10 +34,25 @@ pub struct PreparedSnapshot {
     pub skipped: Vec<str> = []
 }
 
+/// What `save_snapshot` did. `moved` holds top folders of repositories.
+@derive(std.Json)
+pub struct SavedSnapshot {
+    pub moved: Vec<str> = []
+    pub notes: Vec<str> = []
+}
+
 priv struct OpenedHistory {
+    r: Repo
     dir: str
     before: SnapshotHistory
     after: SnapshotHistory
+    /// An earlier history without refs, replaced by this one.
+    lost: Vec<SnapshotHistory>
+}
+
+priv struct PublishedSnapshot {
+    saved: Vec<OpenedHistory> = []
+    notes: Vec<str> = []
 }
 
 priv fn checked_request(request: SnapshotRequest) fails { Problem } {
@@ -52,7 +67,7 @@ priv fn expected_history(request: SnapshotRequest, identity: str, base: str, bra
         latest: SnapshotPoint {} }
 }
 
-priv fn prepared_tree(folder: str, state: str, request: SnapshotRequest,
+priv fn prepared_tree(folder: str, state: str, request: SnapshotRequest, others: Vec<SnapshotTree>,
     read: |str, str, u64| -> Option<SnapshotFile>) -> SnapshotTree needs { Access } fails { Problem } {
     let r = repo(canonical(folder)?)
     if r.dir == state || bw.inside(r.dir, state) {
@@ -61,6 +76,10 @@ priv fn prepared_tree(folder: str, state: str, request: SnapshotRequest,
     snapshot_checkout(r)?
     let identity = repo_identity(r)?
     if identity.is_empty() { fail snapshot_error() }
+    // Two worktrees of one repository would share the same refs.
+    if others.any({ one => one.identity == identity }) {
+        fail problem("Another folder of this conversation is in the same repository. Only the first one is copied.")
+    }
     let attempt: u64 = 1
     loop {
         // Another conversation can be writing to the same checkout. Wait for a
@@ -92,7 +111,7 @@ pub fn prepare_snapshot(root: str, folders: Vec<str>, request: SnapshotRequest,
             .Err(Problem { message }) => { out.skipped.push(message); return out }
         }
         for folder in folders {
-            match try prepared_tree(folder, state, request, read) {
+            match try prepared_tree(folder, state, request, out.trees, read) {
                 .Ok(tree) => out.trees.push(tree)
                 .Err(Problem { message }) => out.skipped.push(message)
             }
@@ -107,13 +126,14 @@ priv fn opened_history(state: str, tree: SnapshotTree, request: SnapshotRequest)
     let found = find_history(tree.r, state, expected)?
     let dir = if found.is_empty() { history_directory(state, request.thread_id, tree.identity, true)? } else { found }
     if dir.is_empty() { fail snapshot_error() }
-    let before = open_history(tree.r, dir, expected)?
+    let lost = lost_history(tree.r, dir, expected)?
+    let before = if lost.is_empty() { open_history(tree.r, dir, expected)? } else { expected.clone() }
     let after = before.clone()
     if after.latest.tree != tree.tree || after.latest.base != tree.base {
         let commit = snapshot_commit(tree.r, request.thread_id, tree.tree, tree.base)?
         after.latest = SnapshotPoint { commit, tree: tree.tree.clone(), base: tree.base.clone() }
     }
-    OpenedHistory { dir, before, after }
+    OpenedHistory { r: tree.r.clone(), dir, before, after, lost }
 }
 
 priv fn last_turn(history: SnapshotHistory) -> u64 {
@@ -130,51 +150,75 @@ priv fn unrecorded(open: OpenedHistory) -> bool {
     n == 0 || open.after.turns[n - 1].commit != open.after.latest.commit
 }
 
+/// Add the turn and move the refs of one repository. The newest copy moves
+/// even when the turn cannot be recorded, as when its patch is too large.
+/// The next turn is then compared with the last one that was recorded.
+priv fn publish_one(state: str, mut one: OpenedHistory, record: bool, number: u64, limit: u64, file_bytes: u64) -> str
+    needs { Access } fails { Problem } {
+    let note = ""
+    if record {
+        let turns = one.after.turns.clone()
+        let store = SnapshotStore { state: state.clone(), dir: one.dir.clone(), file_bytes }
+        append_snapshot(one.r, store, mut one.after, number, limit) catch {
+            Problem { message } => {
+                one.after.turns = turns
+                note = "The newest copy was saved, but this turn was not added to the history. $message"
+            }
+        }
+    }
+    if changed_history(one) {
+        publish_history(one.r, one.dir, one.before, one.after)?
+        for old in one.lost { remove_old_patches(one.dir, old, one.after) }
+    }
+    note
+}
+
 /// Publish what `prepare_snapshot` read. The caller holds the snapshot gate
 /// and has checked that the conversation still exists. All repositories of a
-/// turn share its number. A turn that changed nothing adds nothing.
-priv fn publish_snapshot(root: str, prepared: PreparedSnapshot, request: SnapshotRequest) -> Vec<OpenedHistory>
+/// turn share its number, and a problem in one never holds back another. A
+/// turn that changed nothing adds nothing.
+priv fn publish_snapshot(root: str, prepared: PreparedSnapshot, request: SnapshotRequest) -> PublishedSnapshot
     needs { Access } fails { Problem } {
     checked_request(request)?
     if request.history_bytes > MAX_SNAPSHOT_HISTORY { fail problem("The local turn history limit is invalid.") }
     let state = state_folder(root)?
+    let out = PublishedSnapshot {}
     let open: Vec<OpenedHistory> = []
     let last: u64 = 0
     let used: u64 = 0
     let record = false
     for tree in prepared.trees {
-        let one = opened_history(state, tree, request)?
+        let one = opened_history(state, tree, request) catch { Problem { message } => { out.notes.push(message); continue } }
         last = std.num.max(last, last_turn(one.before))
         used += snapshot_size(one.before)
         if request.history_bytes > 0 && unrecorded(one) { record = true }
         open.push(one)
     }
-    for i in 0..open.len() {
-        let one = open[i].clone()
-        let r = prepared.trees[i].r
-        if record {
-            let others = used - snapshot_size(one.before)
-            let limit = if others < request.history_bytes { request.history_bytes - others } else { 0 }
-            let store = SnapshotStore { state: state.clone(), dir: one.dir.clone(), file_bytes: request.file_bytes }
-            append_snapshot(r, store, mut one.after, last + 1, limit)?
-            used = others + snapshot_size(one.after)
+    for opened in open {
+        let one = opened.clone()
+        let others = used - snapshot_size(one.before)
+        let limit = if others < request.history_bytes { request.history_bytes - others } else { 0 }
+        let note = publish_one(state, mut one, record, last + 1, limit, request.file_bytes) catch {
+            Problem { message } => { out.notes.push(message); continue }
         }
-        if changed_history(one) { publish_history(r, one.dir, one.before, one.after)? }
-        open[i] = one
+        if !note.is_empty() { out.notes.push(note) }
+        used = others + snapshot_size(one.after)
+        out.saved.push(one)
     }
-    open
+    out
 }
 
-/// Returns the top folders of the repositories whose newest copy changed.
+/// Returns the repositories whose newest copy moved, and why another was
+/// left out or its turn not recorded.
 pub fn save_snapshot(root: str, prepared: PreparedSnapshot, request: SnapshotRequest) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     provide { std.sys.Env.Empty } {
-        let saved = publish_snapshot(root, prepared, request) catch { Problem { message } => return bw.err(message) }
-        let moved: Vec<str> = []
-        for i in 0..saved.len() {
-            if saved[i].after.latest.commit != saved[i].before.latest.commit { moved.push(prepared.trees[i].r.dir.clone()) }
+        let done = publish_snapshot(root, prepared, request) catch { Problem { message } => return bw.err(message) }
+        let out = SavedSnapshot { notes: done.notes.clone() }
+        for one in done.saved {
+            if one.after.latest.commit != one.before.latest.commit { out.moved.push(one.r.dir.clone()) }
         }
-        bw.ok(std.json.encode(moved))
+        bw.ok(std.json.encode(out))
     }
 }
 
@@ -202,9 +246,11 @@ priv fn capture_one(location: Location, request: SnapshotRequest,
     read: |str, str, u64| -> Option<SnapshotFile>) -> str needs { Access } fails { Problem } {
     checked_request(request)?
     let state = state_folder(location.root)?
-    let tree = prepared_tree(location.cwd, state, request, read)?
-    let saved = publish_snapshot(location.root, PreparedSnapshot { trees: [tree] }, request)?
-    bw.put(std.json.encode(saved[0].after), "status", if changed_history(saved[0]) { "\"saved\"" } else { "\"unchanged\"" })
+    let tree = prepared_tree(location.cwd, state, request, [], read)?
+    let done = publish_snapshot(location.root, PreparedSnapshot { trees: [tree] }, request)?
+    if done.saved.is_empty() { fail problem(done.notes.get(0) ?? "The snapshot was not saved.") }
+    let one = done.saved[0].clone()
+    bw.put(std.json.encode(one.after), "status", if changed_history(one) { "\"saved\"" } else { "\"unchanged\"" })
 }
 
 priv fn run_snapshot(location: Location, request: SnapshotRequest, action: SnapshotAction,
@@ -223,6 +269,13 @@ priv fn run_snapshot(location: Location, request: SnapshotRequest, action: Snaps
     if dir.is_empty() {
         if action is .Rebuild { fail problem("There is no local snapshot to rebuild.") }
         return "null"
+    }
+    if action is .Drop {
+        let lost = lost_history(r, dir, expected)?
+        if !lost.is_empty() {
+            for old in lost { remove_old_patches(dir, old, expected) }
+            for leaf in ["index.next.json", "index.json"] { cleanup_file("$dir/$leaf") }
+        }
     }
     let history = open_history(r, dir, expected)?
     match action {
