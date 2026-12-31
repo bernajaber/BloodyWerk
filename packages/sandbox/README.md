@@ -375,6 +375,31 @@ network protocols are disabled. Results can differ from a configured checkout.
 Linked worktrees, submodule inspection, partial clones requiring fetches,
 nonstandard object formats and external repositories are unsupported.
 
+### Other project commands
+
+Any other command, such as `npm test`, `pytest -q`, `./scripts/check.sh > log.txt`
+or `git commit -m "Fix the total"`, runs in a real shell after the person approves
+that exact text. A saved rule can refuse it but never approve it. Read-only and
+review mode refuse it.
+
+* **Files:** the command sees and changes the workspace itself, not a copy. It
+  can read installed programs and system files. Its home and temporary folder
+  are private and deleted at the end. Nothing else in the person's home is
+  visible on Linux. On macOS reading it is refused, although a file's name and
+  size stay visible.
+* **Network:** none. Linux gives it an empty network of its own, where a test can
+  start a server and call it. macOS refuses every connection, also to itself.
+  Installing packages and `git push` therefore fail.
+* **Git:** a command can add commits with the person's name and address. The
+  hooks and the configuration under `.git` stay read-only, because Git runs them
+  later outside this sandbox. A hook that is already there runs inside it. A linked worktree keeps its `.git`
+  file, and Git commands do not work there yet.
+* **Programs:** the host adds the person's own installations, such as nvm, Cargo
+  or mise, read-only. A folder inside the workspace is never on the search path.
+* **Limits:** the deadline and the 1 MiB output budget of every command apply.
+  A script can start one with `sh()` after the same approval, and Stop ends it
+  with everything it started.
+
 ### Approved project builds and tests
 
 The selected `cwd` is the whole project scope. Choose its smallest useful
