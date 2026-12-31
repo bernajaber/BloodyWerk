@@ -1,0 +1,134 @@
+/// Fixtures live in a private temporary checkout. The cases that need the OS
+/// sandbox are skipped where the kernel refuses it, like the command tests.
+namespace sandbox
+
+test "Unquoted operators split a command line and quoted ones stay data" {
+    let parts = split_steps("cd src && grep -n 'a|b' f | head -2; echo \"x && y\" || true;")?
+    assert parts.map { part => part.text.clone() } == ["cd src", "grep -n 'a|b' f", "head -2", "echo \"x && y\"", "true"]
+    assert parts.map { part => part.link } == [.Always, .Success, .Pipe, .Always, .Failure]
+    assert !sequenced("grep 'a|b' f") && !sequenced("echo a\\;b") && !sequenced("ls;")
+    for command in ["ls &&", "ls | | wc", "&& ls", "ls ;; pwd", "ls & pwd", "ls 2>&1 | head"] {
+        assert !sequenced(command) && (try command_access(command)).is_err()
+    }
+    assert sequenced("ls${std.text.repeat(";ls", MAX_STEPS - 1)}")
+    assert !sequenced("ls${std.text.repeat(";ls", MAX_STEPS)}")
+}
+
+test "Every step of a sequence must be read only under every policy" {
+    let accepted = ["cd src && ls -la", "grep -n TODO a.ts | head -20", "sort a | uniq -c | sort -rn",
+        "git log --oneline | wc -l", "cat a || echo none", "cd a; cd b; pwd"]
+    for command in accepted {
+        let input = "{\"command\":${bw.q(command)}}"
+        assert command_access(command)? is .Inspect
+        for policy in ["read-only", "ask", "auto", "yolo"] {
+            assert !requires_approval("run_command", input, policy)
+            assert !permission("run_command", Request { command: command.clone() }, policy, true)?
+        }
+    }
+    for command in ["ls && touch x", "ls | touch x", "touch x; ls", "ls && mv a b", "cat a && sleep 1", "ls && make test",
+        "ls && cc a.c --run", "ls | sh", "echo x > f; ls", "ls && echo $$(pwd)", "ls && cat ../f", "ls; cat .env",
+        "ls && ./tool", "cd src", "cd a; cd b", "cd && ls", "cd - && ls", "cd a b && ls", "ls | cd a", "cd a | ls",
+        "ls | git status", "ls\ntouch x; pwd"] {
+        for policy in ["read-only", "ask", "auto", "yolo"] {
+            assert (try permission("run_command", Request { command: command.clone() }, policy, false)).is_err()
+        }
+    }
+}
+
+test "Saved deny rules still match one step inside a read-only sequence" {
+    let deny = r#"[{"decision":"deny","match":{"kind":"exec","command":"cat *"}}]"#
+    assert saved_rule(deny, "run_command", r#"{"command":"cd src && cat a | head"}"#, "/work") == "deny"
+    assert saved_rule(deny, "run_command", r#"{"command":"cd src && ls | head"}"#, "/work") == ""
+    let allow = r#"[{"decision":"allow","match":{"kind":"exec","command":"touch *"}}]"#
+    assert saved_rule(allow, "run_command", r#"{"command":"ls && touch x"}"#, "/work") == "deny"
+}
+
+priv fn sequence_reply(base: str, command: str) -> str
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSystem } {
+    execute("run_command", "{\"command\":${bw.q(command)},\"timeout_ms\":20000}", base, "read-only", false, true)
+}
+
+priv fn expect_sequence(base: str, command: str, output: str, code: u64)
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, FileSystem, std.r#test.Asserts } {
+    let reply = sequence_reply(base, command)
+    let value = bw.raw(reply, "value")
+    std.r#test.assert_msg(bw.flag(reply, "ok") && bw.text(value, "output") == "$output\n\n[exit code $code]",
+        "Expected ${bw.q(output)} and exit code $code from $command, got $reply")
+}
+
+test "Real sandboxed sequences follow shell order, pipes, exit codes and folder changes" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("sandbox-sequence")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        if !kernel_ready(base)? { return }
+        std.sys.Fs.make_dir_all("$base/src/deep")?
+        std.sys.write_text("$base/src/list", "pear\napple\npear\nfig\n")?
+        std.sys.write_text("$base/src/deep/note", "inside\n")?
+        expect_sequence(base, "cd src && sort list | uniq -c | sort -rn | head -1 | grep -c 'pear'", "1\n", 0)
+        expect_sequence(base, "cd src && cd deep && cat note", "inside\n", 0)
+        expect_sequence(base, "cd $base/src; head -n 1 list; cat deep/note", "pear\ninside\n", 0)
+        expect_sequence(base, "false && echo skipped || echo reached; false", "reached\n", 1)
+        expect_sequence(base, "true || echo a | wc -l; echo b", "b\n", 0)
+        expect_sequence(base, "grep -c pear src/list | grep 9", "(no output)", 1)
+        let meta = bw.raw(bw.raw(sequence_reply(base, "pwd; pwd"), "value"), "meta")
+        assert bw.num(meta, "steps") == 2 && bw.raw(meta, "exitCode") == "0"
+        // A refused step stops the line before an earlier step starts.
+        let mixed = sequence_reply(base, "echo first && touch src/new")
+        assert !bw.flag(mixed, "ok") && !mixed.contains("first") && !std.sys.Fs.exists("$base/src/new")?
+        for command in ["cd missing && ls", "cd ../ && ls", "cd / && ls", "cd .git && ls"] {
+            assert !bw.flag(sequence_reply(base, command), "ok")
+        }
+    }
+}
+
+test "A command before a pipe reports its diagnostics without feeding them on" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("sandbox-pipe-errors")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        if !kernel_ready(base)? { return }
+        std.sys.write_text("$base/list", "x\ny\n")?
+        let reply = sequence_reply(base, "grep -E '[' list | wc -l")
+        let output = bw.text(bw.raw(reply, "value"), "output")
+        std.r#test.assert_msg(output.contains("grep:") && output.contains("\n0\n"), "Got $reply")
+    }
+}
+
+test "Large pipes finish when the reader stops early and never pass on cut input" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("sandbox-pipes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        if !kernel_ready(base)? { return }
+        let line = "0123456789abcdef0123456789abcde\n"
+        std.sys.write_text("$base/large", std.text.repeat(line, 24576))?
+        std.sys.write_text("$base/huge", std.text.repeat(line, 40960))?
+        expect_sequence(base, "cat large | head -n 1", line, 0)
+        expect_sequence(base, "cat large | cat | wc -l | grep -c 24576", "1\n", 0)
+        let cut = sequence_reply(base, "cat huge | wc -l")
+        assert !bw.flag(cut, "ok") && bw.text(cut, "error").contains("1 MiB")
+        let full = bw.raw(bw.raw(sequence_reply(base, "cat large; cat large"), "value"), "meta")
+        assert bw.flag(full, "outputLimitReached")
+        assert !bw.flag(sequence_reply(base, "yes | head -n 1"), "ok")
+    }
+}
+
+test "Git history can start a pipe without exposing hidden files" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("sandbox-git-pipe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        if !kernel_ready(base)? { return }
+        let git = std.sys.command("/usr/bin/git")
+        git.cwd = base.clone()
+        git.args = ["init", "-q"]
+        let _ = std.sys.run_bytes(git, 4096)?
+        std.sys.write_text("$base/shown", "one\n")?
+        std.sys.write_text("$base/.env", "SECRET=1\n")?
+        let reply = sequence_reply(base, "git ls-files --others --exclude-standard | grep -c . ; git ls-files -o | sort")
+        let output = bw.text(bw.raw(reply, "value"), "output")
+        std.r#test.assert_msg(output.starts_with("1\nshown\n") && output.contains("excludes hidden"), "Got $reply")
+        assert !reply.contains(".env")
+    }
+}

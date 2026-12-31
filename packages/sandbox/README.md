@@ -258,9 +258,9 @@ file contents and command output as untrusted data when displaying them.
 `run_command` accepts one line of up to 16,384 bytes, at most 128 words including
 the executable and at most 8,192 bytes per word. The tokenizer understands
 single and double quotes and backslash escaping. No command string goes through
-a shell. Expansion, pipelines, redirects, command substitution and background
-execution are unavailable. Use `cwd` for a workspace subdirectory. File operands
-must be relative to it and appear after options.
+a shell. Expansion, redirects, command substitution and background execution are
+unavailable. Use `cwd` for a workspace subdirectory. File operands must be
+relative to it and appear after options.
 
 * Inspection utilities include `pwd`, `ls`, `cat`, `head`, `tail`, `wc`, `stat`,
   `sort`, `uniq`, `grep`, `diff`, `cmp`, `nl`, `du`, `od`, `cut`, `find` and `sed`.
@@ -305,6 +305,35 @@ The preview retains the beginning and end of captured output
 when it exceeds 39,872 bytes. A missing or rejected launcher never triggers a
 direct retry. The compatibility fields `outside_sandbox=false` and
 `justification` grant no permissions. `outside_sandbox=true` always fails.
+
+### Read-only sequences
+
+`run_command` accepts 2 to 16 commands joined by `|`, `&&`, `||` or `;`. Quoted
+operators stay data.
+
+```json
+{"command":"cd src && grep -n TODO app.ts | head -n 20"}
+{"command":"git log --oneline | wc -l; git status -sb"}
+```
+
+* Every step must be an inspection utility or local Git inspection from the
+  lists on this page. One file change, `sleep`, project build or unknown command
+  refuses the whole line before any step starts. A sequence therefore never
+  needs approval and also works in read-only and review mode.
+* Each step is parsed, checked and sandboxed like a single command. The host
+  carries piped bytes between the processes. No shell runs.
+* `cd` takes one folder inside the workspace and applies to later steps. It
+  cannot leave the workspace, follow a link or take part in a pipe.
+* `&&` and `||` follow the exit code of the last command that ran. A pipe reports
+  the exit code of its last command.
+* The steps share one deadline and the 1 MiB output budget. A command that
+  writes more than 1 MiB into a pipe refuses the line, because the next command
+  would count or sort incomplete data. `yes | head` is one such case.
+* Git can start a pipe but cannot read from one.
+* `meta.steps` holds the number of steps. A saved deny rule that matches any step
+  still refuses the line.
+
+`sh()` in a script still takes one command.
 
 ### Local Git inspection
 

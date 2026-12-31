@@ -1,0 +1,222 @@
+/// Read-only command sequences such as `cd src && grep -n TODO a.ts | head`.
+/// Each step is an ordinary command plan with its own operand checks and its
+/// own OS sandbox. No shell sees the text. A step that could change a file,
+/// wait or run project code refuses the whole sequence before anything starts.
+namespace sandbox
+
+priv const MAX_STEPS: u64 = 16
+
+@derive(Copy, Eq)
+priv enum Link { Always, Success, Failure, Pipe }
+
+priv struct StepText {
+    link: Link,
+    text: str,
+}
+
+// A step without a call is cd. It only selects the folder of later steps.
+priv struct SequenceStep {
+    link: Link,
+    folder: str = "",
+    call: Option<Invocation> = .None,
+}
+
+// Split on unquoted operators only. tokenize still refuses every other
+// shell character inside each part, including redirects and expansion.
+priv fn split_steps(command: str) -> Vec<StepText> fails { Refusal } {
+    let found: Vec<StepText> = []
+    let link: Link = .Always
+    let quote: u8 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < command.len() {
+        let c = command.byte(i)
+        if c == '\\' && quote != '\'' { i += 2; continue }
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if c == '\'' || c == '"' { quote = c }
+        if c != ';' && c != '&' && c != '|' { i += 1; continue }
+        let doubled = c != ';' && i + 1 < command.len() && command.byte(i + 1) == c
+        if c == '&' && !doubled { fail refused("Background commands and redirects are disabled") }
+        let text = command[start..i].trim()
+        if text.is_empty() || found.len() + 1 >= MAX_STEPS { fail refused("Expected 2 to $MAX_STEPS complete commands") }
+        found.push(StepText { link, text: "$text" })
+        link = if c == ';' { .Always } else if c == '&' { .Success } else if doubled { .Failure } else { .Pipe }
+        i += if doubled { 2 } else { 1 }
+        start = i
+    }
+    let text = command[start..command.len()].trim()
+    if text.is_empty() {
+        // A final semicolon separates nothing.
+        if !(link is .Always) || found.is_empty() { fail refused("Missing command") }
+        return found
+    }
+    found.push(StepText { link, text: "$text" })
+    found
+}
+
+/// Anything else, including malformed operators, stays with the single
+/// command parser and keeps its refusal.
+priv fn sequenced(command: str) -> bool {
+    let parts = split_steps(command) catch { Refusal { .. } => return false }
+    parts.len() > 1
+}
+
+priv fn sequence_plan(command: str) -> Vec<SequenceStep> fails { Refusal } {
+    if command.len() > 16384 || !printable(command.replace("\t", " ")) {
+        fail refused("Invalid command length or display characters")
+    }
+    let parts = split_steps(command)?
+    let steps: Vec<SequenceStep> = []
+    let runs = false
+    for i in 0..parts.len() {
+        let StepText { link, text } = parts[i].clone()
+        let words = tokenize(text)?
+        if words[0] == "cd" {
+            if link is .Pipe || (i + 1 < parts.len() && parts[i + 1].link is .Pipe) { fail refused("cd cannot be part of a pipe") }
+            if words.len() != 2 || words[1] == "" || words[1].starts_with("-") { fail refused("cd takes one workspace folder") }
+            steps.push(SequenceStep { link, folder: words[1].clone() })
+            continue
+        }
+        let call = command_plan(text) catch {
+            Refusal { message } => fail refused("`${clip(text, 120)}` cannot run here. $message")
+        }
+        if !(call.access is .Inspect) || !(call.activity is .Utility | .Git) {
+            fail refused("Only read-only commands can be combined. Run ${call.program} by itself.")
+        }
+        if link is .Pipe && call.activity is .Git { fail refused("Git cannot read from a pipe") }
+        steps.push(SequenceStep { link, call: .Some(call) })
+        runs = true
+    }
+    if !runs { fail refused("cd needs a command to run in that folder") }
+    steps
+}
+
+/// The single source for the approval decision of one command line.
+priv fn command_access(command: str) -> Access fails { Refusal } {
+    if !sequenced(command) { return command_plan(command)?.access }
+    let _ = sequence_plan(command)?
+    .Inspect
+}
+
+priv fn drain(mut child: std.sys.IoChild, input: Vec<u8>, limit: u64, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    // head can finish before reading all of its input. That is not an error.
+    let open = try { child.write_all(input.view_of())?; true } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => false,
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+    if open { child.close_stdin() }
+    while out.len() <= limit { if child.read_stdout_some(mut out)? == 0 { break } }
+    if out.len() > limit { return }
+    while err.len() <= HARD_OUTPUT { if child.read_stderr_some(mut err)? == 0 { break } }
+}
+
+// A step feeding a pipe keeps its diagnostics apart, as a shell does. The
+// others merge them in order, like a command that runs by itself.
+priv fn capture_step(cmd: std.sys.Command, limit: u64, input: Vec<u8>, feeds: bool) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = if feeds { .Capture } else { .MergeStdout }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let broken: Option<std.sys.IoError> = try {
+        drain(mut child, input, limit, mut out, mut err)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+    }
+    if broken is .Some(error) {
+        std.sys.IoChild.abort(move child)
+        fail error
+    }
+    if out.len() > limit || err.len() > HARD_OUTPUT {
+        std.sys.IoChild.abort(move child)
+        return std.sys.BytesOutput { stdout: std.bytes.Bytes.into_vec(move out).slice(0, limit), truncated: true, status: .Unknown }
+    }
+    let status = std.sys.IoChild.close_exit(move child)?
+    std.sys.BytesOutput { stdout: std.bytes.Bytes.into_vec(move out), stderr: std.bytes.Bytes.into_vec(move err), status }
+}
+
+priv fn run_step(root: std.os.DirFd, base: str, path: str, call: Invocation, ms: u64, limit: u64, input: Vec<u8>, feeds: bool)
+    -> std.sys.BytesOutput
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.os.Errno, Refusal } {
+    if call.activity is .Git {
+        let _ = visible_path(path, true)?
+        let result = run_project(root, base, path, call, ms, installed_tools())?.result
+        if result.stdout.len() > limit {
+            result.stdout = result.stdout.slice(0, limit)
+            result.truncated = true
+        }
+        return result
+    }
+    let cmd = utility_command(root, base, path, call, ms)?
+    let result = capture_step(cmd, limit, input, feeds) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail refused("Command timed out"),
+        std.sys.IoError { .. } => fail refused("Could not start the OS sandbox. No unsandboxed retry."),
+    }
+    check_launcher(result)?
+    check_launcher(std.sys.BytesOutput { stdout: result.stderr.clone(), status: result.status })?
+    if !result.truncated && !(result.status is .Code(_)) { fail refused("A sandboxed command stopped without an exit code") }
+    result
+}
+
+priv fn run_sequence(root: std.os.DirFd, base: str, path: str, req: Request, capture_command: bool) -> str
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.os.Errno, Refusal } {
+    let steps = sequence_plan(req.command)?
+    let began = std.sys.Clock.now()
+    let deadline = began.saturating_add(req.timeout_ms * 1_000_000)
+    let here = path.clone()
+    let output = std.bytes.Bytes.new()
+    let input: Vec<u8> = []
+    let status: std.sys.Exit = .Code(0)
+    let active = true
+    let truncated = false
+    let git = false
+    for i in 0..steps.len() {
+        let step = steps[i]
+        match step.link {
+            .Always => active = true,
+            .Success => active = status == .Code(0),
+            .Failure => active = status != .Code(0),
+            .Pipe => {},
+        }
+        if !active { continue }
+        let .Some(call) = step.call else {
+            here = relative(base, if step.folder.starts_with("/") { step.folder.clone() } else { "$here/${step.folder}" })?
+            let folder = directory(root, here, false)?
+            std.os.DirFd.close_quiet(move folder)
+            status = .Code(0)
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail refused("Command timed out after ${req.timeout_ms} ms") }
+        let ms = std.num.max<u64>((deadline - now) / 1_000_000, 1)
+        let feeds = i + 1 < steps.len() && steps[i + 1].link is .Pipe
+        if call.activity is .Git { git = true }
+        let limit = if feeds { HARD_OUTPUT } else { HARD_OUTPUT - output.len() }
+        let result = run_step(root, base, here, call, ms, limit, input, feeds)?
+        output.push_bytes(result.stderr.view_of())
+        if feeds {
+            // A cut stream would make wc or sort report a wrong answer.
+            if result.truncated { fail refused("A command before a pipe wrote more than 1 MiB. Narrow it first.") }
+            input = result.stdout.clone()
+        } else {
+            output.push_bytes(result.stdout.view_of())
+            input = []
+        }
+        status = result.status
+        if result.truncated || output.len() >= HARD_OUTPUT { truncated = true; break }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move output)
+    let total = std.sys.BytesOutput {
+        stdout: bytes.slice(0, std.num.min(bytes.len(), HARD_OUTPUT)), status, truncated,
+        elapsed_ms: std.sys.Clock.now().saturating_sub(began) / 1_000_000
+    }
+    let note = if git { GIT_NOTE } else { "" }
+    finish_command(total, req.command, note, ",\"steps\":${steps.len()}", capture_command)?
+}
