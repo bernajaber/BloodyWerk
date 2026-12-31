@@ -103,8 +103,45 @@ test "Werk a decipherable but malformed ChatGPT record supplies no key, models o
     }
 }
 
+/// Hold the issuer's answer until the test has saved another window's change.
+priv layer HeldRenewal(sent: std.sync.Latch, answer: std.sync.Latch): Runner needs { Runner } {
+    fn run(cmd: std.sys.Command, input: str) -> Reply {
+        let reply = Runner.run(cmd, input)
+        if input.contains("/api/accounts/oauth/token") {
+            sent.count_down()
+            let _ = answer.wait_timeout(std.time.millis(10_000))
+        }
+        reply
+    }
+}
+
+/// The access given to a caller whose token was rejected, or its error.
+priv fn held_renewal(root: str, id: str, rejected: str, sent: std.sync.Latch, answer: std.sync.Latch) -> str
+    needs { AuthIO, std.sys.Process } {
+    provide { HeldRenewal(sent, answer), Unstoppable } {
+        let grant = renew_rejected(root, id, rejected) catch { Error { message } => return message }
+        bw.text(grant, "access")
+    }
+}
+
+/// The same account signs in again and gets its own grant.
+priv fn save_reconnection(root: str, id: str, auth: str) needs { AuthIO } fails { Error } {
+    let lock = lock_store(root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let store = load_store(root)?
+    save_plan(root, mut store, id, bw.put(auth, "refresh", bw.q("reconnected-refresh")))?
+    commit(root, mut store)?
+}
+
+priv fn await_removal(root: str) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..2000 {
+        if bw.load(store_path(root), "").contains("\"disconnecting\":true") { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
 test "Werk credential checks survive grant renewal and stale writes cannot undo reconnect or removal" {
-    provide { SignedHost, FixturesRunner() } {
+    provide { SignedHost, FixturesRunner(), std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("loop-chatgpt-refresh")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -132,12 +169,41 @@ test "Werk credential checks survive grant renewal and stale writes cannot undo 
         assert (try publish_plan(root, after.record, first.auth)).is_err()
         assert read_plan(root, id)?.record == newest.record
         assert bw.text(bw.raw(trusted_connection(root, "default", false)?, "subscription"), "access") == TEST_RENEWED
+        // The user reconnects while a renewal is in flight. The waiting call
+        // gets the reconnected access and the older answer is never saved.
+        let waiting = scope {
+            let sent = std.sync.Latch.new(1)
+            let answer = std.sync.Latch.new(1)
+            let caller = fork { held_renewal(root, id, TEST_RENEWED, sent, answer) }
+            assert sent.wait_timeout(std.time.millis(10_000))
+            let saved = try save_reconnection(root, id, first.auth)
+            answer.count_down()
+            assert saved.is_ok()
+            caller.join_ok()
+        }
+        assert waiting == TEST_ACCESS
+        let current = read_plan(root, id)?
+        assert bw.text(current.auth, "refresh") == "reconnected-refresh" && !has(current.record, "refreshPending")
+        // The user removes the account while a renewal is in flight.
+        issue_grant(bw.put(renewed_grant(), "refresh_token", bw.q("ghost-refresh")))
         let state = FixtureControl.snapshot()
         state.discovery_response = "$REVOCATION_INFO\n200"
         state.revoke_response = "\n200"
         FixtureControl.replies(move state)
-        let removed = invoke(root, "removeCredential", "[${bw.q(id)}]")
-        assert bw.raw(removed, "credentials") == "[]"
+        let (ended, removed) = scope {
+            let sent = std.sync.Latch.new(1)
+            let answer = std.sync.Latch.new(1)
+            let caller = fork { held_renewal(root, id, TEST_ACCESS, sent, answer) }
+            assert sent.wait_timeout(std.time.millis(10_000))
+            let removal = fork { rpc("removeCredential", "[${bw.q(id)}]", root, root) }
+            provide { std.sys.Clock.Live } { await_removal(root) }
+            answer.count_down()
+            (caller.join_ok(), removal.join_ok())
+        }
+        assert ended.contains("Reconnect") && !ended.contains("ghost")
+        assert bw.flag(removed, "ok") && bw.raw(bw.raw(removed, "value"), "credentials") == "[]"
+        // The grant issued during the removal is the one that is revoked.
+        assert FixtureControl.snapshot().last_http.contains("token=ghost-refresh")
         assert (try publish_plan(root, newest.record, after.auth)).is_err()
         assert trusted_connection(root, id, true)? == "null"
         assert FixtureControl.snapshot().vault.len() == 0 && !FixtureControl.snapshot().unexpected
