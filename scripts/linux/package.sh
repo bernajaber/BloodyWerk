@@ -67,6 +67,10 @@ gzip -n -9 "$tmp/$name.tar"
 tar -C "$tmp/unpacked" -xzf "$tmp/$archive"
 diff -r "$stage" "$tmp/unpacked/$name"
 ./scripts/linux/smoke.sh "$tmp/unpacked/$name/bin"
+# The app must recognize its own package, or it could never replace itself.
+mkdir -m 700 "$tmp/state"
+BLOODYWERK_HOME="$tmp/state" "$tmp/unpacked/$name/bin/werk" rpc updateState '[]' > "$tmp/update.json"
+grep -Fq '"manual":false' "$tmp/update.json" || { echo 'The package does not support self-update.' >&2; exit 1; }
 (cd "$tmp" && sha256sum "$archive" > "$archive.sha256")
 mv "$tmp/$archive" "$tmp/$archive.sha256" dist/
 (cd dist && sha256sum --check "$archive.sha256")
