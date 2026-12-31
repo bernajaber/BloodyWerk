@@ -1,0 +1,164 @@
+/// What a child may do, and how its questions reach the user. A child runs
+/// under the parent's own policy, never a wider one. A turn that has nobody
+/// to answer, or that cannot write itself, keeps read-only children.
+/// Adapted from Werk control/capabilities/agents/agents.ts and
+/// control/loop/session.ts (Apache-2.0).
+namespace host
+
+/// One admitted spawn_agent call of the parent, in call order. It holds
+/// either a reply that needs no child or the child itself, finished or not.
+@derive(std.Json)
+priv struct AgentSlot {
+    reply: str = ""
+    job: Option<AgentJob> = .None
+}
+
+/// Bots and routines have grants of their own that a child does not check,
+/// so only an ordinary conversation passes its access on.
+priv fn agents_may_write(options: str) -> bool {
+    bw.text(options,"agentAccess") == "thread" && one_of(["ask","auto","yolo"],bw.text(options,"policy")) &&
+        !bw.flag(options,"reviewProfile") && !bw.flag(options,"unattended") && !bw.flag(options,"serverTurn") &&
+        bw.num(options,"agentDepth") == 0 && bw.text(options,"placement") != "cloud" &&
+        bw.text(options,"botId").is_empty() && bw.raw(options,"bot") == "null" && !bw.flag(options,"fromBot") &&
+        bw.text(options,"taskRoute").is_empty() && bw.text(options,"dispatchId").is_empty() &&
+        bw.raw(options,"external") == "null"
+}
+
+/// The prompt and the tool description state the access children really get.
+priv fn stated_agent_access(options: str) -> str {
+    bw.put(options,"agentAccess",bw.q(if agents_may_write(options) { "thread" } else { "read-only" }))
+}
+
+/// The turn's own policy decides. A saved preference or a model's request
+/// can only narrow it.
+priv fn child_policy(parent: Run) -> str {
+    if parent.turn.policy != bw.text(parent.options,"policy") || !agents_may_write(parent.options) { return "read-only" }
+    parent.turn.policy.clone()
+}
+
+/// Scripts edit files only under full access. Elsewhere each change needs a
+/// direct call, which the approval card can show and bind.
+priv fn agent_tools(options: str) -> str {
+    let policy = bw.text(options,"policy")
+    let review = bw.flag(options,"reviewProfile")
+    let tools = bw.items(scriptkit.definitions(policy,review,false))
+    if !review && one_of(["ask","auto"],policy) {
+        for descriptor in bw.items(sandbox.definitions(policy,review,false)) {
+            if file_edit_tool(bw.text(bw.raw(descriptor,"function"),"name")) { tools.push(descriptor.clone()) }
+        }
+    }
+    core.array(tools)
+}
+
+priv fn file_edit_tool(name: str) -> bool { one_of(["write_file","edit_file","multi_edit"],name) }
+
+/// Only the host sets agentAsks, and only while the parent can show a card.
+priv fn child_can_ask(r: Run, call: core.Call) -> bool {
+    bw.num(r.options,"agentDepth") == 1 && bw.flag(r.options,"agentAsks") && r.turn.id != r.owner &&
+        file_edit_tool(call.name)
+}
+
+priv fn waiting_agent(slot: AgentSlot) -> bool {
+    if slot.job is .Some(job) { job.child.turn.status == "awaiting-approval" } else { false }
+}
+
+/// The card belongs to the parent's spawn_agent call, whose agent.started
+/// event names the child. The request ID and action are the child's own.
+priv fn ask_for_child(mut r: Run) {
+    let .Some(job) = r.agents[0].job else { return }
+    r.turn.approved = false
+    core.pause(mut r.turn,job.child.turn.pending,job.child.turn.action)
+}
+
+/// The parent's record and the child's paused call must agree on what the
+/// user saw. Neither a revised action nor a rule to save is accepted here.
+priv fn answer_agent(mut r: Run, response: str) -> bool needs { std.sys.Clock } {
+    let .Some(call) = r.turn.calls.get_cloned(r.turn.cursor) else { return false }
+    let .Some(waiting) = r.agents[0].job else { return false }
+    let job = waiting.clone()
+    let child = job.child.clone()
+    if call.name != "spawn_agent" || child.owner != r.owner || child.turn.status != "awaiting-approval" ||
+        child.turn.pending != r.turn.pending || child.turn.action != r.turn.action ||
+        child.turn.cursor >= child.turn.calls.len() || bw.keys(response).contains("remember") { return false }
+    let asked = child.turn.calls[child.turn.cursor]
+    if !child_can_ask(child,asked) || core.action_for(asked) != child.turn.action ||
+        child.turn.policy != r.turn.policy { return false }
+    if !core.answer_held(mut child.turn,response,bw.now()) || !core.relay_answer(mut r.turn,response) { return false }
+    job.child = child
+    r.agents[0].job = .Some(job)
+    true
+}
+
+/// Run every answered child again, together, then commit what is ready. The
+/// time spent waiting for a person does not count against a child's limit.
+priv fn continue_agents(home: Home, mut r: Run, outputs: TurnOutputs) needs { Runtime } fails { Problem } {
+    check_task_scope(home,r.options)?
+    let workers: Vec<AgentWorker> = []
+    let places: Vec<u64> = []
+    for i in 0..r.agents.len() {
+        let .Some(answered) = r.agents[i].job else { continue }
+        let job = answered.clone()
+        if job.child.turn.status != "running" { continue }
+        job.child.token = r.token.clone()
+        let waited = elapsed(job.child.turn.start).saturating_sub(job.duration)
+        job.child.options = bw.put(job.child.options,"agentWaited","$waited")
+        workers.push(agent_worker(home,job)?)
+        places.push(i)
+    }
+    let results = join_agents(home,r,workers)
+    for i in 0..places.len() { r.agents[places[i]].job = .Some(results[i].clone()) }
+    settle_agents(home,mut r,outputs)
+}
+
+/// Results enter the parent in call order. The first child still waiting
+/// stops the commit and puts its card up. Later siblings keep their state.
+priv fn settle_agents(home: Home, mut r: Run, outputs: TurnOutputs) needs { Runtime } {
+    let stopped = cancelled(home.root,r.owner,r.token)
+    while !r.agents.is_empty() {
+        if waiting_agent(r.agents[0]) && !stopped { ask_for_child(mut r); return }
+        let slot = r.agents.remove(0) catch { NotFound {} => return }
+        let .Some(call) = core.current(r.turn) else { return }
+        r.turn.execution_started = 0
+        if slot.reply == "deny" { deny_by_rule(mut r); continue }
+        if slot.reply == "recall" { defer_for_memory(mut r); continue }
+        let reply = slot.reply.clone()
+        if slot.job is .Some(ended) {
+            let job = ended.clone()
+            r.turn.execution_started = job.child.turn.start
+            if stopped { stop_agent(mut job,true) }
+            reply = provide { IgnoreAgentFinish } { finish_agent(home,mut r,mut job) }
+        }
+        complete_tool(home,mut r,call,agent_tool_output(reply),bw.now(),outputs)
+    }
+    let _ = check_cancel(home,mut r)
+}
+
+priv fn stop_agent(mut job: AgentJob, by_user: bool) {
+    if job.child.turn.status != "awaiting-approval" && job.child.turn.status != "running" { return }
+    job.child.turn.pending = ""
+    job.child.turn.action = "null"
+    core.terminate(mut job.child.turn,"cancelled","Cancelled")
+    job.user_stopped = by_user
+}
+
+/// The parent ended while a card was up. Close each child's record and bill
+/// what it used. The action it asked about never ran.
+priv fn drop_agents(home: Home, mut r: Run) needs { Runtime } {
+    if r.turn.status == "awaiting-approval" { return }
+    let by_user = r.turn.status == "cancelled"
+    for slot in r.agents {
+        let .Some(ended) = slot.job else { continue }
+        let job = ended.clone()
+        stop_agent(mut job,by_user)
+        let _ = provide { IgnoreAgentFinish } { finish_agent(home,mut r,mut job) }
+    }
+    r.agents.clear()
+}
+
+/// Clients without the transcript still learn which child is asking.
+priv fn name_asking_agent(r: Run, result: str) -> str {
+    if r.turn.status != "awaiting-approval" || r.agents.is_empty() { return result.clone() }
+    let .Some(job) = r.agents[0].job else { return result.clone() }
+    let agent = "{\"id\":${bw.q(job.record.id)},\"description\":${bw.q(job.record.description)}}"
+    bw.put(result,"pending",bw.put(bw.raw(result,"pending"),"agent",agent))
+}

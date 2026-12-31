@@ -1,0 +1,206 @@
+namespace cloudproject
+
+priv fn guest_frame(kind: u8, data: [u8], last: bool = true) -> Vec<u8> {
+    let out: Vec<u8> = [if last { 128 | kind } else { kind }]
+    if data.len() < 126 { out.push(data.len().to_u8()) }
+    else { out.push(126); out.push((data.len() / 256).to_u8()); out.push((data.len() % 256).to_u8()) }
+    out.push_bytes(data)
+    out
+}
+
+/// Undo the client's framing the way a guest does. Unmasked keys would fail.
+priv fn typed_frames(raw: [u8]) -> Vec<(u8, str)> needs { std.r#test.Asserts } {
+    let rows: Vec<(u8, str)> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        assert raw[at] >= 128 && raw[at + 1] >= 128
+        let size = (raw[at + 1] - 128).to_u64()
+        let start = at + 2
+        if size == 126 { size = raw[at + 2].to_u64() * 256 + raw[at + 3].to_u64(); start = at + 4 }
+        assert size < 126 || start == at + 4
+        let data: Vec<u8> = []
+        for i in 0..size { data.push(raw[start + 4 + i] ^ raw[start + i % 4]) }
+        rows.push((raw[at] & 15, std.text.from_utf8_lossy(data)))
+        at = start + 4 + size
+    }
+    rows
+}
+
+priv const SHELL: str = r#"{"cwd":"/home/daytona/workspace","cols":95,"rows":33,"env":{"TERM":"xterm-256color","COLORTERM":"truecolor"}}"#
+priv const CONNECTED: str = r#"{"type":"control","status":"connected"}"#
+
+priv fn says(kind: u8, text: str) needs { Fixture } { Fixture.arrives(.Bytes(guest_frame(kind, text))) }
+
+priv fn open_fixture(raw: str = SHELL) -> Terminal needs { Access } fails { Error } {
+    let lease = allocate(OWNER, "", "medium")?
+    // Waking the machine reads the sandbox and probes its file service.
+    let _ = start(lease)?
+    let options = shell_options(raw)?
+    provide { FolderExists } { open_terminal(lease, options)? }
+}
+
+/// Only the folder check goes to the guest's shell. Its rules have their own tests.
+priv layer FolderExists: GuestOps {
+    fn run(_guest: Guest, action: Action, cwd: str, _args: Vec<str>) -> Output fails { Error } {
+        if !(action is .CheckDirectory) { fail failed() }
+        Output { code: if cwd.ends_with("/missing") { 1 } else { 0 }, text: "" }
+    }
+    fn exists(_guest: Guest, _path: str) -> bool fails { Error } { fail failed() }
+    fn put(_guest: Guest, _path: str, _data: str) fails { Error } { fail failed() }
+    fn get(_guest: Guest, _path: str) -> Vec<u8> fails { Error } { fail failed() }
+}
+
+test "A cloud shell opens over the toolbox socket, carries keys and output, resizes by request and reports its exit code" {
+    provide { std.sys.Host, LocalWire, RemoteTools } {
+        // Output that shares a read with the acknowledgement is not lost.
+        let first = guest_frame(1, CONNECTED)
+        first.push_bytes(guest_frame(2, "guest$$ "))
+        Fixture.arrives(.Bytes(first))
+        let term = open_fixture()?
+        let (dialed, _, _) = Fixture.sockets()
+        assert dialed.len() == 1 && dialed[0].base == PROXY && dialed[0].guest == BOX
+        assert dialed[0].cwd == WORKDIR && dialed[0].cols == 95 && dialed[0].rows == 33
+        assert dialed[0].session == term.route.session && dialed[0].session.starts_with("werk-")
+        let news = term.pump()
+        assert news.text == "guest$$ " && news.end.is_none()
+        assert term.type_in("ls\r") && term.type_in("héllo")
+        let _ = term.pump()
+        let (_, typed, _) = Fixture.sockets()
+        assert typed_frames(typed) == [(2, "ls\r"), (2, "héllo")]
+        // A character split between two frames arrives whole, and a ping
+        // between them is answered without appearing on the screen.
+        Fixture.arrives(.Bytes(guest_frame(2, [226, 130])))
+        says(9, "alive")
+        Fixture.arrives(.Bytes(guest_frame(2, [172, 33])))
+        assert term.pump().text == "€!"
+        // A JSON line that is not a control message is ordinary output.
+        says(1, r#"{"type":"note"}"#)
+        assert term.pump().text == r#"{"type":"note"}"#
+        let (_, replies, _) = Fixture.sockets()
+        assert typed_frames(replies)[2] == (10, "alive")
+        Fixture.pending(200, "{}")
+        assert resize_shell(term.route, 140, 45) && !resize_shell(term.route, 0, 45)
+        let calls = Fixture.calls()
+        let last = calls[calls.len() - 1]
+        assert last.method == "POST" && last.base == PROXY && last.path == "/$BOX/process/pty/${term.route.session}/resize"
+        assert last.body == r#"{"cols":140,"rows":45}"#
+        says(2, "bye\n")
+        says(1, r#"{"type":"control","status":"exited","exitCode":5}"#)
+        let done = term.pump()
+        let .Some(end) = done.end else { assert false; return }
+        assert done.text == "bye\n" && end.code == 5 && end.clean
+        assert term.type_in("late") && term.pump().text == ""
+        term.hang_up()
+        let (_, _, hung) = Fixture.sockets()
+        assert hung == [7]
+    }
+}
+
+test "A cloud shell that closes or loses its socket reports the guest's code or a failure once" {
+    provide { std.sys.Host, LocalWire, RemoteTools } {
+        for (frame, code, clean) in [
+            (guest_frame(8, [3, 232]), 0i32, true),
+            (guest_frame(8, "\u{3}\u{f}{\"exitCode\":9}"), 9i32, true),
+            (guest_frame(8, [3, 243]), -1i32, false),
+            (guest_frame(1, r#"{"type":"control","status":"error","error":"private"}"#), -1i32, false)
+        ] {
+            says(1, CONNECTED)
+            let term = open_fixture()?
+            Fixture.arrives(.Bytes(frame.clone()))
+            let .Some(end) = term.pump().end else { assert false; return }
+            assert end.code == code && end.clean == clean
+        }
+        says(1, CONNECTED)
+        let term = open_fixture()?
+        // The last output is cut inside a character when the socket dies.
+        Fixture.arrives(.Bytes(guest_frame(2, [111, 107, 226])))
+        Fixture.arrives(.Gone)
+        let news = term.pump()
+        let .Some(end) = news.end else { assert false; return }
+        assert news.text == "ok\u{fffd}" && end.code == -1 && !end.clean
+    }
+}
+
+test "A refused, failing or silent cloud shell leaves no socket or session and hides the provider's words" {
+    provide { std.sys.Host, LocalWire, RemoteTools } {
+        for (answer, status, message) in [
+            ("HTTP/1.1 401 Unauthorized\r\nX-Note: private\r\n\r\n", 502u64, "The machine refused the shell."),
+            ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: wrong\r\n\r\n", 502u64, "The machine refused the shell."),
+            ("", 502u64, "The machine's shell couldn't start."),
+        ] {
+            Fixture.answers(answer)
+            says(1, r#"{"type":"control","status":"error","error":"private"}"#)
+            let before = Fixture.calls().len()
+            let .Err(err) = try open_fixture() else { assert false; return }
+            assert err.status == status && err.code == "CLOUD_TERMINAL" && err.message == message
+            let (dialed, _, hung) = Fixture.sockets()
+            assert hung.len() == dialed.len()
+            let calls = Fixture.calls()
+            let last = calls[calls.len() - 1]
+            assert calls.len() > before && last.method == "DELETE"
+            assert last.path == "/$BOX/process/pty/${dialed[dialed.len() - 1].session}"
+        }
+        Fixture.answers("")
+        let (dialed, _, _) = Fixture.sockets()
+        let absent = SHELL.replace("workspace\"", "workspace/missing\"")
+        let .Err(err) = try open_fixture(absent) else { assert false; return }
+        assert err.code == "ENOENT"
+        Fixture.cancel()
+        assert (try open_fixture()).is_err()
+        let (after, _, _) = Fixture.sockets()
+        assert after.len() == dialed.len()
+    }
+}
+
+test "Cloud shell options stay inside the workspace and carry only plain environment names" {
+    assert shell_options(SHELL)?.cols == 95
+    assert shell_options(r#"{"cwd":"/home/daytona/workspace/demo","cols":1,"rows":1}"#)?.env == "{}"
+    for bad in [
+        SHELL.replace("/home/daytona/workspace", "/etc"), SHELL.replace("workspace", "workspace/../x"),
+        SHELL.replace("95", "0"), SHELL.replace("95", "2001"), SHELL.replace("33", "1.5"), SHELL.replace("33", "\"33\""),
+        SHELL.replace("TERM\"", "A B\""), SHELL.replace("TERM\"", "1A\""), SHELL.replace("\"truecolor\"", "7"),
+        SHELL.replace("truecolor", "\\u0000"), SHELL.replace("truecolor", std.text.repeat("x", 9000)),
+        bw.put(SHELL, "guest", "\"other\""), "[]", "{}"
+    ] { assert (try shell_options(bad)).is_err() }
+    // A shell belongs to a directly created machine, never to a project.
+    provide { std.sys.Host, LocalWire, RemoteTools } {
+        let lease = allocate(OWNER, "project-1", "small")?
+        let .Err(err) = try open_terminal(lease, shell_options(SHELL)?) else { assert false; return }
+        assert err.status == 403 && Fixture.sockets().0.is_empty()
+    }
+}
+
+test "Socket messages survive any split and reject masked, reserved, oversized and orphan frames" {
+    let whole = guest_frame(2, "one", false)
+    whole.push_bytes(guest_frame(9, "?"))
+    whole.push_bytes(guest_frame(0, "two"))
+    whole.push_bytes(guest_frame(1, std.text.repeat("é", 100)))
+    let reader = SocketReader {}
+    let seen: Vec<str> = []
+    for byte in whole {
+        reader.raw.push_byte(byte)
+        while next_message(mut reader)? is .Some(message) {
+            seen.push(match message {
+                .Binary(data) => "binary ${std.text.from_utf8_lossy(data)}"
+                .Text(data) => "text $data"
+                .Ping(data) => "ping ${std.text.from_utf8_lossy(data)}"
+                .Closed { code, .. } => "closed $code"
+            })
+        }
+    }
+    assert seen == ["ping ?", "binary onetwo", "text ${std.text.repeat("é", 100)}"] && reader.raw.len() == 0
+    let rejected: Vec<Vec<u8>> = [
+        [130u8, 129, 0, 0, 0, 0, 1], [194u8, 0], [131u8, 0], [128u8, 0], [9u8, 0], [137u8, 126, 0, 200],
+        [130u8, 127, 0, 0, 0, 0, 0, 32, 0, 0], [130u8, 127, 255, 255, 255, 255, 255, 255, 255, 255], [129u8, 1, 255]
+    ]
+    for bad in rejected {
+        let broken = SocketReader {}
+        broken.raw.push_bytes(bad)
+        assert (try next_message(mut broken)).is_err()
+    }
+    // The worked example of RFC 6455, and a protocol nobody offered.
+    let reply = "HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let nonce = "dGhlIHNhbXBsZSBub25jZQ=="
+    assert socket_accepted(reply, nonce, []) && !socket_accepted(reply, "x$nonce", [])
+    assert !socket_accepted("$reply\r\nSec-WebSocket-Protocol: chat", nonce, [EXIT_CONTROL.clone()])
+}
