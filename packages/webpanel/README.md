@@ -37,7 +37,10 @@ The service keeps at most 100 tabs, 100 history entries per tab, 16 MiB of page 
 - Each window is a separate process. It takes a lock named after a digest of the page, so a second launch brings the first window forward. It ends when its window closes, WebKit's content process dies or the app that opened it is gone.
 - Before a page loads, the helper opens an inert document under the same rules and asks WebKit whether the origin is opaque, storage and cookies are refused, and peer connections, the clipboard and media devices are missing, also in a new frame. If any answer is wrong, or a required WebKit switch cannot be found, no window opens.
 
-The guards use four private WebKit names: `_features`, `_setEnabled:forFeature:`, `_isEnabledForFeature:` and `_setAllowedNetworkHosts:`. Nothing public turns off peer connections or closes the socket that `<link rel=preconnect>` opens. All of them exist in the WebKit source for macOS 15, the oldest supported system.
+- `execCommand` keeps only the commands that edit the page's own text, and the page's listeners never hear of a copy or a cut. `media-src` admits only the bundle, and a playlist or a movie file that refers to another address is left out of it, because the system's player follows those addresses itself. Werk plays `data:` and `blob:` media.
+- The page's script, drawing and network processes may hold 2 GiB together. Every wait of the helper reads their footprint and ends the page over the limit. The helper also ends the page's process when it closes.
+
+The guards use seven private WebKit names: `_features`, `_setEnabled:forFeature:`, `_isEnabledForFeature:`, `_setAllowedNetworkHosts:`, `_webProcessIdentifier`, `_gpuProcessIdentifier` and `_networkProcessIdentifier`. Nothing public turns off peer connections, closes the socket that `<link rel=preconnect>` opens or says which processes serve a page. All of them exist in the WebKit source for macOS 15, the oldest supported system.
 
 The test `WebKit end to end runs a hostile page's scripts…` needs a Mac. It tries each escape from inside a page and checks a loopback listener for connections.
 
