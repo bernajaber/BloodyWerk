@@ -377,9 +377,8 @@ nonstandard object formats and external repositories are unsupported.
 
 ### Other project commands
 
-Any other command, such as `npm test`, `pytest -q`, `./scripts/check.sh > log.txt`
-or `git commit -m "Fix the total"`, runs in a real shell after the person approves
-that exact text. A saved rule can refuse it but never approve it. Read-only and
+Any other command, such as `npm test`, `pytest -q` or `./scripts/check.sh > log.txt`,
+runs in a real shell after the person approves that exact text. A saved rule can refuse it but never approve it. Read-only and
 review mode refuse it.
 
 * **Files:** the command sees and changes the workspace itself, not a copy. It
@@ -390,10 +389,18 @@ review mode refuse it.
 * **Network:** none. Linux gives it an empty network of its own, where a test can
   start a server and call it. macOS refuses every connection, also to itself.
   Installing packages and `git push` therefore fail.
-* **Git:** a command can add commits with the person's name and address. The
-  hooks and the configuration under `.git` stay read-only, because Git runs them
-  later outside this sandbox. A hook that is already there runs inside it. A linked worktree keeps its `.git`
-  file, and Git commands do not work there yet.
+* **Git:** a command can read the repository. It cannot change `.git`, so
+  `git add` and `git commit` fail. Git runs hooks and other programs named by its
+  settings later, outside this sandbox. The hook folder, included settings files,
+  separate Git folders and submodules inside the workspace therefore stay
+  read-only too. When one of them is missing or a link, the command does not
+  start and the reason says which. A repository that is not a submodule, and
+  that sits in the workspace or is created there, is not protected. Do not run Git in such a folder
+  after a command you do not trust. Git commands do not work in a linked
+  worktree yet.
+* **Leftovers:** everything the command started ends with it. On macOS a program
+  written to escape can outlive it, still in this sandbox: without network and
+  limited to the workspace.
 * **Programs:** the host adds the person's own installations, such as nvm, Cargo
   or mise, read-only. A folder inside the workspace is never on the search path.
 * **Limits:** the deadline and the 1 MiB output budget of every command apply.
