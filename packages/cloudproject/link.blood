@@ -1,0 +1,155 @@
+/// Long-lived sockets to a guest's toolbox. Only the live provider layer calls
+/// this file, because it adds the operator's key to the first request. TLS is
+/// the system's OpenSSL, run without a shell, a proxy or an environment.
+namespace cloudproject
+
+/// Everything that selects one new shell. The layer builds the address itself
+/// from these fields, so no caller hands it a URL.
+pub struct Upgrade {
+    pub base: str
+    pub guest: str
+    pub session: str
+    pub cwd: str
+    pub cols: u64
+    pub rows: u64
+    pub env: str
+    pub nonce: str
+}
+
+pub enum LinkRead {
+    Waiting
+    Bytes(Vec<u8>)
+    Gone
+}
+
+priv const EXIT_CONTROL: str = "X-Daytona-Pty-Exit-Control"
+priv const MAX_LINKS: u64 = 32
+
+/// Where TLS connects and whose certificate it demands. Tests name a loopback
+/// address and their own authority. The live layer always leaves `authority`
+/// empty, which means the system's trust store.
+priv struct TlsPeer {
+    address: str
+    name: str
+    authority: str = ""
+}
+
+priv linear struct TlsLink {
+    child: std.sys.IoChild
+    key: str
+    seen: std.bytes.Bytes
+}
+
+priv struct HeldLink {
+    id: u64
+    link: TlsLink
+}
+
+priv fn terminal_missing() -> Error {
+    problem(501, "CLOUD_TERMINAL", "Interactive terminals are not supported by this cloud provider.")
+}
+
+priv fn terminal_unreachable() -> Error {
+    problem(502, "CLOUD_TERMINAL", "Couldn't reach the machine's shell.")
+}
+
+priv fn upgrade_protocols(upgrade: Upgrade) -> Vec<str> {
+    let offered: Vec<str> = []
+    if upgrade.env != "{}" {
+        offered.push("X-Daytona-Pty-Envs~${std.enc.base64_str(upgrade.env, .UrlNoPad)}")
+    }
+    offered.push(EXIT_CONTROL.clone())
+    offered
+}
+
+priv fn trusted_upgrade(upgrade: Upgrade, config: Config) -> bool {
+    valid_base(upgrade.base) && config.toolboxes.contains(upgrade.base) && identifier(upgrade.guest) &&
+        identifier(upgrade.session) && guest_path(upgrade.cwd) && terminal_size(upgrade.cols, upgrade.rows) &&
+        upgrade.nonce.len() == 24 && clean(upgrade.nonce, 24) && terminal_env(upgrade.env)
+}
+
+/// `head_for` is the only place where the key meets the request. The result
+/// goes to the child's stdin and to no argument, log or error.
+priv fn head_for(upgrade: Upgrade, host: str, key: str) -> str {
+    let prefix = upgrade.base[8 + host.len()..].clone()
+    let query = "id=${upgrade.session}&cols=${upgrade.cols}&rows=${upgrade.rows}&cwd="
+    std.url.encode_component(mut query, upgrade.cwd)
+    let head = "GET $prefix/${upgrade.guest}/process/pty/create-connect?$query HTTP/1.1\r\nHost: $host\r\n"
+    head.push("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n")
+    head.push("Sec-WebSocket-Key: ${upgrade.nonce}\r\n")
+    head.push("Sec-WebSocket-Protocol: ${std.text.join(upgrade_protocols(upgrade), ", ")}\r\n")
+    head.push("X-Daytona-Source: rokura\r\nAuthorization: Bearer $key\r\n\r\n")
+    head
+}
+
+priv fn tls_command(peer: TlsPeer) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/openssl")
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    // An unknown option ends the program before it connects. An OpenSSL that
+    // cannot check the host name therefore never receives the request.
+    cmd.args = [
+        "s_client", "-connect", peer.address.clone(), "-servername", peer.name.clone(), "-verify_hostname", peer.name.clone(),
+        "-verify_return_error", "-verify_quiet", "-min_protocol", "TLSv1.2", "-quiet", "-nocommands", "-no_ign_eof"
+    ]
+    if peer.authority != "" {
+        for item in ["-CAfile", peer.authority.clone(), "-no-CApath", "-no-CAstore"] { cmd.args.push(item.clone()) }
+    }
+    cmd
+}
+
+priv fn open_tls(peer: TlsPeer, head: str, key: str) -> TlsLink needs { std.sys.Process } fails { Error } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(tls_command(peer), options) catch { _ => fail terminal_unreachable() }
+    // OpenSSL reads this only after it accepted the certificate. The head is
+    // far smaller than a pipe, so the write cannot wait for the network.
+    child.write_all(head) catch { _ => { std.sys.IoChild.abort(move child); fail terminal_unreachable() } }
+    TlsLink { child: move child, key: key.clone(), seen: std.bytes.Bytes.new() }
+}
+
+/// Like `echoed` for ordinary replies: a peer that repeats the operator's key
+/// loses the connection, even when the key is cut across two reads.
+priv fn read_tls(mut link: TlsLink) -> LinkRead {
+    let bytes = std.bytes.Bytes.new()
+    let n = link.child.read_stdout_within(mut bytes, 0) catch {
+        std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return .Waiting
+        std.sys.IoError { .. } => return .Gone
+    }
+    if n == 0 { return .Gone }
+    link.seen.push_bytes(bytes.view_of())
+    if std.bytes.find(link.seen.view_of(), 0, link.seen.len(), link.key) < link.seen.len() { return .Gone }
+    link.seen.consume(link.seen.len() - std.num.min(link.seen.len(), link.key.len() - 1))
+    .Bytes(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn write_tls(mut link: TlsLink, data: [u8]) -> u64 fails { Error } {
+    link.child.write_some(data) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => 0
+        _ => fail terminal_unreachable()
+    }
+}
+
+priv fn close_tls(move link: TlsLink) needs { std.sys.Process } {
+    let TlsLink { child, .. } = move link
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn close_links(move held: std.sync.Mutex<Vec<HeldLink>>) needs { std.sys.Process } {
+    let links = std.sync.Mutex.into_inner(move held)
+    std.Vec.drain_with(move links) { move item =>
+        let HeldLink { link, .. } = move item
+        close_tls(move link)
+    }
+}
+
+priv fn drop_link(held: std.sync.Mutex<Vec<HeldLink>>, id: u64) needs { std.sys.Process } {
+    held.with { mut links =>
+        for i in 0..links.len() {
+            if links[i].id != id { continue }
+            let HeldLink { link, .. } = links.remove(i) catch { std.NotFound => return }
+            close_tls(move link)
+            return
+        }
+    }
+}
