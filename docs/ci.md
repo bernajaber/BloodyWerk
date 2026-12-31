@@ -16,7 +16,7 @@ The fast checks aim to finish within 120 seconds. The last job prints the elapse
 - Tests that need a release program. They report a skip and run in the full workflow.
 - UI evidence, packages, size and runtime budgets, storage, infrastructure and paired parity.
 
-The daily full run also omits the Windows protocol comparison, because its launcher accepts only pushes and manual runs. Tags and manual runs require it.
+The daily full run covers the same checks as a manual run, including the Windows protocol comparison. The parity baseline has Windows pairs, so a run without that comparison reports all of them as lost.
 
 ## Test selection
 
