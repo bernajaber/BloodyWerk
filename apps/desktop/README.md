@@ -39,6 +39,8 @@ Choose **Check other apps** to scan local settings for connections, projects and
 
 In **Providers**, open a model to change its context limit. Choose an adjacent preset or type a custom token count. Clear the field to use the full window. Bifrost model details show which provider receives the request. For a custom model, leave all four prices blank to clear pricing or enter both input and output rates. Cache rates are optional.
 
+Paste an API key into a new Anthropic, OpenAI, Google or OpenRouter connection and the form switches to the provider the key belongs to. A custom server, a Bifrost gateway or a form with an edited address stays as it is.
+
 ## Appearance
 
 On macOS and Linux, open **Appearance and mods → Appearance** to pick a theme and file icon pack. **Light** and **Dark** keep their setting when the computer changes appearance. On macOS, **System** follows the application appearance. A theme that supplies just one color mode temporarily overrides the preference. Other windows read a saved preference when you return to them. A failed save leaves the choice in effect for the current session.
