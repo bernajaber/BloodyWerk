@@ -60,7 +60,9 @@ and makes no permanent PATH changes.
   Keep the profile under a private Windows account directory. Its default
   is `%USERPROFILE%\.bloodywerk`. A custom `BLOODYWERK_HOME` must be a
   private local directory with suitable inherited NTFS permissions.
-- The Windows credential vault and subscription sign-in are unavailable.
+- Provider API keys are saved in `settings\auth.json` in the profile, in clear
+  text as in Werk. MCP secrets, account sign-in and subscription sign-in are
+  unavailable.
   Configure a local model endpoint or provide a model provider's documented
   environment variable to the process. Do not put credentials in arguments,
   configuration files or a shared profile. HTTP uses the system
