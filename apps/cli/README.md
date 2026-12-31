@@ -61,6 +61,7 @@ printf '%s\n' 'Summarize README.md' | ./werk \
 - `--review-profile` requires `--ephemeral --policy read-only`. Run-scoped `--skills-dir`, `--skills`, `--mcp-config` and repeated `--enable-model` require an ephemeral run. Use trusted configuration outside untrusted projects. For staged skills, omitted or blank selection means all and `[]` means none. An example selection is `'[{"name":"review","required":true}]'`.
 - `--output text` prints assistant text to stdout and errors to stderr. `json` emits one v1 result containing the transcript in `events`. `stream-json` emits one JSON object per event followed by a v1 `cli.result` line without the repeated transcript. Use `status`, `error` and `artifacts` from the result to detect export failures after `turn.finished`.
 - Exit codes for turns are 0 for completion, 1 for failure, 2 for invalid setup, 3 for a step or context limit and 130 for cancellation. SIGINT and SIGTERM during a running turn request cancellation. The host attempts both exports independently on graceful completion or cancellation. A hard kill can leave temporary state and incomplete files.
+- An ephemeral run states its folder, project rules, skills and granted MCP tools ahead of your prompt in the user message. Its session bundle includes that context and the full system prompt. Every session bundle names the branch, commit and origin of the checkout.
 - Stdout, event data, profile contents and transcripts can contain private material. Inspect exported bundles before sharing them.
 
 ## Send a text turn to a server
