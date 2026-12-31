@@ -87,13 +87,13 @@ Do these steps before you say that a change is complete. The checks use temporar
 
 - The compiler is Blood 0.0.25 in `.local/toolchain`. A different version can fail. To update it, follow [Toolchain changes](docs/upstream.md#toolchain-changes).
 - `./scripts/upstream.sh accept SHA` writes `werk.rev`, `tree`, `files.tsv` and `contracts.tsv` in `upstream/`. Do not edit these four files by hand. Follow [Reviewing an update](docs/upstream.md#reviewing-an-update).
-- No tool updates `parity/baseline.tsv`. A person reviews each change to it. See [the regression gate](tools/parityreport/README.md#regression-gate).
+- No tool updates `parity/baseline.tsv`. A person reviews each change to it, or a second agent under the [exception for the port](#exception-for-the-port). See [the regression gate](tools/parityreport/README.md#regression-gate).
 - The default data directory is `~/.bloodywerk`. Set `BLOODYWERK_HOME` to a temporary directory when you start the app or the CLI for a test.
 - `.mcp.json` gives read-only GitHub access. The owner sets `WERK_MCP_GITHUB_TOKEN`. Do not print it.
 
 ## After you open a pull request
 
-After you open a pull request, fix failed checks and answer comments until it is merged or closed. The owner decides every merge.
+After you open a pull request, fix failed checks and answer comments until it is merged or closed. The owner decides every merge, apart from the [exception for the port](#exception-for-the-port).
 
 ## Ask first
 
@@ -101,11 +101,27 @@ Do these without a question: read files, edit files in your checkout, build, run
 
 Stop and ask the owner before you do one of these:
 
-- Push to `main`, merge a pull request, force-push, or push a `v*` tag.
+- Push to `main`, merge a pull request, force-push, or push a `v*` tag. The exception for the port covers the merge only.
 - Run `./scripts/upstream.sh accept`. Show the review and the behavior differences that remain. See [Reviewing an update](docs/upstream.md#reviewing-an-update).
-- Change `parity/baseline.tsv`, or increase a size or runtime budget.
+- Change `parity/baseline.tsv`. The exception for the port covers this.
+- Increase a size or runtime budget.
+- Change the rule for project commands: the user approves the command in the app, and it runs isolated and without internet.
 - Change real cloud resources, for example with `terraform apply`, `terraform destroy`, `gcloud` or an image push. Show the plan and the cost. See [the Google Cloud guide](infra/gcp/README.md).
 - Use a live account, a real credential or a paid model provider.
 - Delete or change data in `~/.bloodywerk`, original Werk data, or work that is not yours, such as the changes or the worktree of another session.
 
-Approval for one action does not apply to the next one.
+Approval for one action does not apply to the next one. The exception below is the only standing approval.
+
+### Exception for the port
+
+The owner approved this exception on 2026-12-31. It applies only to the port of the Werk version in `upstream/werk.rev`, and it ends when that port ends.
+
+The one conversation that coordinates the port may merge a pull request, and change `parity/baseline.tsv`, without a question each time. All of these must be true:
+
+- A second agent, not the author, reviewed the change.
+- The fast checks passed on the commit that is merged.
+- The pull request lists each change to `parity/baseline.tsv` with its reason.
+
+If a merged change breaks the full validation, the coordinating conversation reverts it.
+
+Other conversations open pull requests and do not merge them. All other items in the list above still need the owner.
