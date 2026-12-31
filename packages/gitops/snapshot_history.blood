@@ -5,7 +5,18 @@ namespace gitops
 priv const MAX_SNAPSHOT_PATCH: u64 = 64 * 1024 * 1024
 priv const MAX_SNAPSHOT_INDEX: u64 = 8 * 1024 * 1024
 
+/// A changed file too large for the turn's patch. Its contents stay in the
+/// repository, held by the turn's own ref.
 @derive(std.Json)
+priv struct LargeFile {
+    path: str,
+    mode: str,
+    blob: str,
+    bytes: u64,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
 priv struct SnapshotTurn {
     turn: u64,
     at: u64,
@@ -16,6 +27,9 @@ priv struct SnapshotTurn {
     base: str,
     patch: str = "",
     bytes: u64 = 0,
+    /// How many files the turn changed, carried in the patch or not.
+    files: u64 = 0,
+    not_carried: Vec<LargeFile> = [],
     squashed: bool = false,
 }
 
@@ -46,6 +60,15 @@ priv struct SnapshotHistory {
 priv struct SnapshotPatch {
     hash: str = "",
     data: Vec<u8> = [],
+    files: u64 = 0,
+    large: Vec<LargeFile> = [],
+}
+
+/// Where a history is written, and how large a file its patches may carry.
+priv struct SnapshotStore {
+    state: str
+    dir: str
+    file_bytes: u64
 }
 
 priv fn snapshot_error() -> Problem {
@@ -86,6 +109,11 @@ priv fn valid_patch(turn: SnapshotTurn) -> bool {
     turn.patch.len() == 64 && std.enc.is_lower_hex(turn.patch) && turn.bytes > 0 && turn.bytes <= MAX_SNAPSHOT_PATCH
 }
 
+priv fn valid_large(f: LargeFile) -> bool {
+    for part in f.path.split("/") { if !component_ok(part) { return false } }
+    valid_sha(f.blob) && (f.mode == "100644" || f.mode == "100755" || f.mode == "120000")
+}
+
 priv fn valid_point(p: SnapshotPoint) -> bool {
     if p.commit.is_empty() { return p.tree.is_empty() && p.base.is_empty() }
     valid_sha(p.commit) && valid_sha(p.tree) && valid_sha(p.base)
@@ -107,6 +135,7 @@ priv fn history_file(file: str) -> Option<SnapshotHistory> needs { std.sys.Fs } 
     for t in saved.turns {
         if t.turn == 0 || t.turn > 9_007_199_254_740_991 || t.turn <= prior ||
             !valid_sha(t.tree) || !valid_sha(t.commit) || !valid_sha(t.base) || !valid_patch(t) { fail snapshot_error() }
+        for f in t.not_carried { if !valid_large(f) { fail snapshot_error() } }
         prior = t.turn
     }
     .Some(saved)
@@ -154,14 +183,80 @@ priv fn write_snapshot_file(path: str, data: [u8]) needs { std.sys.Fs } fails { 
     std.sys.Fs.write_durable(path, data, .Stable) catch { _ => fail problem("Could not save local snapshot history.") }
 }
 
-priv fn snapshot_delta(r: Repo, older: str, commit: str) -> SnapshotPatch needs { GitIO } fails { Problem } {
+priv struct ChangedEntry {
+    path: str
+    old_mode: str
+    old_blob: str
+    mode: str
+    blob: str
+}
+
+priv fn changed_entries(r: Repo, older: str, commit: str) -> Vec<ChangedEntry> needs { GitIO } fails { Problem } {
+    let fields = records(git(r, ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", older.clone(), commit.clone(), "--"])?)
+    let out: Vec<ChangedEntry> = []
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let parts = fields[i].split(" ")
+        if parts.len() != 5 || !parts[0].starts_with(":") { fail snapshot_error() }
+        out.push(ChangedEntry { path: fields[i + 1].clone(), old_mode: parts[0][1..].clone(), mode: parts[1].clone(),
+            old_blob: parts[2].clone(), blob: parts[3].clone() })
+        i += 2
+    }
+    out
+}
+
+priv fn large_files(r: Repo, entries: Vec<ChangedEntry>, limit: u64) -> Vec<LargeFile> needs { GitIO } fails { Problem } {
+    let stored = entries.filter { e => e.mode != "000000" && e.mode != "160000" }
+    if stored.is_empty() { return [] }
+    let asked = ""
+    for e in stored { asked.push("${e.blob}\n") }
+    let sizes = feed(r, ["cat-file", "--batch-check=%(objectsize)"], asked)?.lines()
+    if sizes.len() != stored.len() { fail snapshot_error() }
+    let out: Vec<LargeFile> = []
+    for i in 0..stored.len() {
+        let bytes = number(sizes[i].clone())
+        if bytes > limit {
+            out.push(LargeFile { path: stored[i].path.clone(), mode: stored[i].mode.clone(), blob: stored[i].blob.clone(), bytes })
+        }
+    }
+    out
+}
+
+/// The same tree with its large files as they were before, so a comparison
+/// leaves exactly those out.
+priv fn tree_without(r: Repo, state: str, commit: str, entries: Vec<ChangedEntry>, large: Vec<LargeFile>) -> str
+    needs { Disk, std.sys.Random } fails { Problem } {
+    let temp = temp_index(r, state)?
+    defer cleanup_file(temp.index)
+    defer cleanup_file("${temp.index}.lock")
+    let _ = git(temp, ["read-tree", commit.clone()])?
+    let names = Set.new<str>()
+    for f in large { let _ = names.insert(f.path.clone()) }
+    let gone = ""
+    let back = ""
+    for e in entries {
+        if !names.contains(e.path) { continue }
+        gone.push("0 ${"0".repeat(e.blob.len())}\t${e.path}\0")
+        if e.old_mode != "000000" { back.push("${e.old_mode} ${e.old_blob}\t${e.path}\0") }
+    }
+    let _ = feed(temp, ["update-index", "-z", "--index-info"], "$gone$back")?
+    line(git(temp, ["write-tree"])?)
+}
+
+priv fn snapshot_delta(r: Repo, store: SnapshotStore, older: str, commit: str) -> SnapshotPatch
+    needs { Disk, std.sys.Random } fails { Problem } {
+    let entries = changed_entries(r, older, commit)?
+    let large = large_files(r, entries, store.file_bytes)?
+    let files = entries.len()
+    if files == large.len() { return SnapshotPatch { files, large } }
+    let newer = if large.is_empty() { commit.clone() } else { tree_without(r, store.state, commit, entries, large)? }
     let result = run(r, ["diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
-        "--no-color", "--src-prefix=a/", "--dst-prefix=b/", older.clone(), commit.clone(), "--"])?
+        "--no-color", "--src-prefix=a/", "--dst-prefix=b/", older.clone(), newer, "--"])?
     if result.status != .Code(0) || result.stdout.len() > MAX_SNAPSHOT_PATCH { fail problem("Cannot produce the turn patch.") }
-    if result.stdout.is_empty() { return SnapshotPatch {} }
+    if result.stdout.is_empty() { return SnapshotPatch { files, large } }
     let data = std.compress.gzip.compress(result.stdout)
     if data.len() > MAX_SNAPSHOT_PATCH { fail problem("The compressed turn patch is too large.") }
-    SnapshotPatch { hash: std.enc.hex_32(std.crypto.sha256(data)), data }
+    SnapshotPatch { hash: std.enc.hex_32(std.crypto.sha256(data)), data, files, large }
 }
 
 priv fn patch_bytes(dir: str, turn: SnapshotTurn) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
@@ -183,30 +278,32 @@ priv fn snapshot_size(index: SnapshotHistory) -> u64 {
 /// Record a finished turn as the change since the one before it. A commit,
 /// a pull or a new branch in between needs no special case, because the patch
 /// compares the two trees and not the commits below them.
-priv fn append_snapshot(r: Repo, dir: str, mut index: SnapshotHistory, number: u64, limit: u64)
-    needs { Disk, std.sys.Clock } fails { Problem } {
+priv fn append_snapshot(r: Repo, store: SnapshotStore, mut index: SnapshotHistory, number: u64, limit: u64)
+    needs { Access } fails { Problem } {
     let n = index.turns.len()
     let older = if n == 0 { index.base.clone() } else { index.turns[n - 1].commit.clone() }
     let point = index.latest.clone()
-    let fresh = snapshot_delta(r, older, point.commit)?
+    let fresh = snapshot_delta(r, store, older, point.commit)?
     index.turns.push(SnapshotTurn { turn: number, at: bw.now(), commit: point.commit, tree: point.tree, base: point.base,
-        patch: fresh.hash.clone(), bytes: fresh.data.len() })
+        patch: fresh.hash.clone(), bytes: fresh.data.len(), files: fresh.files, not_carried: fresh.large.clone() })
     let merged = SnapshotPatch {}
     // The latest turn is always retained. A squashed patch is computed from
     // the original base directly, so replay does not need any discarded ref.
     while index.turns.len() > 1 && snapshot_size(index) > limit {
         let _ = index.turns.remove(0) catch { NotFound => fail snapshot_error() }
-        merged = snapshot_delta(r, index.base, index.turns[0].commit)?
+        merged = snapshot_delta(r, store, index.base, index.turns[0].commit)?
         index.turns[0].patch = merged.hash.clone()
         index.turns[0].bytes = merged.data.len()
+        index.turns[0].files = merged.files
+        index.turns[0].not_carried = merged.large.clone()
         index.turns[0].squashed = true
     }
     if index.turns.len() > 10_000 || number > 9_007_199_254_740_991 { fail problem("Too many turn snapshots.") }
     if !merged.hash.is_empty() {
-        write_snapshot_file("$dir/${merged.hash}.patch.gz", merged.data)?
+        write_snapshot_file("${store.dir}/${merged.hash}.patch.gz", merged.data)?
     }
     if !fresh.hash.is_empty() && index.turns[index.turns.len() - 1].patch == fresh.hash && fresh.hash != merged.hash {
-        write_snapshot_file("$dir/${fresh.hash}.patch.gz", fresh.data)?
+        write_snapshot_file("${store.dir}/${fresh.hash}.patch.gz", fresh.data)?
     }
 }
 
