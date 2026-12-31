@@ -105,13 +105,13 @@ run_tests() {
         ./scripts/ci-shards.sh files $names > "$tmp/files"
         test -s "$tmp/files"
         if [ -z "${BW_TEST_RECORD:-}" ]; then
-            ./scripts/build-queue.sh ./scripts/test-native.sh $(cat "$tmp/files") --timeout 180 --slowest 10 || failed=1
+            ./scripts/build-queue.sh ./scripts/test-native.sh $(cat "$tmp/files") --timeout 180 --slowest 10 --self-profile || failed=1
             continue
         fi
         # The parity comparison reads the verdict of this same run. See docs/ci.md.
         echo "Testing $names"
         ./scripts/build-queue.sh ./scripts/test-native.sh $(cat "$tmp/files") --json --engine native \
-            --timeout 180 --slowest 10 > "$tmp/verdict.json" || failed=1
+            --timeout 180 --slowest 10 --self-profile > "$tmp/verdict.json" || failed=1
         "$tmp/pairwerk" save-native "$platform" "$(git rev-parse HEAD)" "$tmp/verdict.json" "$tmp/files" \
             "build/evidence/$platform/native-$BW_TEST_RECORD-$count.json" || failed=1
     done
