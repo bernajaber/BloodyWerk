@@ -1,0 +1,221 @@
+/// The desktop side of a copy that replaces itself. It checks in the
+/// background, offers a restart and closes once the host says that the
+/// installation started. The host decides when work is quiet, and a worker
+/// outside this process swaps the folders after this window has closed.
+namespace desktop
+
+priv const SELF_FIRST_CHECK: u64 = 15_000
+priv const SELF_CHECK_EVERY: u64 = 1_800_000
+priv const SELF_POLL: u64 = 1_000
+priv const SELF_WORK_EVERY: u64 = 10_000
+
+priv enum SelfEvent {
+    Check
+    Restart(str, bool)
+    Lose
+    Keep
+    Cancel
+    Dismiss
+    Notes
+}
+
+priv struct SelfUpdate {
+    capable: bool = false
+    due: u64 = 0
+    poll: u64 = 0
+    state: Option<SystemUpdates> = .None
+    work: Option<SystemWork> = .None
+    work_at: u64 = 0
+    working: bool = false
+    // The version whose offer was closed, and whether the notice that follows
+    // a waiting restart was closed. It returns for the last seconds.
+    dismissed: str = ""
+    phase: str = ""
+    hidden: bool = false
+    // A restart that would lose unsent or unsaved text waits for an answer.
+    asking: str = ""
+    asking_now: bool = false
+    lose: bool = false
+    problem: str = ""
+    leaving: bool = false
+}
+
+/// Only a hint that avoids starting a worker in other copies. The host checks
+/// the whole folder and answers `manual` for anything else.
+priv fn self_capable(worker: Worker, os: std.os.Os) -> bool needs { std.sys.Fs } {
+    if os != .Linux || !worker.bundled_cli || !worker.program.ends_with("/bin/werk") { return false }
+    let base = worker.program[0..worker.program.len() - "/bin/werk".len()]
+    std.sys.Fs.exists("$base/lib/libwgpu_native.so") ?? false
+}
+
+priv fn self_start(mut s: State, worker: Worker) needs { std.sys.Fs } {
+    if s.startup.smoke || !s.startup.snapshot.is_empty() || !bw.local_path(s.data_root) { return }
+    s.self_update.capable = self_capable(worker, std.os.target())
+    if s.self_update.capable { s.self_update.due = s.now + SELF_FIRST_CHECK }
+}
+
+priv fn self_live(s: State) -> bool { s.self_update.capable && !s.system_monitor.disposed && !s.self_update.leaving }
+
+/// Text that exists only in this window. Closing it would lose that text.
+priv fn self_unsaved(s: State) -> bool {
+    if !s.draft.trim().is_empty() || !s.file_buffers.is_empty() || !s.resolution_drafts.is_empty() ||
+        s.review_panel.draft_dirty || recall_dirty(s.recall_panel) || system_dirty(s.system_panel) ||
+        (s.file_ready && s.file != s.file_original) { return true }
+    for id in s.drafts.keys_view() { if !(s.drafts.lookup(id) ?? "").trim().is_empty() { return true } }
+    for view in s.pane_views { if view.file_ready && view.file != view.file_original { return true } }
+    false
+}
+
+priv fn self_timers(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    if !self_live(s) { return }
+    let next = s.self_update.due
+    if s.self_update.poll != 0 { next = std.num.min(next, s.self_update.poll) }
+    if self_offered(s.self_update) { next = std.num.min(next, s.self_update.work_at + SELF_WORK_EVERY) }
+    if next != 0 { sh.at("self-update", next.saturating_mul(1_000_000), .Pulse) }
+}
+
+priv fn self_check(mut s: State) {
+    if !self_live(s) || s.system_monitor.pending.contains("updateCheck") { return }
+    s.self_update.due = s.now + SELF_CHECK_EVERY
+    system_watch(mut s, "updateCheck")
+}
+
+priv fn self_offered(u: SelfUpdate) -> bool {
+    let .Some(state) = u.state else { return false }
+    if !u.asking.is_empty() || !u.problem.is_empty() { return true }
+    if state.status != "ready" { return false }
+    if u.phase.is_empty() { u.dismissed != state.next } else { !u.hidden }
+}
+
+priv fn self_accept(mut s: State, state: SystemUpdates) {
+    let phase = if state.status != "ready" || !system_waiting(state) { "" }
+        else if state.manual_request is .Some(item) && item.idle_since != 0 { "soon" } else { "waiting" }
+    let old = s.self_update.phase.clone()
+    if phase != old && !phase.is_empty() && (phase == "soon" || old.is_empty()) { s.self_update.hidden = false }
+    if phase.is_empty() && !old.is_empty() {
+        // Called off. The offer comes back unless the person had closed it.
+        s.self_update.dismissed = if s.self_update.hidden { state.next.clone() } else { "" }
+        s.self_update.lose = false
+    }
+    s.self_update.phase = phase
+    s.self_update.poll = if state.status == "downloading" { s.now + SELF_POLL } else { 0 }
+    if state.status == "installing" { s.self_update.leaving = true }
+    if !state.problem.is_empty() { s.self_update.problem = state.problem.clone() }
+    if state.status == "ready" && s.self_update.work_at == 0 { self_read_work(mut s) }
+    s.self_update.state = .Some(state.clone())
+}
+
+priv fn self_read_work(mut s: State) {
+    s.self_update.work_at = s.now
+    s.self_update.working = s.running
+    system_watch(mut s, "updateRunningWork")
+}
+
+/// The host learns first that this window has a turn, then gets the request.
+/// Requests leave the queue in order.
+priv fn self_request(mut s: State, source: str, immediate: bool) {
+    if s.system_monitor.pending.contains("updateInstall") { return }
+    let queued = if s.self_update.work is .Some(work) { work.queued } else { 0u64 }
+    system_unwatch(mut s, "platformRunningWork")
+    let report = system_activity(s)
+    s.system_monitor.reported = report.clone()
+    system_watch(mut s, "platformRunningWork", report)
+    system_watch(mut s, "updateInstall", "[${bw.q(if immediate { "now" } else { "idle" })},$queued,${bw.q(source)}]")
+}
+
+priv fn self_event(mut s: State, event: SelfEvent) {
+    if !self_live(s) { return }
+    s.self_update.problem = ""
+    match event {
+        .Check => self_check(mut s)
+        .Restart(source, immediate) => {
+            if source != "notice" && source != "settings" { return }
+            if self_unsaved(s) && !s.self_update.lose {
+                s.self_update.asking = source.clone()
+                s.self_update.asking_now = immediate
+                return
+            }
+            self_request(mut s, source, immediate)
+        }
+        .Lose => {
+            let source = std.mem.take(mut s.self_update.asking)
+            if source.is_empty() { return }
+            s.self_update.lose = true
+            self_request(mut s, source, s.self_update.asking_now)
+        }
+        .Keep => s.self_update.asking = ""
+        .Cancel => system_watch(mut s, "updateCancelRestart")
+        .Dismiss => {
+            s.self_update.asking = ""
+            if s.self_update.phase.is_empty() {
+                if s.self_update.state is .Some(state) { s.self_update.dismissed = state.next.clone() }
+            } else { s.self_update.hidden = true }
+        }
+        .Notes => {
+            go(mut s, .System)
+            if s.page == .System && s.system_panel.tab != .Updates { system_update(mut s, .Tab(.Updates)) }
+        }
+    }
+}
+
+priv fn self_tick(mut s: State) -> bool {
+    if !self_live(s) || s.loading { return false }
+    if s.self_update.due != 0 && s.now >= s.self_update.due { self_check(mut s); return true }
+    if s.self_update.poll != 0 && s.now >= s.self_update.poll {
+        s.self_update.poll = s.now + SELF_POLL
+        system_watch(mut s, "updateState")
+        return true
+    }
+    let shown = self_offered(s.self_update) || (s.page == .System && s.system_panel.tab == .Updates)
+    if shown && s.self_update.phase.is_empty() && s.self_update.state is .Some(state) && state.status == "ready" &&
+        (s.self_update.working != s.running || s.now >= s.self_update.work_at + SELF_WORK_EVERY) {
+        self_read_work(mut s)
+        return true
+    }
+    false
+}
+
+/// Return true for a reply that belongs only to a copy that replaces itself.
+priv fn self_reply(mut s: State, method: str, raw: str, error: str) -> bool {
+    match method {
+        "updateRunningWork" => { s.self_update.work = if error.is_empty() { system_work(raw) } else { .None } }
+        "updateInstall" | "updateCancelRestart" => {
+            s.self_update.problem = error.clone()
+            system_watch(mut s, "updateState")
+        }
+        "updateCheck" => {
+            let state: Option<SystemUpdates> = if error.is_empty() { system_updates(raw) } else { .None }
+            if state is .Some(next) {
+                // A copy that the host cannot replace keeps the manual page.
+                if next.manual { s.self_update = SelfUpdate {} }
+                else { self_accept(mut s, next); system_track_updates(mut s, next) }
+                if s.page == .System && s.system_panel.tab == .Updates && s.system_panel.action == .Idle { s.system_panel.updates = .Some(next.clone()) }
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn self_status(u: SelfUpdate, state: SystemUpdates) -> str {
+    let next = state.next
+    match state.status {
+        "disabled" => "This copy of BloodyWerk does not update itself."
+        "latest" => "You’re on the latest version."
+        "downloading" => "Downloading $next… ${state.percent}%"
+        "ready" => {
+            if u.phase.is_empty() { return "Version $next is ready. ${restart_offer(u.work.clone()).summary}" }
+            let progress = self_progress(state)
+            let detail = if progress.detail is .Some(text) { " $text" } else { "" }
+            "Version $next is ready. ${progress.title}.$detail"
+        }
+        "installing" => "Installing $next… the app will reopen."
+        "error" => "Couldn’t check for updates: ${fallback(state.error, "unknown error")}"
+        _ => "Updates download automatically and install when you restart."
+    }
+}
+
+priv fn self_progress(state: SystemUpdates) -> RestartProgress {
+    let at: Option<u64> = if state.manual_request is .Some(item) && item.idle_since != 0 { .Some(item.idle_since) } else { .None }
+    restart_progress(state.restart_work.clone(), at)
+}

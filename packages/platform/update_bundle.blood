@@ -1,0 +1,193 @@
+/// Replace the application folder as a whole. Everything that can fail runs
+/// while the app is still open: the second digest check, the unpacking and
+/// the comparison with the installed copy. The swap itself is one atomic
+/// exchange on the same volume after the desktop has closed.
+namespace platform
+
+priv const TREE_LIMIT: u64 = 20_000
+priv const CLOSE_WAIT: u64 = 60_000
+
+@derive(std.Json)
+priv struct InstallTicket {
+    id: str
+    owner: u64
+    version: str
+    target: str
+    // A private sibling of the target. It holds the new copy, then the old.
+    holder: str
+    fresh: str
+    device: u64
+    inode: u64
+    keep: bool
+}
+
+/// The operating system boundary of an installation. Tests replace it.
+priv service PackageTools {
+    fn unpack(archive: str, into: str) fails { Error }
+    // The desktop of this copy that started the current worker.
+    fn desktop(target: str) -> u64 fails { Error }
+    fn alive(pid: u64) -> bool
+    fn finish(target: str, id: str) fails { Error }
+    fn open(target: str) fails { Error }
+}
+
+/// Relative paths of regular files. A link, a device, a file that others can
+/// write or a file with special permission bits refuses the whole tree.
+priv fn tree_files(root: str, at: str, mut files: Vec<str>, strict: bool) needs { std.sys.Fs } fails { Error } {
+    let here = if at.is_empty() { root.clone() } else { "$root/$at" }
+    let items = std.sys.Fs.list(here) catch { std.sys.IoError { .. } => fail storage() }
+    for item in items {
+        let name = if at.is_empty() { item.name.clone() } else { "$at/${item.name}" }
+        if files.len() >= TREE_LIMIT || name.split("/").len() > 32 { fail problem("The package has too many files.") }
+        let info = std.sys.Fs.lstat("$root/$name") catch { std.sys.IoError { .. } => fail storage() }
+        if strict && ((info.kind != .File && info.kind != .Dir) || (info.mode & 0o7022) != 0 ||
+            (info.kind == .File && info.nlink != 1) || has_control(name)) { fail problem("The package has an unexpected file.") }
+        if info.kind == .Dir { tree_files(root, name, mut files, strict)? }
+        else { files.push(name) }
+    }
+}
+
+/// Return the private sibling with the unpacked and checked copy.
+priv fn prepare_app(app: InstalledApp, payload: UpdatePayload) -> InstallTicket
+    needs { std.sys.Fs, std.sys.Random, PackageTools } fails { Error } {
+    if app.policy.channel != .Bundle || !newer(payload.version, VERSION) || !sha256_text(payload.sha256) { fail invalid() }
+    if file_digest(payload.downloaded, payload.size)? != payload.sha256 { fail problem("Package checksum mismatch. Check for updates again.") }
+    let current = std.sys.Fs.lstat(app.target) catch { std.sys.IoError { .. } => fail storage() }
+    let parent = std.path.parent(app.target) ?? fail invalid()
+    if current.kind != .Dir || !linux_layout(app.target) { fail problem("The application folder changed.") }
+    let holder = std.path.join(parent, ".bloodywerk-update-${new_id()?}")
+    // Creating the sibling also tests the permissions that the swap needs.
+    std.sys.Fs.create_dir_mode(holder, 0o700) catch { std.sys.IoError { .. } => {
+        fail problem("BloodyWerk cannot write to the folder that contains the app.")
+    } }
+    errdefer std.sys.Fs.remove_tree(holder) ?? ()
+    PackageTools.unpack(payload.downloaded, holder)?
+    let fresh = app.package.replace(".tar.gz", "")
+    let top = std.sys.Fs.list(holder) catch { std.sys.IoError { .. } => fail storage() }
+    if top.len() != 1 || top[0].name != fresh || !linux_layout("$holder/$fresh") { fail problem("The package has an unexpected layout.") }
+    let next: Vec<str> = []
+    tree_files("$holder/$fresh", "", mut next, true)?
+    let known = Set.new<str>()
+    for name in next { let _ = known.insert(name.clone()) }
+    let old: Vec<str> = []
+    tree_files(app.target, "", mut old, false)?
+    // Keep the old folder if it holds anything that the package does not.
+    let keep = false
+    for name in old { if !known.contains(name) { keep = true } }
+    InstallTicket {
+        id: new_id()?, owner: 0, version: payload.version.clone(), target: app.target.clone(), holder, fresh
+        device: current.dev, inode: current.inode, keep
+    }
+}
+
+priv fn same_folder(path: str, ticket: InstallTicket) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? return false
+    info.kind == .Dir && info.dev == ticket.device && info.inode == ticket.inode
+}
+
+priv fn swap_app(ticket: InstallTicket) needs { std.sys.Fs, PackageTools } fails { Error } {
+    let fresh = "${ticket.holder}/${ticket.fresh}"
+    if !same_folder(ticket.target, ticket) || !linux_layout(fresh) { fail problem("The application folder changed.") }
+    std.sys.Fs.exchange(fresh, ticket.target) catch { std.sys.IoError { .. } => fail problem("Could not replace the application folder.") }
+    PackageTools.open(ticket.target) catch { Error { .. } => {
+        if !same_folder(fresh, ticket) || (try std.sys.Fs.exchange(fresh, ticket.target)).is_err() {
+            fail problem("The new version did not open. The previous one is in $fresh.")
+        }
+        fail problem("The new version did not open. The previous one was restored.")
+    } }
+}
+
+/// Only the worker that holds the random ticket gets here. It never signals
+/// a process. If the desktop stays open, the installed copy does not change.
+priv fn finish_update(root: str, id: str, wait: u64 = CLOSE_WAIT) -> str needs { std.sys.Fs, std.sys.Clock, PackageTools } fails { Error } {
+    let dir = platform_dir(root)?
+    let path = "$dir/update-install.json"
+    let guard = lock(path)?
+    defer std.sys.Fs.Lock.release(move guard)
+    let raw = load_json(path, "", 16384)?
+    let ticket = std.json.decode<InstallTicket>(raw) catch { std.json.Bad { .. } => fail corrupt() }
+    if !valid_uuid(id) || ticket.id != id || version_parts(ticket.version).is_none() { fail problem("This update was already handled.") }
+    // One use. A repeated or interrupted worker cannot swap twice.
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail storage() }
+    let until = std.sys.Clock.now() + wait * 1_000_000
+    while PackageTools.alive(ticket.owner) {
+        if std.sys.Clock.now() >= until {
+            std.sys.Fs.remove_tree(ticket.holder) ?? ()
+            end_install(dir, "BloodyWerk did not close, so the update was not installed.")
+            return "null"
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    swap_app(ticket) catch { Error { message } => {
+        if same_folder(ticket.target, ticket) {
+            std.sys.Fs.remove_tree(ticket.holder) ?? ()
+            PackageTools.open(ticket.target) ?? ()
+        }
+        end_install(dir, message)
+        return "null"
+    } }
+    let old = "${ticket.holder}/${ticket.fresh}"
+    if ticket.keep {
+        let spare = "${ticket.target}-$VERSION"
+        if !(std.sys.Fs.exists(spare) ?? true) && (try std.sys.Fs.rename(old, spare)).is_ok() { std.sys.Fs.remove(ticket.holder) ?? () }
+    } else { std.sys.Fs.remove_tree(ticket.holder) ?? () }
+    for name in ["update-ready.json", "update-progress.json", "update-problem.json", "manual-update.json"] { std.sys.Fs.remove("$dir/$name") ?? () }
+    sweep_updates(dir, "")
+    "null"
+}
+
+/// The downloaded package stays ready, so the person can try again.
+priv fn end_install(dir: str, message: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove("$dir/manual-update.json") ?? ()
+    save_json("$dir/update-problem.json", bw.q(message)) ?? ()
+}
+
+priv fn untar(archive: str, into: str) needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.argv_command(["/usr/bin/tar", "--extract", "--gzip", "--no-same-owner", "--file", archive.clone(), "--directory", into.clone()])
+    cmd.cwd = "/"
+    cmd.env = .Some(["LC_ALL=C", "PATH=/usr/bin:/bin"])
+    cmd.timeout_ns = 100_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail problem("Could not unpack the update.") }
+    if out.timed_out || !(out.status is .Code(0)) { fail problem("Could not unpack the update.") }
+}
+
+priv layer NativePackages: PackageTools needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    fn unpack(archive: str, into: str) fails { Error } { untar(archive, into)? }
+
+    fn desktop(target: str) -> u64 fails { Error } {
+        let status = std.sys.Fs.read_text("/proc/self/status") catch { _ => fail problem("Could not identify the running app.") }
+        for line in status.lines() {
+            if !line.starts_with("PPid:") { continue }
+            let pid = std.num.parse_u64(line[5..].trim()) ?? 0
+            let program = std.sys.Fs.read_link("/proc/$pid/exe") ?? ""
+            if pid >= 2 && program == "$target/bin/BloodyWerk" { return pid }
+        }
+        fail problem("Restart the update from the BloodyWerk window.")
+    }
+
+    fn alive(pid: u64) -> bool { pid >= 2 && pid <= std.sys.PID_MAX && (try std.sys.Process.kill(pid, 0)).is_ok() }
+
+    fn finish(target: str, id: str) fails { Error } {
+        // Inherit the desktop's own environment. The new copy opens with it.
+        let cmd = std.sys.argv_command(["$target/bin/werk", "rpc", "platformFinishUpdate", "[${bw.q(id)}]"])
+        cmd.cwd = "/"
+        detach_worker(cmd)?
+    }
+
+    fn open(target: str) fails { Error } {
+        let cmd = std.sys.argv_command(["$target/bin/BloodyWerk"])
+        cmd.cwd = std.sys.home_dir() ?? "/"
+        launch_gui(cmd)?
+    }
+}
+
+priv fn detach_worker(cmd: std.sys.Command) needs { std.sys.Process } fails { Error } {
+    let child = std.sys.spawn_io(cmd, hold_options(true)) catch { std.sys.IoError { .. } => fail problem("Could not start the update worker.") }
+    match child.detach() {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: failed, .. }) => {
+            failed.abort()
+            fail problem("Could not start the update worker.")
+        }
+    }
+}

@@ -8,7 +8,7 @@ The port implements all 33 upstream invocation names in the six assigned groups,
 
 Open **Settings → System** on macOS or Linux. Each change has a review step.
 
-- In **Updates**, check GitHub and review the release notes. Choose **Open release page** or **Open when idle**. You can cancel a waiting request here.
+- In **Updates**, check GitHub and review the release notes. The extracted Linux package downloads a new version on its own and installs it when you choose **Restart**. See [Self-update](#self-update). Every other copy offers **Open release page** or **Open when idle**. You can cancel a waiting request here.
 - In **Power & access**, choose **Off**, **While agents work** or **Always**. The display choice is separate. Waiting for approval allows sleep in agent mode.
 - In **Terminal**, review the command path and any earlier executable on PATH. Personal installation is the default. **Shared on Mac** checks the Applications bundle and affects every user of the Mac.
 
@@ -96,8 +96,9 @@ If direct access is unavailable or fails, the host can use an enabled, trusted M
 | `voiceRealtimeConnect` | `[{"sdp":"…","model":"…","voice":"marin","outputModalities":["audio"]}]` | Exchanges an OpenAI WebRTC offer for `{sdp,model}`. Only `sdp` is required. Default model selection falls back on provider model-unavailable responses. |
 | `voiceRealtimeSession` | `[{"provider":"google" or "xai","model":"…"}]` | Returns a WebSocket URL with a short-lived Gemini token or a separate xAI subprotocol. Model is optional. |
 | `updateState`, `updateCheck` | `[]` | Reads the cached release state or explicitly checks the public `bernajaber/BloodyWerk` release list. |
-| `updateInstall` | `[]`, `["now"]`, `["idle"]` or `[when,queuedCount,source]` | Opens the checked newer release in the default browser now, or requests a deferred manual update. Optional source is `navbar`, `notice` or `settings`. |
+| `updateInstall` | `[]`, `["now"]`, `["idle"]` or `[when,queuedCount,source]` | A copy that replaces itself installs the ready package now or when work is quiet. Other copies open the checked newer release in the default browser. Optional source is `navbar`, `notice` or `settings`. |
 | `updateCancelRestart` | `[]` | Cancels a waiting manual update. Repeated cancellation is safe. An already opened page stays open. |
+| `platformStageUpdate`, `platformFinishUpdate` | `[]`, `[ticket]` | Internal workers of [Self-update](#self-update). The first stores the checked package. The second needs a random one-use ticket and swaps the folders after the desktop closes. |
 | `updateRunningWork` | `[]` | Combines a fresh window report and a bounded projection of the current workspace index, or returns `null` for unknown activity. |
 | `platformReleaseAction` | `[action,review]` | The desktop submits `now`, `idle` or `cancel` with the reviewed version, check timestamp, request timestamp, generation, status, queue count and window activity. Rejects stale decisions. |
 
@@ -105,11 +106,32 @@ Enable `featureFlags.voiceControl` in Settings to use the settings package’s p
 
 HTTPS requests use the system curl executable with system TLS, an empty credential environment, no redirects, a 15-second transfer timeout, a 2 MiB response cap and private stdin for request data. The Windows link preview uses `C:\Windows\System32\curl.exe`. The macOS and Linux clients use `/usr/bin/curl`. A manual release is reported as `status:"idle"` with `manual:true`, `next` and a fixed GitHub `releaseUrl`. The five highest stable semantic versions among the ten returned releases are kept.
 
-Only an explicit request can open a release page. The successful check must identify a newer published stable tag. Missing publication flags allow informational notes only. The desktop counts published entries in the returned list, shows a lower bound when the installed version is missing, and identifies a listed macOS package only alongside its published checksum file. The user chooses and verifies the package. No binary is downloaded, executed or installed and no restart is scheduled. Reading state or checking releases never opens a page.
+In a copy that does not replace itself, only an explicit request can open a release page. The successful check must identify a newer published stable tag. Missing publication flags allow informational notes only. The desktop counts published entries in the returned list, shows a lower bound when the installed version is missing, and identifies a listed macOS package only alongside its published checksum file. The user chooses and verifies the package. That copy downloads, executes and installs nothing and schedules no restart. Reading state or checking releases never opens a page.
 
 A `now` request waits if more messages are queued than the caller acknowledged. An `idle` request can proceed immediately on the first fresh idle observation. Otherwise it needs ten continuous seconds of idle reports. Active or waiting turns, queued messages and unknown activity reset that interval. Background commands do not block it. The request expires after one hour. A changed release or opener failure produces an error. The additional `manualRequest` state records `waiting`, `opening`, `opened`, `canceled`, `expired` or `error`. If the host crashes during a handoff, an unresolved `opening` becomes an error after two minutes. Trying again requires fresh confirmation.
 
-The package provider and shutdown hooks in the updater tests are offline simulations. Tests exercise staged replacement, error reporting, restart decisions and AppImage exchange with inert files in temporary directories. Production binds only the metadata and browser adapters. It never reports `ready` or `installing`, grants elevation, sends updater telemetry or accepts a custom feed. The [desktop platform pair map](../../parity/pairs/desktop-platform.tsv) distinguishes equivalent behavior from partial coverage. Guarded and generated upstream declarations have additional native tests outside the literal pair map.
+The updater tests run offline. They exercise staged replacement, error reporting, restart decisions, AppImage exchange and the folder swap with inert files in temporary directories. Production never grants elevation, sends updater telemetry or accepts a custom feed. The [desktop platform pair map](../../parity/pairs/desktop-platform.tsv) distinguishes equivalent behavior from partial coverage. Guarded and generated upstream declarations have additional native tests outside the literal pair map.
+
+## Self-update
+
+The extracted Linux package replaces itself like Werk's AppImage does. A source checkout, a macOS build and any folder with other entries beside the package keep the manual release page. The macOS app needs a Developer ID signature first. Without one, nothing can prove that a new bundle comes from the same publisher.
+
+1. The desktop checks GitHub 15 seconds after it starts, every 30 minutes and when **Updates** opens. A newer release needs `BloodyWerk-linux-<arch>.tar.gz` and its `.sha256` file, both complete on the same tag.
+2. A detached worker downloads the package to `platform/updates`. The desktop shows the progress. The package stays ready after a restart or a failed newer transfer.
+3. Nothing is unpacked or installed before the person chooses **Restart** or **Restart when done**. The second waits for the same ten quiet seconds as a manual request, without the one-hour limit. **Cancel** stops it. Unsent or unsaved text in the window needs its own answer, and holds a waiting restart.
+4. The host hashes the package again and unpacks it into a private folder beside the app. It checks the layout, then hands a one-use ticket to a second worker. The desktop closes, the worker exchanges the two folders atomically and opens the app. Running turns [continue](../host/restart_resume.blood) after the restart.
+
+| Risk | Control |
+| --- | --- |
+| Another origin | Fixed addresses for the release list and the files. One redirect at a time, only to GitHub's two file storage hosts, only over HTTPS. No RPC argument, setting, environment variable or release note selects an address. |
+| Changed or partial file | The published SHA-256, GitHub's own digest when it lists one, and the published size must all match. The host repeats the check before it unpacks. |
+| Older version | Only a higher stable version than the running one. |
+| Unexpected contents | Exactly the package's folders and programs. Regular files only, no links, no special permission bits and no files that others can write. |
+| Wrong target | Only the folder that contains the running `werk`, and only for a request from the desktop inside it. |
+| Failure during the swap | An atomic exchange. If the new copy does not open, the worker restores and opens the old one. If the desktop stays open for a minute, nothing changes. The worker never signals a process. |
+| Files of the person | If the old folder holds a file that the new package lacks, it stays beside the app as `<name>-<version>`. |
+
+The checksum and the package come from the same release, as in Werk's Linux build. They detect damage and a replaced file in storage. They do not protect against someone who can publish releases in the repository. A publisher signature would.
 
 ## Source and verification
 
