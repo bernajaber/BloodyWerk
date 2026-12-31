@@ -108,7 +108,7 @@ Filing, retrieval cues and checks can be recorded directly. A user profile requi
 
 Use `call_with_maintenance(name, args, root, cwd, options)` to route `memoryCleanup` through the model. The ordinary `call` path keeps its local cleanup behavior. A named-project request only reviews that group's entries. A workspace request reviews the user's memory, the workspace, its populated and enabled groups, and known systems, then checks saved rules unless `check_saved_rules` is disabled. Set `available` to false when there is no model.
 
-`dream_if_due(root, scopes, options)` is an optional host-driven daily check. Manual cleanup leaves the daily timestamp untouched. A nonblocking OS lock prevents overlapping passes on the same data directory and releases when the owner exits. A live process holding the lock keeps the lease until it returns. The host owns scheduling and cancellation.
+`dream_if_due(root, scopes, options)` is an optional host-driven daily check. Manual cleanup leaves the daily timestamp untouched. A nonblocking OS lock prevents overlapping passes on the same data directory and releases when the owner exits. A live process holding the lock keeps the lease until it returns. A claim saved by an older app counts until it expires or, on macOS and Linux, until the process that saved it has exited. The host owns scheduling and cancellation.
 
 ### Host-provided memory models
 
