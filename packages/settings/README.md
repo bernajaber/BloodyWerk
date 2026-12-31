@@ -16,7 +16,7 @@ Blood implementation of the Werk settings store, request validation, model selec
 | `addCredential` | `[credential]` | AppSettings |
 | `updateCredential` | `[credentialId, update]` | AppSettings |
 | `removeCredential` | `[credentialId]` | AppSettings |
-| `testCredential` | `[credentialId]` | AppSettings with the completed check |
+| `testCredential` | `[credentialId]` | AppSettings with the completed check. If the connection changed during the test, it fails, unless a check of the new connection is running |
 | `addModels` | `[models]` | AppSettings |
 | `updateModel` | `[modelId, update]` | AppSettings |
 | `removeModel` | `[modelId]` | AppSettings |
@@ -100,7 +100,7 @@ On Unix the private `<root>/settings` directory must have mode 0700. New Unix me
 
 The vault uses macOS Keychain through `/usr/bin/security` or Linux Secret Service through `/usr/bin/secret-tool`. Unlock the service and install its command-line client where needed. Secret values enter via stdin. Static provider definitions select environment keys, including `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_VERTEX_API_KEY`, `OPENROUTER_API_KEY`, `BIFROST_API_KEY`, `BIFROST_VIRTUAL_KEY`, `DEEPSEEK_API_KEY`, `OPENCODE_API_KEY` and `XAI_API_KEY`. Vertex supports the `GOOGLE_VERTEX_PROJECT` and `GOOGLE_VERTEX_LOCATION` pair. Detached models honor the same allowlisted base URL overrides as the adapter, including `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` and `OLLAMA_HOST`. A saved credential takes precedence over environment settings.
 
-`testCredential` runs synchronously on request. Adding or editing an API credential does not start a background inference call. The result is `connected`, `untested` or `error` with a sanitized message. A saved model or native default gets a small live probe. An unselected compatible endpoint or gateway must return a live model list. A catalog fallback cannot validate access. Vertex ADC checks use the Google Cloud CLI and Google's own endpoint. Checks run outside the settings lock and stale results cannot overwrite an edited connection.
+`testCredential` runs synchronously on request. Adding or editing an API credential does not start a background inference call. The result is `connected`, `untested` or `error` with a sanitized message. A saved model or native default gets a small live probe. An unselected compatible endpoint or gateway must return a live model list. A catalog fallback cannot validate access. Vertex ADC checks use the Google Cloud CLI and Google's own endpoint. Checks run outside the settings lock. A result for a connection that was edited, reconnected or removed meanwhile is dropped, and the reply shows the connection as it is now.
 
 ## Provider sign-in
 
@@ -134,7 +134,9 @@ The resolver renews within the final minute of the one-hour access lifetime, res
 
 Manual discovery through `settings.discover_models` stores the same account list it returns to the caller. It can renew once for expired or rejected access, subject to the issuer's refresh time. Consent, eligibility, quota and temporary failures never trigger this retry. The isolated issuer fixtures exercise the two renewal paths registered dynamically in the upstream handler test at line 437. They use signed test grants and explicit account visibility. An ID-only `data` list must match at least one visible OpenAI catalog model. An explicit `models` list takes precedence even if it is empty. Neither form permits a fallback to a previous listing. These dynamic cases are excluded from the pairing map.
 
-`removeCredential` forgets the selected registration. It blocks new use, cancels pending reconnects and attempts revocation using the issuer’s same-origin discovery endpoint and the selected refresh token. A bounded retry covers network and server failures. If remote revocation cannot be confirmed, local removal still proceeds and the RPC reports that the user should disconnect BloodyWerk in ChatGPT Settings. Refresh settings after this warning. Previously dispatched requests may still finish.
+If the user reconnects the account while a renewal is in flight, the waiting call gets the reconnected access and the older answer is dropped. If the user removes it, the waiting call is told to reconnect, and the grant issued meanwhile is kept only to be revoked.
+
+`removeCredential` forgets the selected registration. It blocks new use at once, even during a renewal, cancels pending reconnects and attempts revocation using the issuer’s same-origin discovery endpoint and the selected refresh token. A bounded retry covers network and server failures. If remote revocation cannot be confirmed, local removal still proceeds and the RPC reports that the user should disconnect BloodyWerk in ChatGPT Settings. Refresh settings after this warning. Previously dispatched requests may still finish.
 
 See OpenAI’s [registration and sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in), [accounts and sessions](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions), [token reference](https://developers.openai.com/siwc/token-sharing-open-source/token-reference), [models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference), [errors and recovery](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery), [preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) and [UI guidance](https://developers.openai.com/siwc/ui-ux-guidelines).
 
