@@ -394,10 +394,15 @@ review mode refuse it.
   settings later, outside this sandbox. The hook folder, included settings files,
   separate Git folders and submodules inside the workspace therefore stay
   read-only too. When one of them is missing or a link, the command does not
-  start and the reason says which. A repository that is not a submodule, and
-  that sits in the workspace or is created there, is not protected. Do not run Git in such a folder
-  after a command you do not trust. Git commands do not work in a linked
-  worktree yet.
+  start and the reason says which. In a folder without a repository an
+  empty, read-only `.git` stands there while a command runs, and disappears
+  afterwards. Two things are not protected. One is a separate repository in a
+  folder of the workspace that is not a submodule: do not run Git there after a
+  command you do not trust. BloodyWerk does not add such a folder to the
+  project. The other is an ordinary project file that a hook or a Git setting
+  runs, such as `./tools/clean.sh` or a file in `node_modules`: a command can
+  change it like any other file. Git commands do not work in a linked worktree
+  yet.
 * **Leftovers:** everything the command started ends with it. On macOS a program
   written to escape can outlive it, still in this sandbox: without network and
   limited to the workspace.
