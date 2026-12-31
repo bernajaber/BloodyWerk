@@ -6,7 +6,7 @@ Two workflows check this repository. **Green fast checks are not a validated rel
 | --- | --- | --- |
 | Starts on | pull requests, pushes to `main`, manual | pushes to `main`, manual, `v*` tags |
 | Systems | Linux | Linux, macOS, Windows |
-| Runs | check, lint, parity inventory, affected test shards | every fast check and shard, release builds, the suite with release programs, UI, packages, size and runtime budgets, storage, infrastructure, parity, dashboard |
+| Runs | check, lint, parity inventory, affected test shards | check, lint, inventory, every shard, release builds, the suite with release programs, UI, packages, size and runtime budgets, storage, infrastructure, parity, dashboard |
 
 The fast checks aim to finish within 120 seconds. The last job prints the elapsed time and warns above the target. It never drops a test to meet it.
 
@@ -37,7 +37,7 @@ The run is divided so that nothing waits for a step it does not need. The macOS 
 
 `scripts/ci-shards.sh` marks a test file as one that starts a program when it names a release program variable, or belongs to `apps/cli` or `packages/terminalhost`. `host-1:programs` means those files of the shard and `host-1:others` the remaining ones. The early jobs point the variables at a path that does not exist, so a test that needs a program and runs too early fails instead of skipping.
 
-In a macOS job, a space separates compiler runs and a plus sign joins shards in one. Compiling dominates the time, and it depends on how many tests one run holds. Measured on macos-15 with an empty store:
+In a macOS job, a space separates compiler runs and a plus sign joins shards in one. Without compiled objects, compiling dominates the time, and it depends on how many tests one run holds. Measured on macos-15 with an empty store:
 
 | One compiler run over | Tests | Time |
 | --- | --- | --- |
@@ -79,4 +79,8 @@ The cache holds compiled objects and fetched packages. Its key contains the syst
 
 A second cache holds the Ubuntu packages, because the mirror sometimes takes ten minutes. Its key contains the runner image version and the hash of `scripts/linux/install-deps.sh`. `apt` checks each archive against the stored package lists. It verifies the signature of those lists only when it downloads them, so the cache is trusted as much as the runs allowed to save it.
 
-Only full runs on `main` and manual runs save these caches. The fast checks only restore them. GitHub also limits a manual run on a branch to that branch's cache. Without a cache the same checks run and take longer.
+Only pushes to `main` and manual runs save these caches. Pull requests only restore them. The fast checks save the Linux test shards. The full validation saves the release programs and the macOS tests, one cache per job. A `v*` tag restores no compiled objects, so a release is built from zero. GitHub also limits a manual run on a branch to that branch's cache. Without a cache the same checks run and take longer.
+
+GitHub keeps 10 GB for the repository. After each run on `main`, `scripts/ci-trim-caches.sh` deletes the older copies of each cache.
+
+Each test run prints a profile. `check` is the compiler reading and type checking the program. It takes 40 to 60% of a run that reuses every object, and no cache shortens it. `emit` and `link` build the test programs, and `test_run` is the tests themselves.
