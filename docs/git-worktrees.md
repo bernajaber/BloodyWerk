@@ -46,7 +46,7 @@ A detached process saves the copy, so the next message and other Git actions do 
 
 There is no copy of a repository without commits, a partial clone, a repository with its own content filters or replacement objects, or a checkout with more than 50 MB of uncommitted files. Changed files with more than one hard link also stop it. An untracked repository inside the checkout is skipped. When two folders of a project are worktrees of one repository, only the first is copied. A problem in one repository does not hold back the others. Git LFS files are stored with their full contents.
 
-Copies stay on this computer. With `pushSnapshots` on, the host also replaces the newest copy, `refs/rokura/<thread>`, on the repository's `origin` whenever it changes. Everyone who can read that repository can then fetch these files, including uncommitted ones. Turning the setting off, or deleting the conversation, does not remove what was already pushed. `git push origin --delete refs/rokura/<thread>` does.
+Copies stay on this computer. With **Push thread snapshots** on in Settings (`pushSnapshots`, off by default), the host also replaces the newest copy, `refs/rokura/<thread>`, on the repository's `origin` whenever it changes. Everyone who can read that repository can then fetch these files, including uncommitted ones, and the unpushed commits below them. Turning the setting off, or deleting the conversation, does not remove what was already pushed. `git push origin --delete refs/rokura/<thread>` does.
 
 ## Busy turns and Git jobs
 
