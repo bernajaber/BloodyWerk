@@ -30,6 +30,7 @@ cp apps/desktop/Info.plist "$app/Contents/"
 plutil -lint "$app/Contents/Info.plist"
 cp LICENSE NOTICE "$res/"
 cp -R notices/. "$res/notices/"
+./scripts/page-kit.sh "$res/kit"
 # Rasterize only the in-repository vector asset. icns contains normal and
 # Retina renditions up to 512 px. The 1024 px rendition is left out for size.
 sips -s format png assets/icon.svg --out "$tmp/master.png" >/dev/null
@@ -60,6 +61,7 @@ verify() {
     test -x "$1/Contents/MacOS/$b"
     cmp "$bin/$b" "$1/Contents/MacOS/$b"
   done
+  diff -r "$res/kit" "$1/Contents/Resources/kit"
   test "$("$1/Contents/MacOS/werk" --version | awk '{print $NF}')" = "$(plutil -extract CFBundleShortVersionString raw -o - "$1/Contents/Info.plist")"
 }
 verify "$app"
