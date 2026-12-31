@@ -1,0 +1,180 @@
+namespace settings
+
+/// The vault stays in memory. Unless a test sets a canned answer, curl really
+/// runs and reaches the loopback server of the test.
+priv layer LiveListings(): Runner, FixtureControl needs { std.sys.Process } {
+    let state: std.sync.Shared<std.sync.Mutex<Fixtures>> = std.sync.Shared.new_mutex<Fixtures>(Fixtures { probe_response: "" })
+    fn snapshot() -> Fixtures {
+        std.sync.Shared.with_mutex<Fixtures, Fixtures>(state, |mut s: Fixtures| { s.clone() })
+    }
+    fn replies(move next: Fixtures) {
+        std.sync.Shared.with_mutex<Fixtures, ()>(state, |mut s: Fixtures| { s = next.clone() })
+    }
+    fn run(cmd: std.sys.Command, input: str) -> Reply {
+        let faked = std.sync.Shared.with_mutex<Fixtures, Reply>(state, |mut s: Fixtures| { fake_command(mut s, cmd, input) })
+        if cmd.program != "/usr/bin/curl" || !faked.body.is_empty() { return faked }
+        provide { SystemRunner } { Runner.run(cmd, input) }
+    }
+}
+
+priv fn compatible_input(name: str, base: str, key: str = "") -> str {
+    let input = "{\"name\":${bw.q(name)},\"providerId\":\"custom\",\"adapter\":\"openai-compatible\",\"baseURL\":${bw.q(base)}}"
+    if key.is_empty() { input } else { bw.put(input, "apiKey", bw.q(key)) }
+}
+
+/// The host sends the reply first and starts the worker with the ticket.
+priv fn save_checked(root: str, method: str, args: str) -> (str, Option<CredentialCheck>)
+    needs { AuthIO, std.sys.Process, std.sys.Net, std.r#test.Asserts } {
+    let result = settings_result(SettingsCall { root: root.clone(), cwd: root.clone(), method: method.clone(), args: args.clone(), checks: true })
+    std.r#test.assert_msg(bw.flag(result.reply, "ok"), bw.text(result.reply, "error"))
+    (bw.raw(result.reply, "value"), result.check.clone())
+}
+
+priv fn status_of(view: str, id: str) -> str { bw.text(by_id(bw.items(bw.raw(view, "credentials")), id), "status") }
+
+priv fn settled_view(root: str, id: str) -> str needs { AuthIO, std.sys.Process, std.sys.Net, std.r#test.Asserts } {
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    loop {
+        let view = invoke(root, "getSettings", "[]")
+        if status_of(view, id) != "checking" || std.sys.Clock.now() > deadline { return view }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Save a connection, see it checking, then run its worker against one real
+/// listing. No chat request may reach the server.
+priv fn inventory_saved(root: str, listener: std.os.Fd, input: str, status: u64, body: str) -> (str, str)
+    needs { AuthIO, std.sys.Process, std.sys.Net, std.tasks.Tasks, FixtureControl, std.r#test.Asserts } fails { Error } {
+    let fixture = FixtureControl.snapshot()
+    fixture.probe_response = ""
+    FixtureControl.replies(move fixture)
+    let (saved, ticket) = save_checked(root, "addCredential", "[$input]")
+    let .Some(check) = ticket else { fail problem("The new connection was not checked.") }
+    assert status_of(saved, check.id) == "checking" && status_of(invoke(root, "getSettings", "[]"), check.id) == "checking"
+    let (view, done, seen) = scope {
+        let server = fork { serve_inventory(listener, [(status, body.clone())]) }
+        let worker = fork { background_check(root, check) ?? false }
+        let view = settled_view(root, check.id)
+        (view, worker.join_ok(), server.join_ok())
+    }
+    assert done && seen.len() == 1 && seen[0].starts_with("GET /v1/models ")
+    (view, seen[0].clone())
+}
+
+test "A background check runs once for a new key or endpoint and never for a new name" {
+    provide { TestHost, FixturesRunner() } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-background")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let base = "http://127.0.0.1:8011/v1"
+        let c = inventory_credential(root, "custom", "Direct", base, "sk-first")
+        let id = bw.text(c, "id")
+        // Without a host to run the worker nothing is marked.
+        assert bw.text(c, "status") == "untested" && FixtureControl.snapshot().http.is_empty()
+        let (renamed, none) = save_checked(root, "updateCredential", "[${bw.q(id)},{\"name\":\"Renamed\"}]")
+        assert none.is_none() && status_of(renamed, id) == "untested"
+        let update = "{\"type\":\"settings.updateCredential\",\"credentialId\":${bw.q(id)},\"update\":{\"apiKey\":\"sk-second\"}}"
+        let (changed, second) = save_checked(root, "settings", "[$update]")
+        let .Some(check) = second else { fail problem("The new key was not checked.") }
+        assert check.id == id && status_of(changed, id) == "checking" && !changed.contains("sk-second")
+        assert !bw.load(store_path(root), "").contains("sk-second")
+        let fixture = FixtureControl.snapshot()
+        fixture.probe_response = "{\"data\":[{\"id\":\"tiny\"}]}\n200"
+        FixtureControl.replies(move fixture)
+        assert background_check(root, check)? && !background_check(root, check)?
+        let sent = FixtureControl.snapshot().http
+        assert sent.len() == 1 && sent[0].starts_with("url = \"$base/models\"") && sent[0].contains("Bearer sk-second")
+        assert status_of(invoke(root, "getSettings", "[]"), id) == "connected"
+        // A provider with no endpoint of its own and no known model has nothing to ask.
+        let custom = r#"{"name":"Other","providerId":"custom","adapter":"anthropic","baseURL":"https://models.example/v1","apiKey":"sk-other"}"#
+        let (other, skipped) = save_checked(root, "addCredential", "[$custom]")
+        assert skipped.is_none() && !other.contains("checking")
+    }
+}
+
+test "A background check keeps a newer save and a model chosen while it runs" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live, std.sys.Process.Test, std.sys.Net.Live, FixturesRunner() } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-background")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let (_, first) = save_checked(root, "addCredential", "[${compatible_input("Studio", "http://127.0.0.1:8011/v1", "sk-old")}]")
+        let .Some(old) = first else { fail problem("The connection was not checked.") }
+        let id = bw.q(old.id)
+        let stale = begin_probe(root, old.id)?
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        let (_, second) = save_checked(root, "updateCredential", "[$id,{\"apiKey\":\"sk-new\"}]")
+        let .Some(new) = second else { fail problem("The new key was not checked.") }
+        assert new.ticket > old.ticket && !background_check(root, old)? && !publish_check(root, stale, denied("Old key"))?
+        assert status_of(invoke(root, "getSettings", "[]"), old.id) == "checking" && FixtureControl.snapshot().http.is_empty()
+        let running = begin_probe(root, new.id)?
+        let _ = invoke(root, "addModels", "[[{\"kind\":\"custom\",\"name\":\"Tiny\",\"modelId\":\"tiny\",\"credentialId\":$id,\"contextWindow\":8192,\"reasoning\":[]}]]")
+        assert publish_check(root, running, accepted())?
+        assert status_of(invoke(root, "getSettings", "[]"), new.id) == "connected"
+        let _ = invoke(root, "removeCredential", "[$id]")
+        assert !publish_check(root, running, accepted())? && (try background_check(root, new)).is_err()
+    }
+}
+
+test "A background check that never finishes stops showing and an unstarted one is withdrawn" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live, std.sys.Process.Test, std.sys.Net.Live, FixturesRunner() } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-background")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let (_, first) = save_checked(root, "addCredential", "[${compatible_input("Studio", "http://127.0.0.1:8011/v1")}]")
+        let .Some(check) = first else { fail problem("The connection was not checked.") }
+        std.sys.Clock.Test.advance(std.time.millis(119_999))
+        assert status_of(invoke(root, "getSettings", "[]"), check.id) == "checking"
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert status_of(invoke(root, "getSettings", "[]"), check.id) == "untested"
+        drop_check(root, CredentialCheck { id: check.id.clone(), ticket: check.ticket + 1 })?
+        assert has(load_store(root)?.credentials[0], "checking")
+        drop_check(root, check)?
+        assert !has(load_store(root)?.credentials[0], "checking")
+        assert FixtureControl.snapshot().http.is_empty()
+    }
+}
+
+test "A background check never follows a redirect with the saved key" {
+    provide { InventoryHost, std.tasks.Tasks = std.tasks.PoolTasks, LiveListings() } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-background")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let listener = inventory_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let other = inventory_listener()?
+        defer std.sys.Net.close_quiet(move other)
+        let (_, first) = save_checked(root, "addCredential", "[${compatible_input("Moved", "${inventory_root(listener)?}/v1", "sk-stay-here")}]")
+        let .Some(check) = first else { fail problem("The connection was not checked.") }
+        let target = "${inventory_root(other)?}/v1/models"
+        let (done, seen) = scope {
+            let server = fork { redirect_once(listener, target) }
+            let done = background_check(root, check) ?? false
+            (done, server.join_ok())
+        }
+        assert done && seen.contains("Bearer sk-stay-here")
+        assert !reached(other)
+        assert status_of(invoke(root, "getSettings", "[]"), check.id) == "error"
+    }
+}
+
+priv fn reached(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => return false }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+priv fn redirect_once(listener: std.os.Fd, target: str) -> str needs { std.sys.Clock, std.sys.Net } {
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let request = read_probe_request(fd, deadline)
+        let response = "HTTP/1.1 302 Found\r\nLocation: $target\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        std.sys.Net.set_nonblocking(fd, false) ?? ()
+        let _ = try std.sys.Net.send(fd, response)
+        return request
+    }
+    ""
+}
