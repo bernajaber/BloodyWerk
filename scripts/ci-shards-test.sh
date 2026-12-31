@@ -27,6 +27,14 @@ while read -r shard; do
 done < ../all | sort > ../assigned
 git grep -l -E '^[[:space:]]*(test|property|bench)[[:space:]]' -- '*.blood' | sort > ../expected
 cmp ../assigned ../expected || fail 'the shards do not match the test files'
+# Tests of release programs wait for the build. The others start without it.
+# Together they are the same files, each once.
+for part in programs others; do
+    ./scripts/ci-shards.sh files $(sed "s/\$/:$part/" ../all) > ../one
+    test -s ../one || fail "the $part part is empty"
+    cat ../one
+done | sort > ../assigned
+cmp ../assigned ../expected || fail 'a test file is lost or repeated between the parts with and without programs'
 cut -f1 scripts/ci-shards.tsv | while read -r file; do
     [ -f "$file" ] || fail "scripts/ci-shards.tsv names the missing $file"
 done
