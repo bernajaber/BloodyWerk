@@ -167,7 +167,7 @@ The tests use a synthetic archive and a loopback server. They do not download No
 
 One process runs the code of all mods of a data folder:
 
-- The desktop starts `werk --mod-host` while Mods is on, and holds its stdin. A `werk` command that has a host in Werk does the same until it ends. The server does not. When stdin closes, the process stops the mods and ends. `mod_host.blood` has its loop. A lock allows one such process for each data folder.
+- The desktop starts `werk --mod-host` while Mods is on, and holds its stdin. A `werk` command that has a host in Werk does the same until it ends. The server does not. When stdin closes, the process stops the mods and ends. `mod_host.blood` has its loop. A lock allows one such process for each data folder. Another one waits for it, and takes over when the first one ends.
 - It follows `mods.json`. A mod with a run is loaded, and any other mod is stopped, one at a time. Directly before every load, also after a restart, it compares the files with the hash and the approval of the run. If they changed, a user mod loads with its new files, and a workspace mod is off until the person approves it again. Node.js compares the folder of a workspace mod once more when it loads the mod. After a difference, the host checks again.
 - As in Werk, it scans at its start, after a restart and at a refresh: first the user mods, then the folders of the projects that exist. The first mod with an ID wins, and a mod with code outside the result stops.
 - The other processes reach it at `root/extensions/mods.sock`, which only the same user can open. `mod_link.blood` has both ends. Without that process, a method of a mod with code is an error, and the list shows the mod with an error, not as active.
