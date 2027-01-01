@@ -2,7 +2,7 @@
 
 `releasecheck` is a Blood port of the version, preflight, updater metadata and release planning helpers at [the pinned Werk revision](../../upstream/werk.rev). It can review a proposal, explain a skipped build, validate captured CI evidence or show what a release would change in a disposable checkout.
 
-**Nothing here builds, signs, publishes or deploys a release.** The executable has no network capability. It reads the specified checkout or files, accepts JSON on stdin and returns a preview on stdout. It never writes a file, updates a ref, runs a workflow or reads signing credentials. The operation names `publish` and `recover` and the `autopublish` flag describe decisions from the original planner. They authorize no action. Captures are untrusted review data. A matching plan digest checks consistency and supplies no proof of origin.
+**Nothing here builds, signs, publishes or deploys a release.** The executable has no network capability. It reads the specified checkout or files, accepts JSON on stdin and returns a preview on stdout. It never writes a file, updates a ref, runs a workflow or reads signing credentials. The operation names `publish` and `recover` and the `autopublish` flag describe decisions from the original planner. They authorize no action. The separate [`releasewerk`](../releasewerk/README.md) tool has the commands that publish. Captures are untrusted review data. A matching plan digest checks consistency and supplies no proof of origin.
 
 ## Build and exercise
 
