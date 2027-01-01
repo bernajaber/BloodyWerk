@@ -14,7 +14,7 @@ elif [ "$phase" = build ]; then
     case "${1:-}" in cli|app) part=$1; shift ;; esac
 fi
 case "$phase" in
-    all|build|ui|package|parity|reference|check|inventory)
+    all|build|ui|package|parity|reference|check|inventory|programs)
         [ "$#" -eq 0 ] || { echo 'Only test and shard accept shard names.' >&2; exit 2; } ;;
     test) [ -z "$part" ] || [ "$#" -gt 0 ] || { echo 'Name the shards to run.' >&2; exit 2; } ;;
     shard) [ "$#" -gt 0 ] || { echo 'Name the shards to run.' >&2; exit 2; } ;;
@@ -53,6 +53,17 @@ if [ "$phase" = inventory ]; then
     rm -rf -- "$windows"
     check_tree
     exit 0
+fi
+# Test branch only: the real programs, without a full validation.
+if [ "$phase" = programs ]; then
+    for app in cli server web; do ./scripts/build.sh "$app"; done
+    export BLOOD_NO_VERDICT_CACHE=1 BLOODYWERK_TEST_BIN="$PWD/build/bin/werk"
+    export BLOODYWERK_SERVER_TEST_BIN="$PWD/build/bin/bloodywerk-server" BLOODYWERK_WEB_TEST_BIN="$PWD/build/bin/bloodywerk-web"
+    failed=0
+    apps/server/scripts/smoke-headless.sh "$BLOODYWERK_SERVER_TEST_BIN" || failed=1
+    blood --frozen test apps/web --engine native --timeout 150 || failed=1
+    blood --frozen test apps/cli -k 'CLI end to end' --timeout 150 || failed=1
+    exit "$failed"
 fi
 if [ "$phase" = all ] || [ "$phase" = check ]; then
     queued_blood check
