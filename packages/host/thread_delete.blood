@@ -1,0 +1,451 @@
+/// A conversation can be deleted while its agent works, as in Werk. The
+/// deletion commits first, so the end of the turn is never recorded and never
+/// fires a trigger. Then the turn, the side question and the review stop.
+/// Files in the checkout, also those without a commit, stay as they are.
+///
+/// Werk does not wait for the end of a turn or for a Git job. Here a note in
+/// `workspace/deletions` says what is left to do. It is written before the
+/// commit, a worker does the work after the answer, and the next start of a
+/// program goes on with a note that is still there.
+namespace host
+
+priv const DELETED_FILES_LEFT: str = "Could not remove all files of a deleted thread."
+priv const DELETED_TURN_WAIT_MS: u64 = 2000
+priv const DELETED_WORKER_WAIT_MS: u64 = 30_000
+/// A review worker that did not take its lease by then does not run.
+priv const REVIEW_START_MS: u64 = 15_000
+priv const TURN_FILES: [str; 5] = ["cancel","active","restart","dispatch","recovery"]
+
+@derive(std.Json)
+priv struct DeletedPlace {
+    cwd: str
+    project: str
+    tree: str
+    gate: str
+}
+
+@derive(std.Json)
+priv struct DeletedPage {
+    folder: str
+    id: str
+    tree: str = ""
+}
+
+@derive(std.Json)
+priv struct DeletedSnapshots {
+    project: str
+    roots: Vec<str>
+}
+
+/// A review that ran at the time of the deletion. Its worker can still start
+/// until `until`, a time of day. Zero if it already had its lease.
+@derive(std.Json)
+priv struct DeletedReview {
+    id: str
+    until: u64
+}
+
+/// `data` says that the request did not remove all pages, reviews, follows and
+/// tasks. `folders` are the project folders at the time of the deletion.
+/// `known` says that the index could tell where the pages are. `project` is a
+/// deleted project whose mods and terminals are still there, and `checkout` is
+/// the folder that it had.
+@derive(std.Json)
+priv struct DeletionNote {
+    threads: Vec<str> = []
+    data: bool = false
+    pages: Vec<DeletedPage> = []
+    folders: Vec<str> = []
+    known: bool = false
+    project: str = ""
+    checkout: str = ""
+    snapshots: Option<DeletedSnapshots> = .None
+    reviews: Vec<DeletedReview> = []
+    place: Option<DeletedPlace> = .None
+}
+
+priv fn deletion_folder(root: str) -> str { std.path.join(root,"workspace/deletions") }
+
+/// Hold this only for a commit or to read the notes, never for the work.
+priv fn deletion_lock(root: str) -> std.sys.Fs.Lock needs { Services } fails { Problem } {
+    std.sys.Fs.make_dir_all(deletion_folder(root)) catch { std.sys.IoError { .. } => fail problem("Could not prepare the deletion.") }
+    std.sys.Fs.lock_path_within("${deletion_folder(root)}.lock",std.time.millis(5000)) catch {
+        std.sys.IoError { .. } => fail problem("Another deletion is still running. Try again.")
+    }
+}
+
+priv fn refuse_bot_deletion(home: Home, id: str) needs { Services } fails { Problem } {
+    if !has_tasks(home) { return }
+    let team = unwrap(tasks.call("listBots","[]",home.root,home.cwd))?
+    for bot in bw.items(bw.raw(team,"bots")) {
+        if bw.text(bot,"threadId") == id { fail problem("A bot's conversation can't be deleted.") }
+    }
+}
+
+/// The conversations that a deletion can remove.
+priv fn deletion_candidates(home: Home, name: str, args: str) -> Vec<str> needs { Services } {
+    let target = bw.unquote(bw.at(args,0))
+    if name == "deleteProject" { return project_threads(home,target) }
+    if name == "deleteWorkspaceGroup" { return workspace.unused_group_pins(home.root,target,bw.unquote(bw.at(args,1))) ?? [] }
+    if identifier(target) { [target] } else { [] }
+}
+
+/// All worktrees of a project share the queue of its repository.
+priv fn deletion_place(home: Home, name: str, args: str) -> Option<DeletedPlace> needs { Services } {
+    if std.os.windows() || !(std.sys.Fs.exists(std.path.join(home.root,"gitops/jobs")) ?? false) { return .None }
+    let target = bw.unquote(bw.at(args,0))
+    let ref = if name == "deleteThread" { bw.q(target) } else { place(target,"") }
+    let where = bound_git(home,ref) catch { Problem { .. } => return .None }
+    let gate = std.path.file_name(where.gate) ?? return .None
+    .Some(DeletedPlace { cwd: where.local.cwd.clone(), project: where.project.clone(), tree: where.tree.clone(), gate })
+}
+
+priv fn noted_place(home: Home, saved: DeletedPlace) -> Option<GitPlace> {
+    if !bw.local_path(saved.cwd) || !saved.gate.starts_with("git-") || !identifier(saved.gate) { return .None }
+    .Some(GitPlace {
+        local: at_home(home.root,saved.cwd), project: saved.project.clone(), tree: saved.tree.clone(),
+        gate: std.path.join(home.root,"workspace/${saved.gate}"),
+    })
+}
+
+/// True when no process holds the lock of this path. The lock is a hidden file
+/// next to the path, and the path itself does not exist.
+priv fn lease_free(path: str) -> bool needs { Services } {
+    let name = std.path.file_name(path) ?? return false
+    let dir = std.path.parent(path) ?? return false
+    if !(std.sys.Fs.exists(std.path.join(dir,".$name.lock")) ?? true) { return true }
+    let .Some(lock) = std.sys.Fs.try_lock_path(path) catch { std.sys.IoError { .. } => return false } else { return false }
+    std.sys.Fs.Lock.release(move lock)
+    true
+}
+
+/// A turn that just started holds its lock and has no files yet.
+priv fn turn_left(home: Home, id: str) -> bool needs { Services } {
+    for suffix in TURN_FILES { if std.sys.Fs.exists(turn_path(home.root,id,suffix)) ?? false { return true } }
+    !lease_free(turn_path(home.root,id,"run"))
+}
+
+/// Save the stop. The owner of the turn sees it, ends its commands and
+/// removes its own files.
+priv fn signal_deleted_turn(home: Home, id: str) needs { Services } {
+    let token = bw.load(turn_path(home.root,id,"active"),"")
+    let cancel = turn_path(home.root,id,"cancel")
+    if !token.is_empty() && bw.load(cancel,"") != token { let _ = bw.save(cancel,token) }
+}
+
+/// True when no turn of the conversation is left. An owner that had already
+/// ended, or that was killed, leaves files that are removed here. So does a
+/// stop that was saved just after the owner ended.
+priv fn end_deleted_turn(home: Home, id: str, deadline: u64) -> bool needs { Services } {
+    if noted_for_restart(home.root,id) { let _ = try drop_from_restart(home,id) }
+    while turn_left(home,id) {
+        signal_deleted_turn(home,id)
+        let .Some(lock) = std.sys.Fs.try_lock_path(turn_path(home.root,id,"run")) catch { std.sys.IoError { .. } => return false } else {
+            if std.sys.Clock.now() >= deadline { return false }
+            std.sys.Clock.sleep(std.time.millis(20))
+            continue
+        }
+        for suffix in TURN_FILES { discard_file(turn_path(home.root,id,suffix)) }
+        std.sys.Fs.Lock.release(move lock)
+        return true
+    }
+    true
+}
+
+/// The review of a conversation if it runs, and until when its worker can start.
+priv fn running_review(home: Home, id: str) -> Option<DeletedReview> needs { Services } {
+    let folder = std.path.join(home.root,"review/${std.enc.hex_32(std.crypto.sha256(id))}")
+    if !(std.sys.Fs.exists(folder) ?? false) { return .None }
+    let saved = bw.raw(review.call("getReview","[${bw.q(id)}]",home.root,home.cwd),"value")
+    let run = bw.raw(saved,"agentReview")
+    if bw.text(run,"status") != "running" { return .None }
+    let waiting = lease_free(review_lock_path(home,id))
+    .Some(DeletedReview { id: id.clone(), until: if waiting { bw.num(run,"startedAt") + REVIEW_START_MS } else { 0 } })
+}
+
+/// True if a review ran.
+priv fn stop_deleted_review(home: Home, id: str) -> bool needs { Services } {
+    if running_review(home,id).is_none() { return false }
+    let _ = review.call("stopAgentReview","[${bw.q(id)}]",home.root,home.cwd)
+    true
+}
+
+/// A review worker writes in its folder until it gives its lease back.
+priv fn review_ended(home: Home, id: str, until: u64, deadline: u64) -> bool needs { Services } {
+    loop {
+        if bw.now() >= until && lease_free(review_lock_path(home,id)) { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// The conversation can be the last one that a Git job waits for. True when
+/// the queue saw the notice. Another Git operation can hold the queue.
+priv fn release_deleted_checkout(where: GitPlace, deadline: u64) -> bool needs { Services } {
+    if !bw.save(git_wake(where),"ready") {
+        git_notice(where.local,"deleteThread","Could not notify the Git queue.")
+        return false
+    }
+    loop {
+        run_git_wake(where)
+        if !(std.sys.Fs.exists(git_wake(where)) ?? true) { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// The pages with the checks of the cleanup. A turn can write them to its end.
+priv fn remove_noted_pages(home: Home, note: DeletionNote) -> bool needs { Services } {
+    if std.os.windows() || note.pages.is_empty() { return true }
+    let marks = noted_pages(note) ?? return true
+    files.remove_thread_pages(home.root,marks,note.threads)
+}
+
+/// The pages of a deletion and the folders that it must not touch. None if the
+/// index could not be read before it.
+priv fn noted_pages(note: DeletionNote) -> Option<workspace.ArchiveMarks> needs { Services } {
+    if !note.known { return .None }
+    let marks = workspace.ArchiveMarks { now: bw.now(), folders: note.folders.clone() }
+    for page in note.pages {
+        marks.pages.push(workspace.ArchivePage { folder: page.folder.clone(), id: page.id.clone(), tree: page.tree.clone() })
+    }
+    .Some(marks)
+}
+
+priv fn note_pages(mut note: DeletionNote, marks: workspace.ArchiveMarks) {
+    note.known = true
+    note.folders = marks.folders.clone()
+    note.pages = []
+    for page in marks.pages { note.pages.push(DeletedPage { folder: page.folder.clone(), id: page.id.clone(), tree: page.tree.clone() }) }
+}
+
+/// The mod access and the terminals of a deleted project.
+priv fn forget_deleted_project(home: Home, project: str, checkout: str) needs { Services } fails { Problem } {
+    if std.os.windows() || project.is_empty() { return }
+    let cleanup = extensions.forget_workspace(home.root,project,checkout)
+    let _ = unwrap(terminalhost.retire_project(home.root,project))?
+    if !bw.flag(cleanup,"ok") { fail problem("Project removed, but mod cleanup failed. ${bw.text(cleanup,"error")}") }
+}
+
+/// Another project or worktree can use the same folder. Then only the access of
+/// the deleted project goes. Nothing goes without a readable index.
+priv fn forget_noted_project(home: Home, note: DeletionNote) needs { Services } fails { Problem } {
+    if std.os.windows() || note.project.is_empty() { return }
+    let marks = workspace.index_marks(home.root) ?? fail problem("Project removed, but mod cleanup failed. Cannot read the workspace index.")
+    if marks.projects.contains(std.text.ascii_lower_str(note.project)) { return }
+    let used = std.text.ascii_lower_str(std.sys.Fs.resolve(note.checkout) ?? note.checkout.clone())
+    let checkout = note.checkout.clone()
+    for folder in marks.folders { if std.text.ascii_lower_str(folder) == used { checkout = "" } }
+    forget_deleted_project(home,note.project,checkout)?
+}
+
+/// The snapshots that the request did not reach, or that a turn saved later.
+/// As in the request, one that cannot be removed is a notice.
+priv fn drop_deleted_snapshots(home: Home, note: DeletionNote) -> bool needs { Services } {
+    let ids: Vec<str> = []
+    for id in note.threads { if gitops.has_snapshot(home.root,id) { ids.push(id.clone()) } }
+    if ids.is_empty() { return true }
+    let gate = snapshot_gate(home.root) catch { Problem { .. } => return false }
+    defer std.sys.Fs.Lock.release(move gate)
+    let saved = note.snapshots.clone() ?? DeletedSnapshots { project: "", roots: [] }
+    for id in ids {
+        let gone = workspace.missing_threads(home.root,[id.clone()]) ?? return false
+        if gone.is_empty() { continue }
+        if !identifier(saved.project) || !drop_owned_snapshot(home,saved.project,saved.roots,id) {
+            git_notice(home,"deleteThread","Could not safely remove a deleted thread's local snapshot.")
+        }
+    }
+    true
+}
+
+/// Every step can run twice, so two workers with the same note do no harm.
+priv fn clean_deletion(home: Home, note: DeletionNote, deadline: u64) -> bool needs { Runtime } {
+    let done = true
+    let ids: Vec<str> = []
+    let gone = note.clone()
+    gone.threads = workspace.missing_threads(home.root,note.threads) ?? return false
+    for id in gone.threads {
+        ids.push(bw.q(id))
+        let _ = stop_deleted_review(home,id)
+    }
+    if note.data { task_removed(home,core.array(ids)) }
+    for id in gone.threads {
+        if std.sys.Fs.exists(aside_path(home.root,id)) ?? false {
+            if (try cancel_aside(home,id)).is_err() { done = false }
+        }
+        if !end_deleted_turn(home,id,deadline) { done = false }
+        let until: u64 = 0
+        for run in note.reviews { if run.id == id { until = run.until } }
+        if !review_ended(home,id,until,deadline) { done = false }
+    }
+    // Now nobody writes them again. If somebody still does, the note stays. An
+    // account can bring a conversation back during the wait, and then it stays.
+    gone.threads = workspace.missing_threads(home.root,note.threads) ?? return false
+    for id in gone.threads { if !connectors.remove_follows(home.root,id) { done = false } }
+    if !remove_noted_pages(home,gone) { done = false }
+    if !drop_private_data(home,gone.threads,gone.folders) { done = false }
+    if !files.remove_agent_records(home.root,std.json.encode(gone.threads)) { done = false }
+    if !drop_deleted_snapshots(home,gone) { done = false }
+    if (try forget_noted_project(home,note)).is_err() { done = false }
+    if note.place is .Some(saved) && noted_place(home,saved) is .Some(where) && !release_deleted_checkout(where,deadline) { done = false }
+    done
+}
+
+priv fn project_gone(home: Home, project: str) -> bool needs { Services } {
+    if project.is_empty() { return false }
+    let marks = workspace.index_marks(home.root) ?? return true
+    !marks.projects.contains(std.text.ascii_lower_str(project))
+}
+
+/// The notes whose conversations are really gone. A program that ended before
+/// its commit leaves a note for a conversation that still exists.
+priv fn read_deletions(home: Home) -> Vec<(str,DeletionNote)> needs { Services } fails { Problem } {
+    let found: Vec<(str,DeletionNote)> = []
+    let lock = deletion_lock(home.root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    for entry in std.sys.Fs.list(deletion_folder(home.root)) ?? [] {
+        if !entry.name.ends_with(".json") { continue }
+        let path = std.path.join(deletion_folder(home.root),entry.name)
+        let note = std.json.decode<DeletionNote>(bw.load(path,"")) catch {
+            std.json.Bad { .. } => { discard_file(path); continue }
+        }
+        let valid = for id in note.threads { if !identifier(id) { break false } } else { true }
+        if !valid { discard_file(path); continue }
+        let .Some(gone) = workspace.missing_threads(home.root,note.threads) else { continue }
+        if !note.project.is_empty() {
+            let marks = workspace.index_marks(home.root) ?? continue
+            if !identifier(note.project) || marks.projects.contains(std.text.ascii_lower_str(note.project)) { note.project = "" }
+        }
+        if gone.is_empty() && note.project.is_empty() { discard_file(path); continue }
+        note.threads = gone
+        found.push((path,note))
+    }
+    found
+}
+
+priv fn finish_deletions(home: Home, wait_ms: u64) -> bool needs { Runtime } {
+    let notes = read_deletions(home) catch { Problem { .. } => return false }
+    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
+    let done = true
+    // All turns hear of the stop before the first wait.
+    for (_path,note) in notes { for id in note.threads { signal_deleted_turn(home,id) } }
+    for (path,note) in notes {
+        if clean_deletion(home,note,deadline) { discard_file(path) } else { done = false }
+    }
+    done
+}
+
+priv fn deletion_worker_program() -> bool needs { Services } {
+    let name = std.path.file_name_in(std.path.host_flavor(),std.sys.Process.self_path() ?? "") ?? ""
+    one_of(["werk","werk.exe","werkcli","werkcli.exe","bloodywerk","bloodywerk.exe",
+        "bloodywerk-server","bloodywerk-server.exe"],std.text.lower(name))
+}
+
+/// Start a worker for the notes that are left. A start that fails leaves them
+/// to the next one.
+pub fn resume_deletions(root: str) needs { Services } {
+    let names = std.sys.Fs.list(deletion_folder(root)) ?? return
+    if names.is_empty() || !deletion_worker_program() { return }
+    let home = at_home(root,root)
+    let _ = try launch_worker(home,"{\"kind\":\"deletion-cleanup\"}")
+}
+
+pub fn deletion_worker(request: str) -> u8 needs { Services } {
+    if request.len() > WORKER_LIMIT || !bw.unique_json(request) || bw.text(request,"kind") != "deletion-cleanup" { return 2 }
+    let root = bw.text(request,"root")
+    if !bw.local_path(root) || bw.text(request,"cwd") != root { return 2 }
+    provide { Quiet } { if finish_deletions(at_home(root,root),DELETED_WORKER_WAIT_MS) { 0 } else { 1 } }
+}
+
+priv fn save_deletion(path: str, note: DeletionNote) needs { Services } fails { Problem } {
+    if !bw.save(path,std.json.encode(note)) { fail problem("Could not prepare the deletion.") }
+}
+
+/// Everything that a deletion has to remove, for a program that ends early.
+priv fn deletion_note(home: Home, name: str, args: str, pages: Option<workspace.ArchiveMarks>) -> DeletionNote needs { Services } {
+    let note = DeletionNote { threads: deletion_candidates(home,name,args), data: true, place: deletion_place(home,name,args) }
+    let running: Vec<DeletedReview> = []
+    for id in note.threads {
+        let .Some(run) = running_review(home,id) else { continue }
+        running.push(move run)
+    }
+    note.reviews = move running
+    if pages is .Some(marks) { note_pages(mut note,marks) }
+    let target = bw.unquote(bw.at(args,0))
+    let owner = snapshot_owner(home,name,target)
+    if !owner.project.is_empty() { note.snapshots = .Some(DeletedSnapshots { project: owner.project.clone(), roots: owner.roots.clone() }) }
+    if name == "deleteProject" && !std.os.windows() {
+        note.project = target.clone()
+        note.checkout = folder_for(home,place(target,"")) ?? ""
+    }
+    note
+}
+
+priv fn complete_note(path: str, first: DeletionNote, ids: str, marks: workspace.ArchiveMarks) -> bool needs { std.sys.Fs } {
+    let note = first.clone()
+    note.threads = []
+    for id in bw.items(ids) { note.threads.push(bw.unquote(id)) }
+    note_pages(mut note,marks)
+    bw.save(path,std.json.encode(note))
+}
+
+/// The note, the commit and the stop of each turn. Returns what was deleted and
+/// whether a turn, a review or the Git queue needs some work after the answer.
+priv fn commit_deletion(home: Home, name: str, args: str, path: str, note: DeletionNote) -> (str,bool)
+    needs { Services } fails { Problem } {
+    let lock = deletion_lock(home.root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    save_deletion(path,note)?
+    // The last word on what goes, also for a conversation that began after the
+    // note. The index is locked here, so nothing changes until the commit.
+    let removed = delete_with_snapshots(home,name,args,{ ids, marks => complete_note(path,note,ids,marks) }) catch { Problem { message } => {
+        // A failure can also come after the commit. Then the note stays.
+        let saved = std.json.decode<DeletionNote>(bw.load(path,"")) ?? note
+        if workspace.missing_threads(home.root,saved.threads) is .Some(gone) && gone.is_empty() && !project_gone(home,saved.project) { discard_file(path) }
+        else { resume_deletions(home.root) }
+        fail problem(message)
+    } }
+    let ids = bw.items(removed)
+    let left = note.place.is_some() && !ids.is_empty()
+    for raw in ids {
+        let id = bw.unquote(raw)
+        signal_deleted_turn(home,id)
+        if stop_deleted_review(home,id) || turn_left(home,id) || (std.sys.Fs.exists(aside_path(home.root,id)) ?? false) ||
+            noted_for_restart(home.root,id) { left = true }
+    }
+    (removed,left)
+}
+
+/// The one way in which a request deletes conversations. The note goes away,
+/// or keeps the work for after the answer. It keeps the pages too, because a
+/// turn that still runs can write them again.
+priv fn delete_conversations(home: Home, name: str, args: str) needs { Runtime } fails { Problem } {
+    if name == "deleteThread" { refuse_bot_deletion(home,bw.unquote(bw.at(args,0)))? }
+    let path = std.path.join(deletion_folder(home.root),"${bw.id()}.json")
+    let pages = thread_pages(home,name,args)
+    let note = deletion_note(home,name,args,pages)
+    let stored = std.sys.Fs.exists(std.path.join(home.root,"workspace/index.json")) ?? false
+    let (removed,left) = if stored { commit_deletion(home,name,args,path,note)? }
+        else { (delete_with_snapshots(home,name,args,{ _ids, _marks => true })?,false) }
+    if stored { note = std.json.decode<DeletionNote>(bw.load(path,"")) ?? note }
+    let clean = drop_thread_data(home,name,removed,noted_pages(note))
+    task_removed(home,removed)
+    let followed: Vec<str> = if name == "deleteThread" { [bw.at(args,0)] } else { bw.items(removed) }
+    for id in followed { if !connectors.remove_follows(home.root,bw.unquote(id)) { clean = false } }
+    if !stored {
+        forget_deleted_project(home,note.project,"")?
+        return
+    }
+    let cleaned: Result<(),Problem> = try forget_noted_project(home,note)
+    if cleaned.is_ok() && (removed == "[]" || (clean && !left)) {
+        discard_file(path)
+        return
+    }
+    if cleaned.is_ok() { note.project = "" }
+    note.threads = []
+    for id in bw.items(removed) { note.threads.push(bw.unquote(id)) }
+    note.data = !clean
+    let _ = bw.save(path,std.json.encode(note))
+    if deletion_worker_program() { resume_deletions(home.root) } else { let _ = finish_deletions(home,DELETED_TURN_WAIT_MS) }
+    if cleaned is .Err(error) { fail error }
+}

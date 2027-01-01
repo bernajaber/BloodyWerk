@@ -1,0 +1,160 @@
+namespace host
+
+test "The cleanup clock starts after thirty seconds and then every six hours" {
+    let (early, first) = archive_due(29_999, ARCHIVE_START_MS)
+    assert !early && first == 30_000
+    let (due, second) = archive_due(30_000, first)
+    assert due && second == 21_630_000
+    let (again, same) = archive_due(21_629_999, second)
+    assert !again && same == second
+    // A computer that slept makes up for one pass, not for each missed one.
+    let (late, third) = archive_due(90_000_000, second)
+    assert late && third == 111_600_000
+}
+
+test "The cleanup worker accepts one kind of request for one folder" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("archive-worker")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let (h, p) = git_fixture(temp.path())?
+            let old = git_test_thread(h, p, "null")
+            let _ = git_test_thread(h, p, "null")
+            archive_at(h, "[$old]", ARCHIVE_NOW - 40 * ARCHIVE_DAY)
+            let root = bw.q(h.root)
+            for request in ["", "[]", "{\"kind\":\"dispatch\",\"root\":$root,\"cwd\":$root}",
+                r#"{"kind":"archive-sweep"}"#, r#"{"kind":"archive-sweep","root":"/","cwd":"/other"}"#,
+                "{\"kind\":\"archive-sweep\",\"root\":$root,\"cwd\":${bw.q(h.cwd)}}"] {
+                assert archive_worker(request) == 2
+            }
+            assert bw.raw(git_test_meta(h, old), "id") == old
+            if std.os.windows() { return }
+            let ticket = bw.put(bw.put(archive_ticket(1), "root", root), "cwd", root)
+            provide { std.sys.Clock.Test } {
+                std.sys.Clock.Test.advance(std.time.millis(ARCHIVE_NOW.to_i64()))
+                assert archive_worker(ticket) == ARCHIVE_CHANGED
+                assert archive_worker(ticket) == 0
+            }
+            assert git_denied(h, "getSession", "[$old]") == "Thread not found."
+        }
+    }
+}
+
+test "A stopped clock ends at once and makes no profile" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("archive-clock")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let root = std.path.join(temp.path(), "never")
+            archive_clock(root, std.sync.Atomic.new<u32>(1), std.sync.Atomic.new<u32>(0))
+            assert !std.sys.Fs.exists(root)?
+        }
+    }
+}
+
+/// True as soon as a pass counts.
+priv fn pass_counted(passes: std.sync.Atomic<u32>) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < until {
+        if passes.load(std.sync.Ordering.Acquire) != 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// True when the pass ended and no look at it counted it.
+priv fn pass_ends_uncounted(mut workers: Vec<std.sys.IoChild>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while !workers.is_empty() && std.sys.Clock.now() < until {
+        if finished_pass(mut workers) { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    workers.is_empty()
+}
+
+/// True as soon as the stand-in has the request.
+priv fn request_arrives(program: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < until {
+        if !bw.load("$program.got", "").is_empty() { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// A stand-in for this program. It keeps the request that it receives.
+priv fn clock_program(folder: str, tail: str) -> str needs { GitTest } fails { std.sys.IoError } {
+    let program = "$folder/worker"
+    std.sys.write_text(program, "#!/bin/sh\n/bin/cat > \"$program.got\"\n$tail\n")?
+    folder_mode(program, "700")?
+    program
+}
+
+test "The clock starts one worker with the request of a pass and counts one that deleted a conversation" {
+    if std.os.windows() { return }
+    provide { GitTestHost } {
+        let temp = std.r#test.TempDir.with_prefix("archive-start")?
+        defer temp.close_quiet()
+        let base = std.sys.Fs.resolve(temp.path())?
+        let root = "$base/profile"
+        let program = clock_program(base, "exit 10")?
+        assert bw.save("$root/workspace/index.json", "{}")
+        let stop = std.sync.Atomic.new<u32>(0)
+        let passes = std.sync.Atomic.new<u32>(0)
+        let before = bw.now()
+        let counted = false
+        scope {
+            let clock = fork { archive_passes(root, stop, passes, program, 0) }
+            counted = pass_counted(passes)
+            stop.store(1, std.sync.Ordering.Release)
+            clock.join_ok()
+        }
+        assert counted && passes.load(std.sync.Ordering.Acquire) == 1
+        let request = bw.load("$program.got", "")
+        assert bw.text(request, "kind") == "archive-sweep" && bw.text(request, "root") == root && bw.text(request, "cwd") == root
+        assert bw.num(request, "host") == std.sys.Process.pid().to_u64()
+        assert bw.num(request, "started") >= before && bw.num(request, "started") <= bw.now()
+    }
+}
+
+test "A pass that deleted nothing or failed is not counted" {
+    if std.os.windows() { return }
+    provide { GitTestHost } {
+        for code in [0i64, 1i64] {
+            let temp = std.r#test.TempDir.with_prefix("archive-quiet")?
+            defer temp.close_quiet()
+            let workers = Vec.new_linear<std.sys.IoChild>()
+            defer end_archive_pass(move workers)
+            let program = clock_program(std.sys.Fs.resolve(temp.path())?, "exit $code")?
+            let child = start_worker(at_home(temp.path(), temp.path()), archive_ticket(1), program)?
+            child.close_stdin()
+            workers.push_linear(move child)
+            assert pass_ends_uncounted(mut workers)
+        }
+    }
+}
+
+test "A pass that still waits does not delay the end of its host" {
+    if std.os.windows() { return }
+    provide { GitTestHost } {
+        let temp = std.r#test.TempDir.with_prefix("archive-stop")?
+        defer temp.close_quiet()
+        let base = std.sys.Fs.resolve(temp.path())?
+        let root = "$base/profile"
+        let program = clock_program(base, "exec /bin/sleep 30")?
+        assert bw.save("$root/workspace/index.json", "{}")
+        let stop = std.sync.Atomic.new<u32>(0)
+        let passes = std.sync.Atomic.new<u32>(0)
+        let asked: u64 = 0
+        let arrived = false
+        scope {
+            let clock = fork { archive_passes(root, stop, passes, program, 0) }
+            arrived = request_arrives(program)
+            asked = std.sys.Clock.now()
+            stop.store(1, std.sync.Ordering.Release)
+            clock.join_ok()
+        }
+        assert arrived && passes.load(std.sync.Ordering.Acquire) == 0
+        assert std.sys.Clock.now() - asked < 10_000_000_000
+    }
+}

@@ -5,6 +5,8 @@ namespace files
 
 priv const ORPHAN_AGE_MS: u64 = 3_600_000
 priv const STAGED_AGE_MS: u64 = 86_400_000
+priv const KEPT_FILES: str = "Some thread files could not be removed safely."
+priv const KEPT_PAGES: str = "Some pages of expired or deleted conversations could not be removed."
 
 priv fn legacy_thread_id(name: str) -> Option<str> {
     if name.len() < 36 || !name.is_char_boundary(36) { return .None }
@@ -26,21 +28,75 @@ priv fn reclaim_threads(root: str, rel: str, marks: workspace.ArchiveMarks, mut 
         let .Some(id) = legacy_thread_id(name) else { continue }
         if marks.threads.contains(id) || marks.threads.contains(std.text.ascii_lower_str(name)) ||
             contains_project(marks, "$root/$rel/$name") { continue }
-        let cutoff: Option<u64> = if marks.retired.contains(id) { .None }
-            else { .Some(marks.now.saturating_sub(ORPHAN_AGE_MS)) }
-        let deleted = reclaim(dir, name, cutoff) catch {
-            Error { .. } => {
-                if !result.warnings.contains("Some thread files could not be removed safely.") {
-                    result.warnings.push("Some thread files could not be removed safely.")
-                }
-                continue
-            },
+        let deleted = reclaim(dir, name, orphan_cutoff(marks, id)) catch {
+            Error { .. } => { warn_once(mut result, KEPT_FILES); continue },
         }
         if !deleted { continue }
         if rel.starts_with("remote/") { let _ = blobs.insert(id.clone()) }
         else { result.removed_thread_entries += 1 }
     }
     result.removed_blob_threads += blobs.len()
+}
+
+/// A conversation that expired in this pass goes at once. What an earlier
+/// deletion left behind goes after an hour.
+priv fn orphan_cutoff(marks: workspace.ArchiveMarks, id: str) -> Option<u64> {
+    if marks.retired.contains(id) { .None } else { .Some(marks.now.saturating_sub(ORPHAN_AGE_MS)) }
+}
+
+priv fn warn_once(mut result: workspace.ArchiveFiles, message: str) {
+    if !result.warnings.contains(message) { result.warnings.push(message.clone()) }
+}
+
+/// Subagent histories of conversations that are not in the index.
+priv fn reclaim_agents(root: str, marks: workspace.ArchiveMarks, mut result: workspace.ArchiveFiles)
+    needs { std.os.Libc } fails { Error } {
+    if inspect(root, "agents")?.is_none() { return }
+    let dir = directory(root, "agents", false)?
+    defer dir.close_quiet()
+    for name in names_in(dir, MAX_ENTRIES)? {
+        let id = std.text.ascii_lower_str(name)
+        if !stage_key(id) || marks.threads.contains(id) || contains_project(marks, "$root/agents/$name") { continue }
+        let deleted = drop_agents(root, name, orphan_cutoff(marks, id)) catch {
+            Error { .. } => { warn_once(mut result, KEPT_FILES); continue },
+        }
+        if deleted { result.removed_thread_entries += 1 }
+    }
+}
+
+priv fn review_name(id: str) -> str { std.enc.hex_32(std.crypto.sha256(id)) }
+
+/// Review folders whose name is the digest of no conversation in the index.
+priv fn reclaim_reviews(root: str, marks: workspace.ArchiveMarks, mut result: workspace.ArchiveFiles)
+    needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if inspect(root, "review")?.is_none() { return }
+    let live: Set<str> = Set.new()
+    for id in marks.ids.items_view() { let _ = live.insert(review_name(id)) }
+    let dir = directory(root, "review", false)?
+    defer dir.close_quiet()
+    for name in names_in(dir, MAX_ENTRIES)? {
+        if name.len() != 64 || !std.enc.is_lower_hex(name) || live.contains(name) ||
+            contains_project(marks, "$root/review/$name") { continue }
+        let deleted = reclaim_idle_review(root, dir, name, marks.now.saturating_sub(ORPHAN_AGE_MS)) catch {
+            Error { .. } => { warn_once(mut result, KEPT_FILES); continue },
+        }
+        if deleted { result.removed_thread_entries += 1 }
+    }
+}
+
+/// The sweep holds the index, so it never waits for a review that saves now.
+priv fn reclaim_idle_review(root: str, dir: std.os.DirFd, name: str, cutoff: u64) -> bool
+    needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(info) = entry_info(dir, name)? else { return false }
+    if !(info.kind is .Dir) { fail outside() }
+    let .Some(held) = inspect(root, "review/$name/.lock")? else { return reclaim(dir, name, .Some(cutoff))? }
+    if !(held.kind is .File) { fail outside() }
+    let lock = std.sys.Fs.open("$root/review/$name/.lock", .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => fail outside()
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() { return false }
+    reclaim(dir, name, .Some(cutoff))?
 }
 
 priv fn reclaim_staged(root: str, marks: workspace.ArchiveMarks, mut result: workspace.ArchiveFiles)
@@ -101,21 +157,189 @@ priv fn reclaim_legacy_trees(root: str, marks: workspace.ArchiveMarks, mut resul
     }
 }
 
-/// A project folder is user data. Remove only empty, UUID-named page
-/// directories. Never recurse into page content or follow a migrated link.
+/// The one pages folder that a project uses, as in Werk: an old data folder
+/// stays in use only if there is no new one. Names from before are moved first,
+/// for all conversations, and only to a name that is free.
+priv fn current_pages(folder: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let old = !(std.sys.Fs.exists("$folder/${protocol.APP_DATA_DIR}") ?? true) &&
+        (std.sys.Fs.exists("$folder/${protocol.LEGACY_APP_DATA_DIR}") ?? false)
+    let data = if old { protocol.LEGACY_APP_DATA_DIR } else { protocol.APP_DATA_DIR }
+    move_old_pages(folder, data) ?? ()
+    "$data/pages"
+}
+
+priv fn move_old_pages(folder: str, data: str) needs { std.os.Libc } fails { Error } {
+    let project = open_root(folder)?
+    defer project.close_quiet()
+    if data == protocol.APP_DATA_DIR { move_if_free(project, ".rokura", data)? }
+    if at_info(project, data)?.is_none() { return }
+    let dir = open_child(project, data, false)?
+    defer dir.close_quiet()
+    move_if_free(dir, "previews", "pages")?
+}
+
+/// Both names are direct entries of an open folder. A link is never moved.
+priv fn move_if_free(dir: std.os.DirFd, old: str, name: str) needs { std.os.Libc } fails { Error } {
+    let .Some(info) = entry_info(dir, old)? else { return }
+    if !(info.kind is .Dir) || entry_info(dir, name)?.is_some() { return }
+    dir.rename_at_bytes(old, dir, name) catch { std.os.Errno { code } => fail io_failure(code) }
+}
+
+/// The pages that an expired conversation built, with everything in their
+/// folder, as in Werk. The path of the project may contain links, so it is
+/// resolved first. Below it the folder must be the exact one of that
+/// conversation, without a link, and no project may be inside it. This is
+/// checked right before the folder is deleted.
 priv fn reclaim_pages(marks: workspace.ArchiveMarks, mut result: workspace.ArchiveFiles)
     needs { std.sys.Fs, std.os.Libc } {
     for page in marks.pages {
         if !stage_key(page.id) || marks.threads.contains(page.id) { continue }
         let resolved = std.sys.Fs.resolve(page.folder) ?? continue
-        if resolved != page.folder { continue }
-        for rel in [".n8n-werk/pages", ".n8n-loop/pages"] {
-            if contains_project(marks, "$resolved/$rel/${page.id}") { continue }
-            let dir = directory(resolved, rel, false) catch { Error { .. } => continue }
-            defer dir.close_quiet()
-            if (try dir.unlink_at(page.id, std.os.AT_REMOVEDIR)).is_ok() { result.removed_page_dirs += 1 }
+        if moved_checkout(page, resolved) {
+            for data in [protocol.APP_DATA_DIR, protocol.LEGACY_APP_DATA_DIR] {
+                if std.sys.Fs.exists("$resolved/$data/pages/${page.id}") ?? false { warn_once(mut result, KEPT_PAGES) }
+            }
+            continue
+        }
+        let path = "$resolved/${current_pages(resolved)}/${page.id}"
+        let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if !(info.kind is .Dir) || contains_project(marks, path) || (std.sys.Fs.resolve(path) ?? "") != path ||
+            (try std.sys.Fs.remove_tree(path)).is_err() {
+            warn_once(mut result, KEPT_PAGES)
+            continue
+        }
+        result.removed_page_dirs += 1
+    }
+}
+
+/// A checkout that was replaced by a link, or a link inside it, leads out of
+/// the worktree of the conversation.
+priv fn moved_checkout(page: workspace.ArchivePage, resolved: str) -> bool needs { std.sys.Fs } {
+    if page.tree.is_empty() { return false }
+    let info = std.sys.Fs.stat(page.tree) catch { std.sys.IoError { .. } => return true }
+    let base = std.sys.Fs.resolve(page.tree) ?? return true
+    !(info.kind is .Dir) || resolved != "$base${page.folder[page.tree.len()..]}"
+}
+
+/// A conversation that the person deleted takes its pages along, with the
+/// checks of the cleanup. `marks` is the index from before the deletion and
+/// `ids` its receipt. An account can bring a conversation back, so the index is
+/// asked again right before each folder goes.
+pub fn remove_thread_pages(root: str, marks: workspace.ArchiveMarks, ids: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let removed = true
+    for page in marks.pages {
+        if !ids.contains(page.id) || !has_pages(page) { continue }
+        let now = workspace.index_marks(root) ?? return false
+        for folder in marks.folders { now.folders.push(folder.clone()) }
+        now.pages.push(page.clone())
+        let report = workspace.ArchiveFiles {}
+        reclaim_pages(now, mut report)
+        if !report.warnings.is_empty() { removed = false }
+    }
+    removed
+}
+
+/// Also under the names from before, which the removal moves first.
+priv fn has_pages(page: workspace.ArchivePage) -> bool needs { std.sys.Fs } {
+    for data in [protocol.APP_DATA_DIR, protocol.LEGACY_APP_DATA_DIR, ".rokura"] {
+        for name in ["pages", "previews"] {
+            if (try std.sys.Fs.stat("${page.folder}/$data/$name/${page.id}")).is_ok() { return true }
         }
     }
+    false
+}
+
+/// Everything that a deleted conversation left under its name in the data
+/// folder, at once and as in Werk: previews, comments, code guides and what an
+/// import brought. Call this after the deletion. `folders` are the project
+/// folders from before it, which stay. A conversation that is in the index
+/// keeps its files. A link goes, and what it points to stays.
+pub fn remove_thread_files(root: str, ids: Vec<str>, folders: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let base = std.sys.Fs.resolve(root) ?? return false
+    let removed = true
+    // Each conversation takes the lock for itself, so others can save between.
+    for id in ids { if !remove_files_of(base, id, folders) { removed = false } }
+    removed
+}
+
+priv fn remove_files_of(root: str, id: str, folders: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if !thread_key(id) { return false }
+    let key = std.text.ascii_lower_str(id)
+    let names: Vec<str> = [id.clone()]
+    if stage_key(key) {
+        for suffix in [".agents", ".turns", ".imported", ".json", ".journal.jsonl"] { names.push("$id$suffix") }
+    }
+    let found = false
+    for rel in ["threads", "bundles/threads"] {
+        for name in names { if (try std.sys.Fs.stat("$root/$rel/$name")).is_ok() { found = true } }
+    }
+    if !found { return true }
+    let lock = state_lock(root) catch { Error { .. } => return false }
+    defer lock.release()
+    let marks = workspace.index_marks(root) ?? return false
+    if marks.threads.contains(key) { return false }
+    for folder in folders { marks.folders.push(folder.clone()) }
+    let removed = true
+    for name in names {
+        // The name can be the whole ID of another conversation.
+        if marks.threads.contains(std.text.ascii_lower_str(name)) { continue }
+        for rel in ["threads", "bundles/threads"] {
+            if (try remove_thread_entry(root, rel, name, marks)).is_err() { removed = false }
+        }
+    }
+    removed
+}
+
+priv fn remove_thread_entry(root: str, rel: str, name: str, marks: workspace.ArchiveMarks)
+    needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if inspect(root, rel)?.is_none() { return }
+    let dir = directory(root, rel, false)?
+    defer dir.close_quiet()
+    let .Some(info) = entry_info(dir, name)? else { return }
+    let path = "$root/$rel/$name"
+    // The exact spelling matters on a volume that ignores the case.
+    if !names_in(dir, MAX_ENTRIES)?.contains(name) || contains_project(marks, path) { fail outside() }
+    if info.kind is .Dir { std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => fail outside() } }
+    else { dir.unlink_at(name, 0) catch { std.os.Errno { code } => fail io_failure(code) } }
+}
+
+/// The private review folder of a conversation has the digest of its ID as its
+/// name. Saved themes and the folders of conversations in the index stay.
+pub fn remove_thread_reviews(root: str, ids: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let base = std.sys.Fs.resolve(root) ?? return false
+    let removed = true
+    for id in ids {
+        let name = review_name(id)
+        if (try std.sys.Fs.stat("$base/review/$name")).is_err() { continue }
+        let marks = workspace.index_marks(base) ?? return false
+        if marks.ids.contains(id) || (try remove_thread_review(base, name, id)).is_err() { removed = false }
+    }
+    removed
+}
+
+priv fn remove_thread_review(root: str, name: str, id: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { Error } {
+    if inspect(root, "review")?.is_none() { return }
+    let dir = directory(root, "review", false)?
+    defer dir.close_quiet()
+    let .Some(info) = entry_info(dir, name)? else { return }
+    if !(info.kind is .Dir) { fail outside() }
+    if inspect(root, "review/$name/.lock")? is .Some(held) {
+        if !(held.kind is .File) { fail outside() }
+        // A review that saves right now finishes first.
+        let lock = std.os.lock_file_blocking("$root/review/$name/.lock") catch { std.os.Errno { code } => fail io_failure(code) }
+        defer std.os.close_quiet(move lock)
+        // The conversation can be back after the wait.
+        let marks = workspace.index_marks(root) ?? fail outside()
+        if marks.ids.contains(id) { fail outside() }
+        let _ = reclaim(dir, name, .None)?
+        return
+    }
+    let _ = reclaim(dir, name, .None)?
 }
 
 priv fn reclaim_local(root: str, marks: workspace.ArchiveMarks) -> workspace.ArchiveFiles
@@ -126,6 +350,12 @@ priv fn reclaim_local(root: str, marks: workspace.ArchiveMarks) -> workspace.Arc
         reclaim_threads(root, rel, marks, mut report) catch {
             Error { .. } => report.warnings.push("Could not verify the $rel directory."),
         }
+    }
+    reclaim_agents(root, marks, mut report) catch {
+        Error { .. } => report.warnings.push("Could not verify the agents directory."),
+    }
+    reclaim_reviews(root, marks, mut report) catch {
+        Error { .. } => report.warnings.push("Could not verify the review directory."),
     }
     reclaim_staged(root, marks, mut report) catch {
         Error { .. } => report.warnings.push("Could not verify staged previews."),

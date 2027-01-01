@@ -26,7 +26,10 @@ Set `BLOODYWERK_REVIEW_MODEL` on the host process to the exact ID of a model sav
 
 For example, with an existing local thread, a checkout containing `src/total.blood` and an Ollama server running the chosen model, replace `thread-id` with the actual thread ID.
 
+Set `BLOODYWERK_HOME` to the test data folder that holds this thread.
+
 ```sh
+export BLOODYWERK_HOME="/path/to/test-data"
 export BLOODYWERK_REVIEW_MODEL=ollama/llama3.2
 build/bin/werk rpc generateReviewGuide '["thread-id",["src/total.blood"],"change-1"]'
 build/bin/werk rpc askReview '["thread-id",{"path":"src/total.blood","question":"Why did the total change?"}]'
@@ -128,7 +131,7 @@ The client supplies measured boxes as `{selector,tag,text?,alt?,ariaLabel?,left,
 
 ## Storage and upstream mapping
 
-Review state, run bounds, card controls, navigation, the artifact catalog and immutable records live below `<root>/review/<sha256(threadId)>/`. Project preferences live under `<root>/review/themes/`. The shared preview format is `<root>/threads/<threadId>/previews/<previewKey>/manifest.json` and `<root>/preview-assets/<sha256>.gz`. The host can use `protocol.preview_url` and `files.readPreview` with a registered thread. Original Werk code guides at `<root>/threads/<threadId>/code-guides/<previewKey>.json` are readable without importing the checkout. State writes use file locks and `bw.save`. Binary assets and create-once manifests use descriptor-relative temporary files and atomic links. Stored bytes are checked against their digest on read. The host owns retention and cleanup.
+Review state, run bounds, card controls, navigation, the artifact catalog and immutable records live below `<root>/review/<sha256(threadId)>/`. Project preferences live under `<root>/review/themes/`. The shared preview format is `<root>/threads/<threadId>/previews/<previewKey>/manifest.json` and `<root>/preview-assets/<sha256>.gz`. The host can use `protocol.preview_url` and `files.readPreview` with a registered thread. Original Werk code guides at `<root>/threads/<threadId>/code-guides/<previewKey>.json` are readable without importing the checkout. State writes use file locks and `bw.save`. Binary assets and create-once manifests use descriptor-relative temporary files and atomic links. Stored bytes are checked against their digest on read. The host owns retention and cleanup. A change that waited for the lock while the host removed the folder fails with `Thread not found.` and creates nothing.
 
 | Werk source | Blood implementation |
 | --- | --- |
