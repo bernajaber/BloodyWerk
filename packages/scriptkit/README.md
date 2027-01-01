@@ -71,6 +71,34 @@ Use `state.name` or `state[key]` to save a JSON value for a later invocation
 on the same handle. Assigning `undefined` removes a field. State stays in
 memory and is limited to 256 KiB, 512 fields and 256 bytes per field name.
 Uncaught errors and timeouts discard the invocation's state changes.
+A field of a result can also be assigned, as in `rec.input.sql = 'x'`, when
+`rec` is a `const` in the same block that holds the direct result of an
+awaited `fs.*`, `history.*` or `call(...)`, of `JSON.parse` or of
+`structuredClone`. Before the update the script may only assign literals to
+other fields of it. Values are copies, so other forms could hide a change that
+JavaScript shows through a second name. These fail before the script starts:
+
+- an update of data that another name was given earlier, or of a `let`
+- an update whose value or key passes the updated name on, as in
+  `row.i = rows.push(row)`. Reading a member, as in `row.n = row.items.length`,
+  is accepted, but not as the argument of a call, as in
+  `row.text = await fs.read(row.path)`. A `const` that reads `row` before the
+  update is refused too. Take the path from the original data, then declare
+  `const row = structuredClone(data)` and update that copy
+- an object or array literal that holds anything but literals and new results
+
+The assigned value must be text, a number, a boolean, `null`, a literal or a
+new result of the calls above. An object or array that comes from a name, as in
+`row.tags = tags`, is found only when the update runs. It then stops the script,
+after any earlier operation. Use `structuredClone(tags)` instead.
+
+Assigning `undefined` removes the key from a result too, where JavaScript keeps
+it with the value `undefined`. An array item becomes `null`. A whole number
+names the same field as its JavaScript spelling, so `row[1.0]` is `row['1']`.
+An update refuses other numbers that have no known spelling, and a new numeric
+key on an object, because JavaScript would list it first. The host's own data
+never changes.
+
 Changing the account root, project directory, thread or review flag clears
 the object. An empty thread ID also clears it on each call. A new approval
 policy clears it too, unless the host calls `follow_policy`. That call keeps
@@ -109,6 +137,12 @@ including compound arithmetic assignment and postfix `++ --`.
   `repeat`, literal `replace` and `replaceAll`. `split` accepts strings or
   `/\n/`, `/\r?\n/` and `/\s+/`. Regex `test` and history search use the
   sandbox's bounded regular expression implementation.
+- `Number.NaN` as `limit`, `tail` or `offset` selects the default page size
+  when the options object is written directly as an argument of `history.*`.
+  Storing it in any other object, an array, `state` or a field fails, and so
+  does arithmetic with it. A script that returns it, in the foreground or the
+  background, returns `null`. `Object.getPrototypeOf` returns `null` for `fs`, `history`,
+  `state`, `bg` and `console` and rejects other values.
 - Other helpers include `JSON.parse/stringify`, `Object.keys/values/entries`,
   `Array.from/isArray`, finite numeric conversions, `parseInt`,
   `parseFloat`, `toFixed`, basic `Math` operations, `log` and
