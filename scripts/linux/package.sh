@@ -31,6 +31,7 @@ mkdir -p "$stage/bin" "$stage/lib" "$stage/notices" "$tmp/unpacked"
 install -m 644 LICENSE NOTICE packaging/linux/README.md "$stage/"
 cp -R notices/. "$stage/notices/"
 install -m 644 packaging/linux/wgpu-native-MIT.txt "$stage/notices/"
+./scripts/page-kit.sh "$stage/share/bloodywerk/kit"
 desktop-file-validate packaging/linux/bloodywerk.desktop
 install -Dm644 packaging/linux/bloodywerk.desktop "$stage/share/applications/bloodywerk.desktop"
 install -Dm644 assets/icon.svg "$stage/share/icons/hicolor/scalable/apps/bloodywerk.svg"
