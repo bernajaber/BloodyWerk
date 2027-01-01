@@ -1,0 +1,201 @@
+namespace werkcli
+
+priv fn cleanup_of(words: Vec<str>) -> Option<str> {
+    cleanup_root(words, Defaults { cwd: "/synthetic/project", root: "/synthetic/profile" })
+}
+
+test "A local command cleans its own data folder and no private or remote call does" {
+    if std.os.windows() { return }
+    let own: Option<str> = .Some("/synthetic/profile")
+    assert cleanup_of([]) == own && cleanup_of(["-p", "hello"]) == own && cleanup_of(["resume", "thread"]) == own
+    assert cleanup_of(["--data-dir", "/synthetic/other", "-p", "hello"]) == .Some("/synthetic/other")
+    let refused: Vec<Vec<str>> = [["--ephemeral", "-p", "hello"], ["rpc", "getWorkspace", "[]"],
+        ["--server", "http://127.0.0.1:1", "-p", "hello"], ["--help"], ["--version"], ["--unknown-option"]]
+    for words in refused {
+        assert cleanup_of(words).is_none()
+    }
+    assert cleanup_root(["-p", "hello"], Defaults { cwd: "/synthetic/project" }).is_none()
+}
+
+/// One conversation that expired a day ago, in a throwaway profile.
+priv fn expired_thread(root: str, cwd: str) -> str needs { host.Services, std.r#test.Asserts } {
+    let project = host.call("createProject", "[{\"name\":\"Cleanup\",\"folders\":[${bw.q(cwd)}]}]", root, cwd)
+    std.r#test.assert_msg(bw.flag(project, "ok"), project)
+    let made = host.call("newThread", "[${bw.raw(bw.raw(project, "value"), "id")},null,\"local\"]", root, cwd)
+    std.r#test.assert_msg(bw.flag(made, "ok"), made)
+    let id = bw.raw(bw.raw(made, "value"), "id")
+    let at = bw.now() - 4 * 86_400_000
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(at.to_i64()))
+        let archived = host.call("archiveThreads", "[[$id],true]", root, cwd)
+        std.r#test.assert_msg(bw.flag(archived, "ok"), archived)
+    }
+    id
+}
+
+/// A worktree whose only conversation expired a day ago, and the lock that
+/// other Git work of its project holds.
+priv struct WaitingTree {
+    profile: str
+    cwd: str
+    thread: str
+    folder: str
+    key: str
+}
+
+priv fn waiting_tree(base: str) -> WaitingTree needs { host.Services, std.r#test.Asserts } fails { std.sys.IoError } {
+    let root = fixture_root(base)?
+    let (profile, cwd) = ("$root/profile", "$root/runner")
+    let steps: Vec<Vec<str>> = [["init", "-q", "-b", "main"], ["config", "user.name", "Fixture"],
+        ["config", "user.email", "fixture@example.invalid"], ["commit", "-q", "--allow-empty", "-m", "start"]]
+    for args in steps { let _ = fixture_git(root, args)? }
+    let project = host.call("createProject", "[{\"name\":\"Cleanup\",\"folders\":[${bw.q(cwd)}]}]", profile, cwd)
+    std.r#test.assert_msg(bw.flag(project, "ok"), project)
+    let id = bw.raw(bw.raw(project, "value"), "id")
+    let made = host.call("createWorktree", "[$id,{\"branch\":\"waiting\",\"from\":\"main\"}]", profile, cwd)
+    std.r#test.assert_msg(bw.flag(made, "ok"), made)
+    let tree = bw.raw(bw.raw(made, "value"), "worktreeId")
+    let thread = host.call("newThread", "[$id,$tree,\"local\"]", profile, cwd)
+    std.r#test.assert_msg(bw.flag(thread, "ok"), thread)
+    let old = bw.raw(bw.raw(thread, "value"), "id")
+    let folder = "$profile/gitops/worktrees/${bw.unquote(tree)}"
+    assert bw.save("$folder/new.txt", "new work")
+    let at = bw.now() - 4 * 86_400_000
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(at.to_i64()))
+        let archived = host.call("archiveThreads", "[[$old],true]", profile, cwd)
+        std.r#test.assert_msg(bw.flag(archived, "ok"), archived)
+    }
+    let name = std.enc.hex_32(std.crypto.sha256("${bw.unquote(id)}\0local"))
+    WaitingTree { profile, cwd, thread: old, folder, key: "$profile/workspace/git-project-$name" }
+}
+
+priv fn entry_held(key: str) -> bool needs { std.sys.Fs } {
+    let probe = std.sys.Fs.try_lock_path("$key.entry") ?? return false
+    if move probe is .Some(free) {
+        std.sys.Fs.Lock.release(move free)
+        return false
+    }
+    true
+}
+
+/// True as soon as the entry lock of the project has this state.
+priv fn entry_becomes(key: str, held: bool, seconds: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    while std.sys.Clock.now() < until {
+        if entry_held(key) == held { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// A worker that still ran would remove the worktree within this time.
+priv fn work_stays(folder: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 500_000_000
+    loop {
+        if bw.load("$folder/new.txt", "") != "new work" { return false }
+        if std.sys.Clock.now() >= until { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// True as soon as the cleanup deleted this conversation.
+priv fn thread_goes(profile: str, cwd: str, thread: str) -> bool needs { host.Services } {
+    let until = std.sys.Clock.now() + 60_000_000_000
+    while std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(250))
+        if !bw.flag(host.call("getSession", "[$thread]", profile, cwd), "ok") { return true }
+    }
+    false
+}
+
+priv fn cleanup_command(binary: str, place: WaitingTree, root: str) -> std.sys.Command {
+    let cmd = std.sys.command(binary)
+    cmd.cwd = place.cwd.clone()
+    cmd.env = .Some(["HOME=$root/home", "BLOODYWERK_HOME=${place.profile}", "TMPDIR=$root/temporary",
+        "PATH=/usr/bin:/bin", "LC_ALL=C", "BLOODYWERK_CREDENTIAL_CHECKS=off"])
+    cmd.timeout_ns = 90_000_000_000
+    cmd
+}
+
+test "CLI end to end a cleanup that waits ends with a program that is killed or loses its terminal" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, host.FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let binary = std.sys.Env.var_non_empty("BLOODYWERK_TEST_BIN") ?? ""
+        if binary.is_empty() { return }
+        assert std.path.is_abs(binary)
+        let signals: Vec<i32> = [9, 1]
+        for signal in signals {
+            let tmp = std.r#test.TempDir.with_prefix("cli-orphan")?
+            defer tmp.close_quiet()
+            let place = provide { std.sys.Env.Empty } { waiting_tree(tmp.path())? }
+            let (waiting, ended) = {
+                let held = std.sys.Fs.lock_path(place.key)?
+                defer std.sys.Fs.Lock.release(move held)
+                let root = std.sys.Fs.resolve(tmp.path())?
+                let child = std.sys.spawn_stdin(cleanup_command(binary, place, root))?
+                let waiting = entry_becomes(place.key, true, 60)
+                std.sys.Process.kill(child.pid().to_u64(), signal) ?? ()
+                let _ = child.close()?
+                // The other Git work still runs, so only a worker that ended lets go.
+                (waiting, entry_becomes(place.key, false, 10))
+            }
+            assert waiting && ended && work_stays(place.folder)
+            assert !bw.flag(host.call("getSession", "[${place.thread}]", place.profile, place.cwd), "ok")
+        }
+    }
+}
+
+test "CLI end to end the cleanup of a desktop that is killed ends and keeps the worktree" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, host.FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let binary = std.sys.Env.var_non_empty("BLOODYWERK_TEST_BIN") ?? ""
+        if binary.is_empty() { return }
+        let tmp = std.r#test.TempDir.with_prefix("cli-desktop-orphan")?
+        defer tmp.close_quiet()
+        let place = provide { std.sys.Env.Empty } { waiting_tree(tmp.path())? }
+        let held = std.sys.Fs.lock_path(place.key)?
+        defer std.sys.Fs.Lock.release(move held)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        // It stands for the window, which starts the pass with this request.
+        let sleep = std.sys.command("/bin/sleep")
+        sleep.args = ["60"]
+        let window = std.sys.spawn_stdin(sleep)?
+        let cmd = cleanup_command(binary, place, root)
+        cmd.args = ["rpc", "sweepArchives", "--cwd", place.cwd.clone()]
+        let pass = std.sys.spawn_stdin(cmd) catch { e => { window.abort(); fail e } }
+        pass.write_all("[1,${window.pid()}]") catch { e => { pass.abort(); window.abort(); fail e } }
+        pass.close_stdin()
+        let waiting = entry_becomes(place.key, true, 30)
+        // Kills and reaps it.
+        window.abort()
+        let result = pass.close()?
+        assert waiting && !result.timed_out && result.stdout.contains("started this cleanup closed")
+        assert bw.load("${place.folder}/new.txt", "") == "new work"
+    }
+}
+
+test "CLI end to end the program cleans its own profile while it stays open" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, host.FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let binary = std.sys.Env.var_non_empty("BLOODYWERK_TEST_BIN") ?? ""
+        if binary.is_empty() { return }
+        assert std.path.is_abs(binary)
+        let tmp = std.r#test.TempDir.with_prefix("cli-cleanup")?
+        defer tmp.close_quiet()
+        let root = fixture_root(tmp.path())?
+        let (profile, cwd) = ("$root/profile", "$root/runner")
+        let old = expired_thread(profile, cwd)
+        let cmd = std.sys.command(binary)
+        cmd.cwd = cwd.clone()
+        cmd.env = .Some(["HOME=$root/home", "BLOODYWERK_HOME=$profile", "TMPDIR=$root/temporary",
+            "PATH=/usr/bin:/bin", "LC_ALL=C", "BLOODYWERK_CREDENTIAL_CHECKS=off"])
+        cmd.timeout_ns = 90_000_000_000
+        // It waits for a prompt as long as this pipe stays open.
+        let child = std.sys.spawn_stdin(cmd)?
+        let gone = thread_goes(profile, cwd, old)
+        child.close_stdin()
+        let result = child.close()?
+        assert gone && !result.timed_out && result.stderr.contains("No prompt provided")
+    }
+}
