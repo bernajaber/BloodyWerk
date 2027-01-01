@@ -21,7 +21,7 @@ for part in "$@"; do
             tools='werk bloodywerk-terminal'
             if [ "$(uname -s)" = Darwin ]; then tools="$tools bloodywerk-webpanel"; fi ;;
         app)
-            tools='BloodyWerk bloodywerk-server bloodywerk-web verify-desktop checkwerk'
+            tools='BloodyWerk bloodywerk-server bloodywerk-web verify-desktop checkwerk claudeloop'
             if [ "$(uname -s)" = Darwin ]; then tools="$tools bloodywerk-mic"; fi ;;
         *) echo "Unknown part $part" >&2; exit 2 ;;
     esac
