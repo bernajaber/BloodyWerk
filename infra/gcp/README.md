@@ -138,7 +138,7 @@ curl --disable --noproxy '*' --fail --silent --show-error "$origin/healthz"
 
 The first response should be `{"ok":true}`. Verify `signIn` and `storage` in the second response. The guest also checks them on loopback before starting HTTPS. Disk reports `local`. A wrong mode, unavailable registry or incompatible image fails readiness.
 
-In Google mode Nginx replaces any client Authorization only on `GET /auth/start`, `GET /auth/google/callback` and `POST /auth/token` with the separate login bearer. All other requests retain the client's own bearer. The proxy never supplies the operator bearer. It enforces the configured Host, disables access logs and proxy buffering, rate-limits requests and allows 90 seconds between upstream reads for event streams. Use a bearer-aware client for protected resources.
+In Google mode Nginx replaces any client Authorization only on `GET /auth/start`, `GET /auth/google/callback` and `POST /auth/token` with the separate login bearer. All other requests retain the client's own bearer. The proxy never supplies the operator bearer. It enforces the configured Host, disables access logs and proxy buffering, rate-limits requests and allows 220 seconds between upstream reads, so that the first use of a cloud project can take the server's full 210 seconds. Use a bearer-aware client for protected resources.
 
 ## Operations and costs
 
