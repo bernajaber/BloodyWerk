@@ -1,0 +1,123 @@
+namespace server
+
+/// A run that waits for the test, as a real one waits for its model.
+priv layer HeldMemory(started: std.sync.Atomic<u32>, release: std.sync.Atomic<u32>, ended: std.sync.Atomic<u32>): TurnRunner needs { std.sys.Clock } {
+    fn execute(_input: TurnInput, _buffer: std.sync.Mutex<TurnBuffer>) -> str { bw.err("No turn expected.") }
+    fn maintain(job: MemoryJob, desk: std.sync.Mutex<MemoryDesk>) -> str {
+        let _ = started.fetch_add(1, .AcqRel)
+        let stopped = provide { MemoryProgress(desk, job.account) } {
+            host.Progress.event(r#"{"t":"push","name":"projectMemoryDiscoveryProgress","payload":{"done":1,"total":2}}"#)
+            host.Progress.event(r#"{"t":"push","name":"settingsChanged","payload":{"private":true}}"#)
+            let limit = std.sys.Clock.now() + 20_000_000_000
+            while release.load(.Acquire) == 0 && !host.Progress.cancelled() && std.sys.Clock.now() < limit {
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            host.Progress.cancelled()
+        }
+        let _ = ended.fetch_add(1, .AcqRel)
+        if stopped { bw.err("Cancelled") } else { bw.ok("{\"ran\":${bw.q(job.name)},\"args\":${job.args}}") }
+    }
+}
+
+priv fn memory_wire(name: str, args: str) -> str {
+    request_wire("POST", "/api/call", TEST_SECRET, "{\"name\":${bw.q(name)},\"args\":$args}")
+}
+
+priv fn wait_count(value: std.sync.Atomic<u32>, wanted: u32) needs { std.sys.Clock } fails { Problem } {
+    let limit = std.sys.Clock.now() + 10_000_000_000
+    while value.load(.Acquire) < wanted {
+        if std.sys.Clock.now() >= limit { fail smoke_failure("memory run") }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Other requests get their answers while two memory runs wait for a model.
+priv fn memory_client(port: u16, started: std.sync.Atomic<u32>, release: std.sync.Atomic<u32>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Problem }
+{
+    let events = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => fail smoke_failure("event stream") }
+    defer std.sys.Net.close_quiet(move events)
+    std.sys.Net.send(events, request_wire("GET", "/api/events", TEST_SECRET, "")) catch { _ => fail smoke_failure("event stream") }
+    std.sys.Net.set_nonblocking(events, true) catch { _ => fail smoke_failure("event stream") }
+    let seen = std.bytes.Bytes.new()
+    let limit = std.sys.Clock.now() + 5_000_000_000
+    while !(seen.to_str() ?? "").contains(": connected") && std.sys.Clock.now() < limit {
+        let _ = read_some(events, mut seen) catch { _ => fail smoke_failure("event stream") }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let (tidy, review, during) = scope {
+        let tidy = fork { try smoke_http(port, memory_wire("memoryCleanup", "[\"p\"]"), 200) }
+        let review = fork { try smoke_http(port, memory_wire("discoverProjectMemory", "[\"p\",\"g\"]"), 200) }
+        let during = try {
+            wait_count(started, 2)?
+            let health = smoke_http(port, request_wire("GET", "/healthz", "", ""), 200)?
+            let call = smoke_http(port, memory_wire("getSession", "[]"), 200)?
+            while !(seen.to_str() ?? "").contains("projectMemoryDiscoveryProgress") && std.sys.Clock.now() < limit {
+                let _ = read_some(events, mut seen) catch { _ => fail smoke_failure("event stream") }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            if release.load(.Acquire) != 0 { fail smoke_failure("order") }
+            "${reply_body(health)}${reply_body(call)}"
+        }
+        release.store(1, .Release)
+        (tidy.join_ok(), review.join_ok(), during)
+    }
+    let during = during?
+    if !during.contains("\"ok\":true") { fail smoke_failure("requests during a memory run") }
+    if reply_body(tidy?) != r#"{"ok":true,"value":{"ran":"memoryCleanup","args":["p"]}}"# { fail smoke_failure("tidy reply") }
+    if reply_body(review?) != r#"{"ok":true,"value":{"ran":"discoverProjectMemory","args":["p","g"]}}"# { fail smoke_failure("review reply") }
+    let feed = seen.to_str() ?? ""
+    if !feed.contains(r#"{"name":"projectMemoryDiscoveryProgress","payload":{"done":1,"total":2}}"#) || feed.contains("private") {
+        fail smoke_failure("progress")
+    }
+    // The server stops while one more run waits.
+    release.store(0, .Release)
+    let last = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => fail smoke_failure("last run") }
+    defer std.sys.Net.close_quiet(move last)
+    std.sys.Net.send(last, memory_wire("memoryCleanup", "[\"p\"]")) catch { _ => fail smoke_failure("last run") }
+    wait_count(started, 3)?
+}
+
+test "The server answers other requests while it tidies memory and reviews threads, and a stop ends both" {
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch, TestOAuth, NoObserver, TestProvider, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Signals.Test, std.sys.Env.Empty } {
+            let temp = std.r#test.TempDir.with_prefix("bw-memory-worker")?
+            defer temp.close_quiet()
+            let config = test_config("pairing")
+            config.data = std.sys.Fs.resolve(temp.path())?
+            config.port = 0
+            config.extra_methods = ["discoverProjectMemory"]
+            let state = State { registry: open_registry(config)? }
+            let started = std.sync.Atomic.new<u32>(0)
+            let release = std.sync.Atomic.new<u32>(0)
+            let ended = std.sync.Atomic.new<u32>(0)
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            let listener = std.sys.Net.listen(address(config), std.sys.ListenOptions { backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            register_listener(listener, mut poller)?
+            let sockets = Vec.new_linear<Option<std.os.Fd>>()
+            defer close_peers(move sockets)
+            let peers: Vec<Peer> = []
+            let bank = open_listings()
+            defer close_listings(move bank)
+            let (served, asked) = provide { HeldMemory(started, release, ended) } {
+                scope {
+                    let client = fork {
+                        let result = try { memory_client(port, started, release)? }
+                        std.sys.Signals.TestControl.inject(.Term)
+                        result
+                    }
+                    let served = try serve_requests(config, mut state, listener, mut poller, mut sockets, mut peers, signals, bank)
+                    (served, client.join_ok())
+                }
+            }
+            asked?
+            served?
+            assert started.load(.Acquire) == 3 && ended.load(.Acquire) == 3
+        }
+    }
+}
