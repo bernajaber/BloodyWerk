@@ -12,6 +12,14 @@ On Windows, `files.methods()` includes browsing, text search and indexing, chang
 
 Use a private application directory outside the checkout, and supply the actual absolute checkout for every request. The host chooses the authorized local worktree. Each call sees one mount named for the basename of `cwd`. For `cwd = /work/app` the project paths `app/src/a.ts`, `src/a.ts` and `/work/app/src/a.ts` identify the same file. An empty scope selects the whole checkout. Parent entries are resolved in the text before anything is read, as in Werk: `src/../a.ts` and `app/../a.ts` are both `a.ts` in the checkout, and a path that leaves the checkout is refused. Paths cannot contain backslashes or go through symlinked folders or repository metadata. A final symlink can be unlinked by `deletePath`. Do not use this package to resolve cloud placements or select projects.
 
+## Saved subagent histories
+
+A subagent's history is at `root/agents/<thread>/<agent>.json.gz`, next to a private `<agent>.host` checkpoint. `save_agent_record` writes the compressed form, as Werk does. Every reader tries `.json.gz` first and then the `.json` that an earlier version saved. A damaged compressed file falls back to the plain one, and a link is refused.
+
+- `optimize_agent_records(root)` compresses the plain files. It takes the state lock for one record at a time, reads each copy back and only then removes the original. As in Werk, the plain file replaces a compressed file with the same name.
+- `fork_agent_records(root, source, target, events)` copies the histories that a fork refers to, up to the last turn that the fork contains.
+- `remove_agent_records(root, ids)` removes both forms after the deletion is committed.
+
 ## Wire reference
 
 Square brackets in the arguments column represent the positional tuple. A trailing `?` means the element may be omitted. `bytes` is Werk's `{"$bytes":"<base64>"}` representation of a Uint8Array. Numeric byte arrays are also accepted. Returned paths and URLs are strings.
