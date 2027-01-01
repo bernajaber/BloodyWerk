@@ -114,7 +114,8 @@ including compound arithmetic assignment and postfix `++ --`.
   sandbox's bounded regular expression implementation.
 - `Number.NaN` is a page size that selects the default in `history.*`
   options `limit`, `tail` and `offset`. It cannot enter other objects, arrays
-  or arithmetic.
+  or arithmetic. `Object.getPrototypeOf` returns `null` for `fs`, `history`,
+  `state`, `bg` and `console` and rejects other values.
 - Other helpers include `JSON.parse/stringify`, `Object.keys/values/entries`,
   `Array.from/isArray`, finite numeric conversions, `parseInt`,
   `parseFloat`, `toFixed`, basic `Math` operations, `log` and
