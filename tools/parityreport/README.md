@@ -78,9 +78,22 @@ Every selected baseline pair must still be equivalent. A missing measurement, do
 
 Run `blood --frozen test tools/parityreport` for the isolated fixtures. They include stale pins, lost keys, duplicate evidence, invalid references, missing files, escaping and JSON round trips.
 
+### Rows that no program reaches
+
+A `full` row needs a program that has the behavior, not only a test of the code. A row without one is `partial`, and its detail says what the programs lack. [parity-unreached.tsv](../../docs/parity-unreached.tsv) lists the other rows of that review in the host area, by key, platforms and Werk test. It is a record. No tool reads it and it does not change the baseline.
+
+| Status | Meaning |
+| --- | --- |
+| `being connected` | The row stays `full` for now, but no program has the behavior yet. Work to connect it is in progress. |
+| `unused in Werk` | The row stays `full`. The programs of Werk do not use the behavior either. The reason gives the proof in the Werk source. |
+| `unused in Werk, active here` | The row stays `full`. The programs of Werk do not use the behavior, but a program here still runs a part of it. |
+| `with the Windows work` | The row stays `full` until the Windows work decides it. |
+| `reachable` | The row stays `full`. A program has the behavior. The reason names what its tests do not check yet. |
+| `to check` | The row stays `full`. Nobody has shown yet whether a program has the same behavior. |
+
 ### Reviewed baseline for Werk `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`
 
-The regression gate protects 7,457 platform and scenario combinations. Of those, 3,607 run on Linux, 3,589 on macOS and 261 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
+The regression gate protects 6,789 platform and scenario combinations. Of those, 3,286 run on Linux, 3,269 on macOS and 234 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
 
 | Evidence run | BloodyWerk revision | SHA-256 of the downloaded BloodyWerk-parity archive |
 | --- | --- | --- |
