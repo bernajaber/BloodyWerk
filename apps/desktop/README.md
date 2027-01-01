@@ -21,7 +21,7 @@ To search conversations directly, press Command+E on macOS or Control+E on Linux
 
 On macOS, [voice input](../../docs/voice.md) requires activation in Settings and confirmation for each recording. Review the transcript in the composer before sending it.
 
-The packaged app opens `werk://` and `loop://` links. An `import` link downloads a thread from DevHub and shows its preview. An `mcp/install` link fills in a new connection. Each one waits for your confirmation. If the app is already open, a second launch gives the link to the open window. On Linux, a second launch without an option shows the open window. Windows does not register these links yet, and ignores an `import` link.
+The packaged app opens `werk://` and `loop://` links. An `import` link downloads a thread from DevHub and shows its preview. An `mcp/install` link fills in a new connection. Each one waits for your confirmation. If the app is already open, a second launch gives its links to the open window, which comes forward and ignores the other options. On Linux and Windows, a second launch without a link also shows the open window. Windows does not register these links yet, so pass them as an argument.
 
 | Launch option | Behavior |
 | --- | --- |
@@ -32,6 +32,8 @@ The packaged app opens `werk://` and `loop://` links. An `import` link downloads
 | `--smoke` | Exit once startup requests settle. A startup error produces a nonzero exit code. |
 | `--snapshot FILE.png` | Run the smoke check and save the window image. Linux uses an offscreen surface for this option. |
 | `--offscreen-snapshot FILE.png` | Run the same startup check in a headless window and save the result. |
+
+The app opens once for each data folder. A second launch with the same `BLOODYWERK_HOME` says that the app is already open and quits. macOS shows an alert, and the other systems print the message. On macOS, a launch with a link gives it to the open window without an alert. Copies with different folders run side by side, and `werk` in a terminal keeps working. If the app cannot lock the folder, it prints the reason and quits. Smoke and snapshot modes don't take the folder.
 
 ## Guided setup
 
@@ -173,6 +175,6 @@ After building the desktop, run the unit tests and the live integration fixture 
 build/bin/verify-desktop "$PWD/build/bin/werk"
 ```
 
-The [fixture](exercise.blood) creates a private profile and checkout. It serves model responses on loopback, runs the supplied worker and checks streaming, a question and answer round trip, cancellation, editing and layout restoration. On macOS and Linux it also exercises Git in a repository with no remotes, a real terminal, and active and background pane requests. It needs no model account or microphone access.
+The [fixture](exercise.blood) creates a private profile and checkout. It serves model responses on loopback, runs the supplied worker and checks streaming, a question and answer round trip, cancellation, editing and layout restoration. On macOS and Linux it also exercises Git in a repository with no remotes, a real terminal, and active and background pane requests. On those systems it also starts several copies of the app on temporary folders. It needs no model account or microphone access.
 
 To check a packaged macOS build, pass the absolute path to `dist/BloodyWerk.app/Contents/MacOS/werk` to the same fixture. Platform-specific startup checks live in the [Linux](../../scripts/linux/smoke.sh) and [Windows](../../scripts/windows/smoke.ps1) smoke scripts.
