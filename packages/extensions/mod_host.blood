@@ -19,8 +19,14 @@ pub bundle CodeServices = {
 
 /// A mod that should run, as the saved state says.
 priv struct CodeTarget {
-    item: Mod
+    /// The identity of its installation.
+    key: str
     activation: str
+}
+
+/// A mod whose files were checked and that can load now.
+priv struct CodeLoad {
+    item: Mod
     /// The text of mod.json, for `ctx.manifest`.
     manifest: str
 }
@@ -48,8 +54,8 @@ priv struct ModHost {
     /// The version of the state file that `targets` shows.
     stamp: str = ""
     targets: Vec<CodeTarget> = []
-    /// Activations that failed to start or whose files changed. A scan or the
-    /// person gives the mod a new one. Also the mod that is being removed.
+    /// Activations that failed to start. A scan or the person gives the mod a
+    /// new one. Also the mod that is being removed.
     stale: Set<str> = Set.new()
     runs: Vec<CodeRun> = []
     /// Every run of this process. As in Werk, the context of a stopped mod
@@ -202,17 +208,47 @@ priv fn run_index(h: ModHost, activation: str) -> Option<u64> {
     .None
 }
 
-/// Read a mod from its folder, and check that its files are those that the
-/// saved state started.
-priv fn code_target(root: str, rec: Record, run: ModRun, key: str) -> CodeTarget needs { std.sys.Fs } fails { Problem } {
+/// The mod that a record runs, as its folder is now.
+priv fn found_mod(root: str, run: ModRun, key: str) -> Option<Mod> needs { std.sys.Fs } {
     let budget: u64 = 67108864
-    let item = discover(run.code, bw.path_parent(run.code) != bw.path_join(root, "mods"), mut budget)?
-    require(item.identity == key && item.hash == run.fingerprint && approved(rec, item) && !item.manifest.host.is_empty(),
-        "The files of this mod changed.")?
-    let manifest = source_text(item.files, "mod.json")?
-    item.files = []
+    let item = discover(run.code, bw.path_parent(run.code) != bw.path_join(root, "mods"), mut budget) catch {
+        Problem { .. } => return .None
+    }
+    if item.identity != key { return .None }
     item.runs = true
-    CodeTarget { item: move item, activation: mod_activation(key, run.fingerprint, rec.starts), manifest: move manifest }
+    .Some(move item)
+}
+
+/// Check the files of a mod before every load, as Werk does. If they changed,
+/// the saved state gets what a scan gives it: a user mod starts again with its
+/// new files, and a workspace mod is off until the person approves it. Nothing
+/// loads then. The new state says what to load.
+priv fn checked_mod(root: str, dir: str, target: CodeTarget) -> Option<CodeLoad>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    let lock = lock_store(dir)?
+    defer { lock.release() }
+    let store = open_state(dir)?
+    let .Some(rec) = store.mods.lookup(target.key) else { return .None }
+    let .Some(saved) = rec.run else { return .None }
+    let run = saved.clone()
+    if run.code.is_empty() || mod_activation(target.key, run.fingerprint, rec.starts) != target.activation { return .None }
+    let .Some(item) = found_mod(root, run, target.key) else {
+        stop_mod(mut rec)
+        cancel_prompts(mut store, target.key)
+        store.mods.insert(target.key.clone(), move rec)
+        save_state(dir, store)?
+        return .None
+    }
+    if item.hash == run.fingerprint && approved(rec, item) {
+        let manifest = source_text(item.files, "mod.json")?
+        item.files = []
+        return .Some(CodeLoad { item: move item, manifest: move manifest })
+    }
+    start_mod(item, mut rec, store.paused)
+    cancel_prompts(mut store, target.key)
+    store.mods.insert(target.key.clone(), move rec)
+    save_state(dir, store)?
+    .None
 }
 
 /// Every process of the application can change the saved state. Follow it.
@@ -232,11 +268,7 @@ priv fn follow_state(mut h: ModHost) needs { std.sys.Fs, std.sys.Env } {
             let activation = mod_activation(key, run.fingerprint, rec.starts)
             if !run.settings.is_empty() { waiting.push(activation.clone()) }
             if h.stale.contains(activation) { continue }
-            if target_index(h, activation) is .Some(i) { next.push(h.targets[i].clone()); continue }
-            let target = code_target(h.root, rec, run, key) catch {
-                Problem { .. } => { let _ = h.stale.insert(activation.clone()); continue }
-            }
-            next.push(move target)
+            next.push(CodeTarget { key: key.clone(), activation: move activation })
         }
     }
     h.targets = move next
@@ -352,7 +384,8 @@ priv fn finish_change(mut h: ModHost) needs { std.sys.Fs, std.sys.Env, std.sys.C
 }
 
 /// As Werk, first stop what should not run, then start the others, one by one.
-priv fn next_change(mut h: ModHost, mut child: std.sys.IoChild) fails { Problem } {
+/// A mod can wait long for the others, so its check is directly before its load.
+priv fn next_change(mut h: ModHost, mut child: std.sys.IoChild) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
     if h.change != 0 { return }
     for i in 0..h.runs.len() {
         if target_index(h, h.runs[i].activation).is_some() { continue }
@@ -363,9 +396,16 @@ priv fn next_change(mut h: ModHost, mut child: std.sys.IoChild) fails { Problem 
     for i in 0..h.targets.len() {
         let target = h.targets[i].clone()
         if run_index(h, target.activation).is_some() { continue }
+        // Without the store, the next step tries again.
+        let checked = checked_mod(h.root, h.dir, target) catch { Problem { .. } => return }
+        let .Some(load) = checked else {
+            h.stamp = ""
+            follow_state(mut h)
+            return
+        }
         h.last_run += 1
-        let fields = "{\"run\":${h.last_run},\"id\":${bw.q(target.item.manifest.id)},\"folder\":${bw.q(target.item.folder)},\"entry\":${bw.q(target.item.manifest.host)},\"manifest\":${target.manifest}}"
-        let owner = CodeRun { run: h.last_run, item: target.item.clone(), activation: target.activation.clone() }
+        let fields = "{\"run\":${h.last_run},\"id\":${bw.q(load.item.manifest.id)},\"folder\":${bw.q(load.item.folder)},\"entry\":${bw.q(load.item.manifest.host)},\"manifest\":${load.manifest}}"
+        let owner = CodeRun { run: h.last_run, item: load.item.clone(), activation: target.activation.clone() }
         h.contexts.insert(h.last_run, owner.clone())
         h.runs.push(move owner)
         h.changing = h.last_run
@@ -419,7 +459,8 @@ priv fn host_work(mut h: ModHost, mut child: std.sys.IoChild, mut callers: Vec<C
 }
 
 /// The process ended. Calls that wait fail, and that counts
-/// against no mod. Every mod starts again with the next process.
+/// against no mod. Every mod starts again with the next process, after the
+/// same check of its files as at the first start.
 priv fn restart_later(mut h: ModHost, mut children: Vec<std.sys.IoChild>, mut callers: Vec<Caller>, reason: str) needs { CodeServices } {
     let child = children.pop_linear() catch { std.NotFound {} => return }
     child.abort()
@@ -431,6 +472,7 @@ priv fn restart_later(mut h: ModHost, mut children: Vec<std.sys.IoChild>, mut ca
         link_answer(move fd, bw.err(reason))
     }
     h.runs = []
+    h.stamp = ""
     h.contexts = Map.new()
     h.logs = Map.new()
     h.change = 0

@@ -168,7 +168,7 @@ The tests use a synthetic archive and a loopback server. They do not download No
 One process runs the code of all mods of a data folder:
 
 - The desktop starts `werk --mod-host` while Mods is on, and holds its stdin. When stdin closes, the process stops the mods and ends. `mod_host.blood` has its loop. A lock allows one such process for each data folder.
-- It follows `mods.json`. A mod with a run is loaded, and any other mod is stopped, one at a time. Before a load, it compares the files with the hash and the approval of the run.
+- It follows `mods.json`. A mod with a run is loaded, and any other mod is stopped, one at a time. Directly before every load, also after a restart, it compares the files with the hash and the approval of the run. If they changed, a user mod loads with its new files, and a workspace mod is off until the person approves it again.
 - The other processes reach it at `root/extensions/mods.sock`, which only the same user can open. `mod_link.blood` has both ends. Without the desktop, a method of a mod with code is an error.
 - `mod_process.blood` has the messages to Node.js and `node_bootstrap.blood` the script there. The mods get the environment of the app.
 - A context call names its run. `mod_calls.blood` answers it from the record of that mod.
