@@ -94,11 +94,39 @@ trap 'exit 1' HUP INT TERM
 mkdir "$tmp/project" "$tmp/home"
 export BLOOD_NO_VERDICT_CACHE=1
 export BLOODYWERK_HOME="$tmp/state"
-run_tests() {
-    if [ -z "$shards" ]; then
-        ./scripts/build-queue.sh ./scripts/test-native.sh --all-reaching --timeout 180 --slowest 10
-        return
+# Some tests run the code of mods and need this exact Node.js. The GitHub Linux
+# machines have it in their tool cache. Nothing is downloaded here.
+find_test_node() {
+    version=v24.22.3
+    for program in "${BLOODYWERK_TEST_NODE:-}" "${RUNNER_TOOL_CACHE:-/nonexistent}/node/24.22.3"/*/bin/node "$(command -v node || true)"; do
+        if [ -x "$program" ] && [ "$("$program" --version 2>/dev/null)" = "$version" ]; then
+            export BLOODYWERK_TEST_NODE="$program"
+            return
+        fi
+    done
+    unset BLOODYWERK_TEST_NODE
+}
+# A skipped test looks green, so say how many of them really started Node.js.
+report_test_node() {
+    wanted=$(git grep -h -F 'let program = test_node()?' -- "$@" | wc -l | tr -d ' ')
+    [ "$wanted" -gt 0 ] || return 0
+    started=$(find "$BLOODYWERK_TEST_NODE_RUNS" -type f | wc -l | tr -d ' ')
+    echo "Tests that run the code of mods with Node.js $version: $started of $wanted started it."
+    if [ "$started" -lt "$wanted" ] && [ "${GITHUB_ACTIONS:-}" = true ]; then
+        echo "::warning::Only $started of $wanted tests that run the code of mods started Node.js $version."
     fi
+}
+run_tests() {
+    find_test_node
+    export BLOODYWERK_TEST_NODE_RUNS="$tmp/node-runs"
+    mkdir "$BLOODYWERK_TEST_NODE_RUNS"
+    if [ -z "$shards" ]; then
+        failed=0
+        ./scripts/build-queue.sh ./scripts/test-native.sh --all-reaching --timeout 180 --slowest 10 || failed=1
+        report_test_node '*_tests.blood'
+        return "$failed"
+    fi
+    : > "$tmp/all-files"
     # Shards joined by a plus sign share one compiler run. Repository paths
     # contain no spaces.
     if [ -n "${BW_TEST_RECORD:-}" ]; then queued_blood build pairwerk.main --dev -o "$tmp/pairwerk"; fi
@@ -110,6 +138,7 @@ run_tests() {
         if [ "$part" = early ]; then names=$(echo " $names" | sed 's/[^ ][^ ]*/&:others/g'); fi
         ./scripts/ci-shards.sh files $names > "$tmp/files"
         test -s "$tmp/files"
+        cat "$tmp/files" >> "$tmp/all-files"
         if [ -z "${BW_TEST_RECORD:-}" ]; then
             ./scripts/build-queue.sh ./scripts/test-native.sh $(cat "$tmp/files") --timeout 180 --slowest 10 --self-profile || failed=1
             continue
@@ -121,6 +150,7 @@ run_tests() {
         "$tmp/pairwerk" save-native "$platform" "$(git rev-parse HEAD)" "$tmp/verdict.json" "$tmp/files" \
             "build/evidence/$platform/native-$BW_TEST_RECORD-$count.json" || failed=1
     done
+    report_test_node $(cat "$tmp/all-files")
     return "$failed"
 }
 if [ "$(uname -s)" = Darwin ]; then platform=macos; else platform=linux; fi

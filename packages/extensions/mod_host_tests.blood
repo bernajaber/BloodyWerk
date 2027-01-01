@@ -1,0 +1,645 @@
+namespace extensions
+
+priv fn code_index() -> WorkspaceIndex { WorkspaceIndex { code_runs: true } }
+
+/// One project in the root folder, or what the file `folders` lists.
+priv layer TestFolders: ModFolders needs { std.sys.Fs } {
+    fn folders(root: str) -> Option<Vec<str>> {
+        let listed = bw.load("$root/folders", "")
+        if listed == "none" { return .None }
+        .Some(if listed.is_empty() { [root.clone()] } else { text_items(listed) })
+    }
+}
+
+/// A request to the store, as another process of the application makes it.
+priv fn code_store(root: str, name: str, input: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Problem } {
+    let args: Vec<str> = if input.is_empty() { [] } else { [input.clone()] }
+    dispatch(name, args, root, root, Map.new(), code_index())?
+}
+
+priv fn code_mod(root: str, id: str, source: str) needs { std.sys.Fs } {
+    sample_install(root, "{\"id\":\"$id\",\"name\":\"Mod $id\",\"description\":\"Test\",\"host\":\"host.ts\",\"settings\":[{\"key\":\"text\",\"type\":\"string\",\"label\":\"Text\"}]}", source)
+}
+
+/// Let the host work until it answers this request.
+priv fn code_ask(listener: std.os.Fd, mut h: ModHost, mut children: Vec<std.sys.IoChild>, mut callers: Vec<Caller>, request: str) -> str
+    needs { CodeServices, ModFolders } fails { Problem } {
+    let fd = link_open(h.dir, request)?
+    defer std.sys.Net.close_quiet(move fd)
+    code_reply(listener, mut h, mut children, mut callers, fd)?
+}
+
+priv fn code_reply(listener: std.os.Fd, mut h: ModHost, mut children: Vec<std.sys.IoChild>, mut callers: Vec<Caller>, fd: std.os.Fd) -> str
+    needs { CodeServices, ModFolders } fails { Problem } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 40_000_000_000 {
+        host_step(listener, mut h, mut children, mut callers)
+        let reply = link_receive(fd, 3_000_000)
+        if !reply.is_empty() { return reply }
+    }
+    fail Problem { message: "The mod host did not answer." }
+}
+
+/// Call a method as the application does: check it in the store, then ask.
+priv fn code_rpc(root: str, listener: std.os.Fd, mut h: ModHost, mut children: Vec<std.sys.IoChild>, mut callers: Vec<Caller>, id: str, method: str)
+    -> str needs { CodeServices, ModFolders } fails { Problem } {
+    let checked = code_store(root, "modsHostRpc", "{\"id\":${bw.q(id)},\"method\":${bw.q(method)}}")?
+    code_ask(listener, mut h, mut children, mut callers, bw.raw(checked, "code"))?
+}
+
+priv fn code_enable(root: str, id: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Problem } {
+    let _ = code_store(root, "modsSetEnabled", "{\"id\":${bw.q(id)},\"enabled\":true}")?
+}
+
+priv fn code_view(root: str, id: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Problem } {
+    mod_in(code_store(root, "modsList", "")?, id)?
+}
+
+priv const SETTLE: str = "{\"op\":\"settle\"}"
+
+test "A mod that ends its process waits as Werk does before the next start" {
+    let waits: Vec<u64> = []
+    for crashes in 1..8 { waits.push(restart_wait(crashes)) }
+    assert waits == [500, 1000, 2000, 4000, 8000, 15000, 15000]
+    assert restart_wait(1000) == 15000
+}
+
+test "The log of a mod keeps 100 entries and cuts a long message" {
+    provide { std.sys.Host } {
+        let h = ModHost { root: "/", dir: "/" }
+        for i in 0..105 { add_log(mut h, "one", "info", "entry $i") }
+        add_log(mut h, "two", "warn", "€".repeat(2001))
+        let rows = bw.items(take_logs(mut h, "one", false))
+        assert rows.len() == 100 && bw.text(rows[0], "message") == "entry 5" && bw.text(rows[99], "message") == "entry 104"
+        let cut = bw.text(bw.at(take_logs(mut h, "two", true), 0), "message")
+        let kept = "€".repeat(2000)
+        assert cut == "$kept…"
+        assert take_logs(mut h, "two", false) == "[]" && bw.items(take_logs(mut h, "", false)).len() == 100
+        assert iso_time(1_767_225_600_007) == "2026-01-01T00:00:00.007Z"
+    }
+}
+
+test "A mod with code is off and its methods refuse while the version cannot run code" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("ext-code-off")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        code_mod(root, "one", "export default {onStart() {}};")
+        let call = "[{\"id\":\"one\",\"method\":\"word\"}]"
+        let refused = rpc_for_host(call, root, root, WorkspaceIndex { code_runs: false })
+        assert !bw.flag(refused, "ok") && bw.text(refused, "error").contains("is not active")
+        // Without the process, a running mod has nobody to answer.
+        code_enable(root, "one")?
+        let request = bw.raw(code_store(root, "modsHostRpc", "{\"id\":\"one\",\"method\":\"word\"}")?, "code")
+        let alone = run_code(root, request)
+        assert bw.text(alone, "error") == "Mods with code run only while BloodyWerk is open."
+    }
+}
+
+test "The mod host runs methods, keeps data and logs, and stops a mod after three errors" {
+    provide { std.sys.Host, TestFolders } {
+        let program = test_node()?
+        let temp = std.r#test.TempDir.with_prefix("ext-host")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        code_mod(root, "one", r#"export default {onStart(ctx: any) {
+            ctx.log.info('started');
+            ctx.settings.onChange((changed: any) => ctx.storage.set('heard', changed.text));
+            ctx.rpc.handle('word', () => ctx.modId);
+            ctx.rpc.handle('nothing', () => undefined);
+            ctx.rpc.handle('count', () => { ctx.storage.set('n', (ctx.storage.get('n') ?? 0) + 1); return ctx.storage.get('n'); });
+            ctx.rpc.handle('heard', () => ctx.storage.get('heard') ?? null);
+            ctx.rpc.handle('broken', () => { throw new Error('no luck'); });
+        }};"#)
+        code_mod(root, "two", "export default {onStart() { throw new Error('cannot start'); }};")
+        code_enable(root, "one")?
+        code_enable(root, "two")?
+        let dir = "$root/extensions"
+        let listener = listen_link(dir)?
+        defer std.sys.Net.close_quiet(move listener)
+        let h = ModHost { root: root.clone(), dir: dir.clone(), program: program.clone() }
+        let children = Vec.new_linear<std.sys.IoChild>()
+        defer close_children(move children)
+        let callers = Vec.new_linear<Caller>()
+        defer close_callers(move callers)
+        assert bw.flag(code_ask(listener, mut h, mut children, mut callers, SETTLE)?, "ok")
+        let one = code_view(root, "one")?
+        assert bw.text(one, "status") == "active" && bw.items(bw.raw(one, "rpcMethods")).len() == 5
+        let two = code_view(root, "two")?
+        assert bw.text(two, "status") == "error" && bw.text(two, "error") == "cannot start" && !bw.flag(two, "enabled")
+        assert bw.raw(code_rpc(root, listener, mut h, mut children, mut callers, "one", "word")?, "value") == "\"one\""
+        assert code_rpc(root, listener, mut h, mut children, mut callers, "one", "nothing")? == "{\"ok\":true}"
+        for count in ["1", "2"] {
+            assert bw.raw(code_rpc(root, listener, mut h, mut children, mut callers, "one", "count")?, "value") == count
+        }
+        let _ = code_store(root, "modsSetSettings", r#"{"id":"one","settings":{"text":"hello"}}"#)?
+        let heard = "null"
+        for _ in 0..50 {
+            if heard != "null" { break }
+            heard = bw.raw(code_rpc(root, listener, mut h, mut children, mut callers, "one", "heard")?, "value")
+        }
+        assert heard == "\"hello\""
+        // An unknown method is an error of the caller.
+        for _ in 0..4 {
+            let unknown = code_rpc(root, listener, mut h, mut children, mut callers, "one", "zip")?
+            assert bw.text(unknown, "error") == "Mod \"one\" has no RPC method \"zip\"."
+        }
+        // A success between the errors starts a new count for its own method only.
+        for _ in 0..2 { assert !bw.flag(code_rpc(root, listener, mut h, mut children, mut callers, "one", "broken")?, "ok") }
+        assert bw.flag(code_rpc(root, listener, mut h, mut children, mut callers, "one", "word")?, "ok")
+        assert bw.text(code_view(root, "one")?, "status") == "active"
+        assert bw.text(code_rpc(root, listener, mut h, mut children, mut callers, "one", "broken")?, "error") == "no luck"
+        let off = code_view(root, "one")?
+        assert !bw.flag(off, "enabled") && bw.text(off, "error") == "Stopped working after 3 errors in a row: no luck"
+        let rows = bw.items(bw.raw(code_ask(listener, mut h, mut children, mut callers, "{\"op\":\"logs\",\"id\":\"one\",\"clear\":false}")?, "value"))
+        assert rows.len() == 4 && bw.text(rows[0], "message") == "started"
+        assert bw.text(rows[3], "message") == "Runtime error (rpc:broken): no luck"
+        let .Err(stopped) = try code_store(root, "modsHostRpc", r#"{"id":"one","method":"word"}"#) else { fail Problem { message: "Called a stopped mod." } }
+        assert stopped.message == "Mod \"one\" is not active."
+    }
+}
+
+test "After a crash all mods load again, and no other mod is blamed" {
+    provide { std.sys.Host, TestFolders } {
+        let program = test_node()?
+        let temp = std.r#test.TempDir.with_prefix("ext-crash")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        code_mod(root, "bad", r#"export default {onStart(ctx: any) {
+            ctx.rpc.handle('crash', () => new Promise(() => setTimeout(() => { throw new Error('nobody catches this'); }, 300)));
+        }};"#)
+        code_mod(root, "good", r#"export default {onStart(ctx: any) {
+            ctx.rpc.handle('word', () => 'fine');
+            ctx.rpc.handle('wait', () => new Promise(() => {}));
+        }};"#)
+        code_enable(root, "bad")?
+        code_enable(root, "good")?
+        let dir = "$root/extensions"
+        let listener = listen_link(dir)?
+        defer std.sys.Net.close_quiet(move listener)
+        let h = ModHost { root: root.clone(), dir: dir.clone(), program: program.clone() }
+        let children = Vec.new_linear<std.sys.IoChild>()
+        defer close_children(move children)
+        let callers = Vec.new_linear<Caller>()
+        defer close_callers(move callers)
+        let problem = "The mod process stopped."
+        for _ in 0..3 {
+            assert bw.flag(code_ask(listener, mut h, mut children, mut callers, SETTLE)?, "ok")
+            let checked = code_store(root, "modsHostRpc", r#"{"id":"good","method":"wait"}"#)?
+            let waiting = link_open(dir, bw.raw(checked, "code"))?
+            defer std.sys.Net.close_quiet(move waiting)
+            let failed = code_rpc(root, listener, mut h, mut children, mut callers, "bad", "crash")?
+            std.r#test.assert_msg(bw.text(failed, "error") == problem, failed)
+            let innocent = code_reply(listener, mut h, mut children, mut callers, waiting)?
+            std.r#test.assert_msg(bw.text(innocent, "error") == problem, innocent)
+            let word = code_rpc(root, listener, mut h, mut children, mut callers, "good", "word")?
+            assert bw.raw(word, "value") == "\"fine\""
+            for id in ["good", "bad"] {
+                let view = code_view(root, id)?
+                assert bw.text(view, "status") == "active" && bw.num(view, "errorCount") == 0
+            }
+        }
+        assert h.crashes == 3
+    }
+}
+
+test "The mod host ends a mod that needs longer than a second to stop" {
+    provide { std.sys.Host, TestFolders } {
+        let program = test_node()?
+        let temp = std.r#test.TempDir.with_prefix("ext-slow-stop")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        code_mod(root, "slow", r#"let host: any;
+            export default {
+              onStart(ctx: any) { host = ctx; },
+              async onStop() { host.storage.set('stopping', true); await new Promise(done => setTimeout(done, 20000)); host.storage.set('late', true); },
+            };"#)
+        code_enable(root, "slow")?
+        let dir = "$root/extensions"
+        let listener = listen_link(dir)?
+        defer std.sys.Net.close_quiet(move listener)
+        let h = ModHost { root: root.clone(), dir: dir.clone(), program: program.clone() }
+        let children = Vec.new_linear<std.sys.IoChild>()
+        defer close_children(move children)
+        let callers = Vec.new_linear<Caller>()
+        defer close_callers(move callers)
+        assert bw.flag(code_ask(listener, mut h, mut children, mut callers, SETTLE)?, "ok")
+        let start = std.sys.Clock.now()
+        stop_child(mut h, mut children)
+        let spent = std.sys.Clock.now() - start
+        assert children.is_empty() && spent >= 1_000_000_000 && spent < 5_000_000_000
+        let saved = read_text("$dir/mods.json", STATE_LIMIT)?
+        assert saved.contains("stopping") && !saved.contains("late")
+    }
+}
+
+test "A removed mod stops before its folder and its data go" {
+    provide { std.sys.Host, TestFolders } {
+        let program = test_node()?
+        let temp = std.r#test.TempDir.with_prefix("ext-remove")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        let source = r#"import {existsSync, writeFileSync} from 'node:fs';
+            let host: any;
+            export default {
+              onStart(ctx: any) { host = ctx; ctx.storage.set('kept', 7); ctx.rpc.handle('word', () => 'here'); },
+              onStop() {
+                const folder = existsSync(host.folderPath + '/mod.json');
+                writeFileSync(host.folderPath + '/../../stopped', JSON.stringify([folder, host.storage.get('kept')]));
+              },
+            };"#
+        code_mod(root, "gone", source)
+        code_enable(root, "gone")?
+        let dir = "$root/extensions"
+        let listener = listen_link(dir)?
+        defer std.sys.Net.close_quiet(move listener)
+        let h = ModHost { root: root.clone(), dir: dir.clone(), program: program.clone() }
+        let children = Vec.new_linear<std.sys.IoChild>()
+        defer close_children(move children)
+        let callers = Vec.new_linear<Caller>()
+        defer close_callers(move callers)
+        assert bw.flag(code_ask(listener, mut h, mut children, mut callers, SETTLE)?, "ok")
+        // The first removal ends before it removes the mod.
+        for done in [false, true] {
+            assert bw.raw(code_rpc(root, listener, mut h, mut children, mut callers, "gone", "word")?, "value") == "\"here\""
+            let found = code_store(root, "modsCodeRun", "\"gone\"")?
+            let hold = link_open(dir, "{\"op\":\"hold\",\"activation\":$found}")?
+            defer std.sys.Net.close_quiet(move hold)
+            assert bw.flag(code_reply(listener, mut h, mut children, mut callers, hold)?, "ok")
+            assert read_text("$root/stopped", 64)? == "[true,7]"
+            // A list does not start it again.
+            assert bw.text(code_view(root, "gone")?, "status") == "active"
+            assert bw.flag(code_ask(listener, mut h, mut children, mut callers, SETTLE)?, "ok") && h.runs.is_empty()
+            if done { let _ = code_store(root, "modsRemove", "\"gone\"")? }
+        }
+        assert bw.flag(code_ask(listener, mut h, mut children, mut callers, SETTLE)?, "ok")
+        assert h.runs.is_empty() && !exists("$root/mods/gone")
+        // The same files installed again run again.
+        code_mod(root, "gone", source)
+        code_enable(root, "gone")?
+        assert bw.raw(code_rpc(root, listener, mut h, mut children, mut callers, "gone", "word")?, "value") == "\"here\""
+    }
+}
+
+test "The stop of the mod host also ends a process that a mod keeps busy" {
+    provide { std.sys.Host, TestFolders } {
+        let program = test_node()?
+        let temp = std.r#test.TempDir.with_prefix("ext-busy-stop")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        code_mod(root, "busy", r#"import {writeFileSync} from 'node:fs';
+            export default {onStart(ctx: any) {
+              ctx.rpc.handle('hang', () => { writeFileSync(ctx.folderPath + '/../../hangs', '1'); for (;;); });
+            }};"#)
+        code_enable(root, "busy")?
+        let dir = "$root/extensions"
+        let listener = listen_link(dir)?
+        defer std.sys.Net.close_quiet(move listener)
+        let h = ModHost { root: root.clone(), dir: dir.clone(), program: program.clone() }
+        let children = Vec.new_linear<std.sys.IoChild>()
+        defer close_children(move children)
+        let callers = Vec.new_linear<Caller>()
+        defer close_callers(move callers)
+        assert bw.flag(code_ask(listener, mut h, mut children, mut callers, SETTLE)?, "ok")
+        let checked = code_store(root, "modsHostRpc", r#"{"id":"busy","method":"hang"}"#)?
+        let waiting = link_open(dir, bw.raw(checked, "code"))?
+        defer std.sys.Net.close_quiet(move waiting)
+        let start = std.sys.Clock.now()
+        while !exists("$root/hangs") && std.sys.Clock.now() - start < 20_000_000_000 {
+            host_step(listener, mut h, mut children, mut callers)
+        }
+        assert exists("$root/hangs")
+        let stop = std.sys.Clock.now()
+        stop_child(mut h, mut children)
+        assert children.is_empty() && std.sys.Clock.now() - stop < 5_000_000_000
+    }
+}
+
+priv const TEAM_MOD: str = r#"{"id":"team","name":"Team","description":"Test","host":"host.ts"}"#
+priv const TEAM_CODE: str = r#"import {writeFileSync} from 'node:fs';
+    export default {onStart(ctx: any) { writeFileSync(ctx.folderPath + '/../../../team-ran', 'old'); }};"#
+
+/// A mod of the workspace, which a person approves before it runs.
+priv fn code_team(root: str, source: str) needs { std.sys.Fs, std.r#test.Asserts } {
+    assert bw.save("$root/.n8n-werk/mods/team/mod.json", TEAM_MOD)
+    assert bw.save("$root/.n8n-werk/mods/team/host.ts", source)
+}
+
+/// The targets that the saved state has now, if a scan found all its mods.
+priv fn code_targets(root: str) -> Vec<CodeTarget> needs { std.sys.Fs, std.sys.Env } {
+    let h = ModHost { root: root.clone(), dir: "$root/extensions", scan: false }
+    let store = load_store(h.dir) catch { Problem { .. } => return [] }
+    for key in store.mods.keys() { let _ = h.seen.found.insert(key.clone()) }
+    follow_state(mut h)
+    h.targets.clone()
+}
+
+test "A mod whose files changed gets the state of a scan before it loads" {
+    provide { std.sys.Host, TestFolders } {
+        let temp = std.r#test.TempDir.with_prefix("ext-check")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        let dir = "$root/extensions"
+        code_team(root, TEAM_CODE)
+        let _ = code_store(root, "modsApprove", "\"team\"")?
+        let team = code_targets(root)
+        assert team.len() == 1 && checked_mod(root, dir, team[0])?.is_some()
+        code_team(root, TEAM_CODE.replace("'old'", "'new'"))
+        assert checked_mod(root, dir, team[0])?.is_none()
+        // The saved state says so before anything lists the mods.
+        assert code_targets(root).is_empty()
+        assert bw.text(code_view(root, "team")?, "status") == "needs-review"
+        // A user mod needs no new approval. It gets its new files.
+        code_mod(root, "mine", "export default {onStart() {}};")
+        code_enable(root, "mine")?
+        let first = code_targets(root)
+        assert first.len() == 1 && checked_mod(root, dir, first[0])?.is_some()
+        assert bw.save("$root/mods/mine/mod.json", r#"{"id":"mine","name":"Changed","description":"Test","host":"host.ts"}"#)
+        let .Some(load) = checked_mod(root, dir, first[0])? else { fail Problem { message: "The changed mod did not load." } }
+        assert load.item.manifest.name == "Changed" && bw.text(load.manifest, "name") == "Changed" && load.hash.is_empty()
+        let second = code_targets(root)
+        assert second.len() == 1 && second[0].activation != first[0].activation && second[0].activation == load.activation
+        // A mod without its folder stops.
+        std.sys.Fs.rename("$root/mods/mine", "$root/mine")?
+        assert checked_mod(root, dir, second[0])?.is_none() && code_targets(root).is_empty()
+    }
+}
+
+test "After a crash a changed workspace mod waits for its approval, and a changed user mod loads its new files" {
+    provide { std.sys.Host, TestFolders } {
+        let program = test_node()?
+        let temp = std.r#test.TempDir.with_prefix("ext-crash-changed")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        let source = r#"export default {onStart(ctx: any) {
+            ctx.rpc.handle('name', () => ctx.manifest.name + ' old');
+            ctx.rpc.handle('crash', () => new Promise(() => setTimeout(() => { throw new Error('nobody catches this'); }, 50)));
+        }};"#
+        code_team(root, TEAM_CODE)
+        code_mod(root, "mine", source)
+        let _ = code_store(root, "modsApprove", "\"team\"")?
+        code_enable(root, "mine")?
+        let dir = "$root/extensions"
+        let listener = listen_link(dir)?
+        defer std.sys.Net.close_quiet(move listener)
+        let h = ModHost { root: root.clone(), dir: dir.clone(), program: program.clone() }
+        let children = Vec.new_linear<std.sys.IoChild>()
+        defer close_children(move children)
+        let callers = Vec.new_linear<Caller>()
+        defer close_callers(move callers)
+        assert bw.flag(code_ask(listener, mut h, mut children, mut callers, SETTLE)?, "ok")
+        assert read_text("$root/team-ran", 64)? == "old" && h.runs.len() == 2
+        // Any other request would scan the mods. Make this one before the change.
+        let crash = bw.raw(code_store(root, "modsHostRpc", r#"{"id":"mine","method":"crash"}"#)?, "code")
+        code_team(root, TEAM_CODE.replace("'old'", "'new'"))
+        assert bw.save("$root/mods/mine/mod.json", r#"{"id":"mine","name":"Changed","description":"Test","host":"host.ts"}"#)
+        assert bw.save("$root/mods/mine/host.ts", source.replace("' old'", "' new'"))
+        let failed = code_ask(listener, mut h, mut children, mut callers, crash)?
+        std.r#test.assert_msg(bw.text(failed, "error") == "The mod process stopped.", failed)
+        assert bw.flag(code_ask(listener, mut h, mut children, mut callers, SETTLE)?, "ok")
+        assert h.runs.len() == 1 && read_text("$root/team-ran", 64)? == "old"
+        assert bw.text(code_view(root, "team")?, "status") == "needs-review"
+        assert bw.raw(code_rpc(root, listener, mut h, mut children, mut callers, "mine", "name")?, "value") == "\"Changed new\""
+        let _ = code_store(root, "modsApprove", "\"team\"")?
+        assert bw.flag(code_ask(listener, mut h, mut children, mut callers, SETTLE)?, "ok")
+        assert h.runs.len() == 2 && read_text("$root/team-ran", 64)? == "new"
+    }
+}
+
+test "An enabled mod without a run starts at the next start of the process" {
+    provide { std.sys.Host, TestFolders } {
+        let temp = std.r#test.TempDir.with_prefix("ext-scan")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        code_team(root, TEAM_CODE)
+        let _ = code_store(root, "modsApprove", "\"team\"")?
+        code_team(root, TEAM_CODE.replace("'old'", "'new'"))
+        assert bw.text(code_view(root, "team")?, "status") == "needs-review"
+        let _ = scan_again(root, "$root/extensions")?
+        assert code_targets(root).is_empty()
+        code_team(root, TEAM_CODE)
+        let _ = scan_again(root, "$root/extensions")?
+        assert code_targets(root).len() == 1
+    }
+}
+
+test "A mod that failed to start runs after the same files are installed again" {
+    provide { std.sys.Host, TestFolders } {
+        let program = test_node()?
+        let temp = std.r#test.TempDir.with_prefix("ext-again")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        let source = r#"import {existsSync} from 'node:fs';
+            export default {onStart(ctx: any) {
+              if (!existsSync(ctx.folderPath + '/../../ready')) throw new Error('not ready');
+              ctx.rpc.handle('word', () => 'here');
+            }};"#
+        code_mod(root, "again", source)
+        code_enable(root, "again")?
+        let dir = "$root/extensions"
+        let listener = listen_link(dir)?
+        defer std.sys.Net.close_quiet(move listener)
+        let h = ModHost { root: root.clone(), dir: dir.clone(), program: program.clone() }
+        let children = Vec.new_linear<std.sys.IoChild>()
+        defer close_children(move children)
+        let callers = Vec.new_linear<Caller>()
+        defer close_callers(move callers)
+        assert bw.flag(code_ask(listener, mut h, mut children, mut callers, SETTLE)?, "ok")
+        assert bw.text(code_view(root, "again")?, "error") == "not ready"
+        let _ = code_store(root, "modsRemove", "\"again\"")?
+        assert bw.save("$root/ready", "1")
+        code_mod(root, "again", source)
+        code_enable(root, "again")?
+        assert bw.raw(code_rpc(root, listener, mut h, mut children, mut callers, "again", "word")?, "value") == "\"here\""
+    }
+}
+
+test "A mod that changes between its check and its load does not run" {
+    provide { std.sys.Host, TestFolders } {
+        let program = test_node()?
+        let temp = std.r#test.TempDir.with_prefix("ext-late-change")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        // This mod keeps Node busy until the host sent the load of the other.
+        code_mod(root, "busy", r#"import {existsSync, readFileSync, writeFileSync} from 'node:fs';
+            export default {onStart(ctx: any) {
+              ctx.rpc.handle('wait', () => {
+                const root = ctx.folderPath + '/../..', file = root + '/.n8n-werk/mods/team/host.ts';
+                writeFileSync(root + '/waits', '1');
+                const end = Date.now() + 20000;
+                while (!existsSync(root + '/go') && Date.now() < end);
+                writeFileSync(file, readFileSync(file, 'utf8').replace("'old'", "'new'"));
+              });
+            }};"#)
+        code_enable(root, "busy")?
+        let dir = "$root/extensions"
+        let listener = listen_link(dir)?
+        defer std.sys.Net.close_quiet(move listener)
+        let h = ModHost { root: root.clone(), dir: dir.clone(), program: program.clone() }
+        let children = Vec.new_linear<std.sys.IoChild>()
+        defer close_children(move children)
+        let callers = Vec.new_linear<Caller>()
+        defer close_callers(move callers)
+        assert bw.flag(code_ask(listener, mut h, mut children, mut callers, SETTLE)?, "ok")
+        let checked = code_store(root, "modsHostRpc", r#"{"id":"busy","method":"wait"}"#)?
+        let waiting = link_open(dir, bw.raw(checked, "code"))?
+        defer std.sys.Net.close_quiet(move waiting)
+        let start = std.sys.Clock.now()
+        while !exists("$root/waits") && std.sys.Clock.now() - start < 15_000_000_000 {
+            host_step(listener, mut h, mut children, mut callers)
+        }
+        code_team(root, TEAM_CODE)
+        let _ = code_store(root, "modsApprove", "\"team\"")?
+        while h.runs.len() < 2 && std.sys.Clock.now() - start < 18_000_000_000 {
+            host_step(listener, mut h, mut children, mut callers)
+        }
+        assert h.runs.len() == 2 && h.change != 0
+        assert bw.save("$root/go", "1")
+        assert bw.flag(code_reply(listener, mut h, mut children, mut callers, waiting)?, "ok")
+        assert bw.flag(code_ask(listener, mut h, mut children, mut callers, SETTLE)?, "ok")
+        assert h.runs.len() == 1 && !h.refused.is_empty() && !exists("$root/team-ran")
+        assert bw.text(code_view(root, "team")?, "status") == "needs-review"
+    }
+}
+
+test "A scan keeps the user mod when a workspace mod has the same ID" {
+    provide { std.sys.Host, TestFolders } {
+        let temp = std.r#test.TempDir.with_prefix("ext-same-id")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        code_team(root, TEAM_CODE)
+        let _ = code_store(root, "modsApprove", "\"team\"")?
+        assert code_targets(root).len() == 1
+        code_mod(root, "team", "export default {onStart() {}};")
+        let _ = scan_again(root, "$root/extensions")?
+        let targets = code_targets(root)
+        assert targets.len() == 1 && targets[0].key == identity("$root/mods/team", "team", false)
+    }
+}
+
+test "A scan stops the mods of a deleted project" {
+    provide { std.sys.Host, TestFolders } {
+        let temp = std.r#test.TempDir.with_prefix("ext-deleted")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        let dir = "$root/extensions"
+        code_team(root, TEAM_CODE)
+        code_mod(root, "mine", "export default {onStart() {}};")
+        let _ = code_store(root, "modsApprove", "\"team\"")?
+        assert code_targets(root).len() == 2
+        // Without an answer about the projects, nothing changes.
+        assert bw.save("$root/folders", "none")
+        assert (try scan_again(root, dir)).is_err() && code_targets(root).len() == 2
+        assert bw.save("$root/folders", "[]")
+        let _ = scan_again(root, dir)?
+        let targets = code_targets(root)
+        assert targets.len() == 1 && targets[0].key == identity("$root/mods/mine", "mine", false)
+        // The approval stays with the folder.
+        assert bw.save("$root/folders", "[${bw.q(root)},${bw.q(root)}]")
+        let _ = scan_again(root, dir)?
+        assert code_targets(root).len() == 2
+    }
+}
+
+/// A call from another project than the root folder.
+priv fn code_from(root: str, project: str, name: str, input: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Problem } {
+    dispatch(name, [input.clone()], root, project, Map.new(), code_index())?
+}
+
+test "Resume starts the mods of every project" {
+    provide { std.sys.Host, TestFolders } {
+        let temp = std.r#test.TempDir.with_prefix("ext-resume")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        let projects = ["$root/one", "$root/two"]
+        assert bw.save("$root/folders", "[${bw.q(projects[0])},${bw.q(projects[1])}]")
+        for id in ["one", "two"] {
+            let folder = "$root/$id/.n8n-werk/mods/$id"
+            assert bw.save("$folder/mod.json", bw.put(TEAM_MOD, "id", bw.q(id))) && bw.save("$folder/host.ts", TEAM_CODE)
+            let _ = code_from(root, "$root/$id", "modsApprove", bw.q(id))?
+        }
+        let h = ModHost { root: root.clone(), dir: "$root/extensions" }
+        follow_scan(mut h)
+        follow_state(mut h)
+        assert h.targets.len() == 2
+        let _ = code_from(root, projects[0], "modsSetPaused", "true")?
+        follow_state(mut h)
+        assert h.targets.is_empty()
+        assert !scans_code("modsSetPaused", "[true]") && scans_code("modsSetPaused", "[false]")
+        assert !scans_code("modsRemove", "[\"one\"]")
+        let _ = code_from(root, projects[0], "modsSetPaused", "false")?
+        h.scan = scans_code("modsSetPaused", "[false]")
+        h.scan_at = 0
+        follow_scan(mut h)
+        follow_state(mut h)
+        assert h.targets.len() == 2
+    }
+}
+
+test "Two approved mods with the same ID never run together" {
+    provide { std.sys.Host, TestFolders } {
+        let temp = std.r#test.TempDir.with_prefix("ext-two-teams")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        let projects = ["$root/one", "$root/two"]
+        assert bw.save("$root/folders", "[${bw.q(projects[0])},${bw.q(projects[1])}]")
+        for project in projects { code_team(project, TEAM_CODE) }
+        let first = identity("${projects[0]}/.n8n-werk/mods/team", "team", true)
+        let _ = code_from(root, projects[0], "modsApprove", "\"team\"")?
+        let h = ModHost { root: root.clone(), dir: "$root/extensions" }
+        follow_scan(mut h)
+        follow_state(mut h)
+        assert h.targets.len() == 1 && h.targets[0].key == first && !h.scan
+        // The saved state has both now. The next scan decides.
+        let _ = code_from(root, projects[1], "modsApprove", "\"team\"")?
+        assert code_targets(root).len() == 2
+        follow_state(mut h)
+        assert h.targets.len() == 1 && h.targets[0].key == first && h.scan
+        follow_scan(mut h)
+        follow_state(mut h)
+        assert h.targets.len() == 1 && h.targets[0].key == first && !h.scan
+        assert code_targets(root).len() == 1
+        // A call from the second project alone asks for no other scan.
+        let _ = code_from(root, projects[1], "modsSetPaused", "false")?
+        follow_state(mut h)
+        assert h.targets.len() == 1 && h.targets[0].key == first && !h.scan
+        // Without the first one, a scan finds the other.
+        std.sys.Fs.rename("${projects[0]}/.n8n-werk/mods/team", "$root/away")?
+        h.scan = true
+        h.scan_at = 0
+        follow_scan(mut h)
+        follow_state(mut h)
+        assert h.targets.len() == 1 && h.targets[0].key == identity("${projects[1]}/.n8n-werk/mods/team", "team", true)
+    }
+}
+
+test "A mod that changes twice while it loads counts as a failed start" {
+    provide { std.sys.Host, TestFolders } {
+        let temp = std.r#test.TempDir.with_prefix("ext-twice")?
+        defer { temp.close_quiet() }
+        let root = std.sys.Fs.resolve(temp.path())?
+        let dir = "$root/extensions"
+        code_team(root, TEAM_CODE)
+        let _ = code_store(root, "modsApprove", "\"team\"")?
+        let h = ModHost { root: root.clone(), dir: dir.clone() }
+        follow_scan(mut h)
+        follow_state(mut h)
+        let counts: Vec<u64> = [1, 0]
+        for left in counts {
+            let .Some(load) = checked_mod(root, dir, h.targets[0])? else { fail Problem { message: "The mod did not load." } }
+            assert load.hash == review_hash("$root/.n8n-werk/mods/team")
+            h.runs.push(CodeRun { run: 1, item: load.item.clone(), activation: load.activation.clone() })
+            h.change = 5
+            h.changing = 1
+            h.state.answers.insert(5, r#"{"ok":false,"changed":true,"error":"The files of this mod changed."}"#)
+            finish_change(mut h)
+            assert h.runs.is_empty() && h.change == 0 && h.targets.len() == left
+        }
+        let view = code_view(root, "team")?
+        assert bw.text(view, "status") == "error" && bw.text(view, "error") == "The files of this mod changed."
+    }
+}

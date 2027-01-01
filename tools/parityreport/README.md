@@ -80,7 +80,7 @@ Run `blood --frozen test tools/parityreport` for the isolated fixtures. They inc
 
 ### Rows that no program reaches
 
-A `full` row needs a program that has the behavior, not only a test of the code. A row without one is `partial`, and its detail says what the programs lack. The 44 rows with the status `not connected yet` are an exception for now: they stay `full` while the work to connect them is open, and get no new protection. [parity-unreached.tsv](../../docs/parity-unreached.tsv) lists host rows that stay `full` although their evidence has a gap. Each line has the Werk file and line, a status and the technical reason. No tool reads it.
+A `full` row needs a program that has the behavior, not only a test of the code. A row without one is `partial`, and its detail says what the programs lack. The 47 rows with the status `not connected yet` are an exception for now: they stay `full` while the work to connect them is open, and get no new protection. [parity-unreached.tsv](../../docs/parity-unreached.tsv) lists host rows that stay `full` although their evidence has a gap. Each line has the Werk file and line, a status and the technical reason. No tool reads it.
 
 | Status | Meaning |
 | --- | --- |
@@ -89,6 +89,10 @@ A `full` row needs a program that has the behavior, not only a test of the code.
 | `reachable, test incomplete` | A program has the behavior, but no test checks all of it through the code that the program uses. |
 
 Some memory rows are `partial` although Werk's programs do not run the lowered behavior either, and their detail says so. They are `partial` because the same test also checks something that is used: code that Werk's programs run, such as the memory store or the saved rejections, or a rule that our programs apply in a different way, such as the duplicate check. A row stays `full` with the status `not used by Werk's programs` only when every assertion concerns code that no Werk program uses, and our programs either do the same or do not have it in use.
+
+### Mods that Werk writes as code
+
+Many Werk tests write a mod as code. The native test may use a JSON mod when every assertion of the Werk test holds through the native declaration. The detail then says that the Werk mod runs a host script. Otherwise the row is `partial`.
 
 ### Reviewed baseline for Werk `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`
 

@@ -1,0 +1,193 @@
+/// Requests from the other processes of this application to the one process
+/// that runs the code of mods. Each request has its own connection on a
+/// private Unix socket and ends with a zero byte, as does its answer.
+namespace extensions
+
+priv const LINK_PACKET: u64 = 67108864
+priv const LINK_SEND_NS: u64 = 1_000_000_000
+/// Longer than the start and the action of a mod may take.
+priv const LINK_WAIT_NS: u64 = 100_000_000_000
+
+priv fn link_path(dir: str) -> str { "$dir/mods.sock" }
+
+priv fn link_ready(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    info.kind == .Other && (info.mode & 0o170000) == 0o140000 && (info.mode & 0o077) == 0
+}
+
+/// Both ends must belong to the same user.
+priv fn link_peer(fd: std.os.Fd) -> bool needs { std.os.Libc, std.sys.Net } {
+    let peer = std.os.unix_peer(fd) catch { std.os.Errno { .. } => return false }
+    if std.os.current_euid() != .Some(peer.uid()) { return false }
+    (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+}
+
+priv fn link_send(fd: std.os.Fd, body: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if body.is_empty() || body.len() > LINK_PACKET || body.contains("\0") { return false }
+    let bytes = std.bytes.Bytes.with_capacity(body.len() + 1)
+    bytes.push_str(body)
+    bytes.push_byte(0)
+    let offset: u64 = 0
+    let last = std.sys.Clock.now()
+    while offset < bytes.len() && std.sys.Clock.now() - last < LINK_SEND_NS {
+        let sent = std.sys.Net.send_from(fd, bytes, offset) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+            std.sys.IoError { .. } => return false
+        }
+        if sent == 0 { return false }
+        offset += sent
+        last = std.sys.Clock.now()
+    }
+    offset == bytes.len()
+}
+
+/// An empty text means that the other end stopped or sent no complete message.
+priv fn link_receive(fd: std.os.Fd, wait_ns: u64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    while bytes.len() <= LINK_PACKET && std.sys.Clock.now() - start < wait_ns {
+        let n = std.sys.Net.recv_upto(fd, mut bytes, 65_536) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue }
+            std.sys.IoError { .. } => return ""
+        }
+        if n == 0 { return "" }
+        if bytes.view_of()[bytes.len() - 1] == 0 {
+            let value = bytes.to_str_range(0, bytes.len() - 1) catch { std.Malformed { .. } => return "" }
+            return if bw.valid(value) { value } else { "" }
+        }
+    }
+    ""
+}
+
+/// The other end sends nothing after its request. It can only close.
+priv fn link_closed(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let bytes = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(fd, mut bytes, 1) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return false
+        std.sys.IoError { .. } => return true
+    }
+    n == 0
+}
+
+priv fn link_answer(move fd: std.os.Fd, body: str) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = link_send(fd, body)
+}
+
+priv fn link_open(dir: str, request: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock } fails { Problem } {
+    let path = link_path(dir)
+    require(link_ready(path), "Mods with code run only while BloodyWerk is open.")?
+    let fd = std.os.unix_connect(path) catch {
+        std.os.Errno { .. } => fail Problem { message: "Mods with code run only while BloodyWerk is open." }
+    }
+    if !link_peer(fd) || !link_send(fd, request) {
+        std.sys.Net.close_quiet(move fd)
+        fail Problem { message: "Could not reach the mod process." }
+    }
+    move fd
+}
+
+priv fn link_call(root: str, request: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock } fails { Problem } {
+    let fd = link_open("$root/extensions", request)?
+    defer std.sys.Net.close_quiet(move fd)
+    let reply = link_receive(fd, LINK_WAIT_NS)
+    require(!reply.is_empty(), "The mod process stopped.")?
+    reply
+}
+
+/// Run a method of a mod with code. Only `code_request` makes this request,
+/// after it checked the mod under the lock of the store.
+pub fn run_code(root: str, request: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    link_call(bw.path_clean(root), request) catch { err => bw.err(err.message) }
+}
+
+/// Whether this version runs the code of mods.
+pub fn code_runs() -> bool { CODE_RUNS }
+
+/// Whether this method can start or stop a mod.
+pub fn changes_code(name: str) -> bool {
+    match name {
+        "modsRefresh" | "modsRetry" | "modsSetEnabled" | "modsApprove" | "modsApproveCode" | "modsSetPaused" |
+        "modsSetGroupEnabled" | "modsSetSecrets" | "modsApplyImport" | "modsRemove" => true
+        _ => false
+    }
+}
+
+/// The result of the mods tool for a method of a mod with code, as in Werk.
+pub fn code_output(input: str, reply: str) -> str {
+    if !bw.flag(reply, "ok") { return reply.clone() }
+    let text = "undefined"
+    if has(reply, "value") {
+        let value = bw.raw(reply, "value")
+        text = std.json.format_pretty(value) ?? value
+    }
+    let length = utf16_len(text)
+    if length > 64000 {
+        let short = "{\"truncated\":true,\"totalChars\":$length,\"maxChars\":64000,\"preview\":${bw.q(clip(text, 4000))}}"
+        text = std.json.format_pretty(short) ?? short
+    }
+    bw.ok(tool_output("${bw.text(input, "id")}.${bw.text(input, "method")}()", text))
+}
+
+/// Whether this call concerns the mods of every project, as in Werk. The saved
+/// state has the mods of one project only, so the process scans them all. A
+/// removal does not scan.
+pub fn scans_code(name: str, args: str) -> bool {
+    match name {
+        "modsRefresh" | "modsRetry" | "modsApplyImport" => true
+        "modsSetPaused" => bw.at(args, 0) == "false"
+        _ => false
+    }
+}
+
+/// Wait until the mods with code run as the saved state says. Werk answers a
+/// change of a mod after the mod started or stopped.
+pub fn settle_code(root: str, scan: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let _ = try link_call(bw.path_clean(root), "{\"op\":\"settle\",\"scan\":$scan}")
+}
+
+/// The activation of a mod whose code runs, or an empty text.
+priv fn code_activation(store: Store, catalog: Catalog, id: str) -> str {
+    let .Some(i) = find_mod(catalog, id) else { return "" }
+    let rec = record_for(store, catalog.mods[i])
+    let .Some(run) = rec.run else { return "" }
+    if run.code.is_empty() { "" } else { mod_run_id(catalog.mods[i], rec) }
+}
+
+/// As in Werk, a removed mod stops first. Its `onStop` still has its folder
+/// and its data. The connection holds the mod until the removal ends. If the
+/// mod is still there then, it starts again.
+pub fn remove_code(args: str, root: str, cwd: str, servers: Map<str, str>, workspaces: WorkspaceIndex) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.sys.Net } {
+    let parsed = arguments("modsRemove", args) catch { err => return bw.err(err.message) }
+    let base = bw.path_clean(root)
+    let found = dispatch("modsCodeRun", parsed, base, bw.path_clean(cwd), servers, workspaces) catch { err => return bw.err(err.message) }
+    let activation = bw.unquote(found)
+    if activation.is_empty() { return call("modsRemove", args, root, cwd, servers, workspaces) }
+    // Without the process, no code runs.
+    let fd = link_open("$base/extensions", "{\"op\":\"hold\",\"activation\":${bw.q(activation)}}") catch {
+        Problem { .. } => return call("modsRemove", args, root, cwd, servers, workspaces)
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = link_receive(fd, LINK_WAIT_NS)
+    call("modsRemove", args, root, cwd, servers, workspaces)
+}
+
+/// What mods with code wrote to their log since the process started.
+pub fn code_logs(root: str, id: str, clear: bool) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let request = "{\"op\":\"logs\",\"id\":${bw.q(id)},\"clear\":$clear}"
+    let reply = link_call(bw.path_clean(root), request) catch { Problem { .. } => return "[]" }
+    bw.raw(reply, "value")
+}
+
+/// The request for a method of a running mod with code.
+priv fn code_request(store: Store, item: Mod, input: str) -> str needs { std.sys.Env } fails { Problem } {
+    let id = item.manifest.id
+    let rec = record_for(store, item)
+    require(active(store, rec, item) && rec.run.is_some(), "Mod \"$id\" is not active.")?
+    if has(input, "workspaceId") {
+        require(allowed_in(rec, workspace_arg(input)?), "Mod \"$id\" is not enabled in this workspace.")?
+    }
+    let request = "{\"op\":\"rpc\",\"id\":${bw.q(id)},\"activation\":${bw.q(mod_run_id(item, rec))},\"method\":${bw.q(bw.text(input, "method"))}}"
+    if has(input, "payload") { bw.put(request, "payload", bw.raw(input, "payload")) } else { request }
+}
