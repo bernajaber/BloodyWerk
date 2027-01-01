@@ -27,11 +27,13 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `skill_runs(session, name)`, `skill_evals(session, name)` | Ordered usage records or evaluation cases | Fs |
 | `log_skill_run(session, name, run)`, `add_skill_eval(session, name, item)` | Saves an individual usage record or evaluation case | Fs |
 | `observe(root, cwd, thread, events)` | `{observed, saved, proposed}` | Fs, Env, Clock, Random |
+| `observe_records(root, cwd, thread, events, skills, secrets)` | The same record without new memories or suggestions. Uses of skills are kept if `skills` is set, whatever the watch says | Fs, Env, Clock, Random |
 | `run_observer(messages, input)` | Observation log, covered message count, reflection status, durable candidates and usage | Fs, Clock, host-provided `MemoryModel` |
 | `run_memory_turn(mut session, turn)` | Turn status, answer, usage, duration and optional error | `SessionDriver`, `SessionObserver`, `ObservationFiles` |
 | `recall(root, cwd, thread, request_json)` | `{text, entries, last}` | Fs, Clock |
 | `memory(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Clock, Random |
 | `memory_scanned(root, cwd, thread, input, policy, approved, secrets)` | The same tool with host-supplied protected values | Fs, Clock, Random |
+| `memory_outcome(root, cwd, thread, input, policy, approved, secrets)` | The same, or the output with the id of its suggestion in `meta` if the change waits | Fs, Clock, Random |
 | `memory_changes(root, query)` | Newest revisions first with optional scopes, actor, since and limit | Fs, Clock |
 | `import_legacy_memory(root, legacy, remotes, secrets)` | Imported, moved and rejected counts or `null` when already imported or unavailable | Fs, Clock, Random |
 | `move_repo_memory(root, workspace)` | Counts of moved entries and placed remotes | Fs, Clock |
@@ -45,6 +47,10 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `cleanup_deleted_groups(root, workspace, removed)` | Removed entry count, with durable retry on failure | Fs, Clock |
 | `thread_memory_scopes(workspace, project, thread)` | Project, additional scopes and optional current named group | None |
 | `sync_memory_workspace(root, cwd, project, workspace)` | `null` after replacing membership metadata for one checkout | Fs, Clock |
+| `follow_named_projects(root, workspace)` | `null` after following the groups and the place of every known conversation, without changing its turns | Fs, Clock |
+| `changes_named_project(root, cwd, thread, input)` | Whether a tool call changes the memory of the named project, which has its own approval | Fs, Clock |
+| `involves_named_project(root, input)` | Whether the recorded named projects can matter to a memory tool call | Fs, Clock |
+| `suggests_named_project(root, id)` | Whether a suggestion is for a named project's memory | Fs, Clock |
 | `thread_memory_context(root, cwd, thread)` | Rendered index including the thread's current named group | Fs, Clock |
 | `named_memory(root, cwd, thread, input, policy, ask_first, secrets)` | Group write result with approval decision, output and optional card id | Fs, Clock, Random |
 | `memory_model(thread, choices)` | A one-shot model descriptor or `null` | None |

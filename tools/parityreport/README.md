@@ -80,7 +80,7 @@ Run `blood --frozen test tools/parityreport` for the isolated fixtures. They inc
 
 ### Rows that no program reaches
 
-A `full` row needs a program that has the behavior, not only a test of the code. A row without one is `partial`, and its detail says what the programs lack. The 26 rows with the status `not connected yet` are an exception for now: they stay `full` while the work to connect them is open, and get no new protection. [parity-unreached.tsv](../../docs/parity-unreached.tsv) lists host rows that stay `full` although their evidence has a gap. Each line has the Werk file and line, a status and the technical reason. No tool reads it.
+A `full` row needs a program that has the behavior, not only a test of the code. A row without one is `partial`, and its detail says what the programs lack. The 22 rows with the status `not connected yet` are an exception for now: they stay `full` while the work to connect them is open, and get no new protection. [parity-unreached.tsv](../../docs/parity-unreached.tsv) lists host rows that stay `full` although their evidence has a gap. Each line has the Werk file and line, a status and the technical reason. No tool reads it.
 
 | Status | Meaning |
 | --- | --- |
