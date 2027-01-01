@@ -46,7 +46,6 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `delete_group_memory(root, project_id, group_id)` | Number of entries removed, including stale or expired entries | Fs, Clock |
 | `cleanup_deleted_groups(root, workspace, removed)` | Removed entry count, with durable retry on failure | Fs, Clock |
 | `thread_memory_scopes(workspace, project, thread)` | Project, additional scopes and optional current named group | None |
-| `sync_memory_workspace(root, cwd, project, workspace)` | `null` after replacing membership metadata for one checkout | Fs, Clock |
 | `follow_named_projects(root, workspace)` | `null` after following the groups and the place of every known conversation, without changing its turns | Fs, Clock |
 | `changes_named_project(root, cwd, thread, input)` | Whether a tool call changes the memory of the named project, which has its own approval | Fs, Clock |
 | `involves_named_project(root, input)` | Whether the recorded named projects can matter to a memory tool call | Fs, Clock |
@@ -89,7 +88,7 @@ Local `memory` calls record reads for a topic open or a search with a query, inc
 
 ### Named projects
 
-For a host with its own workspace index, pass `projectsOn`, a `projects` array with ids, `memoryOff` and groups, and a `threads` array with ids, `projectId` and optional `workspaceGroupId` or `worktreeId`. Groups carry `id`, `name` and `worktreeIds`. Supply a complete membership snapshot to `sync_memory_workspace` after changes, including before responding to cards. Worktree membership takes priority. The current group and name apply to context, searches, new writes, learned rows and stale checks. Missing threads lose group access.
+For a host with its own workspace index, pass `projectsOn`, a `projects` array with ids, `memoryOff` and groups, and a `threads` array with ids, `projectId` and optional `workspaceGroupId` or `worktreeId`. Groups carry `id`, `name` and `worktreeIds`. Pass the live workspace to `follow_named_projects` before a prompt, a recall that `recall_matters` reports, a memory tool call, the list of suggestions and an answer to a card. Membership is then the current one in each of them, as in Werk. Before the first turn of a conversation has a record, `recall` takes its `place` with `projectId` and `groupId`. Worktree membership takes priority. The current group and name apply to context, searches, new writes, learned rows and stale checks. Missing threads lose group access.
 
 Setting `memoryOff` on a workspace hides its context and disables thread tools, observations and model-assisted watch for that workspace. Re-enabling memory restores access to existing entries. Settings and manual management calls remain available. Turning off `projectsOn` alone leaves ordinary workspace and user memory available.
 
