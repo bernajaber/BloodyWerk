@@ -19,7 +19,7 @@ Use **Choose model** in the composer to select a [provider](../../packages/model
 
 To search conversations directly, press Command+E on macOS or Control+E on Linux and Windows. The current workspace appears first. Choose the **more** row to see the rest of a workspace’s threads. Escape returns to the previous list. To move through waiting, failed or unread conversations, choose **Next unread thread** or press Command+J on macOS or Control+Alt+J elsewhere.
 
-On macOS, [voice input](../../docs/voice.md) requires activation in Settings, where you confirm once who receives the audio. Review the transcript in the composer before sending it.
+On macOS, [voice input](../../docs/voice.md) requires activation in Settings, where you confirm once who receives the audio and, for a cloud provider, the state of the app. Apple dictation goes into the composer for review. A cloud recording is a request to the assistant of the provider.
 
 The packaged app opens `werk://` and `loop://` links. An `import` link downloads a thread from DevHub and shows its preview. An `mcp/install` link fills in a new connection. Each one waits for your confirmation. If the app is already open, a second launch gives the link to the open window. On Linux, a second launch without an option shows the open window. Windows does not register these links yet, and ignores an `import` link.
 
@@ -73,7 +73,7 @@ Other hosts restore the size and use the active display’s work area. Positioni
 
 Open **Settings → Keyboard shortcuts → Keyboard map** to search key combinations or choose a keyboard layout. On macOS and Linux, enable **Vim-style navigation** under **Appearance and mods → Keymap**. Press Escape in the composer for normal mode. Press **g** then **t** to change tabs, **Space** twice for the command palette or **i** to write.
 
-When voice input is enabled, the waveform in the toolbar opens a local review panel. Try “switch pane” or “read this tab”. You can also type a [structured request](../../docs/voice.md#review-local-actions) to read another open tab by name or ID. Each desktop operation needs confirmation. File and terminal excerpts come from the tab's loaded buffer. Switching the workspace or changing the selected tab can invalidate a review.
+When voice input is enabled, the waveform in the toolbar opens a local review panel. Try “switch pane” or “read this tab”. You can also type a [structured request](../../docs/voice.md#review-local-actions) to read another open tab by name or ID. Each operation that you enter there needs confirmation. File and terminal excerpts come from the tab's loaded buffer. Switching the workspace or changing the selected tab can invalidate a review.
 
 To request follow-up ideas, enable **Prompt suggestions** in Settings and approve the displayed model. After an answer, the app can share recent conversation text with that provider. Usage may cost extra. Press **Tab** or **Right Arrow** in an empty composer to accept a suggestion as an editable draft. Choose **Stop automatic suggestions** to revoke access.
 

@@ -1,5 +1,6 @@
-/// Realtime voice protocols. Only input transcriptions enter the draft.
-/// The helper does not register tools or transmit an application snapshot.
+/// Realtime voice protocols. With a reviewed context, the provider gets the
+/// instructions and the fixed action list of Werk. Without one, it only
+/// transcribes. Only input transcriptions count as the words of the person.
 namespace platform
 
 priv const VOICE_WIRE_LIMIT: u64 = 1_048_576
@@ -44,7 +45,8 @@ priv fn voice_endpoint(plan: VoicePlan, connection: VoiceConnection, now: u64) -
 
 priv fn voice_setup(plan: VoicePlan) -> str fails { Error } {
     let speaker = bw.q(plan.speaker)
-    let prompt = bw.q(if plan.provider == "xai" { voice_title_prompt(plan.title) } else { VOICE_PROMPT })
+    let shared = voice_shares_app(plan)
+    let prompt = bw.q(if shared { plan.context.instructions } else { VOICE_PROMPT })
     // Both modes commit one locally delimited utterance. Disabling server
     // endpointing prevents a second, automatic turn in the same connection.
     if plan.provider == "google" {
@@ -52,11 +54,13 @@ priv fn voice_setup(plan: VoicePlan) -> str fails { Error } {
         let config = "{\"responseModalities\":[\"AUDIO\"],\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":$speaker}}}}"
         let realtime = r#"{"automaticActivityDetection":{"disabled":true}}"#
         let instruction = "{\"parts\":[{\"text\":$prompt}]}"
-        return "{\"setup\":{\"model\":$model,\"generationConfig\":$config,\"realtimeInputConfig\":$realtime,\"systemInstruction\":$instruction,\"inputAudioTranscription\":{},\"outputAudioTranscription\":{}}}"
+        let tools = if shared { "\"tools\":${voice_gemini_tools()},\"contextWindowCompression\":{\"slidingWindow\":{}}," } else { "" }
+        return "{\"setup\":{$tools\"model\":$model,\"generationConfig\":$config,\"realtimeInputConfig\":$realtime,\"systemInstruction\":$instruction,\"inputAudioTranscription\":{},\"outputAudioTranscription\":{}}}"
     }
     if plan.provider == "xai" {
         let modes = if plan.spoken { r#"["audio","text"]"# } else { r#"["text"]"# }
-        return "{\"type\":\"session.update\",\"session\":{\"voice\":$speaker,\"instructions\":$prompt,\"modalities\":$modes,\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"turn_detection\":null}}"
+        let tools = if shared { "\"tools\":${voice_tool_list()},\"tool_choice\":\"auto\"," } else { "" }
+        return "{\"type\":\"session.update\",\"session\":{$tools\"voice\":$speaker,\"instructions\":$prompt,\"modalities\":$modes,\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"turn_detection\":null}}"
     }
     if plan.provider != "openai" { fail invalid() }
     let modes = if plan.spoken { r#"["audio"]"# } else { r#"["text"]"# }
@@ -64,7 +68,10 @@ priv fn voice_setup(plan: VoicePlan) -> str fails { Error } {
     if plan.spoken {
         audio = bw.put(audio, "output", "{\"format\":{\"type\":\"audio/pcm\",\"rate\":24000},\"voice\":$speaker}")
     }
-    "{\"type\":\"session.update\",\"session\":{\"type\":\"realtime\",\"instructions\":$prompt,\"output_modalities\":$modes,\"audio\":$audio}}"
+    let tools = if shared {
+        "\"tools\":${voice_tool_list()},\"tool_choice\":\"auto\",\"truncation\":{\"type\":\"retention_ratio\",\"retention_ratio\":0.8},"
+    } else { "" }
+    "{\"type\":\"session.update\",\"session\":{$tools\"type\":\"realtime\",\"instructions\":$prompt,\"output_modalities\":$modes,\"audio\":$audio}}"
 }
 
 priv fn voice_start_frame(plan: VoicePlan) -> str {
@@ -83,7 +90,7 @@ priv fn voice_chunk(plan: VoicePlan, pcm: [u8]) -> str {
 priv fn voice_commit(plan: VoicePlan) -> Vec<str> {
     if plan.provider == "google" { return [r#"{"realtimeInput":{"activityEnd":{}}}"#] }
     let commands: Vec<str> = [r#"{"type":"input_audio_buffer.commit"}"#]
-    if plan.spoken || plan.provider == "xai" { commands.push(r#"{"type":"response.create"}"#) }
+    if plan.spoken || plan.provider == "xai" || voice_shares_app(plan) { commands.push(r#"{"type":"response.create"}"#) }
     commands
 }
 
@@ -93,9 +100,20 @@ priv struct VoiceWire {
     transcript: str = ""
     final_input: bool = false
     final_output: bool = false
-    queued_title: str = ""
-    last_title: str = ""
-    title_ack: bool = false
+    // From the first word until the reply ends.
+    turn: bool = false
+    queued: VoiceContext = VoiceContext {}
+    sent: VoiceContext = VoiceContext {}
+    context_ack: bool = false
+    closing: bool = false
+    response_open: bool = false
+    followup: bool = false
+    serial: u64 = 0
+    // Events for the app, actions without an answer, and answers that wait.
+    calls: Vec<str> = []
+    open: Vec<VoiceToolCall> = []
+    answers: Vec<str> = []
+    reply: str = ""
     playback: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
@@ -121,7 +139,14 @@ priv fn voice_google_event(mut wire: VoiceWire, plan: VoicePlan, raw: str) fails
     if bw.raw(raw, "setupComplete") != "null" {
         if wire.ready || !bw.raw(raw, "setupComplete").starts_with("{") { fail voice_protocol_error() }
         wire.ready = true
+        wire.sent = plan.context.clone()
         return
+    }
+    if voice_shares_app(plan) {
+        for id in bw.items(bw.raw(bw.raw(raw, "toolCallCancellation"), "ids")) { voice_tool_cancelled(mut wire, bw.unquote(id)) }
+        for call in bw.items(bw.raw(bw.raw(raw, "toolCall"), "functionCalls")) {
+            voice_tool_request(mut wire, bw.text(call, "id"), bw.text(call, "name"), bw.raw(call, "args"))?
+        }
     }
     let content = bw.raw(raw, "serverContent")
     if content == "null" { return }
@@ -138,8 +163,11 @@ priv fn voice_google_event(mut wire: VoiceWire, plan: VoicePlan, raw: str) fails
             voice_speaker_bytes(mut wire, bw.text(data, "data"))?
         }
     }
+    if voice_shares_app(plan) { voice_reply_text(mut wire, bw.text(bw.raw(content, "outputTranscription"), "text")) }
     if bw.flag(content, "turnComplete") {
         if !wire.committed { fail voice_protocol_error() }
+        if voice_tools_open(wire) { return }
+        wire.turn = false
         wire.final_input = true
         wire.final_output = true
     }
@@ -157,11 +185,11 @@ priv fn voice_provider_event(mut wire: VoiceWire, plan: VoicePlan, raw: str) fai
     match kind {
         "session.updated" => {
             if wire.ready {
-                if plan.provider != "xai" || !wire.title_ack { fail voice_protocol_error() }
-                wire.title_ack = false
+                if !wire.context_ack { fail voice_protocol_error() }
+                wire.context_ack = false
             } else {
                 wire.ready = true
-                wire.last_title = plan.title.clone()
+                wire.sent = plan.context.clone()
             }
         }
         "conversation.item.input_audio_transcription.delta" => {
@@ -176,18 +204,31 @@ priv fn voice_provider_event(mut wire: VoiceWire, plan: VoicePlan, raw: str) fai
         "response.audio.delta" | "response.output_audio.delta" => {
             if plan.spoken { voice_speaker_bytes(mut wire, bw.text(raw, "delta"))? }
         }
+        "response.created" => { wire.response_open = true }
+        "response.output_text.delta" | "response.text.delta" | "response.output_audio_transcript.delta" | "response.audio_transcript.delta" => {
+            if voice_shares_app(plan) { voice_reply_text(mut wire, bw.text(raw, "delta")) }
+        }
+        "response.function_call_arguments.done" => {
+            if voice_shares_app(plan) {
+                let id = bw.text(raw, "call_id")
+                if !id.is_empty() { voice_tool_request(mut wire, id, bw.text(raw, "name"), bw.text(raw, "arguments"))? }
+            }
+        }
         "response.done" => {
             if !wire.committed { fail voice_protocol_error() }
             let status = bw.text(bw.raw(raw, "response"), "status")
             if !status.is_empty() && status != "completed" { fail problem("The voice provider did not complete this turn.") }
+            wire.response_open = false
+            if voice_tools_open(wire) { return }
+            wire.turn = false
             wire.final_output = true
         }
-        // Output text, tool calls, arguments and arbitrary fields cannot
-        // supply a transcript or request an action.
+        // Arbitrary fields cannot supply a transcript or request an action.
         _ => {}
     }
 }
 
 priv fn voice_wire_done(wire: VoiceWire, plan: VoicePlan) -> bool {
-    wire.final_input && (!plan.spoken || wire.final_output) && wire.queued_title.is_empty() && !wire.title_ack
+    wire.final_input && ((!plan.spoken && !voice_shares_app(plan)) || wire.final_output) && !voice_tools_open(wire) &&
+        wire.queued.instructions.is_empty() && !wire.context_ack
 }

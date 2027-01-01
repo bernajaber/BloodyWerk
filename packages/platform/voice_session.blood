@@ -1,0 +1,134 @@
+/// What the app shows, and the actions that the provider asks for. The app
+/// writes both texts and answers each action. This process only carries them,
+/// and only if the start message has the consent for them.
+namespace platform
+
+@derive(Eq)
+priv struct VoiceContext {
+    instructions: str = ""
+    update: str = ""
+}
+
+priv struct VoiceToolCall {
+    id: str
+    name: str
+    args: str
+    // Gemini may leave the ID out. Its answer then has none either.
+    named: bool = true
+}
+
+priv fn voice_shares_app(plan: VoicePlan) -> bool { plan.network && !plan.context.instructions.is_empty() }
+
+priv fn voice_read_context(msg: str) -> VoiceContext fails { Error } {
+    let context = VoiceContext { instructions: bw.text(msg,"instructions"), update: bw.text(msg,"update") }
+    if bw.raw(msg,"contextConsent") != "true" || context.instructions.trim().is_empty() || context.update.trim().is_empty() {
+        fail problem("Review what the voice provider receives before sharing it.")
+    }
+    context
+}
+
+priv fn voice_queue_context(mut input: MicInput, mut wire: VoiceWire, plan: VoicePlan) fails { Error } {
+    if input.cancelled {
+        wire.queued = VoiceContext {}
+        input.context = VoiceContext {}
+        input.outputs.clear()
+        return
+    }
+    if input.context.instructions.is_empty() { return }
+    // The change that waited for the reply was the last one of this recording.
+    if wire.closing { input.context = VoiceContext {}; return }
+    if !input.context_allowed || !voice_shares_app(plan) { fail invalid() }
+    wire.queued = std.mem.replace(mut input.context,VoiceContext {})
+}
+
+/// As in Werk, the context stays as it was when the person started to speak.
+/// A change waits for the end of the turn.
+priv fn voice_context_frame(mut wire: VoiceWire, plan: VoicePlan) -> str {
+    if !wire.ready || wire.context_ack || wire.turn || (wire.committed && !wire.final_output) ||
+        wire.queued.instructions.is_empty() || !voice_shares_app(plan) { return "" }
+    let next = std.mem.replace(mut wire.queued,VoiceContext {})
+    wire.closing = wire.final_output
+    let same = if plan.provider == "google" { next.update == wire.sent.update } else { next.instructions == wire.sent.instructions }
+    if same { return "" }
+    wire.sent = next
+    if plan.provider == "google" {
+        let text = bw.q(wire.sent.update)
+        return "{\"clientContent\":{\"turns\":[{\"role\":\"user\",\"parts\":[{\"text\":$text}]}],\"turnComplete\":false}}"
+    }
+    wire.context_ack = true
+    let instructions = bw.q(wire.sent.instructions)
+    let kind = if plan.provider == "openai" { "\"type\":\"realtime\"," } else { "" }
+    "{\"type\":\"session.update\",\"session\":{$kind\"instructions\":$instructions}}"
+}
+
+priv fn voice_tool_request(mut wire: VoiceWire, id: str, name: str, args: str) fails { Error } {
+    if !wire.committed || wire.final_output || id.len() > 400 || name.len() > 200 || has_control(id) || has_control(name) ||
+        args.len() > 65536 || wire.open.len() >= 32 { fail voice_protocol_error() }
+    for call in wire.open { if !id.is_empty() && call.id == id { fail voice_protocol_error() } }
+    wire.serial += 1
+    let call = VoiceToolCall {
+        id: if id.is_empty() { "call-${wire.serial}" } else { id.clone() }
+        name: name.clone()
+        args: if args.trim().starts_with("{") && bw.unique_json(args) { args.trim().replace("\n"," ").replace("\r"," ") } else { "{}" }
+        named: !id.is_empty()
+    }
+    wire.reply = ""
+    wire.calls.push("{\"type\":\"tool\",\"id\":${bw.q(call.id)},\"name\":${bw.q(call.name)},\"args\":${call.args}}")
+    wire.open.push(call)
+}
+
+priv fn voice_tool_cancelled(mut wire: VoiceWire, id: str) {
+    for i in 0..wire.open.len() {
+        if wire.open[i].id != id { continue }
+        let _ = wire.open.remove(i) catch { std.NotFound {} => return }
+        wire.calls.push("{\"type\":\"toolCancelled\",\"id\":${bw.q(id)}}")
+        return
+    }
+}
+
+/// The answers of the app, in the envelope of the provider. The provider
+/// continues only after the last open action has its answer.
+priv fn voice_output_frames(mut input: MicInput, mut wire: VoiceWire, plan: VoicePlan) -> Vec<str> {
+    let frames: Vec<str> = []
+    if input.cancelled || !voice_shares_app(plan) { return frames }
+    let rows = std.mem.replace(mut input.outputs,[])
+    for row in rows {
+        let id = bw.text(row,"id")
+        let output = bw.raw(row,"output")
+        // A cancelled action has no place for its answer any more.
+        let found = for i in 0..wire.open.len() { if wire.open[i].id == id { break i } } else { continue }
+        let call = wire.open.remove(found) catch { std.NotFound {} => continue }
+        if plan.provider == "google" {
+            let answer = "{\"name\":${bw.q(call.name)},\"response\":$output}"
+            wire.answers.push(if call.named { bw.put(answer,"id",bw.q(call.id)) } else { answer })
+        } else {
+            frames.push("{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"function_call_output\",\"call_id\":${bw.q(call.id)},\"output\":${bw.q(output)}}}")
+            wire.followup = true
+        }
+    }
+    if !wire.open.is_empty() { return frames }
+    if !wire.answers.is_empty() {
+        frames.push("{\"toolResponse\":{\"functionResponses\":[${std.text.join(wire.answers,",")}]}}")
+        wire.answers.clear()
+    }
+    if wire.followup && !wire.response_open {
+        wire.followup = false
+        wire.response_open = true
+        frames.push(r#"{"type":"response.create"}"#)
+    }
+    frames
+}
+
+/// True while an action of this turn still needs an answer or a new response.
+priv fn voice_tools_open(wire: VoiceWire) -> bool {
+    !wire.open.is_empty() || !wire.answers.is_empty() || wire.followup
+}
+
+priv fn voice_reply_text(mut wire: VoiceWire, delta: str) {
+    if wire.reply.len() + delta.len() <= VOICE_TEXT_LIMIT { wire.reply.push(delta) }
+}
+
+/// The request stays out of the draft. It goes to the app with the reply.
+priv fn voice_shared_result(wire: VoiceWire) -> str {
+    "{\"type\":\"final\",\"text\":${bw.q(wire.transcript.trim())},\"reply\":${bw.q(wire.reply.trim())},\"action\":\"none\"}"
+}
