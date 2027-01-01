@@ -1,0 +1,148 @@
+/// Werk packages/host/test/durability.test.ts (Apache-2.0). Each crash
+/// is a new client over the same files, with the journal still in place.
+namespace hoststore
+
+priv fn recovery_thread(store: Storage, dir: str, title: str) -> str
+    needs { std.sys.Host, std.r#test.Asserts } fails { Failure, workspace.BindingError } {
+    seed_account_threads(store)?
+    let first = account_workspace(store,"laptop",dir)?.open_conversations()?
+    let id = bw.text(first.account.create_thread("notes",title)?,"id")
+    assert !id.is_empty() && first.load(id)?.data == ThreadData {}
+    id
+}
+
+priv fn journal_event(id: str, seq: u64, body: str) -> str {
+    bw.put(bw.put(body,"sessionId",bw.q(id)),"seq","$seq")
+}
+
+test "A call still waiting for approval is recorded as not run and a journal block torn by the crash is dropped" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("account-torn")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let store = file_store(dir,"team")?
+        let id = recovery_thread(store,dir,"approval")?
+        let account = account_workspace(store,"laptop",dir)?
+        let start = journal_event(id,0,r#"{"type":"turn.started","text":"write it"}"#)
+        account.append_journal(id,"{\"checkpoint\":{\"at\":0,\"messages\":[{\"role\":\"user\",\"content\":\"write it\"}],\"pending\":[]},\"events\":[$start]}")?
+        let part = r#"{"type":"tool-call","toolCallId":"w1","toolName":"write_file","input":{"path":"x","content":""}}"#
+        let call = journal_event(id,1,r#"{"type":"tool.started","callId":"w1","tool":"write_file","input":{}}"#)
+        let ask = journal_event(id,2,r#"{"type":"approval.request","requestId":"r1","callId":"w1","action":{"kind":"write","path":"x","preview":""}}"#)
+        account.append_journal(id,"{\"checkpoint\":{\"at\":1,\"messages\":[{\"role\":\"assistant\",\"content\":[$part]}],\"pending\":[]},\"events\":[$call,$ask]}")?
+        // The process stops while it writes the next block. The head still
+        // names only the two complete ones.
+        let .Files(root) = store.backend else { fail corruption() }
+        let key = storage_key(thread_key(id)?)?
+        let head = file_head(root,thread_key(id)?,key)?
+        assert column_count(head,JOURNAL) == 2
+        let torn = chunk_path(root,key,JOURNAL,head.stamp+1)
+        assert bw.save(torn,r#"[{"events":[{"type":"assist"#)
+        let restarted = account_workspace(file_store(dir,"team")?,"laptop",dir)?.open_conversations()?
+        assert bw.flag(restarted.account.thread(id)?.metadata,"interrupted")
+        let data = restarted.load(id)?.data
+        assert data.history.len() == 3 && bw.text(data.history[2],"role") == "tool"
+        let answer = bw.at(bw.raw(data.history[2],"content"),0)
+        assert bw.text(answer,"toolCallId") == "w1" && bw.text(answer,"toolName") == "write_file"
+        assert bw.text(bw.raw(answer,"output"),"value") == "Not run: BloodyWerk stopped before this call ran."
+        assert data.events.len() == 4 && data.events[0] == start && data.events[1] == call && data.events[2] == ask
+        for i in 0..4 { assert bw.raw(data.events[i],"seq") == "$i" }
+        assert bw.text(data.events[3],"type") == "turn.finished" && bw.text(data.events[3],"status") == "interrupted"
+        // Recovery is saved, happens once, and the thread accepts new steps.
+        let again = account_workspace(file_store(dir,"team")?,"laptop",dir)?.open_conversations()?
+        assert again.account.thread(id)?.journal.is_empty() && again.load(id)?.data == data
+        again.account.append_journal(id,ACCOUNT_STEP)?
+        assert again.account.thread(id)?.journal == [ACCOUNT_STEP]
+    }
+}
+
+test "Startup clears the leftover journal of a turn that was saved whole and changes nothing else" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("account-stale")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let store = file_store(dir,"team")?
+        let id = recovery_thread(store,dir,"stale")?
+        let account = account_workspace(store,"laptop",dir)?
+        let user = r#"{"role":"user","content":"hi"}"#
+        let start = journal_event(id,0,r#"{"type":"turn.started","text":"hi"}"#)
+        let finish = journal_event(id,1,r#"{"type":"turn.finished","status":"completed","usage":{"inputTokens":1,"outputTokens":1}}"#)
+        let saved = ThreadData {
+            history:[user.clone(),r#"{"role":"assistant","content":[{"type":"text","text":"hello"}]}"#], events:[start.clone(),finish]
+        }
+        account.save_thread(id,saved)?
+        account.append_journal(id,"{\"checkpoint\":{\"at\":0,\"messages\":[$user],\"pending\":[]},\"events\":[$start]}")?
+        let log = thread_log(store)
+        let version = log.version(id)?
+        let before = account.thread(id)?
+        assert before.journal.len() == 1
+        let reopened = account_workspace(file_store(dir,"team")?,"laptop",dir)?.open_conversations()?
+        // The start itself removes the journal. Nothing has read the thread yet.
+        let after = reopened.account.thread(id)?
+        assert after.journal.is_empty() && !bw.flag(after.metadata,"interrupted") && after.metadata == before.metadata
+        assert reopened.next_check().is_none()
+        let loaded = reopened.load(id)?
+        assert !loaded.recovered && loaded.data == saved && loaded.version == version
+    }
+}
+
+test "A turn that another running copy of the app is writing is left alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("account-elsewhere")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let store = file_store(dir,"team")?
+        let id = recovery_thread(store,dir,"elsewhere")?
+        let writer = thread_log(store,0,true)
+        let entry = "{\"events\":[${journal_event(id,0,r#"{"type":"turn.started","text":"hi"}"#)}]}"
+        writer.append_journal(id,entry)?
+        assert writer.acquire_lease(id,"copy",60_000,bw.now())?
+        let .Files(root) = store.backend else { fail corruption() }
+        let path = "$root/${storage_key(thread_key(id)?)?}.head"
+        let before = std.sys.Fs.read_text(path)?
+        let reader = account_workspace(file_store(dir,"team")?,"laptop",dir)?.open_conversations()?
+        let data = reader.load(id)?
+        assert data.data == ThreadData {} && data.deferred && !data.recovered
+        assert reader.event_tail(id,100)?.events.is_empty()
+        let row = reader.account.thread(id)?
+        assert row.journal == [entry] && !bw.flag(row.metadata,"interrupted")
+        assert std.sys.Fs.read_text(path)? == before
+    }
+}
+
+test "Startup clears a flag left on a finished turn, keeps a real interruption and reports a turn finished elsewhere" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("account-flags")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let store = file_store(dir,"team")?
+        let id = recovery_thread(store,dir,"finished")?
+        let account = account_workspace(store,"laptop",dir)?
+        let cut = bw.text(account.create_thread("notes","genuine")?,"id")
+        account.save_thread(id,account_turn(id))?
+        let start = journal_event(cut,1,r#"{"type":"turn.started","text":"cut off"}"#)
+        let stop = journal_event(cut,2,r#"{"type":"turn.finished","status":"interrupted","usage":{"inputTokens":1,"outputTokens":0}}"#)
+        account.save_thread(cut,ThreadData { events:[start,stop] })?
+        flag_threads(mut account,[id.clone(),cut.clone()],true)?
+        let opened = account_workspace(store,"laptop",dir)?.open_conversations()?
+        assert !bw.flag(opened.account.thread(id)?.metadata,"interrupted") && bw.flag(opened.account.thread(cut)?.metadata,"interrupted")
+        // Another copy holds the lease, finishes its turn and lets go.
+        let writer = thread_log(store,0,true)
+        let begun = "{\"events\":[${journal_event(id,3,r#"{"type":"turn.started","text":"more"}"#)}]}"
+        writer.append_journal(id,begun)?
+        assert writer.acquire_lease(id,"copy",150,bw.now())? && opened.load(id)?.deferred
+        assert opened.next_check().is_some() && opened.check_leases().is_empty()
+        let whole = account_turn(id)
+        whole.events.push(journal_event(id,3,r#"{"type":"turn.started","text":"more"}"#))
+        whole.events.push(journal_event(id,4,r#"{"type":"turn.finished","status":"completed"}"#))
+        writer.write(id,whole,bw.now(),"copy")?
+        writer.release_lease(id,"copy")?
+        let outcomes: Vec<JournalOutcome> = []
+        let deadline = std.sys.Clock.now()+3_000_000_000
+        while outcomes.is_empty() && std.sys.Clock.now() < deadline {
+            std.sys.Clock.sleep(std.time.millis(25))
+            outcomes = opened.check_leases()
+        }
+        assert outcomes == [JournalOutcome { thread_id:id.clone(),interrupted:false }] && opened.next_check().is_none()
+        assert !bw.flag(opened.account.thread(id)?.metadata,"interrupted") && opened.load(id)?.data == whole
+    }
+}
