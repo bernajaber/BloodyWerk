@@ -92,7 +92,7 @@ Some memory rows are `partial` although Werk's programs do not run the lowered b
 
 ### Reviewed baseline for Werk `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`
 
-The regression gate protects 7,765 platform and scenario combinations. Of those, 3,299 run on Linux, 3,282 on macOS and 1,184 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
+The regression gate protects 7,763 platform and scenario combinations. Of those, 3,298 run on Linux, 3,281 on macOS and 1,184 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
 
 | Evidence run | BloodyWerk revision | SHA-256 of the downloaded BloodyWerk-parity archive |
 | --- | --- | --- |
