@@ -71,7 +71,7 @@ Only changes to the public workspace advance its revision. The last 200 deltas a
 | `renameThread`, `pinThread` | `[threadId,title]`, `[threadId,pinned]` | Changes display metadata while preserving recency. |
 | `markThreadsRead` | `[threadIds,read]` | Marks the selected set read or unread. |
 | `archiveThreads` | `[threadIds,archive,nextThreadId?]` | Archive includes same-checkout descendants, discards queued work, closes unfinished runs as interrupted and selects a fallback. Restore affects only the supplied IDs. |
-| `deleteThread` | `[threadId]` | Drops its metadata, managed log and attachments, layout and drafts. Children are detached. |
+| `deleteThread` | `[threadId]` | Drops its metadata, managed log and attachments, layout and drafts. Children are detached. The host also stops a running turn. Files in the checkout stay. |
 | `searchThreads` | `[query,{projectId?,limit?,excludeIds?}?]` | Newest unarchived matches by exact ID or title, project, worktree or branch substring. Default limit 50, maximum 500. |
 | `listProjectThreads` | `[projectId,{offset?,limit?}?]` | `{threads,total,hasMore}` including archived rows. Default limit 200, maximum 5,000. |
 | `threadEventsSince` | `[threadId,seq]` | `{resumed,events}`. Pass `-1` for all compacted events. A missing cursor returns the entire log with `resumed:false`. |
