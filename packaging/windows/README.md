@@ -60,7 +60,8 @@ and makes no permanent PATH changes.
   in a standard install folder. The preview never runs a `git.exe` from a
   checkout. The desktop shows them in **Changes**, **Worktrees** and
   **Manage worktrees**. Cloud worktrees, pull requests and code review
-  stay hidden, and the agent has no worktree tool yet.
+  stay hidden.
+- Themes, icon packs, key bindings and mods work as on the other systems.
 - Rename, deletion, shell commands, terminal tabs, port management, forge
   integration, local MCP command transports,
   imports, session bundle export, and Unix platform helpers are unavailable.
