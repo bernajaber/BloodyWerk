@@ -81,7 +81,8 @@ JavaScript shows through a second name. These fail before the script starts:
 - an update of data that another name was given earlier, or of a `let`
 - an update whose value or key passes the updated name on, as in
   `row.i = rows.push(row)`. Reading a member, as in `row.n = row.items.length`,
-  is accepted
+  is accepted, but not as the argument of a call, as in
+  `row.text = await fs.read(row.path)`. Read it into a `const` first
 - an object or array literal that holds anything but literals and new results
 
 The assigned value must be text, a number, a boolean, `null`, a literal or a
