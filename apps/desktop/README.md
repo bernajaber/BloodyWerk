@@ -59,6 +59,8 @@ In **Files**, right-click a file or folder. **Copy Tree Path** keeps the workspa
 
 A subagent works under its conversation's approval policy. It can read the workspace and edit files, and it can't run commands or use connected services. Where the conversation would ask before a file change, the subagent asks too. Its card appears in the same conversation with **Asked by a subagent** and the task's name. Parallel subagents ask one at a time. A declined change is not made, and the subagent continues without it. Stopping the conversation also stops a waiting subagent. These cards allow one change at a time and don't offer to save a rule. Subagents stay read-only in read-only conversations, reviews, routines and bot work, and when the `subagentAccess` setting is `read-only`.
 
+An approval that is still open when the app closes ends with its turn. At the next launch the conversation shows the turn as interrupted, the action did not run, and the card can no longer be answered. Queued messages and drafts stay and wait for you. A running turn that a crash cut off is also shown as interrupted.
+
 When **Browser** covers Chat, a question can appear directly above the browser. Choose **Open chat** to review other requests and approvals. Closing **Usage** returns to the rail page you opened it from. Opening another rail page or switching threads clears that return destination.
 
 In **Skills and servers**, open a server to inspect granted tools. On a large tool list, search names and descriptions or choose a subject group. The Read or Write label shows the saved grant. The icon is a hint based on the tool name.
