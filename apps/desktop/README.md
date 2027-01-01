@@ -145,6 +145,8 @@ Select the usage total beside the composer to see the **Usage** page. Filter the
 
 In **Files**, choose **Manage files and attachments**. On macOS and Linux, drag an entry onto a folder or **Parent folder** to review a move. Check both paths and confirm. Refreshing the listing or changing the filter cancels a pending drop. Save open edits and clear draft references before moving a file or its parent folder.
 
+While the window shows, **Files** and **Changes** pick up edits that a terminal or another app makes. The listed folder is checked every second. Git is asked every 3 seconds, less often when the checkout keeps changing or Git is slow, and both lists are read again once a minute. A covered or minimized window stops looking on macOS and catches up when it shows again. On other systems it looks only while it has the focus. An open file and its unsaved edits stay as they are.
+
 ## Edit Markdown
 
 Choose **Edit** in a Markdown preview to work one block at a time. Use the arrows to move through the document. The toolbar changes headings, lists, quotes and code blocks. You can also move or duplicate a block, insert a paragraph and check off tasks. Edit the selected lines directly above the live preview. HTML and scripts stay inert.

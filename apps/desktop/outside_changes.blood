@@ -1,0 +1,217 @@
+/// Changes that a terminal, an editor or another copy of the app makes.
+/// Werk's host pushes these. This window looks for them instead, and only
+/// while it shows, as in Werk's project tree and checkout watch.
+///
+/// The Files page lists one folder, so one stat of that folder is enough at
+/// any project size. The Changes page needs Git. Its poll runs in the worker.
+namespace desktop
+
+priv const OUTSIDE_LOOK: u64 = 1_000
+// Werk asks Git at most every 3 seconds and backs off to 10 under churn. It
+// also asks once a minute for anything that the watch missed.
+priv const CHECKOUT_GAP: u64 = 3_000
+priv const CHECKOUT_MAX_GAP: u64 = 10_000
+priv const CHECKOUT_SAFETY: u64 = 60_000
+
+priv struct FolderLook {
+    key: str
+    stamp: str
+}
+
+priv struct OutsideChanges {
+    look_at: u64 = 0
+    shown: bool = false
+    folders: Vec<FolderLook> = []
+    // The checkout that the host watches for this window, as RPC arguments.
+    checkout: str = ""
+    cwd: str = ""
+    polling: u64 = 0
+    poll_at: u64 = 0
+    refresh_at: u64 = 0
+    gap: u64 = CHECKOUT_GAP
+    failed: bool = false
+    returned: bool = false
+}
+
+/// The listing shows only names and kinds. Each change to one of them also
+/// changes the folder's own times.
+priv fn folder_look(path: str) -> str needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return "missing"
+    if !(info.kind is .Dir) { return "missing" }
+    "${info.dev}/${info.inode}/${info.inode_hi}/${info.modified.ns}/${info.changed.ns}"
+}
+
+priv fn listed_folder(body: State) -> str {
+    if body.page != .Files || body.cwd.is_empty() || body.directory.is_empty() || !body.path.is_empty() ||
+        !body.artifact_group.is_empty() || !body.panes.comparison.key.is_empty() { return "" }
+    let root = root_directory(body)
+    if body.directory == root { return body.cwd.clone() }
+    let below = std.text.strip_prefix(body.directory, "$root/") ?? return ""
+    if below.split("/").contains("..") { return "" }
+    std.path.join(body.cwd, below)
+}
+
+priv fn listed_changes(body: State) -> bool {
+    body.page == .Changes && body.git.page == .Files && !body.cwd.is_empty()
+}
+
+/// A model turn has its own worker. It must not stop these reads, because the
+/// agent is often what changes the checkout.
+priv fn outside_idle(s: State) -> bool {
+    let turn: u64 = if s.running { 1 } else { 0 }
+    !s.loading && !s.busy && !s.resolving && s.dialog == .Closed && s.queue.is_empty() && s.pending <= turn
+}
+
+/// The reply goes to the pane that asked, also when another one has focus.
+priv fn outside_queue(mut s: State, token: u64, purpose: Purpose, method: str, args: str, context: str = "") {
+    s.queue.push(Request {
+        purpose, method: method.clone(), args: args.clone(), cwd: s.cwd.clone(), context: context.clone()
+        revision: s.revision, run: s.run_number, optional: true, pane: token
+    })
+}
+
+priv fn folders_tick(mut s: State) -> bool needs { std.sys.Fs } {
+    let wanted: Vec<(u64, str, str)> = []
+    let path = listed_folder(s)
+    if !path.is_empty() { wanted.push((s.panes.token, path, s.directory.clone())) }
+    for body in s.pane_views {
+        let path = listed_folder(body)
+        if !path.is_empty() && body.cwd == s.cwd && body.revision == s.revision {
+            wanted.push((body.panes.token, path, body.directory.clone()))
+        }
+    }
+    let looks: Vec<FolderLook> = []
+    let changed = false
+    let ready = outside_idle(s)
+    for (token, path, directory) in wanted {
+        let key = "$token:$path"
+        let now = folder_look(path)
+        let prior = for look in s.outside.folders { if look.key == key { break look.stamp.clone() } } else { now.clone() }
+        if prior != now {
+            // A change waits behind an open dialog or a running request.
+            if ready {
+                outside_queue(mut s, token, .Directory, "listDir", "[${bw.q(directory)}]", directory)
+                changed = true
+            } else { now = prior }
+        }
+        looks.push(FolderLook { key, stamp: now })
+    }
+    s.outside.folders = looks
+    changed
+}
+
+priv fn checkout_refresh(mut s: State) -> bool {
+    let tokens: Vec<u64> = []
+    if listed_changes(s) { tokens.push(s.panes.token) }
+    for body in s.pane_views {
+        if listed_changes(body) && body.cwd == s.cwd && body.revision == s.revision { tokens.push(body.panes.token) }
+    }
+    let args = "[${place(s)},[]]"
+    for token in tokens {
+        outside_queue(mut s, token, .Git, "getUnstagedChanges", args)
+        outside_queue(mut s, token, .Git, "getStagedChanges", args)
+    }
+    s.outside.refresh_at = s.now + CHECKOUT_SAFETY
+    !tokens.is_empty()
+}
+
+priv fn checkout_stop(mut s: State) {
+    if s.outside.checkout.is_empty() { return }
+    // The host keeps one watch for a profile. A later start replaces it.
+    queue(mut s, .Fetch, "unwatchCheckout", "[]", "", true)
+    s.outside.checkout = ""
+    s.outside.polling = 0
+}
+
+priv fn checkout_tick(mut s: State) -> bool {
+    let wanted = listed_changes(s)
+    for body in s.pane_views { if listed_changes(body) && body.cwd == s.cwd { wanted = true } }
+    if !s.outside.shown || !wanted || std.os.windows() {
+        checkout_stop(mut s)
+        s.outside.returned = s.outside.returned && wanted
+        return false
+    }
+    if !outside_idle(s) { return false }
+    let args = "[${place(s)}]"
+    if s.outside.checkout != args || s.outside.cwd != s.cwd {
+        s.outside.checkout = args.clone()
+        s.outside.cwd = s.cwd.clone()
+        s.outside.failed = false
+        s.outside.polling = 0
+        s.outside.gap = CHECKOUT_GAP
+        s.outside.poll_at = s.now + CHECKOUT_GAP
+        s.outside.refresh_at = s.now + CHECKOUT_SAFETY
+        queue(mut s, .Fetch, "watchCheckout", args, "", true)
+        // A page that just opened has its own read. A window that shows
+        // again catches up with everything that it missed.
+        let returned = std.mem.replace<bool>(mut s.outside.returned, false)
+        return returned && checkout_refresh(mut s)
+    }
+    if s.now >= s.outside.refresh_at { return checkout_refresh(mut s) }
+    if s.outside.failed || s.outside.polling != 0 || s.now < s.outside.poll_at { return false }
+    s.outside.polling = s.now
+    queue(mut s, .Fetch, "pollCheckout", "[]", "", true)
+    false
+}
+
+/// A watch reply never reaches a page. Slow answers space out the next poll,
+/// so that a worker asks Git for at most about a tenth of the time.
+priv fn checkout_reply(mut s: State, req: Request, reply: str) -> bool {
+    if req.purpose != .Fetch ||
+        (req.method != "pollCheckout" && req.method != "watchCheckout" && req.method != "unwatchCheckout") { return false }
+    if s.outside.checkout.is_empty() || req.method == "unwatchCheckout" || req.cwd != s.outside.cwd { return true }
+    if !bw.flag(reply, "ok") {
+        // As in Werk, a watch that fails stops. The minute refresh goes on.
+        s.outside.failed = true
+        s.outside.polling = 0
+        return true
+    }
+    if req.method != "pollCheckout" || s.outside.polling == 0 { return true }
+    let cost = s.now.saturating_sub(s.outside.polling)
+    let moved = bw.raw(reply, "value") == "true"
+    s.outside.polling = 0
+    let gap = s.outside.gap
+    s.outside.gap = if moved { std.num.min<u64>(gap * 2, CHECKOUT_MAX_GAP) } else { CHECKOUT_GAP }
+    s.outside.poll_at = s.now + std.num.min<u64>(std.num.max<u64>(gap, cost * 10), CHECKOUT_SAFETY)
+    if moved { let _ = checkout_refresh(mut s) }
+    true
+}
+
+priv fn outside_tick(mut s: State, shown: bool) -> bool needs { std.sys.Fs } {
+    if !view_watching(s) { return false }
+    if shown && !s.outside.shown && s.outside.look_at != 0 { s.outside.returned = true }
+    if s.now < s.outside.look_at && shown == s.outside.shown { return false }
+    s.outside.look_at = s.now + OUTSIDE_LOOK
+    s.outside.shown = shown
+    let changed = false
+    // Stamps stay as they were while hidden, so that a return sees a change.
+    if shown && folders_tick(mut s) { changed = true }
+    if checkout_tick(mut s) { changed = true }
+    changed
+}
+
+priv fn outside_watching(s: State) -> bool {
+    if !view_watching(s) { return false }
+    if s.page == .Files || s.page == .Changes { return true }
+    for body in s.pane_views { if body.page == .Files || body.page == .Changes { return true } }
+    false
+}
+
+/// Chromium hides a document when its window is covered or minimized. AppKit
+/// has the same answer. Elsewhere Blood reports only the focus.
+priv fn window_shown(focused: bool) -> bool needs { AccessDisplay, PlacementDisplay } {
+    if std.os.target() is .MacOs {
+        if focused { return true }
+        let .Some(cls) = AccessDisplay.lookup(std.ffi.cstr_static("NSApplication")) else { return focused }
+        let .Some(app) = AccessDisplay.shared(cls, AccessDisplay.selector(std.ffi.cstr_static("sharedApplication"))) else { return focused }
+        let .Some(all) = AccessDisplay.shared(app, AccessDisplay.selector(std.ffi.cstr_static("windows"))) else { return focused }
+        let count = PlacementDisplay.number(all, AccessDisplay.selector(std.ffi.cstr_static("count")))
+        for i in 0..std.num.min(count, 64u64) {
+            let .Some(win) = PlacementDisplay.screen(all, AccessDisplay.selector(std.ffi.cstr_static("objectAtIndex:")), i) else { continue }
+            // NSWindowOcclusionStateVisible is the second bit.
+            if (PlacementDisplay.number(win, AccessDisplay.selector(std.ffi.cstr_static("occlusionState"))) & 2) != 0 { return true }
+        }
+        return false
+    }
+    focused
+}
