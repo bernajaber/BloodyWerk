@@ -21,6 +21,8 @@ priv struct StaleTab {
     focused: bool = false
     pulling: bool = false
     enabling: bool = false
+    /// Only the newest status counts, because requests can overlap.
+    status_ticket: str = ""
     /// Another reply must not hide an operation that started later.
     pull_ticket: str = ""
     error: Option<gitops.PullFailure> = .None
@@ -28,6 +30,24 @@ priv struct StaleTab {
     note_until: u64 = 0
     queued: Set<str> = Set.new()
     snoozes: Map<str, u64> = Map.new()
+    /// The stored snoozes must be read again before the next write.
+    snoozing: bool = false
+    /// Projects that the person left while a pull was running.
+    away: Vec<StaleAway> = []
+    /// The branch state at the press. An error belongs to that state only.
+    branch: str = ""
+    behind: u64 = 0
+}
+
+/// What a project must find again when the person returns to it.
+priv struct StaleAway {
+    project: str
+    branch: str = ""
+    behind: u64 = 0
+    pulling: bool = false
+    enabling: bool = false
+    pull_ticket: str = ""
+    error: Option<gitops.PullFailure> = .None
 }
 
 priv fn stale_key(project: str) -> str { "local:$project" }
@@ -35,8 +55,15 @@ priv fn stale_key(project: str) -> str { "local:$project" }
 /// Local only. Worktrees, cloud threads and a cloud home have no such strip.
 priv fn stale_scope(s: State) -> bool {
     !s.project_id.is_empty() && s.tree.is_empty() && !s.place_book.cloud_home && !s.startup.smoke &&
-        s.startup.snapshot.is_empty() && !std.os.windows() && !s.loading && machine_thread(s).is_none() &&
+        s.startup.snapshot.is_empty() && !std.os.windows() && !s.loading && !stale_cloud(s) &&
         bw.local_path(tickets_folder(s))
+}
+
+/// True for an open cloud thread and for a new message that goes to the cloud.
+priv fn stale_cloud(s: State) -> bool {
+    if s.mod_cloud_only { return true }
+    for row in s.threads { if row.id == s.thread_id { return row.cloud } }
+    false
 }
 
 priv fn stale_busy(s: State) -> bool {
@@ -66,12 +93,18 @@ priv fn stale_request(mut s: State, method: str, args: str, kind: str) -> str {
 
 priv fn stale_status(mut s: State) {
     s.queue.retain { req => req.purpose != .StaleBranch || req.method != "getWorktreeStatus" }
-    let _ = stale_request(mut s, "getWorktreeStatus", "[${bw.q(s.project_id)}]", "status")
+    s.stale.status_ticket = stale_request(mut s, "getWorktreeStatus", "[${bw.q(s.project_id)}]", "status")
 }
 
 /// A read only fetch that the host runs at most once in five minutes. It also
 /// fast-forwards an idle, clean checkout when automatic pulls are on.
 priv fn stale_check(mut s: State, force: bool, kind: str = "check") -> str {
+    // One check that still waits is enough for several visits to the window.
+    if !force {
+        for req in s.queue {
+            if req.purpose == .StaleBranch && req.method == "checkDefaultBranch" && req.context.ends_with("/${s.project_id}") { return req.context.clone() }
+        }
+    }
     let extra = if force { ",\"local\",true" } else { ",\"local\"" }
     stale_request(mut s, "checkDefaultBranch", "[${bw.q(s.project_id)}$extra]", kind)
 }
@@ -89,8 +122,19 @@ priv fn stale_tick(mut s: State, focused: bool) -> bool {
     let opened = s.stale.project != s.project_id
     if opened {
         let old = std.mem.replace(mut s.stale, StaleTab {})
+        let away = std.mem.replace(mut old.away, [])
+        if old.pulling || old.enabling || old.error.is_some() {
+            away.push(StaleAway {
+                project: old.project.clone(), branch: old.branch.clone(), behind: old.behind, pulling: old.pulling,
+                enabling: old.enabling, pull_ticket: old.pull_ticket.clone(), error: std.mem.replace(mut old.error, .None)
+            })
+        }
+        let own = StaleAway { project: s.project_id.clone() }
+        for i in 0..away.len() { if away[i].project == s.project_id { own = away.remove(i) catch { std.NotFound {} => break }; break } }
         s.stale = StaleTab {
             project: s.project_id.clone(), serial: old.serial, focused, snoozes: old.snoozes.clone(), queued: old.queued.clone()
+            snoozing: old.snoozing, branch: own.branch.clone(), behind: own.behind, pulling: own.pulling, enabling: own.enabling
+            pull_ticket: own.pull_ticket.clone(), error: std.mem.replace(mut own.error, .None), away: move away
         }
     }
     let finished = !opened && s.stale.busy && !busy
@@ -98,7 +142,7 @@ priv fn stale_tick(mut s: State, focused: bool) -> bool {
     s.stale.busy = busy
     s.stale.visible = true
     if opened || returned || finished || shown { stale_status(mut s) }
-    if opened || returned { let _ = stale_check(mut s, false) }
+    if opened || returned || shown { let _ = stale_check(mut s, false) }
     else if finished {
         let view = stale_view(s)
         if bw.flag(s.settings, "autoPullDefaultBranch") && view.behind > 0 && !view.dirty && !view.diverged &&
@@ -117,21 +161,27 @@ priv fn stale_jobs(mut s: State, workspace: str) {
 
 priv fn stale_load(mut s: State, views: str) {
     let saved = bw.raw(views, STALE_VIEW)
-    s.stale.snoozes.clear()
+    if !s.stale.snoozing { s.stale.snoozes.clear() }
     for key in bw.keys(saved) {
         let until = bw.num(saved, key)
-        if until > s.now { let _ = s.stale.snoozes.insert(key.clone(), until) }
+        if until > s.now && until > (s.stale.snoozes.lookup(key) ?? 0) { let _ = s.stale.snoozes.insert(key.clone(), until) }
     }
 }
 
+/// Another window can have stored a pause. Read the stored ones, then write all.
 priv fn stale_snooze(mut s: State) {
+    let _ = s.stale.snoozes.insert(stale_key(s.project_id), s.now + gitops.PULL_SNOOZE_MS)
+    s.stale.snoozing = true
+    let _ = stale_request(mut s, "getViewState", "[]", "snoozes")
+}
+
+priv fn stale_store(mut s: State) {
     let value = "{}"
     let kept: Map<str, u64> = Map.new()
     s.stale.snoozes.for_each { key, until => if until > s.now { let _ = kept.insert(key.clone(), until) } }
-    let _ = kept.insert(stale_key(s.project_id), s.now + gitops.PULL_SNOOZE_MS)
     kept.for_each { key, until => value = bw.put(value, key, "$until") }
     s.stale.snoozes = move kept
-    queue(mut s, .SaveView, "setViewState", "[${bw.q(STALE_VIEW)},$value]", STALE_VIEW, true)
+    let _ = stale_request(mut s, "setViewState", "[${bw.q(STALE_VIEW)},$value]", "snoozes")
 }
 
 priv fn stale_feedback(s: State) -> gitops.PullFeedback {
@@ -152,9 +202,8 @@ priv fn stale_shown(s: State) -> bool {
 }
 
 priv fn stale_fail(mut s: State, message: str) {
-    let view = stale_view(s)
     s.stale.error = .Some(gitops.PullFailure {
-        key: stale_key(s.project_id), branch: view.branch.clone(), behind: view.behind, message: message.clone()
+        key: stale_key(s.project_id), branch: s.stale.branch.clone(), behind: s.stale.behind, message: message.clone()
     })
 }
 
@@ -166,6 +215,7 @@ priv fn stale_say(mut s: State, note: StaleNote) {
 priv fn stale_action(mut s: State, project: str, which: StaleAction) {
     if project != s.project_id || s.dialog != .Closed || !stale_shown(s) || s.stale.pulling { return }
     let view = stale_view(s)
+    if which != .Snooze { s.stale.branch = view.branch.clone(); s.stale.behind = view.behind }
     match which {
         .Pull => {
             if view.blocked { return }
@@ -196,10 +246,50 @@ priv fn stale_enabled(mut s: State) {
 priv fn stale_pulled(mut s: State, body: str) {
     stale_status(mut s)
     if bw.raw(body, "queued") != "null" { queue(mut s, .Workspace, "getWorkspace", "[]", "", true); return }
-    let warnings = std.json.decode<Vec<str>>(bw.raw(body, "warnings")) ?? []
-    if !bw.items(bw.raw(body, "conflicts")).is_empty() { stale_fail(mut s, bw.text(body, "message")); return }
-    if !warnings.is_empty() { stale_fail(mut s, warnings[0]); return }
+    let warning = stale_warning(body)
+    if !warning.is_empty() { stale_fail(mut s, warning); return }
     stale_say(mut s, .Done)
+}
+
+/// Finish a pull or a setting of a project that is not open now.
+priv fn stale_away_reply(mut s: State, req: Request, reply: str) {
+    let good = bw.flag(reply, "ok")
+    let body = bw.raw(reply, "value")
+    for i in 0..s.stale.away.len() {
+        if !req.context.ends_with("/${s.stale.away[i].project}") { continue }
+        let project = s.stale.away[i].project.clone()
+        let message = if good { stale_warning(body) } else { fallback(bw.text(reply, "error"), "The Git request failed.") }
+        if req.method == "updateSettings" {
+            s.stale.away[i].enabling = false
+            if good {
+                s.stale.serial += 1
+                let ticket = "pull-now/${s.stale.serial}/$project"
+                s.stale.away[i].pulling = true
+                s.stale.away[i].pull_ticket = ticket.clone()
+                s.queue.push(Request {
+                    purpose: .StaleBranch, method: "checkDefaultBranch", args: "[${bw.q(project)},\"local\",true]", cwd: req.cwd.clone()
+                    context: ticket, revision: s.revision, run: s.run_number, optional: true
+                })
+                return
+            }
+        } else if req.context == s.stale.away[i].pull_ticket {
+            s.stale.away[i].pulling = false
+            s.stale.away[i].pull_ticket = ""
+        } else { return }
+        if !message.is_empty() {
+            s.stale.away[i].error = .Some(gitops.PullFailure {
+                key: stale_key(project), branch: s.stale.away[i].branch.clone(), behind: s.stale.away[i].behind, message
+            })
+        }
+        return
+    }
+}
+
+/// The reason why a pull that the host accepted changed nothing.
+priv fn stale_warning(body: str) -> str {
+    if !bw.items(bw.raw(body, "conflicts")).is_empty() { return bw.text(body, "message") }
+    let warnings = std.json.decode<Vec<str>>(bw.raw(body, "warnings")) ?? []
+    if warnings.is_empty() { "" } else { warnings[0].clone() }
 }
 
 priv fn stale_reply(mut s: State, req: Request, reply: str) {
@@ -207,13 +297,20 @@ priv fn stale_reply(mut s: State, req: Request, reply: str) {
     let body = bw.raw(reply, "value")
     // The setting belongs to the host, not to the project that is open now.
     if good && req.method == "updateSettings" && body.starts_with("{") { load_settings(mut s, body) }
-    if !req.context.ends_with("/${s.stale.project}") || s.stale.project != s.project_id { return }
+    if req.method == "getViewState" {
+        if good { stale_load(mut s, body) }
+        stale_store(mut s)
+        return
+    }
+    if req.method == "setViewState" { s.stale.snoozing = false; return }
+    if !req.context.ends_with("/${s.stale.project}") { stale_away_reply(mut s, req, reply); return }
+    if s.stale.project != s.project_id { return }
     let problem = fallback(bw.text(reply, "error"), "The Git request failed.")
     let settled = req.context == s.stale.pull_ticket
     if settled { s.stale.pulling = false; s.stale.pull_ticket = "" }
     match req.method {
         "getWorktreeStatus" => {
-            if !good { return }
+            if !good || req.context != s.stale.status_ticket { return }
             s.stale.status = body.clone()
             sidebar_repo_accept(mut s, body)
             s.stale.integration = ""
