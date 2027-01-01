@@ -100,7 +100,7 @@ Inline HTML is wrapped in Werk's own design kit: the mode script, `kit.css`, the
 
 The host calls `review.page_context` when a saved local turn can write pages. It creates a self-ignoring pages folder, migrates legacy preview directories when the destination is absent and provides the thread’s relative build path. Read-only and unattended prompts skip this setup.
 
-A trusted embedder can provide a `PageInspector` to `review.inspected_page`. The inspector receives the intended URL, viewport width, exact document and the check script to run in the drawn page, all before publication. A report can supply errors, layout issues and rendered text. An inline script error always blocks publication. Other reported problems hold the first attempt for a group and accompany a subsequent accepted attempt. The ordinary desktop uses static previews and runs no check script.
+A trusted embedder can provide a `PageInspector` to `review.inspected_page`. The inspector receives the intended URL, viewport width, exact document and the check script to run in the drawn page, all before publication. For a built page, it also receives the captured files. A report can supply errors, layout issues and rendered text. The message to the agent gives them in the words of Werk. `stopped` is read before and after each check and again before publication. A stopped call publishes nothing and records no attempt. An inline script error always blocks publication. Other reported problems hold the first attempt for a group and accompany a subsequent accepted attempt. The ordinary desktop uses static previews and runs no check script.
 
 ## Interactive cards and comments
 
