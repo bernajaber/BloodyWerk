@@ -5,7 +5,7 @@ Two workflows check this repository. **Green fast checks are not a validated rel
 | | [Fast checks](../.github/workflows/ci.yml) | [Full validation](../.github/workflows/full.yml) |
 | --- | --- | --- |
 | Starts on | pull requests ready for review, pushes to `main`, manual | pushes to `main`, manual, `v*` tags |
-| Systems | Linux | Linux, macOS, Windows |
+| Systems | Linux | Linux, macOS (Windows via manual `include_windows`) |
 | Runs | check, lint, parity inventory, affected test shards | check, lint, inventory, every shard, release builds, the suite with release programs, UI, packages, size and runtime budgets, storage, infrastructure, parity, dashboard |
 
 The fast checks aim to finish within 120 seconds. The last job prints the elapsed time and warns above the target. It never drops a test to meet it.
@@ -18,7 +18,7 @@ The fast checks aim to finish within 120 seconds. The last job prints the elapse
 
 Every change that lands on `main` starts a full run. Runs on `main` go one at a time. A change that lands during a run waits, and a newer one takes its place in the queue, so the last revision is always validated but an intermediate one may not be.
 
-The Windows protocol comparison is part of every full run. The parity baseline has Windows pairs, so a run without that comparison reports all of them as lost.
+By default, a full run validates Linux and macOS against their protected pairs in `parity/baseline.tsv` while keeping the Windows baseline rows preserved untouched. Setting the manual `include_windows` input to `true` runs the Windows native build and protocol parity jobs and checks the Windows baseline pairs as well.
 
 ## Full validation
 
