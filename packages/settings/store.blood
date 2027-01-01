@@ -2,11 +2,6 @@
 /// rename. The raw wire JSON stays confined to validated records.
 namespace settings
 
-priv struct Pending {
-    slot: str,
-    value: str,
-}
-
 priv struct Store {
     host: str,
     catalog: Map<str, Refreshed> = Map.new(),
@@ -18,8 +13,11 @@ priv struct Store {
     models: Vec<str> = [],
     rules: Vec<str> = [],
     sessions: Vec<str> = [],
-    retired: Vec<str> = [],
-    staged: Vec<Pending> = [],
+    /// The two private documents, and what the disk held when they were read.
+    auth: str = "{}",
+    saved_auth: str = "{}",
+    proofs: str = "{}",
+    saved_proofs: str = "{}",
 }
 
 priv fn store_path(root: str) -> str { std.path.join(root, "settings/settings.json") }
@@ -40,15 +38,14 @@ priv fn lock_store(root: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Er
     }
     let info = std.sys.Fs.stat(dir) catch { std.sys.IoError { .. } => fail storage_error() }
     // The Win32 PAL synthesizes 0755 from directory attributes, independent
-    // of the ACL. Metadata inherits the caller's profile ACL. Key material
-    // still requires the separate vault, which fails closed on Windows.
+    // of the ACL. Settings and keys inherit the caller's profile ACL, as in Werk.
     if !(info.kind is .Dir) || (!std.os.windows() && (info.mode & 0o077) != 0) { fail storage_error() }
     std.sys.Fs.lock_path(store_path(root)) catch { std.sys.IoError { .. } => fail storage_error() }
 }
 
 /// bw.save stages atomically inside the private directory. Set permissions
 /// and flush before exposing the new name. A pre-rename failure leaves the
-/// previous file intact, so staged vault slots may still be rolled back.
+/// previous file intact, so a saved key may still be rolled back.
 priv fn publish_metadata(staging: str, path: str)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     errdefer { std.sys.Fs.remove(staging) ?? () }
@@ -72,8 +69,6 @@ priv fn save_document(path: str, contents: str) -> bool needs { std.sys.Fs } {
 
 priv fn flush_metadata(root: str) needs { std.sys.Fs } fails { Error } {
     let dir = std.path.OsPath.from_str(std.path.join(root, "settings"))
-    // The rename has already happened. A failed directory sync must keep
-    // both generations of secrets and leave the retirement list intact.
     std.sys.Fs.sync_dir_os(dir) catch {
         std.sys.IoError { .. } => fail problem("Settings were written but could not be synchronized with storage.")
     }
@@ -87,14 +82,15 @@ priv fn document(store: Store) -> str {
     body = bw.put(body, "iconTheme", bw.q(store.icons))
     body = bw.put(body, "rules", array(store.rules))
     body = bw.put(body, "sessions", array(store.sessions))
-    body = bw.put(body, "retired", std.json.encode(store.retired))
-    body = bw.put(body, "credentials", array(store.credentials))
+    let credentials: Vec<str> = []
+    for c in store.credentials { credentials.push(omit(c, "revision")) }
+    body = bw.put(body, "credentials", array(credentials))
     bw.put(body, "models", array(store.models))
 }
 
 priv fn read_document(raw: str) -> Store fails { Error } {
     if !bw.unique_json(raw) || bw.num(raw, "version") != 1 { fail corrupt() }
-    let _ = fields(raw, ["version", "hostId", "preferences", "daytona", "theme", "iconTheme", "credentials", "models", "rules", "retired", "sessions"])?
+    let _ = fields(raw, ["version", "hostId", "preferences", "daytona", "theme", "iconTheme", "credentials", "models", "rules", "sessions"])?
     let host = identifier(bw.raw(raw, "hostId"))?
     if !host.starts_with("host_") || host.len() != 41 || (try std.Uuid.parse(host[5..])).is_err() { fail corrupt() }
     let prefs = bw.raw(raw, "preferences")
@@ -110,11 +106,9 @@ priv fn read_document(raw: str) -> Store fails { Error } {
         }
     }
     let cloud = bw.raw(raw, "daytona")
-    for key in fields(cloud, ["apiUrl", "defaultPlacement", "machineSize", "managed", "apiSlot", "gitSlot"])? {
+    for key in fields(cloud, ["apiUrl", "defaultPlacement", "machineSize", "managed"])? {
         let value = bw.raw(cloud, key)
-        if key == "apiSlot" || key == "gitSlot" {
-            if slot_size(bw.unquote(value)) == 0 { fail corrupt() }
-        } else if key == "managed" {
+        if key == "managed" {
             if value != "false" { fail corrupt() }
         } else if key == "apiUrl" {
             validate_preference("daytonaApiUrl", value)?
@@ -128,10 +122,6 @@ priv fn read_document(raw: str) -> Store fails { Error } {
     for item in entries(bw.raw(raw, "rules"), 100_000)? {
         // Invalid hand-edited rules confer no access.
         if (try rule(item)) is .Ok(parsed) { result.rules.push(parsed.clone()) }
-    }
-    for item in entries(bw.raw(raw, "retired"), 100_000)? {
-        if slot_size(bw.unquote(item)) == 0 { fail corrupt() }
-        result.retired.push(bw.unquote(item))
     }
     if has(raw, "sessions") {
         result.sessions = entries(bw.raw(raw, "sessions"), 18)?
@@ -160,22 +150,88 @@ priv fn clear_account_hints(mut store: Store) -> bool {
     changed
 }
 
+/// New settings can meet keys that are already there. Never write over them.
+priv fn read_secrets(root: str, mut store: Store) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    store.auth = read_auth(root)?
+    store.saved_auth = store.auth.clone()
+    store.proofs = read_werk_file(proofs_path(root), "{}")?
+    store.saved_proofs = store.proofs.clone()
+    for i in 0..store.credentials.len() { store.credentials[i] = mark_revision(store.auth, store.credentials[i]) }
+}
+
+priv fn host_in(raw: str) -> str {
+    let mark = "\"hostId\""
+    let at = raw.find(mark) ?? return ""
+    let rest = raw[at + mark.len()..].trim()
+    if !rest.starts_with(":") { return "" }
+    rest = rest[1..].trim()
+    if !rest.starts_with("\"host_") { return "" }
+    rest = rest["\"host_".len()..].clone()
+    let id = rest.split("\"")[0].clone()
+    if id.len() != 36 || (try std.Uuid.parse(id)).is_err() { "" } else { "host_$id" }
+}
+
+/// Werk keeps the identity of this computer outside its settings. Here it is
+/// inside, so when there are no settings, take it from the newest file that was
+/// set aside and still holds it. That also covers a stop between the rename and
+/// the next save, and a second damage that left an empty file.
+priv fn rescued_host(root: str) -> str needs { std.sys.Fs } {
+    let prefix = "settings.json.corrupt-"
+    let newest = 0u64
+    let host = ""
+    for entry in std.sys.Fs.list(std.path.join(root, "settings")) ?? return "" {
+        if !entry.name.starts_with(prefix) { continue }
+        let made = std.json.decode<u64>(entry.name[prefix.len()..]) ?? 0
+        if made <= newest { continue }
+        let path = std.path.join(root, "settings/$prefix$made")
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, DOCUMENT_LIMIT) ?? continue
+        let found = host_in(std.text.from_utf8_lossy(bytes.view_of()))
+        if found.is_empty() { continue }
+        newest = made
+        host = found
+    }
+    host
+}
+
+priv fn first_host(root: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let host = rescued_host(root)
+    if host.is_empty() { "host_${new_id()?}" } else { host }
+}
+
+/// As in Werk, settings that are not JSON are set aside and the defaults
+/// apply. A file that cannot be read, or whose JSON this version does not
+/// know, stays in place and the operation is refused.
 priv fn load_store(root: str, initial_flags: str = "") -> Store
-    needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
     let path = store_path(root)
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail storage_error() }
+    let raw = ""
+    if exists {
+        let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail corrupt() }
+        if !(info.kind is .File) || info.len > DOCUMENT_LIMIT { fail corrupt() }
+        // Bytes that are not text are damage too. A failed read is not.
+        raw = (std.sys.Fs.read_text(path) catch {
+            std.Malformed { .. } => ""
+            _ => fail corrupt()
+        }).trim()
+        if !bw.valid(raw) {
+            set_aside(path)?
+            exists = false
+        }
+    }
     if !exists {
-        let id = new_id()?
-        let store = Store { host: "host_$id", catalog: read_catalog(models.catalog(root)) }
+        let store = Store { host: first_host(root)?, catalog: read_catalog(models.catalog(root)) }
         if !initial_flags.is_empty() { store.prefs = bw.put(store.prefs,"featureFlags",initial_flags) }
         if !save_document(path, document(store)) { fail storage_error() }
         flush_metadata(root)?
+        read_secrets(root, mut store)?
         return store
     }
-    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail corrupt() }
-    if !(info.kind is .File) || info.len > 16_777_216 { fail corrupt() }
-    let store = read_document(bw.load(path, "").trim()) catch { Error { .. } => fail corrupt() }
-    if clear_account_hints(mut store) {
+    if !bw.unique_json(raw) { fail corrupt() }
+    let current = without_references(raw)
+    let store = read_document(current) catch { Error { .. } => fail corrupt() }
+    read_secrets(root, mut store)?
+    if clear_account_hints(mut store) || current != raw {
         if !save_document(path, document(store)) { fail storage_error() }
         flush_metadata(root)?
     }
@@ -183,66 +239,31 @@ priv fn load_store(root: str, initial_flags: str = "") -> Store
     store
 }
 
-/// Tie an entry to its original endpoint as well as the store root. Changing a
-/// URL by hand in the settings file cannot silently move the associated key.
-priv fn seal(purpose: str, value: str) -> str {
-    let binding = sha_hex(purpose)
-    "$binding:$value"
+priv fn publish_secrets(path: str, contents: str) -> bool needs { std.sys.Fs } {
+    (try write_json_file(path, contents, 2)).is_ok()
 }
 
-priv fn unseal(purpose: str, payload: str) -> str {
-    let binding = sha_hex(purpose)
-    if !payload.starts_with("$binding:") { return "" }
-    payload[65..].clone()
-}
-
-priv fn read_secret(root: str, slot: str, purpose: str) -> str needs { Runner } {
-    if slot == "" { return "" }
-    unseal(purpose, secret(root, slot))
-}
-
-priv fn stage(mut store: Store, previous: str, purpose: str, value: str) -> str
-    needs { std.sys.Random } fails { Error } {
-    if previous != "" { store.retired.push(previous.clone()) }
-    if value == "" { return "" }
-    let payload = seal(purpose, value)
-    let slot = slot_id(payload)?
-    store.staged.push(Pending { slot: slot.clone(), value: payload })
-    slot
-}
-
-/// Publish the document only after all new OS secrets were written and read
-/// back. Remember obsolete slots across a crash, or a locked OS keychain.
-priv fn commit(root: str, mut store: Store) needs { std.sys.Fs, Runner } fails { Error } {
+/// Write the keys first and the settings that use them second, as Werk does.
+/// Each file is replaced whole. A failed second write puts the first one back.
+priv fn commit(root: str, mut store: Store) needs { std.sys.Fs } fails { Error } {
     let _ = clear_account_hints(mut store)
     let body = document(store)
-    if body.len() > 16_777_216 { fail problem("Settings exceed the storage limit.") }
+    if body.len() > DOCUMENT_LIMIT { fail problem("Settings exceed the storage limit.") }
     // Never replace a readable document with one this version would reject.
     let _ = read_document(body)?
-    let created: Vec<str> = []
-    let path = store_path(root)
-    for pending in store.staged {
-        if !deposit(root, pending.slot, pending.value) {
-            for slot in created { let _ = forget(root, slot) }
-            fail vault_error()
-        }
-        created.push(pending.slot.clone())
+    let auth_changed = store.auth != store.saved_auth
+    let proofs_changed = store.proofs != store.saved_proofs
+    if auth_changed && !publish_secrets(auth_path(root), store.auth) {
+        // The file can be new although its folder was not flushed.
+        let _ = publish_secrets(auth_path(root), store.saved_auth)
+        fail problem("Could not save the key.")
     }
-    if !save_document(path, body) {
-        for slot in created { let _ = forget(root, slot) }
+    if (proofs_changed && !publish_secrets(proofs_path(root), store.proofs)) || !save_document(store_path(root), body) {
+        if auth_changed { let _ = publish_secrets(auth_path(root), store.saved_auth) }
+        if proofs_changed { let _ = publish_secrets(proofs_path(root), store.saved_proofs) }
         fail problem("Could not save settings.")
     }
-    store.staged.clear()
+    store.saved_auth = store.auth.clone()
+    store.saved_proofs = store.proofs.clone()
     flush_metadata(root)?
-    if !store.retired.is_empty() {
-        let retry: Vec<str> = []
-        for slot in store.retired {
-            if !forget(root, slot) { retry.push(slot.clone()) }
-        }
-        store.retired = move retry
-        if save_document(path, document(store)) { flush_metadata(root)? }
-        if !store.retired.is_empty() {
-            fail problem("Settings were saved, but the OS could not remove an obsolete secret. Unlock the keychain and retry.")
-        }
-    }
 }
