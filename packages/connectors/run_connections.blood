@@ -9,6 +9,7 @@ pub struct RunPipe {
     priv child: std.sys.IoChild
     priv pending: std.bytes.Bytes
     priv version: str
+    priv offered: str
     priv next_id: u64
 }
 
@@ -27,6 +28,8 @@ pub enum RunLease {
     Vacant
     /// Another call is using the pipe.
     Busy
+    /// The server ended while the run used it.
+    Lost
     Pipe(RunPipe)
     Session(RunSession)
 }
@@ -36,6 +39,8 @@ pub enum RunOutcome {
     Session(RunSession)
     /// The connection failed, never opened or isn't wanted any more.
     Gone
+    /// The server ended and this run must not start it again.
+    Lost
 }
 
 pub shareable service RunConnections {
@@ -43,6 +48,8 @@ pub shareable service RunConnections {
     fn begin()
     fn lease(server: str) -> RunLease
     fn settle(server: str, move outcome: RunOutcome)
+    /// Close everything that's kept. A connection in use closes when it's settled.
+    fn reset()
 }
 
 /// Lends out the connections of one run and ends them with its scope. A scope
@@ -55,11 +62,13 @@ pub layer ScopedConnections: RunConnections needs { std.sys.Process, std.sys.Clo
     fn begin() { set.slots.with { mut slots => slots.open = true } }
     fn lease(server: str) -> RunLease { lease_connection(set,server) }
     fn settle(server: str, move outcome: RunOutcome) { settle_connection(set,server,move outcome) }
+    fn reset() { reset_connections(set) }
 }
 
 priv struct RunSlot {
     server: str
     leased: bool = false
+    lost: bool = false
     pipe: Option<RunPipe> = .None
     session: Option<RunSession> = .None
 }
@@ -75,19 +84,70 @@ priv fn run_connections() -> RunConnectionSet {
     RunConnectionSet { slots: std.sync.Mutex.new<RunSlots>(RunSlots { rows: Vec.new_linear<RunSlot>() }) }
 }
 
+priv const EXIT_WAIT: u64 = 2_000_000_000
+
 priv fn close_pipe(move pipe: RunPipe) needs { std.sys.Process, std.sys.Clock } {
-    let RunPipe { child, .. } = move pipe
-    child.close_stdin()
-    // The abort also reaps a server that ignores the end of its input.
-    let _ = child.wait_within(50_000_000) ?? .None
-    child.abort()
+    let pipes = Vec.new_linear<RunPipe>()
+    pipes.push_linear(move pipe)
+    close_pipes(move pipes)
+}
+
+/// End servers as the MCP client of Werk does. The input closes first, so a
+/// server can finish and save its work. SIGTERM follows, then SIGKILL, and
+/// only for a process that the host started. All servers share each wait.
+priv fn close_pipes(move pipes: Vec<RunPipe>) needs { std.sys.Process, std.sys.Clock } {
+    let waiting: Vec<bool> = []
+    for i in 0..pipes.len() {
+        pipes[i].child.close_stdin()
+        waiting.push(true)
+    }
+    await_closed(mut pipes,waiting)
+    for signal in [std.os.SIGTERM,std.sys.SIGKILL] {
+        waiting = signal_running(pipes,signal)
+        if !waiting.any({ row => row }) { break }
+        await_closed(mut pipes,waiting)
+    }
+    pipes.drain_with { move pipe =>
+        let RunPipe { child, .. } = move pipe
+        child.abort()
+    }
+}
+
+/// Wait for the exit and for the end of the output. A server can outlive the
+/// wrapper that started it, and then it still holds the output while it saves.
+priv fn await_closed(mut pipes: Vec<RunPipe>, waiting: Vec<bool>) needs { std.sys.Clock } {
+    let limit = std.sys.Clock.now()+EXIT_WAIT
+    for i in 0..pipes.len() {
+        if !waiting[i] { continue }
+        let exit = pipes[i].child.wait_within(time_until(limit)) ?? .None
+        if exit.is_none() { continue }
+        loop {
+            let rest = std.bytes.Bytes.new()
+            let n = pipes[i].child.read_stdout_within(mut rest,time_until(limit)) ?? 0
+            if n == 0 { break }
+        }
+    }
+}
+
+priv fn time_until(limit: u64) -> u64 needs { std.sys.Clock } { std.u64.saturating_sub(limit,std.sys.Clock.now()) }
+
+/// Reports which processes were still running.
+priv fn signal_running(pipes: Vec<RunPipe>, signal: i32) -> Vec<bool> needs { std.sys.Process } {
+    let running: Vec<bool> = []
+    for i in 0..pipes.len() {
+        // The number is 0 once the process is reaped, so it can't be reused.
+        let pid = pipes[i].child.pid().to_u64()
+        running.push(pid != 0)
+        if pid != 0 { let _ = try std.sys.Process.kill(pid,signal) }
+    }
+    running
 }
 
 priv fn close_outcome(move outcome: RunOutcome) needs { std.sys.Process, std.sys.Clock } {
     match move outcome {
         .Pipe(pipe) => close_pipe(move pipe)
         .Session(session) => close_http(session.launch,session.token,session.version,true)
-        .Gone => {}
+        .Gone | .Lost => {}
     }
 }
 
@@ -103,6 +163,7 @@ priv fn lease_connection(set: RunConnectionSet, server: str) -> RunLease {
                 slots.rows[i].session = .Some(RunSession { next_id: kept.next_id+LISTING_IDS, ..kept.clone() })
                 return .Session(move session)
             }
+            if slots.rows[i].lost { return .Lost }
             if slots.rows[i].leased { return .Busy }
             slots.rows[i].leased = true
             if std.mem.take(mut slots.rows[i].pipe) is .Some(pipe) { return .Pipe(move pipe) }
@@ -127,6 +188,7 @@ priv fn settle_connection(set: RunConnectionSet, server: str, move outcome: RunO
                     if move old is .Some(spare) { return RunOutcome.Pipe(move spare) }
                 }
                 .Session(session) => { slots.rows[i].session = .Some(move session) }
+                .Lost => { slots.rows[i].lost = true }
                 .Gone => {
                     if std.mem.take(mut slots.rows[i].session) is .Some(lost) { return RunOutcome.Session(move lost) }
                     if std.mem.take(mut slots.rows[i].pipe) is .Some(lost) { return RunOutcome.Pipe(move lost) }
@@ -143,17 +205,28 @@ priv fn settle_connection(set: RunConnectionSet, server: str, move outcome: RunO
 priv fn close_run_connections(move set: RunConnectionSet) needs { std.sys.Process, std.sys.Clock } {
     let RunConnectionSet { slots } = move set
     let RunSlots { rows, .. } = std.sync.Mutex.into_inner(move slots)
+    close_rows(move rows)
+}
+
+priv fn reset_connections(set: RunConnectionSet) needs { std.sys.Process, std.sys.Clock } {
+    let old = set.slots.with { mut slots => std.mem.replace(mut slots.rows,Vec.new_linear<RunSlot>()) }
+    close_rows(move old)
+}
+
+priv fn close_rows(move rows: Vec<RunSlot>) needs { std.sys.Process, std.sys.Clock } {
+    let pipes = Vec.new_linear<RunPipe>()
     rows.drain_with { move row =>
         let RunSlot { pipe, session, .. } = move row
-        if move pipe is .Some(open) { close_pipe(move open) }
+        if move pipe is .Some(open) { pipes.push_linear(move open) }
         if session is .Some(open) { close_http(open.launch,open.token,open.version,true) }
     }
+    close_pipes(move pipes)
 }
 
 /// Run one exchange for an ephemeral run on the connection it keeps.
 priv fn run_exchange(launch: Launch, server: str, mut x: Exchange, secrets: Vec<str>) -> str
     needs { std.sys.Clock, std.sys.Process, Cancellation, ToolCheck, RunConnections } fails { Problem } {
-    if launch.url.is_empty() { return kept_stdio(launch,server,mut x,secrets)? }
+    if launch.url.is_empty() { return kept_stdio(launch,server,mut x,secrets,false)? }
     let session = RunSession { launch: launch.clone(), version: "", token: "", next_id: 1+LISTING_IDS }
     loop {
         checkpoint()?
@@ -171,6 +244,7 @@ priv fn run_exchange(launch: Launch, server: str, mut x: Exchange, secrets: Vec<
                 x.id = session.next_id
             }
             .Vacant => {}
+            .Lost => fail unavailable_server()
             // The call ahead has a deadline of its own, and a stop ends both.
             .Busy => {
                 std.sys.Clock.sleep(std.time.millis(2))
@@ -184,10 +258,14 @@ priv fn run_exchange(launch: Launch, server: str, mut x: Exchange, secrets: Vec<
     let result = provide { NoReadRetries } { try checked_http_exchange(launch,mut x,secrets,mut session.token) }
     let known = match result { .Ok(_) => x.phase == .Done, .Err(error) => error.completed_call }
     session.version = x.version.clone()
-    if known { if opening { RunConnections.settle(server,.Session(move session)) } }
-    else {
-        if opening { close_http(launch,session.token,session.version) }
-        RunConnections.settle(server,.Gone)
+    // Other calls can be waiting on a shared session, so one failed call never
+    // ends it. The end of the run closes the session. Only the call that opened a session can discard it.
+    if opening {
+        if known { RunConnections.settle(server,.Session(move session)) }
+        else {
+            close_http(launch,session.token,session.version)
+            RunConnections.settle(server,.Gone)
+        }
     }
     result?
 }
