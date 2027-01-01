@@ -61,10 +61,11 @@ and makes no permanent PATH changes.
   checkout. The desktop shows them in **Changes**, **Worktrees** and
   **Manage worktrees**. Cloud worktrees, pull requests and code review
   stay hidden.
-- Themes, icon packs, key bindings and mods work as on the other systems.
+- Themes, icon packs, key bindings, mods, and import and export work as on the
+  other systems.
 - Rename, deletion, shell commands, terminal tabs, port management, forge
-  integration, local MCP command transports,
-  imports, session bundle export, and Unix platform helpers are unavailable.
+  integration, local MCP command transports, and Unix platform helpers are
+  unavailable.
   Approval cannot enable an unsupported command.
 - Use local drive paths and ordinary filenames. UNC and device paths, NTFS
   alternate streams, ambiguous DOS names, and workspace traversal through
