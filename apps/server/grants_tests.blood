@@ -1,0 +1,175 @@
+namespace server
+
+priv struct Gate {
+    open: bool = false
+    inside: u64 = 0
+    // Google's answer for each sign-in code.
+    google: Map<str, str> = Map.new()
+}
+
+/// A provider that answers only after the test opens the gate.
+priv layer HeldOAuth(gate: std.sync.Mutex<Gate>): OAuthTransport needs { std.sys.Clock } {
+    fn exchange(request: Exchange) -> Upstream fails { Problem } {
+        gate.with { mut g => g.inside += 1 }
+        for _ in 0..2000 {
+            if (gate.with { g => g.open }) {
+                if request.provider == "google" {
+                    let known = gate.with { g => g.google.get(param(request.body, "code")) ?? "" }
+                    return Upstream { status: if known == "" { 400 } else { 200 }, body: known }
+                }
+                return Upstream { status: 200, body: r#"{"access_token":"new"}"# }
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        fail upstream_error()
+    }
+}
+
+priv fn grant_wire(provider: str) -> str {
+    let form = "grant_type=refresh_token&refresh_token=valid"
+    "POST /oauth/mcp/$provider/token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${form.len()}\r\n\r\n$form"
+}
+
+priv fn open_client(listener: std.os.Fd, wire: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    std.sys.Net.send(client, wire) catch { e => { std.sys.Net.close_quiet(move client); fail e } }
+    std.sys.Net.set_nonblocking(client, true) catch { e => { std.sys.Net.close_quiet(move client); fail e } }
+    client
+}
+
+priv fn held_callers(gate: std.sync.Mutex<Gate>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, DataIO, std.sys.Random, std.os.Libc, std.tasks.Tasks, Dispatch, OAuthTransport }
+    fails { Problem, std.sys.IoError, std.Malformed }
+{
+    provide { HeldOAuth(gate) } {
+        let config = test_config("google")
+        config.google_id = "client"
+        config.public_url = "https://host.invalid"
+        config.port = 0
+        config.mcp_clients = parse_clients(r#"{"github":{"client_id":"configured","client_secret":"server-only"}}"#)?
+        let state = State { registry: open_registry(config)? }
+        state.grants.live = true
+        let bank = open_listings()
+        defer close_listings(move bank)
+        let listener = std.sys.Net.listen(address(config), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        register_listener(listener, mut poller)?
+        let sockets = Vec.new_linear<Option<std.os.Fd>>()
+        defer close_peers(move sockets)
+        let peers: Vec<Peer> = []
+        let callback = google_callback(config, mut state, gate, "refused")?
+        let accepted = google_callback(config, mut state, gate, "good-stay")?
+        let abandoned = google_callback(config, mut state, gate, "good-leave")?
+
+        let token = open_client(listener, grant_wire("github"))?
+        defer std.sys.Net.close_quiet(move token)
+        let login = open_client(listener, callback)?
+        defer std.sys.Net.close_quiet(move login)
+        let welcome = open_client(listener, accepted)?
+        defer std.sys.Net.close_quiet(move welcome)
+        let leaving = Vec.new_linear<Option<std.os.Fd>>()
+        defer close_peers(move leaving)
+        leaving.push_linear(.Some(open_client(listener, grant_wire("github"))?))
+        leaving.push_linear(.Some(open_client(listener, abandoned)?))
+        let first = std.bytes.Bytes.new()
+        let second = std.bytes.Bytes.new()
+        let third = std.bytes.Bytes.new()
+        let health = ""
+        let served = scope {
+            let workers = fork { serve_grants(config, bank) }
+            let result: Option<()> = try {
+                for _ in 0..300 {
+                    poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 10000000)?
+                    exchange_grants(config, mut state, mut peers, bank)
+                    if (gate.with { g => g.inside }) == 5 { break }
+                }
+                for i in 0..2 {
+                    let gone = std.mem.replace<Option<std.os.Fd>>(mut leaving[i], .None)
+                    if move gone is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+                }
+                health = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, request_wire("GET", "/healthz", "", ""))?
+                let _ = read_some(token, mut first)?
+                let _ = read_some(login, mut second)?
+                assert first.len() == 0 && second.len() == 0 && state.grants.open == 5
+                gate.with { mut g => g.open = true }
+                for _ in 0..300 {
+                    poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 10000000)?
+                    exchange_grants(config, mut state, mut peers, bank)
+                    let _ = read_some(token, mut first)?
+                    let _ = read_some(login, mut second)?
+                    let _ = read_some(welcome, mut third)?
+                    if state.grants.open == 0 && first.len() > 0 && second.len() > 0 && third.len() > 0 { break }
+                }
+            }
+            gate.with { mut g => g.open = true }
+            stop_grants(bank)
+            workers.join_ok()
+            result
+        }
+        assert served.is_some()
+        assert (gate.with { g => g.inside }) == 5 && state.grants.open == 0 && state.grants.queued.is_empty()
+        assert health.starts_with("HTTP/1.1 200 ")
+        assert first.to_str()?.starts_with("HTTP/1.1 200 ") && bw.text(reply_body(first.to_str()?), "access_token") == "new"
+        assert second.to_str()?.starts_with("HTTP/1.1 400 ") && second.to_str()?.contains("Google refused the sign-in.")
+        // Only the person who stayed gets a code.
+        assert third.to_str()?.starts_with("HTTP/1.1 302 ") && third.to_str()?.contains("code=")
+        assert state.attempts.issued.len() == 1 && state.attempts.issued[0].login.email == "good-stay@example.test"
+    }
+}
+
+priv fn google_callback(config: Config, mut state: State, gate: std.sync.Mutex<Gate>, code: str) -> str needs { std.sys.Random, std.sys.Clock } fails { Problem } {
+    let _ = start_login(config, mut state.attempts, "challenge=${s256("v")}", bw.now())?
+    let pending = state.attempts.pending[state.attempts.pending.len() - 1].clone()
+    if code.starts_with("good") {
+        let claims = "{\"iss\":\"https://accounts.google.com\",\"aud\":\"client\",\"exp\":${bw.now() / 1000 + 600},\"nonce\":${bw.q(pending.nonce)},\"email_verified\":true,\"sub\":${bw.q(code)},\"email\":\"$code@example.test\"}"
+        gate.with { mut g => g.google.insert(code.clone(), test_claims(claims)) }
+    }
+    "GET /auth/google/callback?state=${pending.state}&code=$code HTTP/1.1\r\nHost: localhost\r\n\r\n"
+}
+
+test "Exchanges past the limit wait only while their caller does" {
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch, TestOAuth } { provide { std.sys.MemFs } {
+        let config = test_config("pairing")
+        let state = State { registry: Registry { version: 1, accounts: [], credentials: [] } }
+        let bank = open_listings()
+        defer close_listings(move bank)
+        let peers: Vec<Peer> = []
+        for _ in 0..MAX_PEERS + 6 { let _ = queue_grant(mut state, GrantJob { provider: "github", body: "" }) }
+        let late = queue_grant(mut state, GrantJob { provider: "github", body: "late" })
+        peers.push(Peer { turn_ticket: late.deferred.clone() })
+        exchange_grants(config, mut state, mut peers, bank)
+        assert state.grants.open == MAX_PEERS + 1 && state.grants.queued.len() == 1 && state.grants.queued[0].body == "late"
+        // A finished exchange frees a place, although its own caller left.
+        bank.granted.with { mut rows => rows.push(Granted { ticket: "grant 1", reply: Response { status: 200 } }) }
+        exchange_grants(config, mut state, mut peers, bank)
+        assert state.grants.open == MAX_PEERS && state.grants.queued.is_empty()
+        for _ in 0..MAX_PEERS { let _ = bank.grants.recv() catch { _ => break } }
+        bank.granted.with { mut rows => rows.push(Granted { ticket: late.deferred.clone(), reply: json(200, "{}") }) }
+        exchange_grants(config, mut state, mut peers, bank)
+        assert state.grants.open == MAX_PEERS - 1 && peers[0].turn_ticket == "" && peers[0].tx.len() > 0
+    } }
+}
+
+test "A sign-in that expires while the provider answers does not open" {
+    provide { std.sys.Random.Live } {
+        let config = test_config("google")
+        config.google_id = "client"
+        config.public_url = "https://host.invalid"
+        let attempts = SignIns {}
+        let _ = start_login(config, mut attempts, "challenge=${s256("v")}", 1000)?
+        let pending = attempts.pending[0].clone()
+        let login = Login { issuer: issuer_for(config), subject: "a", email: "a@example.test", name: "A" }
+        assert (try finish_login(config, mut attempts, pending, login, pending.expires)).is_err() && attempts.issued.is_empty()
+        assert finish_login(config, mut attempts, pending, login, pending.expires - 1)?.status == 302
+    }
+}
+
+test "A provider that has not answered holds up only its own callers" {
+    let gate = std.sync.Mutex.new<Gate>(Gate {})
+    defer { let _ = std.sync.Mutex.into_inner(move gate) }
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch, TestOAuth, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } { held_callers(gate)? }
+    }
+}

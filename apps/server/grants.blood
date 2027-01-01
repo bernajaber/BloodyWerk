@@ -1,0 +1,116 @@
+/// A token exchange waits for a provider for up to 15 seconds. It runs beside
+/// the poll loop, so the other requests go on, as in Werk. The loop alone
+/// changes sign-ins and sockets.
+namespace server
+
+/// A GitHub revocation can need three exchanges of up to 17 seconds. The
+/// connection closes TIMEOUT_MS after this.
+priv const GRANT_WAIT_MS: u64 = 60000
+
+/// An admitted request that only needs the provider's answer.
+priv struct GrantJob {
+    ticket: str = ""
+    provider: str
+    body: str
+    revoke: bool = false
+    login: Option<Pending> = .None
+}
+
+priv struct Granted {
+    ticket: str
+    reply: Response
+    login: Option<(Pending, Login)> = .None
+    failure: Option<Problem> = .None
+}
+
+/// Without `live`, a route answers in place. Only `serve` starts the workers.
+priv struct GrantDesk {
+    live: bool = false
+    last: u64 = 0
+    open: u64 = 0
+    queued: Vec<GrantJob> = []
+}
+
+priv fn queue_grant(mut state: State, move job: GrantJob) -> Response {
+    state.grants.last += 1
+    state.grants.open += 1
+    job.ticket = "grant ${state.grants.last}"
+    let reply = Response { status: 200, deferred: job.ticket.clone(), wait_ms: GRANT_WAIT_MS }
+    state.grants.queued.push(move job)
+    reply
+}
+
+priv fn run_grant(config: Config, job: GrantJob) -> Granted needs { OAuthTransport, std.sys.Clock } {
+    let ticket = job.ticket.clone()
+    let .Some(pending) = job.login else { return Granted { ticket, reply: grant_reply(config, job) } }
+    let login = google_answer(config, job, pending, bw.now()) catch {
+        e => return Granted { ticket, reply: answer_error(e), failure: .Some(e) }
+    }
+    Granted { ticket, reply: Response { status: 302 }, login: .Some((pending.clone(), login)) }
+}
+
+priv fn answer_grants(config: Config, bank: ListingBank) needs { OAuthTransport, std.sys.Clock } {
+    while true {
+        let job = bank.grants.recv() catch { _ => return }
+        let done = run_grant(config, job)
+        bank.granted.with { mut rows => rows.push(done) }
+    }
+}
+
+/// Keeps one task for each exchange under way, at most MAX_PEERS. Runs until the
+/// channels close, then waits for the exchanges under way.
+priv fn serve_grants(config: Config, bank: ListingBank) needs { OAuthTransport, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while true {
+            let open = bank.crew.recv() catch { _ => break }
+            while crew.len_linear() < open && crew.len_linear() < MAX_PEERS { crew.push_linear(fork { answer_grants(config, bank) }) }
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move crew) { move task => task.join_ok() }
+    }
+}
+
+priv fn stop_grants(bank: ListingBank) {
+    bank.crew.close()
+    bank.grants.close()
+}
+
+priv fn grant_caller(peers: Vec<Peer>, ticket: str) -> Option<u64> {
+    for i in 0..peers.len() { if !peers[i].closing && peers[i].turn_ticket == ticket { return .Some(i) } }
+    .None
+}
+
+/// Hand over the jobs that have a free task. The others wait here, and only
+/// while their caller does, so callers that leave cannot fill the queue.
+priv fn start_grants(mut state: State, peers: Vec<Peer>, bank: ListingBank) {
+    if state.grants.queued.is_empty() { return }
+    let jobs = std.mem.replace<Vec<GrantJob>>(mut state.grants.queued, [])
+    let running = state.grants.open - jobs.len()
+    for job in move jobs {
+        if running < MAX_PEERS { let _ = bank.grants.send(move job); running += 1 }
+        else if grant_caller(peers, job.ticket).is_some() { state.grants.queued.push(move job) }
+        else { state.grants.open -= 1 }
+    }
+    let _ = bank.crew.send(running)
+}
+
+/// Answer the callers whose provider replied, then start waiting jobs. A caller
+/// that left gets nothing, and its sign-in does not open.
+priv fn exchange_grants(config: Config, mut state: State, mut peers: Vec<Peer>, bank: ListingBank)
+    needs { std.sys.Clock, std.sys.Random }
+{
+    if state.grants.open == 0 { return }
+    let rows = bank.granted.with { mut rows => std.mem.replace<Vec<Granted>>(mut rows, []) }
+    for row in move rows {
+        state.grants.open -= 1
+        if row.failure is .Some(e) { note_failure(mut state, e, "GET") }
+        let .Some(i) = grant_caller(peers, row.ticket) else { continue }
+        let now = bw.now()
+        let reply = row.reply
+        if row.login is .Some((pending, login)) {
+            reply = finish_login(config, mut state.attempts, pending, login, now) catch { e => http_failure(mut state, e, "GET") }
+        }
+        response_ready(mut peers[i], move reply, now, mut state.notices)
+    }
+    start_grants(mut state, peers, bank)
+}
