@@ -38,11 +38,11 @@ A cloud recording is a request to the assistant of the provider, as in Werk. All
 - **The state** has the view, the workspace and the title of the conversation, the titles of the 30 newest conversations, open tabs, the path and the lines of a selection with its first 140 characters, the first 100 characters of the unsent draft, the last message (160 characters), the last reply (220 characters), the last error, a pending request, the names of workspaces, bots and models, and the last eight voice requests. Titles are sent whole.
 - **Changes** are sent during a recording. A change of the view, the conversation, the selection or a pending request goes out at once, and any other change after 350 milliseconds. While you speak and until the reply ends, changes wait. The last one is sent after the reply.
 - **Actions** are `switch_thread`, `send_message`, `run_terminal_command`, `stop_turn`, `respond_to_approval`, `answer_question`, `run_app_script` and `end_voice_session`. They use the same operations as the panel below and run one after the other. The result goes back to the provider, for example the messages of a conversation that it reads.
-- **Confirmation.** Most actions run at once. A card asks you first before the assistant approves a request, runs a terminal command, or changes the approval policy or the network access. Renaming or deleting a conversation keeps its own form.
+- **Confirmation.** Actions run at once, also the approval of a request and a terminal command. An approval answers only the request that is pending. An action that a deny rule or the read-only mode refuses makes no request, so there is nothing to approve. A card asks you first before the assistant changes the approval policy or the network access. Renaming or deleting a conversation keeps its own form.
 
 A card at the top of the window shows your words, the action that runs and the reply. The recording continues when you change the view. Press Escape or choose **Cancel** to stop it, and **Dismiss** to close the reply.
 
-The consent for a cloud provider names the audio, the state and the actions. A consent that named less does not cover them, so BloodyWerk asks once more.
+The consent for a cloud provider names the audio, the state and the actions, and says that the assistant can approve requests and run commands without another confirmation. A consent that named less does not cover them, so BloodyWerk asks once more.
 
 | Destination | Models in Settings | Audio input | Authentication |
 | --- | --- | --- | --- |
