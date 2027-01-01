@@ -107,13 +107,17 @@ As in Werk, an `auth.json` that is not JSON is renamed to `auth.json.corrupt-MIL
 
 Earlier builds kept keys in macOS Keychain or Linux Secret Service. On the first load the references to them are dropped and the user enters each key once more. The entries in the keychain are neither read nor removed. Each connection says so until its key is entered. As in Werk, a ChatGPT account without a saved sign-in registers again and keeps its ID and models.
 
-The server sets `bw.REFUSE_CLEAR_SECRETS` for its whole process, including workers with their own environment, because it cannot encrypt secrets yet. A call that would save a key, a token or a sign-in then fails and saves nothing. Reading and deleting still work, and a saved ChatGPT sign-in is used until it expires, without renewal.
-
 On loading an older BloodyWerk settings document, the store removes legacy account hints from metadata and generated names. A legacy ChatGPT grant without verified scope and audience requires reconnection.
 
 Static provider definitions select environment keys, including `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_VERTEX_API_KEY`, `OPENROUTER_API_KEY`, `BIFROST_API_KEY`, `BIFROST_VIRTUAL_KEY`, `DEEPSEEK_API_KEY`, `OPENCODE_API_KEY` and `XAI_API_KEY`. Vertex supports the `GOOGLE_VERTEX_PROJECT` and `GOOGLE_VERTEX_LOCATION` pair. Detached models honor the same allowlisted base URL overrides as the adapter, including `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` and `OLLAMA_HOST`. A saved credential takes precedence over environment settings.
 
 `testCredential` runs synchronously on request. Adding or editing an API credential does not start a background inference call. The result is `connected`, `untested` or `error` with a sanitized message. A saved model or native default gets a small live probe. An unselected compatible endpoint or gateway must return a live model list. A catalog fallback cannot validate access. Vertex ADC checks use the Google Cloud CLI and Google's own endpoint. Checks run outside the settings lock. A result for a connection that was edited, reconnected or removed meanwhile is dropped, and the reply shows the connection as it is now.
+
+### Key for the server and `werk`
+
+As in Werk, `werk` and the server can encrypt what they save in `auth.json` and `mod-secrets.json`. `werk` takes the key from `WERK_SECRET_KEY`, then `LOOP_SECRET_KEY`. The server takes it from `BLOODYWERK_SECRET_KEY`, then `N8N_WERK_SECRET_KEY` and its older prefixes. The key is the base64 of 32 random bytes, for example from `openssl rand -base64 32`. A value is then `k1:` with the base64 of the initialization vector, the tag and the AES-256-GCM ciphertext. Clear values still open, and a value of another key counts as missing. A key of another size stops the program. The app never uses a key, so it cannot read what `werk` encrypted in the same profile.
+
+Werk's server does not start without a key. Here it starts, because existing installations have none, but it saves no secret. It sets `bw.REFUSE_CLEAR_SECRETS` for its whole process, including workers with their own environment, so a call that would save a key, a token or a sign-in fails. Reading and deleting still work, and a saved ChatGPT sign-in is used until it expires, without renewal. MCP sign-ins are not renewed either.
 
 ## Provider sign-in
 
