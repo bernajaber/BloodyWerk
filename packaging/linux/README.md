@@ -15,6 +15,11 @@ cd "$name"
 ./bin/BloodyWerk
 ```
 
+The desktop looks for a newer release, checks it against the published
+SHA-256 and replaces this directory when you choose **Restart**. Keep your own
+files elsewhere, because a directory with other entries does not update itself.
+See [Self-update](../../packages/platform/README.md#self-update).
+
 Keep the extracted directory together. The desktop uses its sibling `werk`
 for local requests and finds wgpu-native in `../lib` relative to the executable.
 The terminal helper is `bin/bloodywerk-terminal`. The API server and web UI
