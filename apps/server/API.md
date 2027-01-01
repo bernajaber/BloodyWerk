@@ -163,7 +163,7 @@ The [operator configuration](README.md#optional-managed-cloud-projects) controls
 
 ### Project calls
 
-Use `POST /api/call` and the version 2 header. The account worker handles these methods separately from generic host dispatch. It validates the public argument tuples and rejects unknown top-level fields. The first argument is always a project ID. A repository-backed project can start with `{"name":"setupCloud","args":["project-id",[]]}` after sync. For a folder, the opted-in desktop supplies a verified binding.
+Use `POST /api/call` and the version 2 header. The account worker handles these methods separately from generic host dispatch. It validates the public argument tuples and rejects unknown top-level fields. The first argument is always a project ID. Once the account turned Cloud on, a synced project's first checkout, preview, branch or worktree request makes its machine. Before that, every call here except `resetCloud` returns `CLOUD_PAUSED`, and its message names Settings. A request with a bad argument, an unknown folder or `"local"` placement makes none. `{"name":"setupCloud","args":["project-id",[]]}` makes it ahead of time. Before a machine exists, worktree status describes the planned checkout and listing the root gives the project's folders. For a folder, the opted-in desktop supplies a verified binding.
 
 | Method | Remaining arguments and behavior |
 | --- | --- |
@@ -181,15 +181,15 @@ Use `POST /api/call` and the version 2 header. The account worker handles these 
 
 A `cloudTransfer` object alongside `name` and `args` is allowed only for the three desktop-bound operations. Setup accepts `{sourceId,url,branch}` for an existing folder source. Uploads carry `{version:1,repository,branch,baseBranch,base,head,bundle,patch,skipped}`. Download requests carry `{version:1,repository,head}` with an empty head for a new link. The response is `{version:1,repository,branch,base,head,bundle,dirty}`. Bundle and patch are canonical standard base64, at most 4 MiB combined after decoding. The [desktop client](../../packages/remote/README.md#cloud-host-requirements) converts a download to a local `WorktreeResult`. No endpoint accepts a server folder for these operations.
 
-For a project containing only ordinary folder sources without Git metadata, start with empty guest folders by sending `{"name":"setupCloud","args":["p",[]],"cloudTransfer":{"scratch":true}}`. Each source needs a distinct safe name. The provider creates those folders without reading or copying desktop files. Repeating setup preserves the folders. Status reports `git:false` and branch, worktree and Git operations remain unavailable. The account scratchpad is separate.
+For a project containing only ordinary folder sources without Git metadata, the machine starts with empty guest folders. `{"name":"setupCloud","args":["p",[]],"cloudTransfer":{"scratch":true}}` asks for the same. Each source needs a distinct safe name. The provider creates those folders without reading or copying desktop files. Repeating setup preserves the folders. Status reports `git:false` and branch, worktree and Git operations remain unavailable. The account scratchpad is separate.
 
 `getWorkspace` and `getWorkspaceChanges` include managed machine state and cloud worktrees. The server issues a new full workspace cursor when this view changes. Subscribe to `/api/events` for account-scoped `cloudProjectProgress` events with `projectId`, `stage` and `message`. A final empty message clears progress. A project checkout does not enable cloud model execution.
 
 ### Managed conversations
 
-An account with `cloudThreads: true` can start a conversation in a prepared checkout. For example, `{"name":"newThread","args":["p",null,"cloud"]}` selects the project's main checkout. A linked worktree ID can replace null. An omitted placement defaults to the prepared checkout for that project. A subthread inherits the parent's placement. The server stores conversation history in the account workspace. The public thread, session and workspace views, sync rows and subsequent guest operations all use the chosen placement. The separate `serverTurns` capability still controls text-only model access.
+An account with `cloudThreads: true` can start a conversation in a project's checkout before its machine exists. For example, `{"name":"newThread","args":["p",null,"cloud"]}` selects the project's main checkout. A linked worktree ID can replace null. An omitted placement also selects the cloud. An explicit `"local"` placement is refused. A worktree that is on a desktop is replaced by the project's main cloud checkout. A subthread inherits the parent's placement. The server stores conversation history in the account workspace. The public thread, session and workspace views, sync rows and subsequent guest operations all use the chosen placement. The separate `serverTurns` capability still controls text-only model access.
 
-An ordinary `openThread` leaves placement unchanged. To move a conversation from a desktop checkout, explicitly select a prepared checkout in the same project.
+An ordinary `openThread` leaves placement unchanged. To move a conversation from a desktop checkout, explicitly select a checkout in the same project.
 
 ```json
 {"name":"openThread","args":["t"],"cloudCheckout":{"projectId":"p","worktreeId":null,"placement":"cloud"}}
@@ -214,7 +214,8 @@ The service resolves the authenticated owner's saved lease and rechecks the prov
 | `listDir`, `findFile`, `readFile` | The virtual root lists repository names. Paths use `repo/relative/path` or a relative name for a single repository. Reads accept regular files up to 1 MiB and return inert UTF-8 text, inline PNG, JPEG, GIF or WebP, or an unsupported-file result. |
 | `saveFile` | Send `[path,newText,expectedText]` using the exact last read or `null` for a new file. UTF-8 text is limited to 1 MiB. The server replies with `{"saved":true}` on success or `{"saved":false,"text":"..."}` when the current file differs. A missing original or a refused write returns an error. |
 | `saveFileAsset` | Send `[path,base64]` with a PNG, JPEG, GIF or WebP image up to 1 MiB. Use canonical standard base64 and a matching file extension. The guest creates missing parent folders and picks an unused name, adding a number on collision. The response contains `path` and `relative`. Existing files are never overwritten. |
-| `searchFiles`, `warmFileSearch` | Rank tracked and nonignored guest files. The account cache separates machine, commit, checkout, mount and directory. It refreshes after at most one minute or a managed mutation. |
+| `warmFileSearch` | Returns `null` without contacting the machine. Werk warms only folders on its own computer. |
+| `searchFiles` | Rank tracked and nonignored guest files. The account cache separates machine, commit, checkout, mount and directory. It refreshes after at most one minute or a managed mutation. |
 | `searchCode` | Literal search with case and whole-word options. A request returns up to 200 rows. In a scratch folder select a directory containing at most 24 files. Regex and include or exclude expressions are unavailable. |
 | `getGitState`, `getBranchLog` | Read the selected changes, pending commits, branch tips, comparison counts and up to 50 recent commits. This provider has no push credential. |
 | `getFileDiff`, `getFileDiffs` | Compare working, staged or branch content. Batch requests take up to 12 paths. A supplied review head must still be current. |
@@ -227,7 +228,7 @@ Private names, parent traversal and unrecognized selectors fail closed. The serv
 
 `POST /api/cloud-provider` takes `{"op":"create","args":[{"labels":{},"size":"medium"}]}` or the same envelope for another operation. Creation returns an opaque handle. Supplied labels do not confer ownership. Direct machines are independent of project machines.
 
-- `listMachines []` lists the caller's direct handles. `start`, `stop` and `delete` take one handle. `previewUrl` takes a handle and port.
+- `listMachines []` lists the caller's direct handles and the machines of removed projects. `start`, `stop` and `delete` take one handle. A removed project's machine accepts only `stop` and `delete`. `previewUrl` takes a handle and port.
 - `readFile`, `readBytes`, `list` and `stat` take a handle and absolute guest path under `/home/daytona/workspace`. `readBytes` returns standard base64. `writeFile` also takes text. Each file is limited to 4 MiB. Reads verify the physical parent and require a regular file with one link. Writes publish a temporary upload in the checked directory. Private paths and Git internals are excluded.
 - A missing file returns `code: "ENOENT"`. A missing stat returns `null`. A stat object contains `size` and `mtimeMs`, plus `dir` when the provider reports the type. Keep the saved machine when an individual file is missing.
 - If the account reports `cloudDirectory: true`, `mkdir` takes a handle and absolute guest directory. It creates missing components with owner-only permissions and succeeds when an ordinary directory already exists. No command permission is needed.
