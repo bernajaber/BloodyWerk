@@ -21,7 +21,7 @@ The following tables use names for values, `?` for optional arguments and `null`
 | --- | --- | --- |
 | `listBots` | `[]` | `{bots,status?,last?,requests?}`, keyed by bot ID where applicable |
 | `saveBot` | `[idOrNull,bot]` | Saved bot with logical project and conversation IDs |
-| `deleteBot` | `[id]` | Null, direct reports move up one level |
+| `deleteBot` | `[id]` | Null, direct reports move up one level. The host first cancels the turn in the bot's own conversation |
 | `moveBot` | `[id,index,parentId?]` | Null, omitted parent uses a flat index, null selects the top level |
 | `muteBot` | `[id,muted]` | Null |
 | `runBotRoutine` | `[botId,routineId]` | Queued dispatch |
