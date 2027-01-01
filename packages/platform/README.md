@@ -29,7 +29,7 @@ Local state lives under `<root>/platform`. Paths supplied by RPC clients cannot 
 | Method | Arguments | Behavior |
 | --- | --- | --- |
 | `pickFolders` | `[]` or `[absoluteInitialDirectory]` | Opens a multiple-folder chooser and returns an array of canonical directory paths. Cancellation returns `[]`. |
-| `wslDistros` | `[]` | On Windows, returns WSL 2 entries as `{name,default,rootPath}`. Other systems and an unavailable WSL service return `[]`. |
+| `wslDistros` | `[]` | On Windows, the package returns WSL 2 entries as `{name,default,rootPath}`. The Windows host doesn't offer this method yet and refuses it. Other systems and an unavailable WSL service return `[]`. |
 | `cliInstallStatus` | `[]` | Reports `missing`, `installed`, `other` or `unavailable`. Installed status includes `managed`, `onPath` and an optional `shadowedBy` from the host’s current PATH. |
 | `installCli` | `[false]` or `[true]` | Installs a symlink at `~/.local/bin/werk` on macOS or Linux. Only `true` permits replacing an existing symlink. Regular files and directories stay in place. |
 | `platformSharedCli` | `[]` or `[false]` | Checks or installs the optional macOS link at `/usr/local/bin/werk`. This call cannot replace an existing command. |
