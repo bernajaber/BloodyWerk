@@ -5,10 +5,18 @@ priv struct State {
     event_cache: EventCache = EventCache {}
     checked_registry: u64 = 0
     http_failures: u64 = 0
+    // Filled only while telemetry is on, and emptied after each round of the poll loop.
+    failures: Vec<Failure> = []
+    telemetry: ledger.TelemetryClient = ledger.TelemetryClient.noop()
+    // The operator saved the choice. The poll loop reads it again.
+    telemetry_edited: bool = false
     // Sampled by the poll loop. A fixture without one reports no connections.
     connections: u64 = 0
     streams: u64 = 0
     codes: Vec<Pairing> = []
+    // Wrong pairing codes since `since`. Six digits alone must not be open to guessing.
+    guesses: Guesses = Guesses {}
+    tickets: Tickets = Tickets {}
     attempts: SignIns = SignIns {}
     oauth_hits: OAuthLimits = OAuthLimits {}
     turn_hits: Vec<u64> = []
@@ -34,9 +42,9 @@ priv fn health(config: Config, state: State, req: Request) -> Response needs { D
     let disk = read_registry(config, false) catch { Problem { .. } => return failure }
     if param(req.query, "verbose") == "1" && usable(config, disk, req.bearer_hash).is_some() {
         let details = "{\"ok\":true,\"apiVersion\":$VERSION,\"signIn\":${bw.q(config.sign_in)},\"storage\":${bw.q(config.storage)}}"
-        if std.crypto.ct_eq(config.operator_hash, req.bearer_hash) {
-            let memory = process_memory()
-            if memory != "{}" { details = bw.put(details, "memoryMb", memory) }
+        let memory = process_memory()
+        if memory != "{}" { details = bw.put(details, "memoryMb", memory) }
+        if is_operator(config, req.bearer_hash) {
             if state.connections > 0 {
                 details = bw.put(details, "connections", "{\"open\":${state.connections},\"streams\":${state.streams},\"max\":$MAX_PEERS}")
             }
@@ -67,6 +75,28 @@ priv fn check_version(req: Request) fails { Problem } {
     if !message.is_empty() { fail problem(426, message) }
 }
 
+/// Whether the answer depends on who asks. The web client's files, the canvas kit
+/// and sign-in do not, so they also work while the shared storage is away.
+priv fn reads_registry(config: Config, req: Request) -> bool {
+    if req.bearer_hash == "" || health_path(req.path) { return false }
+    if req.path.starts_with(PREVIEW_PATH) { return preview_place(req.path).host != "kit" }
+    req.path.starts_with("/api/") || (req.path.starts_with("/auth/") && !public_route(config, req))
+}
+
+priv fn sync_registry(config: Config, mut state: State, req: Request, now: u64)
+    needs { DataIO } fails { Problem }
+{
+    if config.storage == "local" || (state.checked_registry == now && state.registry.revision != "") { return }
+    refresh_registry(config, mut state, now) catch {
+        // Without the registry nobody is signed in, and capabilities have a public answer.
+        e => if req.path != "/api/capabilities" { fail e }
+    }
+}
+
+priv fn versioned(path: str) -> bool {
+    path == "/api/call" || path == "/api/events" || path == "/api/turn" || path == "/api/turn/cancel"
+}
+
 priv fn sign_in_route(config: Config, mut state: State, req: Request, body: [u8], now: u64) -> Response
     needs { DataIO, std.sys.Random, OAuthTransport } fails { Problem }
 {
@@ -77,10 +107,13 @@ priv fn sign_in_route(config: Config, mut state: State, req: Request, body: [u8]
         return local_login(config, mut state.attempts, body_text(body)?, now)?
     }
     if req.method == "GET" && req.path == "/auth/google/callback" {
-        return google_login(config, mut state.attempts, req.query, now)?
+        return google_login(config, mut state.attempts, mut state.oauth_hits, req, now)?
     }
     if req.method == "POST" && req.path == "/auth/token" {
-        return redeem(config, mut state.attempts, mut state.registry, json_object(body)?, now)?
+        let reply = redeem(config, mut state.attempts, mut state.registry, json_object(body)?, now)?
+        let token = bw.text(body_text(reply.body)?, "token")
+        keep_session(mut reply, req, token)
+        return reply
     }
     fail problem(404, "Not found.")
 }
@@ -91,7 +124,7 @@ priv fn api_route(config: Config, mut state: State, req: Request, who: Principal
     let path = req.path
     let get = req.method == "GET"
     let post = req.method == "POST"
-    if path == "/api/call" || path == "/api/events" || path == "/api/turn" || path == "/api/turn/cancel" { check_version(req)? }
+    if versioned(path) { check_version(req)? }
     if post && path == "/api/turn" { return queue_turn(config, mut state, req, who, json_object(body)?, now)? }
     if post && path == "/api/turn/cancel" { return stop_turn(config, mut state, req, json_object(body)?)? }
     if state.active.ticket != "" && state.active.account == who.account && !get {
@@ -132,20 +165,29 @@ priv fn api_route(config: Config, mut state: State, req: Request, who: Principal
         if project_method(method) || (config.sign_in != "pairing" && remote_tree_method(method)) {
             return queue_cloud(config, mut state, req, who, call, now)?
         }
-        return account_call(config, who, req, call, now)?
+        let reply = account_call(config, who, req, call, now)?
+        if method == "updateSettings" && who.account == "" && bw.raw(bw.at(bw.raw(call, "args"), 0), "telemetryEnabled") != "null" {
+            state.telemetry_edited = true
+        }
+        return reply
     }
     if get && path == "/api/events" {
         return Response { status: 200, stream: true, content_type: "text/event-stream" }
     }
-    if get && path == "/api/me" { return who_am_i(state.registry, who)? }
+    if get && path == "/api/me" {
+        let reply = who_am_i(state.registry, who)?
+        if !who.operator { keep_session(mut reply, req, req.token) }
+        return reply
+    }
     if post && path == "/api/sign-out" {
         if who.operator { fail problem(403, "Rotate the operator token in server configuration.") }
         if state.event_cache.owner == who.account { state.event_cache = EventCache {} }
-        return revoke(config, mut state.registry, who.account, who.id)?
+        let reply = revoke(config, mut state.registry, who.account, who.id)?
+        clear_session(mut reply, req)
+        return reply
     }
     if config.sign_in == "pairing" {
         if post && path == "/api/pairings" { return issue_pairing(mut state.codes, now)? }
-        if post && path == "/api/pair" { return pair(config, mut state.registry, mut state.codes, json_object(body)?, now)? }
         if get && path == "/api/devices" { return json(200, devices(state.registry, "")) }
         if req.method == "DELETE" && path.starts_with("/api/devices/") {
             return revoke(config, mut state.registry, "", path["/api/devices/".len()..].clone())?
@@ -184,16 +226,42 @@ priv fn login_access(config: Config, req: Request) -> bool {
         std.crypto.ct_eq(config.login_hash, req.bearer_hash)
 }
 
+/// Redeem a code. The code is the whole proof, so wrong ones are counted.
+priv fn pair_route(config: Config, mut state: State, req: Request, body: str, now: u64) -> Response
+    needs { DataIO, std.sys.Random } fails { Problem }
+{
+    admit_guess(mut state.guesses, now)?
+    let reply = pair(config, mut state.registry, mut state.codes, body, now)?
+    state.guesses.count -= 1
+    let token = bw.text(body_text(reply.body)?, "token")
+    keep_session(mut reply, req, token)
+    reply
+}
+
 priv fn route(config: Config, mut state: State, req: Request, raw: [u8], now: u64) -> Response
     needs { DataIO, std.sys.Random, std.sys.Clock, std.os.Libc, Dispatch, OAuthTransport } fails { Problem }
 {
     if health_path(req.path) { return health(config, state, req)? }
-    if config.storage != "local" && req.bearer_hash != "" && (state.checked_registry != now || state.registry.revision == "") { refresh_registry(config, mut state, now)? }
-    if login_access(config, req) { return sign_in_route(config, mut state, req, unpack(req, raw)?, now)? }
-    let who = authenticate(config, mut state.registry, req, now)?
+    // A new session is written on top of the latest registry, as an authenticated change is.
+    // A stranger's made-up code must not cost a read of the shared storage.
+    let opening = req.method == "POST" && req.path == "/auth/token" && config.storage != "local" &&
+        code_issued(state.attempts, json_object(unpack(req, raw)?)?, now)
+    if opening || reads_registry(config, req) { sync_registry(config, mut state, req, now)? }
+    if req.path.starts_with("/oauth/mcp/") { return oauth_route(config, mut state.oauth_hits, req, unpack(req, raw)?, now)? }
+    if req.path.starts_with("/auth/") && (login_access(config, req) || public_route(config, req)) {
+        return sign_in_route(config, mut state, req, unpack(req, raw)?, now)?
+    }
+    if req.method == "POST" && req.path == "/api/pair" && config.sign_in == "pairing" {
+        return pair_route(config, mut state, req, json_object(unpack(req, raw)?)?, now)?
+    }
+    if req.path.starts_with(PREVIEW_PATH) { return preview_route(config, mut state, req, now)? }
+    if !req.path.starts_with("/api/") && !req.path.starts_with("/auth/") { return static_route(config, req)? }
     if req.method == "GET" && req.path == "/api/capabilities" {
         let reply = capabilities(config)
-        if !who.operator && cloud_allowed(config, who.account) {
+        let permitted = if usable(config, state.registry, req.bearer_hash) is .Some(who) {
+            !who.operator && cloud_allowed(config, who.account)
+        } else { false }
+        if permitted {
             let caps = bw.put(body_text(reply.body)?, "cloudProjects", "true")
             caps = bw.put(caps, "cloudWorktreeTransfer", "1")
             caps = bw.put(caps, "cloudCheckout", "true")
@@ -205,13 +273,12 @@ priv fn route(config: Config, mut state: State, req: Request, raw: [u8], now: u6
         }
         return reply
     }
+    let who = authenticate(config, mut state.registry, req, now)?
     let body = unpack(req, raw)?
     if req.path.starts_with("/auth/") {
         if !who.operator { fail problem(403, "Operator bearer required for sign-in.") }
         return sign_in_route(config, mut state, req, body, now)?
     }
     if who.operator && config.sign_in != "pairing" { fail problem(401, "Sign in first.") }
-    if req.path.starts_with("/oauth/mcp/") { return oauth_route(config, mut state.oauth_hits, req, body, now)? }
-    if req.path.starts_with("/api/") { return api_route(config, mut state, req, who, body, now)? }
-    static_route(config, req, who)?
+    api_route(config, mut state, req, who, body, now)?
 }
