@@ -35,7 +35,7 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `memory_scanned(root, cwd, thread, input, policy, approved, secrets)` | The same tool with host-supplied protected values | Fs, Clock, Random |
 | `memory_outcome(root, cwd, thread, input, policy, secrets, place_known)` | The same tool for a host that asks the person itself: a change is saved at once, and one for a named project returns the id of its suggestion in `meta`. Without `place_known`, a read leaves every named project out | Fs, Clock, Random |
 | `memory_change_scope(root, input)` | Scope that an agent's call would change, or `null` for a read or an unknown entry | Fs, Clock |
-| `check_memory_entry(root, cwd, thread, input)` | `null`, or an error when an update or a removal names an entry that the thread cannot change | Fs, Clock |
+| `check_memory_change(root, cwd, thread, input)` | `null`, or an error when an update or a removal names an entry that the thread cannot change, an update has no new content or a new memory names an entry | Fs, Clock |
 | `memory_changes(root, query)` | Newest revisions first with optional scopes, actor, since and limit | Fs, Clock |
 | `import_legacy_memory(root, legacy, remotes, secrets)` | Imported, moved and rejected counts or `null` when already imported or unavailable | Fs, Clock, Random |
 | `move_repo_memory(root, workspace)` | Counts of moved entries and placed remotes | Fs, Clock |
