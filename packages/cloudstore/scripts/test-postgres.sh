@@ -149,6 +149,6 @@ fixture_suite packages/hoststore/postgres_paired_tests.blood 14
 fixture_suite packages/hoststore/postgres_race_tests.blood 3
 fixture_suite packages/hoststore/postgres_account_tests.blood 2
 fixture_suite packages/hoststore/postgres_selection_tests.blood 1
-fixture_suite packages/hoststore/scratchpad_postgres_tests.blood 5
+fixture_suite packages/hoststore/scratchpad_postgres_tests.blood 6
 fixture_suite packages/hoststore/scratchpad_race_tests.blood 3
 fixture_suite apps/server/postgres_fixture_tests.blood 1

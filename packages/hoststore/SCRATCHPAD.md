@@ -24,8 +24,10 @@ alone. The desktop keeps its current profile and scratchpad routing.
 
 `store.import_scratchpad(folder)?` imports the `scratchpad.json` of an older
 profile folder once. It returns the pad and entry counts, or `None` if the
-account has ever saved a scratchpad. The file stays unchanged. No app calls
-it yet.
+account has ever saved a scratchpad. The file stays unchanged. As in Werk, a
+file with only `pads` or only `entries` is enough and its version is ignored.
+An invalid file is logged and a later start tries it again. No app calls it
+yet.
 
 ## Verification
 
