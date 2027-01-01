@@ -97,18 +97,22 @@ SET password_encryption = 'scram-sha-256';
 CREATE ROLE werk_fixture LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD :'pwd';
 CREATE ROLE "werk.fixture@local.iam" LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD :'pwd';
 CREATE DATABASE werk_cloudstore_fixture;
+CREATE DATABASE werk_hoststore_migration;
 CREATE DATABASE :"hybrid";
-GRANT CONNECT, TEMPORARY ON DATABASE werk_cloudstore_fixture TO werk_fixture;
+GRANT CONNECT, TEMPORARY ON DATABASE werk_cloudstore_fixture, werk_hoststore_migration TO werk_fixture;
 GRANT CONNECT, TEMPORARY, CREATE ON DATABASE :"hybrid" TO "werk.fixture@local.iam";
 ALTER SYSTEM SET ssl = on;
 SELECT pg_reload_conf();
 SQL
-db_exec psql -X -q -w -U postgres -d werk_cloudstore_fixture -v ON_ERROR_STOP=1 <<'SQL'
+# One hoststore test drops and rebuilds indexes, so it has its own database.
+for name in werk_cloudstore_fixture werk_hoststore_migration; do
+db_exec psql -X -q -w -U postgres -d "$name" -v ON_ERROR_STOP=1 <<'SQL'
 CREATE SCHEMA bloodywerk_store_v1 AUTHORIZATION werk_fixture;
 CREATE TABLE public.bloodywerk_fixture (id int PRIMARY KEY);
 INSERT INTO public.bloodywerk_fixture VALUES (17);
 GRANT SELECT ON public.bloodywerk_fixture TO werk_fixture;
 SQL
+done
 db_exec psql -X -q -w -U postgres -d "$hybrid" -v ON_ERROR_STOP=1 <<'SQL'
 CREATE TABLE public.bloodywerk_fixture (id int PRIMARY KEY);
 INSERT INTO public.bloodywerk_fixture VALUES (17);
