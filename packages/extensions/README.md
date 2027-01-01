@@ -1,6 +1,6 @@
 # Extensions
 
-This package implements the 26 Werk mod RPCs, four theme RPCs and two keymap RPCs in Blood 0.0.25. It depends on `bw` and the shared `protocol` schemas. Discovery, validation, UI projection, state, encryption, ZIP framing and DEFLATE run in Blood. No plugin source is evaluated.
+This package implements the 26 Werk mod RPCs, four theme RPCs and two keymap RPCs in Blood 0.0.25. It depends on `bw` and the shared `protocol` schemas. Discovery, validation, UI projection, state, encryption, ZIP framing and DEFLATE run in Blood. The code of a mod never runs in this process. See [Mods with code](#mods-with-code).
 
 ## Host integration
 
@@ -22,6 +22,7 @@ Mods and themes stay under the two supplied directories. The keymap has a separa
 | `root/extensions/config.json` | Optional `{"mods":false}` disables the entire mod namespace. `BLOODYWERK_MODS=0`, `off` or `false` also disables it. The enclosing host can apply its own feature flag before dispatch. |
 | `root/extensions/mods.json` | Versioned atomic state under a sibling advisory lock. It holds groups, installation records, settings, storage, encrypted secrets, UI diagnostics and pending sessions. A corrupt file produces an error without being overwritten. |
 | `root/extensions/exports/` and `root/extensions/imports/` | Uniquely named outgoing bundles and private, short-lived held archives. |
+| `root/extensions/runtime/` | The pinned Node.js for mods with code. It is absent until the first approval of code. |
 | `root/themes/` and `root/icon-themes/` | Theme CSS and file-icon packs. |
 | `keymap.json` and `keymap.schema.json` | User keymap and completion schema in the selected config directory. |
 
@@ -38,6 +39,7 @@ Each example shows the entire `args` value. IDs, tokens and workspace names are 
 | `modsSetEnabled` | `[{"id":"sample","enabled":true}]` | Updated view |
 | `modsSetWorkspaces` | `[{"id":"sample","workspaceIds":["one","two"]}]` | Updated view. `null` allows all, `[]` allows none |
 | `modsApprove` | `["sample",false]` | Record approval. Omitting the second argument requests enablement |
+| `modsApproveCode` | `["sample"]` | Native method. Approve a mod with code, then install Node.js if it is missing |
 | `modsSetGroup` | `[{"id":"sample","groupId":"workspace"}]` | Updated view |
 | `modsSetSettings` | `[{"id":"sample","settings":{"limit":8},"workspaceId":"one"}]` | Updated view. Omit `workspaceId` for global, set a value to `null` to reset |
 | `modsSetSecrets` | `[{"id":"sample","secrets":{"TOKEN":""}}]` | Clear a declared secret or encrypt a nonempty replacement |
@@ -65,7 +67,7 @@ Each example shows the entire `args` value. IDs, tokens and workspace names are 
 
 [Project note](examples/project-note/mod.json) is a complete installation. Put its directory under `root/mods` or a workspace mods directory. For a workspace installation, review `modsList` and call `modsApprove` with `["project-note"]`. Call `modsUiAction` for command `edit` with the workspace in `context`. Present the returned prompt and send the answer to `modsPromptRespond`. Rendering panel `note` reads the saved workspace value. The transport example in `extensions_tests.blood` also exercises export, preview and import.
 
-Werk's original registration callbacks live in executable host modules. This port provides a native JSON declaration for the registrations. Add `ui` and `rpc` objects to `mod.json`, or put both in one adjacent `ui.json` with those two top-level keys. Use one location only. A declared `host` entry is inspectable and distributable as inert source. It cannot activate, even after approval. The upstream JavaScript runtime does not implement these extra native declarations.
+Werk's original registration callbacks live in executable host modules. This port provides a native JSON declaration for the registrations. Add `ui` and `rpc` objects to `mod.json`, or put both in one adjacent `ui.json` with those two top-level keys. Use one location only. The upstream JavaScript runtime does not implement these extra native declarations. A mod that declares `host` uses its code for registrations, and its `ui` and `rpc` declarations are ignored.
 
 A declaration's `rpc` object maps method names to one of the following operations.
 
@@ -136,6 +138,31 @@ For a web link, declare `{"op":"effect","effect":{"kind":"open-link","url":"http
 The desktop shows the highest-priority eligible composer banner and the most urgent thread badge. A banner action returns to the mod review screen and checks the latest contribution before asking for consent. The slot map lists each active mod once per contribution or declared permission.
 
 Register items in display order. An update replaces the matching id, or the matching thread and id for a badge. To remove a pill or banner use `{"id":"env","clear":true}`. For badges, include `threadId`, and omit the id to clear the entire thread. The desktop requests a snapshot immediately after a confirmed batch. During a burst it requests at most one snapshot per 100 ms, keeping later changes pending until the previous read finishes. Reloading a mod, changing its workspace scope, disabling it or pausing mods discards the live updates. Invalid display items and malformed page views are omitted with a warning in review. Unsupported operations and missing capabilities prevent activation. Panels default to the thread surface. Use `"surfaces":["thread","bot"]` to also show one for bot chats. A panel with `"when":"thread"` requires a thread ID to render.
+
+### Mods with code
+
+A mod with a `host` entry has JavaScript or TypeScript code. As in Werk, this code has full access to the computer. The `permissions` list applies to the calls to the host.
+
+**This version contains the runtime and its download. It does not start the code yet.** `CODE_RUNS` is false, so the desktop shows no button for the code and `modsApproveCode` refuses. Nobody downloads Node.js for nothing.
+
+The approval follows Werk's `mod-manager.ts`:
+
+- **Personal folder:** a mod needs no review. Accepting an import approves its mods.
+- **Workspace folder:** a mod needs an approval of its contents. `review_hash.blood` follows `modContentHash`: file names and contents, hidden files, hard links, and the name and target of each link. A change needs a new approval.
+
+There is one difference. Werk contains Node.js, and here it is a download. `modsApproveCode` is the one yes for the first mod with code, also in the personal folder. It approves the mod, leaves it off, and then downloads Node.js. If the download fails, send it again. When Node.js is installed, only Werk's rule applies. JSON mods never need Node.js.
+
+`modsList` gives `codeReady` (Node.js is installed) and `codeRuns` for a mod with code.
+
+`node_release.blood` pins Node.js 24.22.3 for macOS and Linux, on arm64 and x64. Windows has no mods, so it has no pin. The digests come from the official `SHASUMS256.txt`. To change the version, read that file again and change the version and the four digests together.
+
+- The download uses the system curl with HTTPS only. Redirects, proxies from the environment and `.curlrc` are off. The limit is 64 MiB.
+- The SHA-256 of the complete archive is checked before it is decompressed. Then every entry is checked before a file is written. An absolute path, `..`, another root folder, a hard link, a device, a duplicate or a link that points outside is refused.
+- Only the `node` program and its license are installed. npm is not.
+- The files go to a private staging folder. The program must report the pinned version before the folder gets its final name in one step. A failure leaves no partial installation.
+- `verified_node` hashes the installed program again. Each start must use it. A damaged program loses its receipt, and the desktop then offers the download again. An installation also removes the Node.js of an older version. A Node.js from `PATH` is never used.
+
+The tests use a synthetic archive and a loopback server. They do not download Node.js.
 
 ### Static mod documents
 
