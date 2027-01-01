@@ -49,6 +49,12 @@ Paste an API key into a new Anthropic, OpenAI, Google or OpenRouter connection a
 
 On macOS and Linux, open **Appearance and mods → Appearance** to pick a theme and file icon pack. **Light** and **Dark** keep their setting when the computer changes appearance. On macOS, **System** follows the application appearance. A theme that supplies just one color mode temporarily overrides the preference. Other windows read a saved preference when you return to them. A failed save leaves the choice in effect for the current session.
 
+A theme applies as soon as you select it. The host then keeps the choice. If the host refuses, the window shows an error and keeps the theme until it reads the settings again. Opening Customize does not change it. If a color mode cannot be saved and another window changes the saved mode, this window uses the saved mode.
+
+The desktop keeps a private copy of the last color mode and theme in `window-theme.json` in the local profile. The first frame uses this copy. The answers of the host replace it. Smoke and snapshot modes ignore this file.
+
+On macOS, the desktop follows the system events for appearance, reduced motion and increased contrast. It reads a change immediately, also in a window without focus. No event reports VoiceOver, so an active window looks for it every two seconds. With reduced motion, a jump to a message scrolls to it and shows no mark.
+
 **Open themes folder** prepares missing examples. Each theme folder can contain a `theme.css` file with native color overrides. Hex colors, CSS color names, RGB, OKLCH and two-color sRGB mixes are supported. Use `--color-attention-ink` for text and `--color-primary` for artwork. Use `--color-floor-hover` for hover and `--color-selected` for selected controls. A theme can set `color-scheme` to `light` or `dark` to lock the mode. Selected packs reload when you return to a local window. Use **Refresh** to rescan all folders after editing.
 
 File and attachment lists use the selected pack’s static SVGs. Exact filenames take priority over compound extensions and then generic file icons. If an open-folder icon is missing, the closed-folder icon is used. A removed pack falls back to the built-in symbols and can be restored with **Refresh**.
