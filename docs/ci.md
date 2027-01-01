@@ -57,6 +57,7 @@ A selected native test runs once per platform, in its test shard. The parity com
 - The join lists every test file of the revision. If one has no run, or two, it stops with an error, so a lost shard cannot shrink the counts.
 - Records of another revision, platform, compiler or reference input are refused.
 - The two scratchpad tests that need PostgreSQL skip in their shard. Their result comes from the reference job.
+- The seven tests of the supervised PostgreSQL server also skip in their shard. The reference jobs run them and fail if one skips.
 
 `./scripts/parity.sh` still measures one platform alone, on one machine.
 
