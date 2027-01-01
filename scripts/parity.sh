@@ -368,6 +368,7 @@ run_module() {
             set --
             test_isolation=none
             tsx_env=()
+            late=()
             tsx_mount=()
             case "$source" in
                 apps/desktop/test/account-manager.test.ts|apps/desktop/test/window-bounds.test.ts)
@@ -388,8 +389,9 @@ run_module() {
                     ;;
                 packages/host/test/pg-multi-host.test.ts)
                     # The server helper runs only in a separate test process.
+                    # It imports Werk's TypeScript, so it loads after tsx.
                     test_isolation=process
-                    set -- --import "$helpers/postgres-server.mjs"
+                    late=(--import "$helpers/postgres-server.mjs")
                     ;;
                 apps/desktop/test/started-project.test.ts)
                     tsx_env=(TSX_TSCONFIG_PATH=apps/desktop/tsconfig.web.json)
@@ -404,7 +406,7 @@ run_module() {
                     ;;
             esac
             run_reference "$profile" "$source" "$@" --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
-                --import tsx --import ./packages/host/raw-loader.mjs --test --test-timeout=30000 \
+                --import tsx --import ./packages/host/raw-loader.mjs ${late[@]+"${late[@]}"} --test --test-timeout=30000 \
                 "--test-isolation=$test_isolation" --test-reporter=tap "--test-name-pattern=$pattern" "$source" \
                 < /dev/null > "$profile/result.tap" 2> "$profile/diagnostics" || result=$?
             # Node inspects its standard descriptors on startup. Keep them
@@ -497,6 +499,21 @@ native_exit=0
 check_checkout
 if [ "$mode" = reference ]; then
     "$tmp/pairwerk" save-native "$platform" "$revision" "$tmp/run/native.json" none "$records/native-database.json"
+    # No pair selects these seven tests, and a container cannot run them.
+    # Only this job has the server programs, so they must run and pass here.
+    if [ -n "${BLOODYWERK_HOSTSTORE_EMBEDDED_BIN:-}" ]; then
+        supervised_exit=0
+        ./scripts/build-queue.sh ./scripts/test-native.sh packages/hoststore/postgres_supervised_tests.blood \
+            --engine native --timeout 180 > "$tmp/supervised.log" 2>&1 || supervised_exit=$?
+        cat "$tmp/supervised.log"
+        if [ "$supervised_exit" != 0 ] ||
+            ! grep -Eq '(^| )executed=7 passed=7 failed=0 skipped=0 refused=0( |$)' "$tmp/supervised.log"; then
+            echo 'All 7 tests of the supervised PostgreSQL server must run and pass.' >&2
+            native_exit=2
+        fi
+    else
+        echo 'No PostgreSQL 17 server programs. The supervised server tests did not run.' >&2
+    fi
     if [ "$native_exit" != 0 ] || [ "$reference_exit" != 0 ]; then
         echo 'A reference file or a database test failed. See the records above.' >&2
         exit 2
