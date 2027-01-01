@@ -24,7 +24,7 @@ In a saved conversation, `/btw QUESTION` asks the selected model a side question
 ./werk mcp set-secret MY_MCP_TOKEN
 ```
 
-`mcp add NAME URL` registers a remote server. Use `mcp add NAME /absolute/command -- ARG ...` for a local server. Register only trusted commands. `mcp sign-in NAME` requests OAuth through the host. `mcp set-secret NAME` requires a terminal for hidden input and a working OS keyring. It sends the secret only to the credential operation. Keep secrets out of command arguments and prompts.
+`mcp add NAME URL` registers a remote server. Use `mcp add NAME /absolute/command -- ARG ...` for a local server. Register only trusted commands. `mcp sign-in NAME` requests OAuth through the host. `mcp set-secret NAME` requires a terminal for hidden input and saves the value in `settings/auth.json` of the profile, as Werk does. It sends the secret only to the credential operation. Keep secrets out of command arguments and prompts.
 
 On a supported terminal the message prompt offers arrow-key editing, Home and End, Up and Down to recall messages, and bracketed paste. Ctrl-C clears the prompt or asks a running turn to stop. Press it again at the prompt to leave. Message history lives only for this chat and is limited to 100 entries and 128 KiB. Card answers and hidden credential prompts stay out of it. On a redirected terminal, `TERM=dumb` or a system without pollable terminal input the CLI uses plain line input.
 
