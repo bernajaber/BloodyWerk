@@ -16,11 +16,9 @@ Use a private application directory outside the checkout, and supply the actual 
 
 A subagent's history is at `root/agents/<thread>/<agent>.json.gz`, next to a private `<agent>.host` checkpoint. `save_agent_record` writes the compressed form, as Werk does. Every reader tries `.json.gz` first and then the `.json` that an earlier version saved. A damaged compressed file falls back to the plain one, and a link is refused.
 
-- `optimize_agent_records(root)` compresses the plain files. It takes the state lock for one record at a time, reads each copy back and only then removes the original. It never replaces a readable compressed history, and it leaves damaged, linked and unknown files.
+- `optimize_agent_records(root)` compresses the plain files. It takes the state lock for one record at a time, reads each copy back and only then removes the original. As in Werk, the plain file replaces a compressed file with the same name.
 - `fork_agent_records(root, source, target, events)` copies the histories that a fork refers to, up to the last turn that the fork contains.
 - `remove_agent_records(root, ids)` removes both forms after the deletion is committed.
-
-An earlier version of BloodyWerk does not find a compressed history. It shows none and cannot resume that subagent.
 
 ## Wire reference
 
