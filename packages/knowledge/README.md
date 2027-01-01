@@ -33,7 +33,8 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `recall(root, cwd, thread, request_json)` | `{text, entries, last}` | Fs, Clock |
 | `memory(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Clock, Random |
 | `memory_scanned(root, cwd, thread, input, policy, approved, secrets)` | The same tool with host-supplied protected values | Fs, Clock, Random |
-| `memory_outcome(root, cwd, thread, input, policy, secrets)` | The same tool for a host that asks the person itself: a change is saved at once, and one for a named project returns the id of its suggestion in `meta` | Fs, Clock, Random |
+| `memory_outcome(root, cwd, thread, input, policy, secrets, place_known)` | The same tool for a host that asks the person itself: a change is saved at once, and one for a named project returns the id of its suggestion in `meta`. Without `place_known`, a read leaves every named project out | Fs, Clock, Random |
+| `memory_change_scope(root, input)` | Scope that an agent's call would change, or `null` for a read or an unknown entry | Fs, Clock |
 | `memory_changes(root, query)` | Newest revisions first with optional scopes, actor, since and limit | Fs, Clock |
 | `import_legacy_memory(root, legacy, remotes, secrets)` | Imported, moved and rejected counts or `null` when already imported or unavailable | Fs, Clock, Random |
 | `move_repo_memory(root, workspace)` | Counts of moved entries and placed remotes | Fs, Clock |
@@ -50,7 +51,6 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `changes_named_project(root, cwd, thread, input)` | Whether a tool call changes the memory of the named project, which has its own approval | Fs, Clock |
 | `involves_named_project(root, input)` | Whether the recorded named projects can matter to a memory tool call | Fs, Clock |
 | `recorded_group(root, cwd, thread)` | The named project that memory last recorded for a conversation, or an empty string | Fs, Clock |
-| `memory_target(root, cwd, thread, input)` | The scope that a memory tool call changes, or `null` | Fs, Clock |
 | `suggests_named_project(root, id)` | Whether a suggestion is for a named project's memory | Fs, Clock |
 | `thread_memory_context(root, cwd, thread)` | Rendered index including the thread's current named group | Fs, Clock |
 | `named_memory(root, cwd, thread, input, policy, ask_first, secrets)` | Group write result with approval decision, output and optional card id | Fs, Clock, Random |
@@ -90,7 +90,7 @@ Local `memory` calls record reads for a topic open or a search with a query, inc
 
 ### Named projects
 
-For a host with its own workspace index, pass `projectsOn`, a `projects` array with ids, `memoryOff` and groups, and a `threads` array with ids, `projectId` and optional `workspaceGroupId` or `worktreeId`. Groups carry `id`, `name` and `worktreeIds`. Pass the live workspace to `follow_named_projects` before a prompt, a recall that `recall_matters` reports, a memory tool call, the list of suggestions and an answer to a card. Membership is then the current one in each of them, as in Werk. Before the first turn of a conversation has a record, `recall` takes its `place` with `projectId` and `groupId`. When the workspace cannot be read, pass `placeUnknown`: recall then leaves every named project out. Worktree membership takes priority. The current group and name apply to context, searches, new writes, learned rows and stale checks. Missing threads lose group access.
+For a host with its own workspace index, pass `projectsOn`, a `projects` array with ids, `memoryOff` and groups, and a `threads` array with ids, `projectId` and optional `workspaceGroupId` or `worktreeId`. Groups carry `id`, `name` and `worktreeIds`. Pass the live workspace to `follow_named_projects` before a prompt, a recall that `recall_matters` reports, a memory tool call, the list of suggestions and an answer to a card. Membership is then the current one in each of them, as in Werk. Before the first turn of a conversation has a record, `recall` takes its `place` with `projectId` and `groupId`. When the workspace cannot be read, pass `placeUnknown` to `recall`, a false `place_known` to `memory_outcome` and no `groupId` to `session_context`: each then leaves every named project out. Worktree membership takes priority. The current group and name apply to context, searches, new writes, learned rows and stale checks. Missing threads lose group access.
 
 Setting `memoryOff` on a workspace hides its context and disables thread tools, observations and model-assisted watch for that workspace. Re-enabling memory restores access to existing entries. Settings and manual management calls remain available. Turning off `projectsOn` alone leaves ordinary workspace and user memory available.
 
