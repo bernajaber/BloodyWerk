@@ -110,6 +110,7 @@ run "pairing_has_one_private_writer_and_a_loopback_backend" {
         "healthz?verbose=1", ".signIn == \"pairing\"", ".storage == \"local\"", "BindsTo=bloodywerk.service",
         "fetch_secret 'operator' '3'", "listen 8443 ssl", "ssl_protocols TLSv1.2 TLSv1.3",
         "proxy_pass http://127.0.0.1:4317", "proxy_set_header Authorization $http_authorization",
+        "proxy_set_header X-Forwarded-For $remote_addr;",
         "access_log off", "proxy_buffering off", "proxy_read_timeout 90s", "docker stop --time 30 bloodywerk",
       ] : strcontains(google_compute_instance.server[0].metadata_startup_script, text)
     ])

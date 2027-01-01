@@ -79,9 +79,11 @@ The table gives suffixes for `BLOODYWERK_`. Empty values fall through to `N8N_WE
 
 Keep `WEB_DIR`, `FOLDERS` and `DATA_DIR` separate. The server rejects overlap and bearer files under web content, workspace folders or `DATA_DIR/server`. Keep secret files outside all three trees, readable only by the service account. Use a fresh service home with no personal CLI credentials or project configuration. The service cannot isolate untrusted tenants from the privileges of its OS user.
 
+`/oauth/mcp/*` counts its limit of 30 requests a minute by the last entry of `X-Forwarded-For`, as Werk does. When the header is absent or its last entry is empty, the direct address counts. A proxy must append its entry to the same header line or replace the header, because the server refuses a repeated header. A proxy that passes the header on unchanged, or a caller that reaches the listener directly, can name any address and get past the limit. Each exchange holds up the other requests until the provider answers, so such a caller can slow the whole server.
+
 One optional setting requires the exact name below and defaults to off.
 
-- `BLOODYWERK_TRUST_PROXY_CLIENT_IP=1` gives each client a separate rolling rate limit for MCP OAuth and Google sign-in. Only enable it behind the explicitly configured private TLS proxy when the proxy appends the direct client's numeric address to `X-Forwarded-For` on every request and no client can reach the listener directly. The server considers only the final address. Missing or malformed entries share one limit. The server keeps short-lived address hashes in memory and never accepts a forwarded identity.
+- `BLOODYWERK_TRUST_PROXY_CLIENT_IP=1` gives each client a separate rolling rate limit for Google sign-in. Only enable it behind the explicitly configured private TLS proxy when the proxy appends the direct client's numeric address to `X-Forwarded-For` on every request and no client can reach the listener directly. The server considers only the final address. Missing or malformed entries share one limit. The server keeps short-lived address hashes in memory and never accepts a forwarded identity.
 
 ## Authentication and TLS
 
