@@ -88,7 +88,7 @@ For an existing push transport, keep one `event_streams()` value per connection.
 
 `takePendingMcpInstall` takes `[]` and claims the latest queued `{"name":"…","url":"…"}` once, returning `null` when empty. Pass an install link as a quoted desktop argument, for example `BloodyWerk -- 'werk://mcp/install?name=docs&url=https%3A%2F%2Fdocs.example.invalid%2Fmcp'`. Legacy `loop://mcp/install` links also work. A missing or blank name defaults to a slug derived from the hostname.
 
-The first valid link in each launch opens a proposed HTTP server in the library. A second link-only launch can pass the proposal to an open window in the same profile. The window keeps an active manual edit or confirmation in place until the user finishes it. Review the full address and choose **Review installation** to continue. Receiving a link never installs a server, connects to it or grants tools. Enter secrets separately and keep them out of launch arguments.
+The first valid link in each launch opens a proposed HTTP server in the library. When a window of the same profile is already open, a later launch passes the proposal to it and quits. The window keeps an active manual edit or confirmation in place until the user finishes it. Review the full address and choose **Review installation** to continue. Receiving a link never installs a server, connects to it or grants tools. Enter secrets separately and keep them out of launch arguments.
 
 ## Configuration and permissions
 
