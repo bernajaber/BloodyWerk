@@ -43,6 +43,8 @@ These are the argument arrays for the 43 local Git channels. A trailing `?` deno
 | `pushChanges`, `pullChanges` | `[checkout, paths]` | GitState |
 | `watchCheckout`, `unwatchCheckout` | `[checkout]`, `[]` | null |
 
+A long-lived host calls `git_records(folders)` once and compares `record_stamp(records)`. The stamp covers the index, HEAD, the configuration and the refs, and needs no Git process.
+
 A thread's default diff compares HEAD with disk and can exclude other threads' edits. Outside Git the baseline is empty. A Place requires a stage or scope. Single-file stages are `staged`, `unstaged` and `branch`. A branch diff needs a base. Batch scope is `{"stage":"branch","base":"main","head":"<full commit SHA>"}`, with optional `head` to pin a review. Branch logs show the latest 50 commits. Base selection considers an explicit ref, a supplied remote target, the branch's creation reflog and the default branch. Branch files reflect committed changes while aggregate lines include local changes.
 
 The host ignores paths outside the project when grouping `stagePaths` and `unstagePaths` requests. Direct provider calls require every path to belong to the checkout. Both routes validate the complete selection before touching the index.

@@ -1,0 +1,156 @@
+/// The folder and checkout watches of one window. The `watchFiles` and
+/// `watchCheckout` calls of a short worker keep their state in a file and are
+/// polled. This host stays open, so it reports changes with Werk's times.
+/// Adapted from Werk host/file-watch.ts (Apache-2.0).
+namespace host
+
+// The observer compares two looks at the folders. A large project rests for
+// longer, so that looking takes at most about a twentieth of the time.
+priv const LIVE_LOOK: u64 = 250
+priv const LIVE_REST: u64 = 20
+
+pub struct LiveWatch {
+    priv root: str
+    priv tree: files.FolderObserver
+    priv checkout: files.FolderObserver
+    // The call that started each watch, or zero. Its events carry the number.
+    priv tree_call: u64 = 0
+    priv checkout_call: u64 = 0
+    priv generation: u64 = 0
+    priv records: gitops.GitRecords
+    priv stamp: str = ""
+    priv look_at: u64 = 0
+}
+
+pub fn live_watch(root: str) -> LiveWatch {
+    LiveWatch { root: root.clone(), tree: files.folder_observer(), checkout: files.folder_observer(),
+        records: gitops.no_records() }
+}
+
+pub fn close_live_watch(move watch: LiveWatch) needs { Services } {
+    let LiveWatch { tree, checkout, .. } = move watch
+    files.close_folder_observer(move tree)
+    files.close_folder_observer(move checkout)
+}
+
+priv fn live_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn live_mounts(root: str, at: str) -> Vec<files.WatchFolder> needs { Services } fails { Problem } {
+    let roots: Vec<files.WatchFolder> = []
+    for row in bw.items(unwrap(workspace.watched_folders(root, at))?) {
+        roots.push(files.WatchFolder { cwd: bw.text(row, "path"), name: bw.text(row, "name") })
+    }
+    roots
+}
+
+priv fn stop_checkout(mut watch: LiveWatch) needs { Services } {
+    files.stop_observing(mut watch.checkout)
+    watch.checkout_call = 0
+    watch.records = gitops.no_records()
+}
+
+priv fn start_checkout(mut watch: LiveWatch, at: str, id: u64) needs { Services } fails { Problem } {
+    stop_checkout(mut watch)
+    let roots = live_mounts(watch.root, at)?
+    let folders: Vec<str> = []
+    for root in roots { if std.sys.Fs.exists(root.cwd) ?? false { folders.push(root.cwd.clone()) } }
+    match files.observe_folders(mut watch.checkout, roots) {
+        .Err(message) => { fail problem(message) }
+        .Ok(generation) => { watch.generation = generation }
+    }
+    if watch.generation == 0 { return }
+    watch.records = gitops.git_records(folders)
+    watch.stamp = gitops.record_stamp(watch.records)
+    watch.checkout_call = id
+}
+
+priv fn start_tree(mut watch: LiveWatch, cwd: str, scope: str, id: u64) needs { Services } fails { Problem } {
+    files.stop_observing(mut watch.tree)
+    watch.tree_call = 0
+    let roots: Vec<files.WatchFolder> = []
+    if scope.is_empty() { roots = live_mounts(watch.root, "null")? }
+    else {
+        match files.watch_folder(cwd, scope) {
+            .Err(message) => { fail problem(message) }
+            .Ok(folder) => { roots.push(folder.clone()) }
+        }
+    }
+    match files.observe_folders(mut watch.tree, roots) {
+        .Err(message) => { fail problem(message) }
+        .Ok(_) => { watch.tree_call = id }
+    }
+}
+
+priv fn live_request(mut watch: LiveWatch, line: str, id: u64) needs { Services } fails { Problem } {
+    let args = bw.items(bw.raw(line, "args"))
+    let name = bw.text(line, "method")
+    let count: u64 = if name == "watchFiles" || name == "watchCheckout" { 1 } else { 0 }
+    if args.len() != count { fail problem("Invalid watch arguments.") }
+    if name == "unwatchFiles" {
+        files.stop_observing(mut watch.tree)
+        watch.tree_call = 0
+    } else if name == "unwatchCheckout" { stop_checkout(mut watch) }
+    else if name == "watchCheckout" { start_checkout(mut watch, args[0], id)? }
+    else if name == "watchFiles" {
+        let cwd = bw.text(line, "cwd")
+        if !bw.local_path(cwd) || !args[0].starts_with("\"") { fail problem("Invalid watch arguments.") }
+        start_tree(mut watch, cwd, bw.unquote(args[0]), id)?
+    } else { fail problem("Unknown method") }
+}
+
+/// Answer one `{id,cwd,method,args}` call with `{id,reply}`.
+pub fn live_call(mut watch: LiveWatch, line: str) -> str needs { Services } {
+    let valid = line.trim_start_view().starts_with("{") && bw.unique_json(line)
+    let id = if valid { bw.num(line, "id") } else { 0 }
+    let reply = {
+        let done = try {
+            if id == 0 || !bw.raw(line, "args").starts_with("[") { fail problem("Invalid watch request.") }
+            live_request(mut watch, line, id)?
+        }
+        match done { .Ok(_) => bw.ok("null"), .Err(Problem { message }) => bw.err(message) }
+    }
+    "{\"id\":$id,\"reply\":$reply}"
+}
+
+priv fn live_event(id: u64, name: str, value: str) -> str {
+    "{\"id\":$id,\"event\":${bw.q(name)},\"value\":$value}"
+}
+
+/// Look at the folders when it is time, and return the events that are due.
+pub fn live_events(mut watch: LiveWatch) -> Vec<str> needs { Services } {
+    let out: Vec<str> = []
+    let start = live_ms()
+    let due = start >= watch.look_at
+    let tree = files.observer_changes(mut watch.tree, due || files.observer_ready(watch.tree))
+    if tree.failed {
+        out.push(live_event(watch.tree_call, "filesChanged", "{\"failed\":true}"))
+        watch.tree_call = 0
+    } else if !tree.dirs.is_empty() {
+        out.push(live_event(watch.tree_call, "filesChanged", "{\"dirs\":${std.json.encode(tree.dirs)}}"))
+    }
+    if due && watch.checkout_call != 0 {
+        let stamp = gitops.record_stamp(watch.records)
+        if stamp != watch.stamp {
+            watch.stamp = stamp
+            files.checkout_changed(mut watch.checkout, watch.generation)
+        }
+    }
+    let git = files.observer_changes(mut watch.checkout, due || files.observer_ready(watch.checkout))
+    // As in Werk, a checkout watch that fails stops quietly.
+    if git.failed { stop_checkout(mut watch) }
+    else if git.checkout { out.push(live_event(watch.checkout_call, "checkoutChanged", "null")) }
+    if due {
+        let end = live_ms()
+        watch.look_at = end + std.num.max<u64>(LIVE_LOOK, end.saturating_sub(start) * LIVE_REST)
+    }
+    out
+}
+
+/// Milliseconds until `live_events` has work, or none without a watch.
+pub fn live_wait(watch: LiveWatch) -> Option<u64> needs { std.sys.Clock } {
+    let next: Option<u64> = .None
+    if watch.tree_call != 0 || watch.checkout_call != 0 { next = .Some(watch.look_at.saturating_sub(live_ms())) }
+    if files.observer_wait(watch.tree) is .Some(at) { next = .Some(std.num.min<u64>(next ?? std.u64.MAX, at)) }
+    if files.observer_wait(watch.checkout) is .Some(at) { next = .Some(std.num.min<u64>(next ?? std.u64.MAX, at)) }
+    next
+}
