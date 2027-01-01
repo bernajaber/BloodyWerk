@@ -38,7 +38,7 @@ priv fn recall_drain(mut s: State, mut jobs: Vec<Process>, worker: Worker)
 }
 
 /// A thread has already finished one synthetic turn. The host reads these
-/// records from a new test directory. No observer, model or live service runs.
+/// records from a new test directory. No observer or live service runs.
 priv fn recall_seed(root: str, project: str, thread: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let now = bw.now()
     let source = "thread:$thread"
@@ -51,6 +51,81 @@ priv fn recall_seed(root: str, project: str, thread: str) needs { std.sys.Fs, st
     let store = "{\"version\":2,\"entries\":[$entry],\"history\":[$history],\"threads\":[$observed],\"proposals\":[$first,$second]}"
     std.sys.Fs.make_dir_all("$root/state/knowledge")?
     std.sys.write_text("$root/state/knowledge/memory.json", store)?
+}
+
+/// Tidying and discovery ask the connected model. This one runs on loopback
+/// and repeats one answer. Returns the requests that it received.
+priv fn recall_drain_model(mut s: State, mut jobs: Vec<Process>, worker: Worker, listener: std.os.Fd, answer: str) -> Vec<str>
+    needs { VerifyServices, std.r#test.Asserts } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    let message = "{\"role\":\"assistant\",\"content\":${bw.q(answer)}}"
+    let body = "{\"choices\":[{\"message\":$message,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}"
+    let received: Vec<str> = []
+    while pending(s) && std.sys.Clock.now() < deadline {
+        verify_step(mut s, mut jobs, worker)
+        let client = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => continue }
+        defer std.sys.Net.close_quiet(move client)
+        received.push(fixture_request(client, deadline)?)
+        std.sys.Net.set_nonblocking(client, false)?
+        std.sys.Net.send(client, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+    }
+    std.r#test.assert_msg(!pending(s) && s.error.is_empty(), "Memory model request failed · ${s.error}")
+    assert s.recall_panel.write.is_none() && s.recall_panel.waiting.is_empty()
+    received
+}
+
+priv fn recall_host_value(worker: Worker, folder: str, method: str, args: str) -> str
+    needs { VerifyServices, std.r#test.Asserts } fails { std.sys.IoError } {
+    let child = launch(worker, Request { purpose: .Change, method: method.clone(), args: args.clone(), cwd: folder.clone() })?
+    let reply = reply_body(child.close()?)
+    std.r#test.assert_msg(bw.flag(reply, "ok"), "$method failed · $reply")
+    bw.raw(reply, "value")
+}
+
+/// Connect the loopback model and give the thread one finished turn.
+priv fn recall_connect(worker: Worker, folder: str, thread: str, port: u16)
+    needs { VerifyServices, std.r#test.Asserts } fails { std.sys.IoError } {
+    let _ = recall_host_value(worker, folder, "updateSettings", r#"[{"featureFlags":{"projects":true}}]"#)?
+    let access = "{\"name\":\"Local\",\"providerId\":\"custom\",\"adapter\":\"openai-compatible\",\"baseURL\":\"http://127.0.0.1:$port/v1\"}"
+    let saved = recall_host_value(worker, folder, "addCredential", "[$access]")?
+    let credential = bw.raw(bw.at(bw.raw(saved, "credentials"), 0), "id")
+    let model = "{\"kind\":\"custom\",\"name\":\"Local\",\"modelId\":\"local\",\"credentialId\":$credential,\"contextWindow\":200000}"
+    let _ = recall_host_value(worker, folder, "addModels", "[[$model]]")?
+    let said = "We use pnpm for release builds.\nWe require reviews on all releases."
+    let events = "[{\"type\":\"turn.started\",\"text\":${bw.q(said)}},{\"type\":\"assistant.delta\",\"text\":\"Agreed.\"},{\"type\":\"turn.finished\",\"status\":\"completed\"}]"
+    let _ = recall_host_value(worker, folder, "appendEvents", "[${bw.q(thread)},$events]")?
+}
+
+test "Recall gives a long model request its own slot and never starts two of them" {
+    let s = recall_fixture()
+    recall_test_place(mut s, recall_group("p", "alpha"))
+    recall_event(mut s, .Discover)
+    let review = recall_take(mut s, "discoverProjectMemory")
+    assert recall_long_request(review) && worker_command(Worker { program: "/bin/cat" }, review).timeout_ns == .Some(900_000_000_000)
+    let tidy = Request { purpose: .RecallPanel, method: "memoryCleanup", args: "[\"p\"]", cwd: "/" }
+    assert recall_long_request(tidy) && recall_shutdown_request(tidy).is_none()
+    let .Some(stop) = recall_shutdown_request(review) else {
+        std.r#test.assert_msg(false, "A running review needs a stop request.")
+        return
+    }
+    assert stop.method == "cancelProjectDiscovery" && stop.args == review.args && stop.cwd == review.cwd
+    assert !recall_long_request(Request { purpose: .RecallPanel, method: "memoryFind", args: "[]", cwd: "/" })
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("/bin/cat")
+        cmd.env = .Some([])
+        let worker = Worker { program: "/bin/cat", env: .Some([]) }
+        let jobs = Vec.new_linear<Process>()
+        defer shutdown(move jobs, worker)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        jobs.push_linear(Process { request: move review, child: move child })
+        let second: Vec<Request> = [tidy]
+        assert start_jobs(mut jobs, mut second, worker).is_empty()
+        assert jobs.len() == 1 && second.len() == 1
+        let other: Vec<Request> = [Request { purpose: .Workspace, method: "getWorkspace", args: "[]", cwd: "/" }]
+        assert start_jobs(mut jobs, mut other, worker).is_empty()
+        assert jobs.len() == 2 && other.is_empty()
+    }
 }
 
 test "Recall isolated native CLI round trip covers learning, proposals, editing, history, search and discovery" {
@@ -171,8 +246,14 @@ test "Recall isolated native CLI round trip covers learning, proposals, editing,
         recall_event(mut s, .Places)
         recall_event(mut s, .Place(recall_group(project, "alpha")))
         recall_drain(mut s, mut jobs, worker)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        recall_connect(worker, folder, thread, std.sys.Net.local_port(listener)?)?
+        let facts = r#"{"facts":[{"text":"We use pnpm for release builds.","thread":"t1","reversedBy":""},{"text":"We require reviews on all releases.","thread":"t1","reversedBy":""}],"reversed":[]}"#
         recall_event(mut s, .Discover)
-        recall_drain(mut s, mut jobs, worker)
+        let asked = recall_drain_model(mut s, mut jobs, worker, listener, facts)?
+        assert asked.len() == 1 && asked[0].contains("We use pnpm for release builds.")
         assert s.recall_panel.candidates.len() == 2 && s.recall_panel.selected.len() == 2
         recall_event(mut s, .Select(bw.text(s.recall_panel.candidates[1], "id")))
         recall_event(mut s, .SaveSelection)
@@ -180,13 +261,13 @@ test "Recall isolated native CLI round trip covers learning, proposals, editing,
         recall_drain(mut s, mut jobs, worker)
         assert s.recall_panel.entries.len() == 1 && s.notice.contains("1 dismissed")
         recall_event(mut s, .Discover)
-        recall_drain(mut s, mut jobs, worker)
+        let _ = recall_drain_model(mut s, mut jobs, worker, listener, facts)?
         assert s.recall_panel.candidates.is_empty()
         recall_event(mut s, .Back)
         recall_drain(mut s, mut jobs, worker)
         recall_event(mut s, .Tidy)
         recall_test_confirm(mut s, .Tidy)
-        recall_drain(mut s, mut jobs, worker)
+        let _ = recall_drain_model(mut s, mut jobs, worker, listener, "NONE")?
         assert s.notice.contains("Checked 1") && s.thread_id == thread && s.project_id == project
     }
 }
