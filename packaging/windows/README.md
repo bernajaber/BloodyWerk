@@ -66,11 +66,10 @@ and makes no permanent PATH changes.
   is `%USERPROFILE%\.bloodywerk`. A custom `BLOODYWERK_HOME` must be a
   private local directory with suitable inherited NTFS permissions.
 - Provider API keys are saved in `settings\auth.json` in the profile, in clear
-  text as in Werk. MCP secrets, account sign-in and subscription sign-in are
-  unavailable.
-  Configure a local model endpoint or provide a model provider's documented
-  environment variable to the process. Do not put credentials in arguments,
-  configuration files or a shared profile. HTTP uses the system
+  text as in Werk. Add a provider in the app, use a local model endpoint, or
+  give the process the documented environment variable of the provider. MCP
+  secrets, account sign-in and subscription sign-in are unavailable. Do not put
+  credentials in arguments, in other files or in a shared profile. HTTP uses the system
   `C:\Windows\System32\curl.exe` with an isolated environment and OS TLS
   verification. This preview requires a standard `C:\Windows` installation.
 - `werk.exe --server` accepts `BLOODYWERK_TOKEN` for an existing API service.
