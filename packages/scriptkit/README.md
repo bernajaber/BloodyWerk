@@ -69,9 +69,10 @@ The interpreter walks that tree directly. Values are JSON data with an
 internal marker for `undefined`. Locals are scoped to one invocation.
 Use `state.name` or `state[key]` to save a JSON value for a later invocation
 on the same handle. Assigning `undefined` removes a field. A script can also
-declare a local named `state`. It hides the saved object in its scope and
-never changes it. State stays in
-memory and is limited to 256 KiB, 512 fields and 256 bytes per field name.
+declare a local named `state`. It hides the saved object in its whole block,
+so a use before the declaration is an error. A field of a local cannot be
+assigned, and a local never changes the saved object.
+State stays in memory and is limited to 256 KiB, 512 fields and 256 bytes per field name.
 Uncaught errors and timeouts discard the invocation's state changes.
 Changing the account root, project directory, thread, policy or review
 flag clears the object. An empty thread ID also clears it on each call.
@@ -225,8 +226,9 @@ A background script can use simple local declarations, expressions,
 timers can suspend. Each command goes through a fresh permission check.
 Only an inspection or sleep that can run without a new approval can start.
 Requests for `fs.*`, history, session state, catalog tools, nested commands
-and arbitrary callbacks are refused. A foreground wait can wake on a user
-message. A background script waiting on another script keeps waiting.
+and arbitrary callbacks are refused. The name `state` is accepted only
+when the script declares it as a top-level local. A foreground wait can
+wake on a user message. A background script waiting on another script keeps waiting.
 
 The turn retains up to twelve script records with up to four running.
 Each script has an 8 MiB data budget and a 256 KiB result limit. Status
