@@ -41,8 +41,8 @@ request for no OS isolation with `.FilesOnly`. This disables command
 preparation. `local_command_folder` checks that the host reports the
 required backend, validates all current roots and verifies the requested
 working directory. A replacement directory requires a new host binding.
-This preflight never spawns a process. The existing OS launchers retain
-their own command validation and fixed environments.
+This preflight never spawns a process. Commands of the agent take their
+isolation from `AgentShell` instead. See [commands](README.md#commands).
 
 `command_env` filters model key names in a supplied map. `machine_env`
 copies only machine and locale defaults plus explicit values for one

@@ -1,86 +1,128 @@
-/// A process handle never leaves the host's live session. Creating one
-/// uses the exact same descriptor and policy checks as a foreground sh().
+/// A process handle never leaves the host's live session. Foreground
+/// commands, sh() and background jobs all run through one of these.
 namespace sandbox
 
 pub struct CommandFailure { pub message: str }
 
 pub linear struct ScriptProcess {
     priv child: std.sys.IoChild
+    priv note: AgentNote
     priv bytes: std.bytes.Bytes
+    // Set once the output passed KEPT_OUTPUT. bytes then holds its start.
+    priv tail: std.bytes.Bytes
+    priv dropped: u64
     priv eof: bool
+    // The command finished by itself.
+    priv ended: bool
     priv deadline: u64
 }
 
-priv fn launch_script(cmd: std.sys.Command, deadline: u64, feed: Vec<u8> = []) -> ScriptProcess needs { std.sys.Process } fails { Refusal } {
-    let opts = std.sys.SpawnOptions.piped()
-    opts.stderr = .MergeStdout
-    let child = std.sys.spawn_io(cmd, opts) catch {
-        std.sys.IoError { .. } => fail refused("Could not start the OS sandbox. No unsandboxed retry.")
+// The command leads its own process group, so a stop reaches its children.
+priv fn launch_agent(run: AgentRun, deadline: u64) -> ScriptProcess needs { std.sys.Process } fails { Refusal } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: false, detached: true, reset_sigpipe: true
     }
-    if !feed.is_empty() && (try child.write_all(feed.view_of())).is_err() {
-        child.abort()
-        fail refused("Could not start the OS sandbox. No unsandboxed retry.")
+    let child = std.sys.spawn_io(run.cmd, opts) catch {
+        std.sys.IoError { .. } => fail refused(if run.note.linux { LINUX_HELP } else { "Could not start the command." })
     }
-    child.close_stdin()
-    ScriptProcess { child: move child, bytes: std.bytes.Bytes.new(), eof: false, deadline }
+    ScriptProcess { child: move child, note: run.note.clone(), bytes: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new(),
+        dropped: 0, eof: false, ended: false, deadline }
+}
+
+priv fn launch_script(cmd: std.sys.Command, deadline: u64) -> ScriptProcess needs { std.sys.Process } fails { Refusal } {
+    launch_agent(AgentRun { cmd: cmd.clone(), note: AgentNote { utility: true }, timeout_ms: 0 }, deadline)?
 }
 
 pub fn ScriptProcess.close(move process: ScriptProcess) needs { std.sys.Process } {
-    let ScriptProcess { child, .. } = move process
-    child.abort()
+    let ScriptProcess { child, ended, .. } = move process
+    // A command that ended by itself can leave a server running, as in Werk.
+    if ended { let _ = try child.close_exit() } else { child.abort() }
 }
 
-/// Nonblocking service for a small group of concurrent commands. A terminal
-/// report includes the typed status, even when the captured text imitates it.
-pub fn ScriptProcess.advance(mut process: ScriptProcess, wait_ns: u64 = 0, direct_program: str = "",
-    elapsed_ms: u64 = 0, capture_command: bool = false) -> Option<str> needs { std.sys.Clock } {
+priv fn last_bytes(all: std.bytes.Bytes, size: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(all.view_of()[all.len() - std.num.min(size, all.len())..all.len()])
+    out
+}
+
+priv fn ScriptProcess.trim(mut process: ScriptProcess) {
+    if process.dropped == 0 {
+        if process.bytes.len() <= KEPT_OUTPUT { return }
+        process.tail = last_bytes(process.bytes, EDGE_OUTPUT)
+        process.dropped = process.bytes.len() - 2 * EDGE_OUTPUT
+        let head = std.bytes.Bytes.new()
+        head.push_bytes(process.bytes.view_of()[0..EDGE_OUTPUT])
+        process.bytes = move head
+    } else if process.tail.len() > 4 * EDGE_OUTPUT {
+        process.dropped += process.tail.len() - EDGE_OUTPUT
+        process.tail = last_bytes(process.tail, EDGE_OUTPUT)
+    }
+}
+
+priv fn ScriptProcess.text(process: ScriptProcess) -> str {
+    let head = std.text.from_utf8_lossy(process.bytes.view_of())
+    if process.dropped == 0 { return head }
+    let last = last_bytes(process.tail, EDGE_OUTPUT)
+    let dropped = process.dropped + process.tail.len() - last.len()
+    "$head\n\n[... $dropped characters omitted ...]\n\n${std.text.from_utf8_lossy(last.view_of())}"
+}
+
+/// Nonblocking service for a small group of concurrent commands. `direct`
+/// selects the reply of run_command, otherwise the clean one for sh().
+pub fn ScriptProcess.advance(mut process: ScriptProcess, wait_ns: u64 = 0, direct: bool = false,
+    elapsed_ms: u64 = 0, capture_command: bool = false, jobs: bool = true) -> Option<str> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if now >= process.deadline {
-        let stopped = script_report(process.bytes,.Unknown,true,false) catch { Refusal { message } => bw.err(message) }
-        return .Some(stopped)
+        if process.note.utility {
+            return .Some(script_report(process.bytes,.Unknown,true,false) catch { Refusal { message } => bw.err(message) })
+        }
+        let text = for_model(process.text())
+        if direct { return .Some(stopped_result(process.note, text, "timed out", capture_command)) }
+        let (output, clipped) = bounded_script_text(move text)
+        let extra = if clipped { ",\"truncated\":true" } else { "" }
+        return .Some(bw.ok("{\"ok\":false,\"exitCode\":null,\"output\":${bw.q(output)},\"timedOut\":true$extra}"))
     }
     let wait = std.num.min(process.deadline - now, wait_ns)
     for _ in 0..16 {
         if !process.eof {
-            let n = process.child.read_stdout_within(mut process.bytes, wait) catch {
-                std.sys.IoError { kind: .TimedOut, .. } => return .None
-                std.sys.IoError { .. } => return .Some(bw.err("Could not read the sandboxed command output."))
+            let failed = "Could not read the command output."
+            let n = if process.dropped == 0 {
+                process.child.read_stdout_within(mut process.bytes, wait) catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => return .None
+                    std.sys.IoError { .. } => return .Some(bw.err(failed))
+                }
+            } else {
+                process.child.read_stdout_within(mut process.tail, wait) catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => return .None
+                    std.sys.IoError { .. } => return .Some(bw.err(failed))
+                }
             }
-            if process.bytes.len() > HARD_OUTPUT { return .Some(process.result(.Unknown,true,direct_program,elapsed_ms,capture_command)) }
+            if process.note.utility && process.bytes.len() > HARD_OUTPUT {
+                return .Some(script_report(process.bytes,.Unknown,false,true) catch { Refusal { message } => bw.err(message) })
+            }
+            process.trim()
             process.eof = n == 0
             wait = 0
             continue
         }
         let status = process.child.wait_within(std.num.max<u64>(wait,1_000_000)) catch {
             std.sys.IoError { kind: .TimedOut, .. } => return .None
-            std.sys.IoError { .. } => return .Some(bw.err("Could not wait for the sandboxed command."))
+            std.sys.IoError { .. } => return .Some(bw.err("Could not wait for the command."))
         }
-        if status is .Some(exit) {
-            return .Some(process.result(exit,false,direct_program,elapsed_ms,capture_command))
+        let .Some(exit) = status else { return .None }
+        process.ended = !process.note.utility
+        if process.note.utility {
+            return .Some(script_report(process.bytes,exit,false,false) catch { Refusal { message } => bw.err(message) })
         }
-        return .None
+        let text = for_model(process.text())
+        return .Some(if direct {
+            direct_result(process.note, move text, exit, process.dropped > 0, elapsed_ms, capture_command, jobs)
+        } else { script_result(process.note, move text, exit, process.dropped > 0, jobs) })
     }
     .None
 }
 
-// Preserve the ordinary run_command status footer, summary, and clipping
-// while the caller is still waiting. Detached jobs use clean script output.
-priv fn ScriptProcess.result(process: ScriptProcess, status: std.sys.Exit, overflow: bool,
-    program: str, elapsed_ms: u64, capture_command: bool) -> str {
-    if program.is_empty() {
-        return script_report(process.bytes,status,false,overflow) catch { Refusal { message } => bw.err(message) }
-    }
-    try {
-        let result = std.sys.BytesOutput {
-            stdout:process.bytes.view_of()[0..std.num.min(process.bytes.len(),HARD_OUTPUT)].to_vec(),
-            status,truncated:overflow,elapsed_ms
-        }
-        check_launcher(result)?
-        bw.ok(finish_command(result,program,"","",capture_command)?)
-    } catch { Refusal { message } => bw.err(message) }
-}
-
-pub fn ScriptProcess.captured(process: ScriptProcess) -> u64 { process.bytes.len() }
+pub fn ScriptProcess.captured(process: ScriptProcess) -> u64 { process.bytes.len() + process.dropped + process.tail.len() }
 
 // Only complete lines can advance a live read cursor. More bytes may
 // complete a split UTF-8 scalar, erase a redraw or close a terminal escape.
@@ -94,21 +136,19 @@ priv fn pending_output(move raw: str, complete_lines: bool) -> (str,bool) {
 }
 
 pub fn ScriptProcess.output(process: ScriptProcess, complete_lines: bool = false) -> (str,bool) {
-    let end = std.num.min(process.bytes.len(),HARD_OUTPUT)
-    pending_output(std.text.from_utf8_lossy(process.bytes.view_of()[0..end]),complete_lines)
+    pending_output(process.text(),complete_lines)
 }
 
-/// A timeout that hands off to the running turn is only available for
-/// inspections, sleep and approved project commands, which end with the turn.
-/// No single-file change may outlive its caller.
-pub fn start_script_process(input: str, argv: Vec<str>, ctx: FileContext) -> ScriptProcess
-    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random } fails { CommandFailure } {
+/// Start a command that may move to the background at its caller's timeout.
+/// The running turn owns it and stops it when the turn ends. As in Werk, a
+/// job has no other limit.
+pub fn start_script_process(input: str, ctx: FileContext) -> ScriptProcess
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CommandFailure } {
     try {
-        let start = script_launcher(input, argv, ctx, 600000, true)?
-        launch_script(start.cmd, std.sys.Clock.now().saturating_add(600_000_000_000), start.feed)?
+        let run = agent_run(input, ctx)?
+        launch_agent(run, 0xFFFF_FFFF_FFFF_FFFF)?
     } catch {
         Refusal { message } => fail CommandFailure { message },
         std.json.Bad { .. } => fail CommandFailure { message: "Invalid script command arguments" },
-        std.os.Errno { code } => fail CommandFailure { message: bw.text(workspace_error(code), "error") },
     }
 }

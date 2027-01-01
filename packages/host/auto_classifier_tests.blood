@@ -1,0 +1,146 @@
+/// The real classifier against a loopback model and a loopback connector.
+/// Adapted from Werk packages/host/test/auto-gate.test.ts (Apache-2.0).
+namespace host
+
+priv fn auto_answer(decision: str, reason: str = "") -> str {
+    title_reply("{\"decision\":${bw.q(decision)},\"reason\":${bw.q(reason)}}")
+}
+
+priv struct AutoTry {
+    run: Run
+    sent: Vec<str>
+    calls: Vec<str>
+}
+
+/// One call in its own auto thread. The model gives the listed answers.
+priv fn auto_try(h: Home, spec: str, model: std.os.Fd, peer: std.os.Fd, name: str, input: str, replies: Vec<str>, approve: bool = false)
+    -> AutoTry needs { Runtime, std.r#test.Asserts } fails { Problem } {
+    let stop = std.sync.Atomic.new<u32>(0)
+    scope {
+        let service = fork { workflow_server(peer,stop,true) }
+        let fixture = fork { serve(model,replies) }
+        let outcome: Result<Run,Problem> = try {
+            let r = app_live_model(h,spec,"auto")?
+            let found = mcp_prepare(h,r.options,"{}")
+            r.grants = unwrap(found)?
+            app_step(h,mut r,name,input,"")?
+            if approve { app_finish_step(h,mut r)? }
+            r
+        }
+        let sent = fixture.join_ok()
+        stop.store(1,std.sync.Ordering.Release)
+        let calls = service.join_ok()
+        AutoTry { run: outcome?,sent,calls }
+    }
+}
+
+priv fn approval_cards(r: Run) -> u64 {
+    let n: u64 = 0
+    for event in r.turn.events { if bw.text(event,"type") == "approval.request" { n += 1 } }
+    n
+}
+
+test "Auto asks the chosen decision model about commands and connector writes, as Werk words it" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("auto-classifier")?
+            defer tmp.close_quiet()
+            std.sys.Env.Test.set("HOME",tmp.path())
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let model = fixture_listener()?
+            defer std.sys.Net.close_quiet(move model)
+            let peer = fixture_listener()?
+            defer std.sys.Net.close_quiet(move peer)
+            assert bw.save(std.path.join(h.root,"mcp.json"),demo_manifest(std.sys.Net.local_port(peer)?))
+            let (main,other,_) = app_fixture_models(h,std.sys.Net.local_port(model)?)
+            let _ = verified(call("updateSettings","[{\"decisionModelId\":${bw.q(other)}}]",h.root,h.cwd))
+            // Its own saved effort is high. A review always asks for the lowest.
+            let prefs = verified(call("updateModel","[${bw.q(other)},{\"effort\":\"high\"}]",h.root,h.cwd))
+            let saved = bw.items(bw.raw(prefs,"models")).filter { item => bw.text(item,"id") == other }
+            assert saved.len() == 1 && bw.text(saved[0],"effort") == "high"
+
+            let risky = r#"{"command":"rm -rf absent-folder"}"#
+            let passed = auto_try(h,main,model,peer,"run_command",risky,[auto_answer("allow")])?
+            assert approval_cards(passed.run) == 0 && bw.text(app_last(passed.run),"type") == "tool.finished"
+            assert passed.sent.len() == 1
+            let body = request_body(passed.sent[0])
+            assert bw.text(body,"model") == "worker" && bw.num(body,"max_tokens") == 400
+            assert bw.text(body,"reasoning_effort") == "low"
+            check_title_schema(passed.sent[0],"auto_approval_decision",r#"["decision","reason"]"#)
+            let messages = bw.raw(body,"messages")
+            assert bw.text(bw.at(messages,0),"content") == AUTO_SYSTEM.trim()
+            assert bw.text(bw.at(messages,1),"content") == "<action>\nType: shell command (sandboxed inside workspace)\nCommand: rm -rf absent-folder\n</action>"
+            // The fixture's own step has no metered call, so the first import can add it.
+            let rows = bw.items(ledger.rows(h.root,passed.run.turn.id)).filter { row => bw.text(row,"feature") != "agent" }
+            std.r#test.assert_msg(rows.len() == 1 && bw.text(rows[0],"feature") == "auto-approval",core.array(rows))
+
+            let touch = r#"{"command":"touch made"}"#
+            let held = auto_try(h,main,model,peer,"run_command",touch,[auto_answer("ask","Creates a file.\nMore.")])?
+            assert approval_cards(held.run) == 1 && held.run.turn.status == "awaiting-approval"
+            assert bw.text(held.run.turn.action,"reason") == "Creates a file." && !std.sys.Fs.exists("${h.cwd}/made")?
+
+            // Without an answer a command keeps its own rule, a connector asks.
+            let refused = fixture_reply(400,r#"{"error":{"message":"fixture"}}"#)
+            let kept = auto_try(h,main,model,peer,"run_command",touch,[refused.clone()])?
+            assert approval_cards(kept.run) == 0
+            let guarded = auto_try(h,main,model,peer,"run_command",risky,[refused.clone()])?
+            assert approval_cards(guarded.run) == 1 && bw.raw(guarded.run.turn.action,"reason") == "null"
+
+            // An answer without its reason is no answer.
+            for broken in [r#"{"decision":"allow"}"#,r#"{"decision":"allow","reason":7}"#] {
+                let partial = auto_try(h,main,model,peer,"run_command",risky,[title_reply(broken)])?
+                assert approval_cards(partial.run) == 1
+            }
+
+            let remove = r#"{"namespace":"demo","tool":"delete_item","arguments":{"id":"n1"}}"#
+            let done = auto_try(h,main,model,peer,"call_tool",remove,[auto_answer("allow")])?
+            std.r#test.assert_msg(approval_cards(done.run) == 0 && done.calls.len() == 1,app_last(done.run))
+            assert bw.flag(app_last(done.run),"ok") && !done.run.turn.approved
+            let text = bw.text(bw.at(bw.raw(request_body(done.sent[0]),"messages"),1),"content")
+            assert text == "<action>\nType: connected tool call\nServer: demo\nTool: delete_item\nInput: {\"id\":\"n1\"}\n</action>"
+            let asked = auto_try(h,main,model,peer,"call_tool",remove,[auto_answer("ask","Deletes an item.")],true)?
+            assert approval_cards(asked.run) == 1 && asked.calls.len() == 1 && bw.flag(app_last(asked.run),"ok")
+            let failed = auto_try(h,main,model,peer,"call_tool",remove,[refused.clone()])?
+            assert approval_cards(failed.run) == 1 && failed.calls.is_empty()
+
+            // A script asks about its own commands and connector calls too.
+            let code = script_input("await sh('touch made-too'); const r = await call('demo','delete_item',{id:'n2'}); return r")
+            let script = auto_try(h,main,model,peer,"run_script",code,[auto_answer("allow"),auto_answer("allow")])?
+            std.r#test.assert_msg(script.sent.len() == 2 && script.calls.len() == 1,app_last(script.run))
+            assert approval_cards(script.run) == 0 && bw.flag(app_last(script.run),"ok")
+        }
+    }
+}
+
+test "An ephemeral auto run asks its own small model, as Werk does, and has nobody else to ask" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("auto-ephemeral")?
+            defer tmp.close_quiet()
+            std.sys.Env.Test.set("HOME",tmp.path())
+            let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+            let model = fixture_listener()?
+            defer std.sys.Net.close_quiet(move model)
+            let options = bw.put(bw.put(turn_options(std.sys.Net.local_port(model)?,"Go"),"policy","\"auto\""),"ephemeral","true")
+            for (decision,made) in [("allow",true),("ask",false)] {
+                let command = tool_reply("run_command",r#"{"command":"rm -rf absent-folder && touch made"}"#)
+                let (reply,sent) = model_fixture(h,model,options,[command,auto_answer(decision,"Deletes a folder."),text_reply("Done.")])
+                let done = unwrap(reply)?
+                std.r#test.assert_msg(sent.len() == 3 && bw.text(done,"status") == "completed",done)
+                let body = request_body(sent[1])
+                assert body.contains("auto_approval_decision") && bw.text(body,"model") == "local-test"
+                assert std.sys.Fs.exists("${h.cwd}/made")? == made
+                if made { std.sys.Fs.remove("${h.cwd}/made")? }
+                else { assert request_body(sent[2]).contains("Deletes a folder.") || bw.raw(done,"events").contains("Deletes a folder.") }
+            }
+            // A catalog model gives way to the small one of its provider.
+            std.sys.Env.Test.set("OPENAI_API_KEY","sk-synthetic-value")
+            let plain = r#"{"ephemeral":true,"modelSpec":"openai/gpt-5.5"}"#
+            let config = ephemeral_connection(h,plain) ?? "{}"
+            let small = decision_thread_model(h.root,bw.put("{}","modelId",bw.raw(config,"id")),"{}") { _ => .Some(config.clone()) }
+            assert (small ?? DecisionModel {}).model.model_id == "gpt-6-luna"
+        }
+    }
+}
