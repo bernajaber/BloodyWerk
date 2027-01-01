@@ -21,6 +21,8 @@ To search conversations directly, press Command+E on macOS or Control+E on Linux
 
 On macOS, [voice input](../../docs/voice.md) requires activation in Settings and confirmation for each recording. Review the transcript in the composer before sending it.
 
+The packaged app opens `werk://` and `loop://` links. An `import` link downloads a thread from DevHub and shows its preview. An `mcp/install` link fills in a new connection. Each one waits for your confirmation. If the app is already open, a second launch gives the link to the open window. On Linux, a second launch without an option shows the open window. Windows does not register these links yet, and ignores an `import` link.
+
 | Launch option | Behavior |
 | --- | --- |
 | `--project DIR` | Open a local folder. An absolute path also works as a positional argument. |
@@ -31,7 +33,7 @@ On macOS, [voice input](../../docs/voice.md) requires activation in Settings and
 | `--snapshot FILE.png` | Run the smoke check and save the window image. Linux uses an offscreen surface for this option. |
 | `--offscreen-snapshot FILE.png` | Run the same startup check in a headless window and save the result. |
 
-The app opens once for each data folder. A second launch with the same `BLOODYWERK_HOME` says that the app is already open and quits. macOS shows an alert, and the other systems print the message. An MCP install link goes to the open window instead. Copies with different folders run side by side, and `werk` in a terminal keeps working. If the app cannot lock the folder, it prints the reason and quits. Smoke and snapshot modes don't take the folder.
+The app opens once for each data folder. A second launch with the same `BLOODYWERK_HOME` says that the app is already open and quits. macOS shows an alert, and the other systems print the message. On macOS, a launch with a link gives it to the open window without an alert. Copies with different folders run side by side, and `werk` in a terminal keeps working. If the app cannot lock the folder, it prints the reason and quits. Smoke and snapshot modes don't take the folder.
 
 ## Guided setup
 
@@ -120,6 +122,8 @@ From Chat, press **Command+Shift+E** on macOS or **Control+Shift+E** on Linux an
 **Back** returns to the tab you covered, even if you picked a tab in another group. Moving focus between visible panes keeps **Forward** available. The toolbar skips closed tabs and deleted threads. An arrow dims when no destination remains in that direction. Navigation remembers up to 100 places in the current window.
 
 In a split, selecting a file or comparison reuses a clean preview in the target group. Look for the eye icon. To keep a tab while browsing, Command-click on macOS or Control-click on Linux and Windows. You can also right-click its tab and choose **Keep this preview**. Editing a file, adding review notes, pinning a tab or assigning a color protects the document.
+
+On macOS, the back and forward buttons of a mouse operate the same history as the arrows in the title bar. The UI toolkit does not report these buttons on Linux and Windows.
 
 Right-click a tab to pin it or set its color. Pinned tabs appear first. Closing the selected tab returns to the previous tab in its group if it is still open. A second close chooses a neighbor. **W** with Command or Control leaves pinned tabs open. Hiding a terminal tab keeps its shell running. Use **Close terminal** in the terminal panel to end it.
 
