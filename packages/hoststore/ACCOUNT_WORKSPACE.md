@@ -36,6 +36,15 @@ Only the owner may call `append_journal(id,entry)` or `save_thread(id,data)`. A 
 
 The file backend stages both changes under the account lock before publishing a durable intent. The PostgreSQL backend uses one transaction. A rejected edit leaves the previous metadata and conversation available together. After a storage error, reread both before deciding whether an append needs another attempt.
 
+## Recover interrupted turns at startup
+
+Call `server.open_account(store)?` once when a stored host starts. A portable or catalog host also needs the machine ID. A standalone integration can use `account.open_conversations()?`. The result keeps the adapter in `account` and adds recovery.
+
+- Opening releases the leases that this machine ID still holds. They can only come from its previous process. Pass `shared_writer: true` when several processes use one machine ID. A live lease then stays with its holder.
+- A thread with an unfinished journal and no live lease gets `interrupted: true` in its metadata. Its conversation is not changed yet. The journal of a turn that was already saved whole is cleared. A flag that remained on a finished turn is removed.
+- `load(id)` and `event_tail(id,limit)` first close the interrupted turn when this machine owns the thread. During a live lease they return only what is saved and keep the journal. No result is cached, so a released lease is noticed on the next read.
+- `next_check()` gives the time to look again at threads that another holder was still writing. Call `check_leases()` from the shell's loop at that time. Each outcome tells whether the turn was interrupted or had finished. Nothing runs in the background.
+
 ## Leases and journal completion
 
 Call `owns_thread(id)` to check whether this machine is the recorded owner or the row still has no owner. A missing, hidden or unreadable row returns false. Each write checks ownership again.
