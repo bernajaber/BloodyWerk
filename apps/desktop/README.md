@@ -33,7 +33,7 @@ The packaged app opens `werk://` and `loop://` links. An `import` link downloads
 | `--snapshot FILE.png` | Run the smoke check and save the window image. Linux uses an offscreen surface for this option. |
 | `--offscreen-snapshot FILE.png` | Run the same startup check in a headless window and save the result. |
 
-The app opens once for each data folder. A second launch with the same `BLOODYWERK_HOME` says that the app is already open and quits. macOS shows an alert, and the other systems print the message. On macOS, a launch with a link gives it to the open window without an alert. Copies with different folders run side by side, and `werk` in a terminal keeps working. If the app cannot lock the folder, it prints the reason and quits. Smoke and snapshot modes don't take the folder.
+The app opens once for each data folder. A second launch with the same `BLOODYWERK_HOME` says that the app is already open and quits. macOS shows an alert, and the other systems print the message. On macOS, a launch with a link gives it to the open window, and an alert appears only if that window does not take it within a few seconds. Copies with different folders run side by side, and `werk` in a terminal keeps working. If the app cannot lock the folder, it prints the reason and quits. Smoke and snapshot modes don't take the folder.
 
 ## Guided setup
 
@@ -49,6 +49,12 @@ Paste an API key into a new Anthropic, OpenAI, Google or OpenRouter connection a
 
 On macOS and Linux, open **Appearance and mods → Appearance** to pick a theme and file icon pack. **Light** and **Dark** keep their setting when the computer changes appearance. On macOS, **System** follows the application appearance. A theme that supplies just one color mode temporarily overrides the preference. Other windows read a saved preference when you return to them. A failed save leaves the choice in effect for the current session.
 
+A theme applies as soon as you select it. The host then keeps the choice. If the host refuses, the window shows an error and keeps the theme until it reads the settings again. Opening Customize does not change it. If a color mode cannot be saved and another window changes the saved mode, this window uses the saved mode.
+
+The desktop keeps a private copy of the last color mode and theme in `window-theme.json` in the local profile. The first frame uses this copy. The answers of the host replace it. Smoke and snapshot modes ignore this file.
+
+On macOS, the desktop follows the system events for appearance, reduced motion and increased contrast. It reads a change immediately, also in a window without focus. No event reports VoiceOver, so an active window looks for it every two seconds. With reduced motion, a jump to a message scrolls to it and shows no mark.
+
 **Open themes folder** prepares missing examples. Each theme folder can contain a `theme.css` file with native color overrides. Hex colors, CSS color names, RGB, OKLCH and two-color sRGB mixes are supported. Use `--color-attention-ink` for text and `--color-primary` for artwork. Use `--color-floor-hover` for hover and `--color-selected` for selected controls. A theme can set `color-scheme` to `light` or `dark` to lock the mode. Selected packs reload when you return to a local window. Use **Refresh** to rescan all folders after editing.
 
 File and attachment lists use the selected pack’s static SVGs. Exact filenames take priority over compound extensions and then generic file icons. If an open-folder icon is missing, the closed-folder icon is used. A removed pack falls back to the built-in symbols and can be restored with **Refresh**.
@@ -59,7 +65,7 @@ In **Files**, right-click a file or folder. **Copy Tree Path** keeps the workspa
 
 A subagent works under its conversation's approval policy. It can read the workspace and edit files, and it can't run commands or use connected services. Where the conversation would ask before a file change, the subagent asks too. Its card appears in the same conversation with **Asked by a subagent** and the task's name. Parallel subagents ask one at a time. A declined change is not made, and the subagent continues without it. Stopping the conversation also stops a waiting subagent. These cards allow one change at a time and don't offer to save a rule. Subagents stay read-only in read-only conversations, reviews, routines and bot work, and when the `subagentAccess` setting is `read-only`.
 
-An approval that is still open when the app closes ends with its turn. At the next launch the conversation shows the turn as interrupted, the action did not run, and the card can no longer be answered. Queued messages and drafts stay and wait for you. A running turn that a crash cut off is also shown as interrupted.
+If the app is killed during a turn, the worker of that turn can go on. Once it ends, the open app records the turn as interrupted if it has no end. An approval that is still open when the app closes ends with its turn. At the next launch the conversation shows the turn as interrupted, the action did not run, and the card can no longer be answered. Queued messages and drafts stay and wait for you. A running turn that a crash cut off is also shown as interrupted.
 
 When **Browser** covers Chat, a question can appear directly above the browser. Choose **Open chat** to review other requests and approvals. Closing **Usage** returns to the rail page you opened it from. Opening another rail page or switching threads clears that return destination.
 
