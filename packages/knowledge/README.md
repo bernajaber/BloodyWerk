@@ -334,7 +334,7 @@ For a desktop list, supply a `CachedMcpSkills` snapshot bound to the same profil
 
 GitHub inspection can return an `sshFallback` address for display. Switching to it requires a new explicit SSH request. Resolve `global_skill_dirs` again after adding, disabling, refreshing or removing a source. Directory paths can change when a new snapshot is published.
 
-`openSkill` delegates a listed regular `SKILL.md` to macOS `open` or Linux `xdg-open`. On Linux, reveal opens the parent directory. Unsupported platforms and rejected OS requests return errors. Loading a skill never launches a desktop program.
+`openSkill` delegates a listed regular `SKILL.md` to macOS `open`, Linux `xdg-open` or Windows Explorer. On Linux, reveal opens the parent directory. Unsupported platforms and rejected OS requests return errors. Explorer also exits with 1 after it opened a file, so that code is not an error. Loading a skill never launches a desktop program.
 
 For explicit session roots, pass a `SkillSession` with the trusted app, home and project directories. Set `global_enabled` independently of `ephemeral` to select home skills. Use the `LocalSkills` layer for local-only access. The optional `RemoteSkills` service supplies MCP skill summaries, verified instructions, supporting files, live approval policy and cancellation. A local name takes precedence over a remote name. Read usage events with `take_skill_events`.
 
