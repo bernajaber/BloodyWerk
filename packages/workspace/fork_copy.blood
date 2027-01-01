@@ -1,0 +1,196 @@
+/// Copy the files that a fork keeps of its source, as in Werk: the thread
+/// folder, the records of its subagents and what an import brought. The copy
+/// can be large, so it runs without the workspace lock. The cleanup journal
+/// names the new folders first. A fork that does not finish leaves none.
+/// Adapted from Werk host/stores/workspace/thread-files.ts (Apache-2.0).
+namespace workspace
+
+priv const FORK_FOLDERS: [str; 3] = ["threads", "bundles/threads", "agents"]
+
+/// The journal key of the folders of an unfinished fork.
+priv fn fork_key(id: str) -> str { "$id/" }
+
+/// The process that copies holds this lock. It ends with the process.
+priv fn fork_gate(dir: str, id: str) -> str { std.path.join(dir, "fork-$id.lock") }
+
+priv fn data_root(dir: str) -> str fails { Error } {
+    std.path.parent_in(std.path.host_flavor(), dir) catch { NotFound => fail problem("Invalid workspace root.") }
+}
+
+/// Check the request and record the new folders, before anything is copied.
+priv fn reserve_fork(dir: str, id: str, args: Vec<str>) -> str needs { StateIO } fails { Error, std.sys.IoError } {
+    let lock = lock_store(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = load_store(dir)?
+    let index = thread_index(db, identifier(args[0])?)?
+    let turns = int_arg(args[1], 1, 100000, "fork length")?
+    let _ = cut_turns(dir, db.threads[index], turns, false)?
+    let keys = cleanup_keys(dir)?
+    keys.push(fork_key(id))
+    save_synced(cleanup_path(dir), std.json.encode(keys))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    db.threads[index].meta.id.clone()
+}
+
+/// A load removes the folders of each unfinished fork that nobody copies.
+priv fn settle_forks(dir: str) needs { StateIO } {
+    let lock = lock_store(dir) catch { _ => return }
+    defer std.sys.Fs.close_quiet(move lock)
+    let _ = load_store(dir) catch { _ => return }
+}
+
+/// True when nothing of an unfinished fork is left.
+priv fn drop_fork(dir: str, key: str) -> bool needs { std.sys.Fs } {
+    let id = key[0..key.len() - 1].clone()
+    let root = data_root(dir) catch { Error { .. } => return false }
+    let gate = fork_gate(dir, id)
+    let .Some(lease) = (std.sys.Fs.try_lock_path(gate) ?? .None) else { return false }
+    defer {
+        std.sys.Fs.Lock.release(move lease)
+        let _ = unlink_file(gate)
+    }
+    let gone = true
+    for folder in FORK_FOLDERS {
+        let path = bw.path_join(root, "$folder/$id")
+        let info = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue
+            std.sys.IoError { .. } => { gone = false; continue }
+        }
+        if !(info.kind is .Dir) || (try std.sys.Fs.remove_tree(path)).is_err() { gone = false }
+    }
+    gone
+}
+
+/// Browser screenshots, thumbnail caches and the patches of an imported
+/// thread's turns stay behind.
+priv fn fork_leaves(folder: str, below: str) -> bool {
+    if folder == "bundles/threads" { return below == "turns" }
+    if folder != "threads" { return false }
+    if below == "browser" { return true }
+    let parts = below.split("/")
+    parts.len() == 2 && parts[0] == "previews" && parts[1].ends_with(".thumbs")
+}
+
+/// Another writer can replace or remove a file meanwhile. The fork takes the
+/// version that is there. Werk does not flush these copies.
+priv fn copy_fork_file(source: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let input = std.sys.Fs.open(source, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        err => fail err
+    }
+    defer std.sys.Fs.close_quiet(move input)
+    if !(std.sys.Fs.stat_fd(input)?.kind is .File) { return }
+    let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move output)
+    let part = std.bytes.Bytes.new()
+    loop {
+        part.clear()
+        if std.sys.Fs.read_some(input, mut part)? == 0 { break }
+        std.sys.Fs.write_all(output, part.view_of())?
+    }
+}
+
+/// A link stays a link. A relative one gets the absolute path of its target,
+/// as Node's `cp` does.
+priv fn copy_fork_link(folder: str, name: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let to = std.sys.Fs.read_link(std.path.join(folder, name)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        err => fail err
+    }
+    if !bw.local_path(to) && !to.starts_with("/") { to = std.path.normalize(std.path.join(folder, to)) }
+    std.sys.Fs.symlink(to, target)?
+}
+
+priv fn copy_fork_folder(root: str, folder: str, source: str, target: str)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let from = bw.path_join(root, "$folder/$source")
+    let to = bw.path_join(root, "$folder/$target")
+    let .Some(start) = guide_stat(from)? else { return }
+    if !(start.kind is .Dir) { return }
+    private_directory(to)?
+    let waiting: Vec<str> = [""]
+    while !waiting.is_empty() {
+        let below = waiting.pop() catch { _ => break }
+        let here = if below.is_empty() { from.clone() } else { std.path.join(from, below) }
+        let there = if below.is_empty() { to.clone() } else { std.path.join(to, below) }
+        let entries = std.sys.Fs.list(here) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            err => fail err
+        }
+        for entry in entries {
+            let path = if below.is_empty() { entry.name.clone() } else { "$below/${entry.name}" }
+            if fork_leaves(folder, path) { continue }
+            let file = std.path.join(here, entry.name)
+            let copy = std.path.join(there, entry.name)
+            let .Some(info) = guide_stat(file)? else { continue }
+            if info.kind is .Dir {
+                private_directory(copy)?
+                waiting.push(path)
+            } else if info.kind is .Symlink { copy_fork_link(here, entry.name, copy)? }
+            else if info.kind is .File { copy_fork_file(file, copy)? }
+        }
+    }
+}
+
+/// The private state of a subagent names the thread that owns it.
+priv fn owned_agent(state: str, target: str) -> str {
+    if !bw.unique_json(state) || !state.starts_with("{") { return state.clone() }
+    let markers = bw.items(bw.raw(state, "markers"))
+    for i in 0..markers.len() {
+        if bw.keys(markers[i]).contains("agentOwner") { markers[i] = bw.put(markers[i], "agentOwner", bw.q(target)) }
+    }
+    bw.put(bw.put(state, "owner", bw.q(target)), "markers", array(markers))
+}
+
+priv fn save_fork_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = unlink_file(path)
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, text)?
+}
+
+/// A record and its private state are two files. Read the pair again when a
+/// running subagent saved in between.
+priv fn copy_fork_agents(root: str, source: str, target: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    copy_fork_folder(root, "agents", source, target)?
+    let to = bw.path_join(root, "agents/$target")
+    if guide_stat(to)?.is_none() { return }
+    let from = bw.path_join(root, "agents/$source")
+    for entry in std.sys.Fs.list(to)? {
+        let name = std.text.strip_suffix(entry.name, ".host") ?? ""
+        if name.is_empty() || !(entry.kind is .File) { continue }
+        for _i in 0..5u64 {
+            let state = bw.load(std.path.join(from, entry.name), "")
+            let body = bw.load(std.path.join(from, "$name.json"), "")
+            if state.is_empty() || body.is_empty() { break }
+            if state != bw.load(std.path.join(from, entry.name), "") { continue }
+            save_fork_text(std.path.join(to, entry.name), owned_agent(state, target))?
+            save_fork_text(std.path.join(to, "$name.json"), body)?
+            break
+        }
+    }
+}
+
+/// Copy under the lease, then publish the thread in a normal transaction.
+priv fn leased_fork(dir: str, id: str, args: Vec<str>, root: str, defaults: Option<Settings>) -> str
+    needs { Access } fails { Error, std.sys.IoError } {
+    let gate = fork_gate(dir, id)
+    let .Some(lease) = std.sys.Fs.try_lock_path(gate)? else { fail problem("Could not start the fork.") }
+    defer {
+        std.sys.Fs.Lock.release(move lease)
+        let _ = unlink_file(gate)
+    }
+    let source = reserve_fork(dir, id, args)?
+    let base = data_root(dir)?
+    copy_fork_folder(base, "threads", source, id)?
+    copy_fork_folder(base, "bundles/threads", source, id)?
+    copy_fork_agents(base, source, id)?
+    transact_locked(dir, "forkThread", args, root, true, defaults, "", id) { _project, _trees => () }?
+}
+
+priv fn fork_request(dir: str, args: Vec<str>, root: str, defaults: Option<Settings>) -> str
+    needs { Access } fails { Error, std.sys.IoError } {
+    let id = uuid()?
+    errdefer settle_forks(dir)
+    leased_fork(dir, id, args, root, defaults)?
+}
