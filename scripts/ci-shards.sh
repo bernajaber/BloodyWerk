@@ -49,7 +49,7 @@ assign() {
 # Print the test files that start a release program. Two packages do so from
 # shared helpers, so their files need not name a program themselves.
 program_files() {
-    git grep -l -E 'BLOODYWERK_([A-Z]+_)?TEST_BIN|BLOODYWERK_TEST_WORKER|BLOODYWERK_TERMINAL_WORKER' -- '*.blood' || true
+    git grep -l -E 'BLOODYWERK_([A-Z]+_)?TEST_BIN|BLOODYWERK_TEST_WORKER|BLOODYWERK_TERMINAL_WORKER|BLOODYWERK_CLAUDELOOP_BIN' -- '*.blood' || true
     git ls-files 'apps/cli/*.blood' 'packages/terminalhost/*.blood'
 }
 
