@@ -68,8 +68,10 @@ The scratchpad suite uses a typed `BACKENDS` array followed immediately by a loo
 
 Two host suites register their cases in a `describe` with an interpolated title. Their fixtures must have exactly the tokens in [suite_loops.blood](suite_loops.blood), and each case must be a direct registration with a constant title:
 
-* `storage-contract.test.ts` loops over a typed `backends` array. The reference run gives files, memory and PostgreSQL. The fourth entry needs `LOOP_TEST_PG_URL`, which that run does not set.
+* `storage-contract.test.ts` loops over a typed `backends` array. The reference run gives files, memory and PostgreSQL. The fourth entry, `postgres server` (lines 81-84), needs `LOOP_TEST_PG_URL`. That run does not set it, so this backend is not counted.
 * `pg-multi-host.test.ts` calls one factory for the embedded server. It calls the factory again, and registers two more suites, when `LOOP_TEST_PG_URL` is set. `scripts/parity.sh` starts a disposable server with Werk's own code and sets the variable for this file. Each factory case has two children. Each of the two server suites has a constant title and one child.
+
+Neither suite has reviewed rows in `expansions.tsv` yet, because no program of this project starts the PostgreSQL storage.
 
 A child title of a suite is `suite > case`, as the runner reports it. Only a registration with a constant title can have a single child.
 
