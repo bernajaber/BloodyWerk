@@ -4,10 +4,13 @@ The `werkcli` package builds the native `werk` executable. The executable links 
 
 ```sh
 blood build werkcli.main --release -o ./werk
+export BLOODYWERK_HOME="$(mktemp -d)"
 ./werk --help
 ./werk --version
 ./werk rpc methods
 ```
+
+The examples below use that temporary data folder. Unset `BLOODYWERK_HOME` to work with `~/.bloodywerk`.
 
 ## Use a project
 
@@ -138,6 +141,6 @@ The native port keeps its own profile location and first-run notice. It reads wo
 | `commands/print.ts`, `output.ts`, `render.ts`, `artifacts.ts` | `output.blood`, `progress.blood`, `render.blood`, `artifacts.blood` |
 | `host/connect.ts`, `host/turn.ts`, `host/run-model.ts`, `run-artifacts.ts` | `rpc.blood`, `proxy.blood` and the shared `host`, `models`, `bundles` and `ledger` packages |
 
-BloodyWerk uses direct local host calls and profile-backed persistence. Before opening a profile with a Werk `host.lock`, the CLI checks for a live holder. On macOS and Linux it reads only a bounded version greeting from a same-user `host.sock` and sends nothing. It can report which side to update, but does not attach to an Electron host. Quit the holder or choose a separate `--data-dir`. A dead PID and stale endpoint do not block native commands. Legacy files stay in place. This startup check does not lock out an app opened later.
+BloodyWerk uses direct local host calls and profile-backed persistence. Before opening a profile with a Werk `host.lock`, the CLI checks for a live holder. On macOS and Linux it reads only a bounded version greeting from a same-user `host.sock` and sends nothing. It can report which side to update, but does not attach to an Electron host. Quit the holder or choose a separate `--data-dir`. A dead PID and stale endpoint do not block native commands. A command that stays open for 30 seconds also runs the [archive cleanup](../../packages/workspace/README.md#storage-and-scope). Legacy files stay in place. This startup check does not lock out an app opened later.
 
 A file change requested by a subagent starts with `Subagent "<task>" asks:`. Answer it like any other approval. The CLI uses the terminal bell for approvals and long turns. Native desktop notifications are outside this CLI implementation. The first-run notice describes BloodyWerk's local storage and provider access. `server.blood` and `transport.blood` implement the optional BloodyWerk HTTP turn client.
