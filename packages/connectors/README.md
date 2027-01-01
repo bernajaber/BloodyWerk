@@ -4,7 +4,7 @@ This package ports the host-facing parts of Werk's `packages/mcp` to Blood 0.0.2
 
 ## Host API
 
-`methods()` returns `["mcp","mcpCatalog","takePendingMcpInstall"]`. The entry points below return the shared JSON envelope `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}` and have no escaping failures.
+`methods()` returns `["mcp","mcpCatalog","takePendingMcpInstall"]`. The entry points below return the shared JSON envelope `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}` and have no escaping failures. A failure with `"plain":true` has the text that the tool itself reported, or a failure of a headless run, and its `summary` is the line for the person. The host adds no `Error: ` to it.
 
 | Entry point | Result |
 | --- | --- |
