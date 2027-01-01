@@ -10,9 +10,13 @@ if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-ho
     exit 2
 fi
 probe_bubblewrap() {
+    exec 3</usr
     /usr/bin/bwrap --die-with-parent --new-session --unshare-all --unshare-user \
-        --disable-userns --cap-drop ALL --clearenv --ro-bind /usr /usr \
+        --disable-userns --cap-drop ALL --clearenv --ro-bind-fd 3 /usr \
         --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 -- /usr/bin/true
+    rc=$?
+    exec 3<&-
+    return "$rc"
 }
 if ! probe_bubblewrap; then
     test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
