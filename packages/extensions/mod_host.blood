@@ -29,7 +29,9 @@ priv struct CodeLoad {
     item: Mod
     /// The text of mod.json, for `ctx.manifest`.
     manifest: str
-    /// What Node.js must find in the folder. See review_hash.blood.
+    activation: str
+    /// What Node.js must find in the folder of a workspace mod. As in Werk,
+    /// the files of a user mod need no approval. See review_hash.blood.
     hash: str
 }
 
@@ -61,10 +63,11 @@ priv struct ModHost {
     stale: Set<str> = Set.new()
     /// The activations that open connections hold.
     held: Vec<str> = []
-    /// The activation whose files changed between its check and its load.
-    refused: str = ""
-    /// Werk scans when its server starts, also after a crash.
+    /// The mods whose files changed once between the check and the load.
+    refused: Set<str> = Set.new()
+    /// Werk scans when its server starts, also after a crash, and at a refresh.
     scan: bool = true
+    scan_at: u64 = 0
     runs: Vec<CodeRun> = []
     /// Every run of this process. As in Werk, the context of a stopped mod
     /// still reaches the data of that mod.
@@ -228,9 +231,8 @@ priv fn found_mod(root: str, folder: str, key: str) -> Option<Mod> needs { std.s
 }
 
 /// Check the files of a mod before every load, as Werk does. If they changed,
-/// the saved state gets what a scan gives it: a user mod starts again with its
-/// new files, and a workspace mod is off until the person approves it. Nothing
-/// loads then. The new state says what to load.
+/// the saved state gets what a scan gives it: a user mod gets a new run and
+/// loads its new files, and a workspace mod is off until the person approves it.
 priv fn checked_mod(root: str, dir: str, target: CodeTarget) -> Option<CodeLoad>
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
     let lock = lock_store(dir)?
@@ -247,38 +249,84 @@ priv fn checked_mod(root: str, dir: str, target: CodeTarget) -> Option<CodeLoad>
         save_state(dir, store)?
         return .None
     }
-    if item.hash == run.fingerprint && approved(rec, item) {
-        let manifest = source_text(item.files, "mod.json")?
-        item.files = []
-        let hash = if item.review.is_empty() { review_hash(item.folder) } else { item.review.clone() }
-        return .Some(CodeLoad { item: move item, manifest: move manifest, hash: move hash })
+    if item.hash != run.fingerprint || !approved(rec, item) {
+        start_mod(item, mut rec, store.paused)
+        cancel_prompts(mut store, target.key)
+        store.mods.insert(target.key.clone(), rec.clone())
+        save_state(dir, store)?
+        if !runs_code(rec) { return .None }
     }
-    start_mod(item, mut rec, store.paused)
-    cancel_prompts(mut store, target.key)
-    store.mods.insert(target.key.clone(), move rec)
-    save_state(dir, store)?
-    .None
+    let manifest = source_text(item.files, "mod.json")?
+    let activation = mod_run_id(item, rec)
+    let hash = item.review.clone()
+    item.files = []
+    .Some(CodeLoad { item: move item, manifest: move manifest, activation: move activation, hash: move hash })
 }
 
-/// Start every enabled mod that has no run, as the scan of a new server does.
-/// A mod can wait so after its files went back to what the person approved.
-priv fn scan_again(root: str, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+/// The folders of the projects that exist, without those of bots. Nothing when
+/// they cannot be read.
+pub service ModFolders {
+    fn folders(root: str) -> Option<Vec<str>>
+}
+
+/// What the scan of Werk finds: the user mods, then those of each project. The
+/// first mod with an ID wins.
+priv fn scan_projects(root: str, folders: Vec<str>) -> Catalog needs { std.sys.Fs } {
+    let catalog = Catalog { dir: bw.path_join(root, "mods"), workspace_id: "", workspace_name: "" }
+    let budget: u64 = 67108864
+    let _ = try scan_root(mut catalog, bw.path_join(root, "mods"), false, mut budget)
+    let seen: Set<str> = Set.new()
+    for folder in folders {
+        if !bw.local_path(folder) || !seen.insert(folder.clone()) { continue }
+        let share: u64 = 67108864
+        let _ = try scan_project(mut catalog, folder, mut share)
+    }
+    for item in mut catalog.mods { item.runs = true }
+    catalog
+}
+
+/// As Werk at its start and at a refresh, start the mods with code that a scan
+/// finds and stop the others. The mods of a deleted project are not found.
+priv fn scan_again(root: str, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ModFolders } fails { Problem } {
     if !(enabled(dir) ?? false) { return }
+    let .Some(folders) = ModFolders.folders(root) else { fail Problem { message: "Could not read the projects." } }
     let lock = lock_store(dir)?
     defer { lock.release() }
     let store = open_state(dir)?
-    if store.paused { return }
-    let changed = false
-    for key in store.mods.keys() {
-        let .Some(rec) = store.mods.lookup(key) else { continue }
-        if !rec.enabled || rec.run.is_some() || rec.stopped.is_some() || rec.approved_path.is_empty() { continue }
-        let .Some(item) = found_mod(root, rec.approved_path, key) else { continue }
-        start_mod(item, mut rec, false)
-        if rec.run.is_none() && rec.enabled { continue }
-        store.mods.insert(key.clone(), move rec)
-        changed = true
+    let before = state_text(store)
+    let secrets = secrets_text(store)
+    let catalog = scan_projects(root, folders)
+    register(mut store, catalog)?
+    let found: Set<str> = Set.new()
+    for item in catalog.mods {
+        let _ = found.insert(item.identity.clone())
+        let .Some(rec) = store.mods.remove(item.identity) else { continue }
+        if !item.manifest.host.is_empty() || runs_code(rec) { start_mod(item, mut rec, store.paused) }
+        store.mods.insert(item.identity.clone(), move rec)
     }
-    if changed { save_state(dir, store)? }
+    for key in store.mods.keys() {
+        if found.contains(key) { continue }
+        let .Some(rec) = store.mods.lookup(key) else { continue }
+        if !runs_code(rec) { continue }
+        stop_mod(mut rec)
+        cancel_prompts(mut store, key)
+        store.mods.insert(key.clone(), move rec)
+    }
+    if before != state_text(store) || secrets != secrets_text(store) { save_state(dir, store)? }
+}
+
+priv fn runs_code(rec: Record) -> bool {
+    if rec.run is .Some(run) { !run.code.is_empty() } else { false }
+}
+
+/// A scan that failed is tried again later. No mod loads before it.
+priv fn follow_scan(mut h: ModHost) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ModFolders } {
+    let now = std.sys.Clock.now()
+    if !h.scan || now < h.scan_at { return }
+    h.scan_at = now + 1_000_000_000
+    if (try scan_again(h.root, h.dir)).is_err() { return }
+    h.scan = false
+    h.stamp = ""
 }
 
 /// Every process of the application can change the saved state. Follow it.
@@ -406,17 +454,16 @@ priv fn finish_change(mut h: ModHost) needs { std.sys.Fs, std.sys.Env, std.sys.C
     }
     if bw.flag(message, "ok") {
         h.runs[at].ready = true
-        h.refused = ""
+        let _ = h.refused.remove(owner.item.identity)
         let _ = try save_news(h.dir, owner, .Started { methods: text_items(bw.raw(message, "value")) })
         return
     }
     let _ = try h.runs.remove(at)
-    if bw.flag(message, "changed") && h.refused != owner.activation {
+    if bw.flag(message, "changed") && h.refused.insert(owner.item.identity.clone()) {
         // No code ran. The next change checks the files and the state again.
-        h.refused = owner.activation.clone()
         return
     }
-    h.refused = ""
+    let _ = h.refused.remove(owner.item.identity)
     let _ = h.stale.insert(owner.activation.clone())
     h.targets.retain { target => target.activation != owner.activation }
     let text = bw.text(message, "error")
@@ -434,19 +481,21 @@ priv fn next_change(mut h: ModHost, mut child: std.sys.IoChild) needs { std.sys.
         h.change = mod_send(mut child, mut h.state, "stop", "{\"run\":${h.changing}}")?
         return
     }
+    if h.scan { return }
     for i in 0..h.targets.len() {
         let target = h.targets[i].clone()
         if run_index(h, target.activation).is_some() { continue }
         // Without the store, the next step tries again.
         let checked = checked_mod(h.root, h.dir, target) catch { Problem { .. } => return }
-        let .Some(load) = checked else {
+        // The saved state changed. Go on with the next mod.
+        let .Some(load) = checked else { h.stamp = ""; continue }
+        if load.activation != target.activation {
+            h.targets[i].activation = load.activation.clone()
             h.stamp = ""
-            follow_state(mut h)
-            return
         }
         h.last_run += 1
         let fields = "{\"run\":${h.last_run},\"id\":${bw.q(load.item.manifest.id)},\"folder\":${bw.q(load.item.folder)},\"entry\":${bw.q(load.item.manifest.host)},\"hash\":${bw.q(load.hash)},\"manifest\":${load.manifest}}"
-        let owner = CodeRun { run: h.last_run, item: load.item.clone(), activation: target.activation.clone() }
+        let owner = CodeRun { run: h.last_run, item: load.item.clone(), activation: load.activation.clone() }
         h.contexts.insert(h.last_run, owner.clone())
         h.runs.push(move owner)
         h.changing = h.last_run
@@ -516,6 +565,7 @@ priv fn restart_later(mut h: ModHost, mut children: Vec<std.sys.IoChild>, mut ca
     h.runs = []
     h.stamp = ""
     h.scan = true
+    h.scan_at = 0
     h.contexts = Map.new()
     h.logs = Map.new()
     h.change = 0
@@ -534,7 +584,7 @@ priv fn restart_wait(crashes: u64) -> u64 {
 }
 
 priv fn settled(h: ModHost) -> bool {
-    if h.change != 0 || h.runs.len() != h.targets.len() { return false }
+    if h.scan || h.change != 0 || h.runs.len() != h.targets.len() { return false }
     for run in h.runs { if !run.ready || target_index(h, run.activation).is_none() { return false } }
     true
 }
@@ -591,6 +641,7 @@ priv fn accept_calls(listener: std.os.Fd, mut h: ModHost, mut callers: Vec<Calle
         match bw.text(request, "op") {
             "logs" => link_answer(move fd, bw.ok(take_logs(mut h, bw.text(request, "id"), bw.flag(request, "clear"))))
             "rpc" | "settle" | "hold" => {
+                if bw.flag(request, "scan") { h.scan = true; h.scan_at = 0 }
                 // The caller saved its change before it connected.
                 h.stamp = ""
                 // Node.js can be there since the last try.
@@ -618,10 +669,10 @@ priv fn follow_holds(mut h: ModHost, mut callers: Vec<Caller>) needs { std.sys.N
     h.stamp = ""
 }
 
-priv fn host_step(listener: std.os.Fd, mut h: ModHost, mut children: Vec<std.sys.IoChild>, mut callers: Vec<Caller>) needs { CodeServices } {
+priv fn host_step(listener: std.os.Fd, mut h: ModHost, mut children: Vec<std.sys.IoChild>, mut callers: Vec<Caller>) needs { CodeServices, ModFolders } {
     accept_calls(listener, mut h, mut callers)
     follow_holds(mut h, mut callers)
-    if h.scan && (try scan_again(h.root, h.dir)).is_ok() { h.scan = false; h.stamp = "" }
+    follow_scan(mut h)
     follow_state(mut h)
     if children.is_empty() { begin_child(mut h, mut children) }
     if !children.is_empty() {
@@ -689,7 +740,7 @@ priv fn close_children(move children: Vec<std.sys.IoChild>) needs { std.sys.Proc
 /// Run the code of the mods in this data folder until the desktop closes
 /// stdin. Another window can already do it. Then this ends with an error, and
 /// the desktop tries again later.
-pub fn serve_code(root: str) -> u8 needs { CodeServices } {
+pub fn serve_code(root: str) -> u8 needs { CodeServices, ModFolders } {
     if !CODE_RUNS { return 0 }
     let base = bw.path_clean(root)
     let dir = bw.path_join(base, "extensions")
