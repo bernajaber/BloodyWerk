@@ -82,7 +82,9 @@ JavaScript shows through a second name. These fail before the script starts:
 - an update whose value or key passes the updated name on, as in
   `row.i = rows.push(row)`. Reading a member, as in `row.n = row.items.length`,
   is accepted, but not as the argument of a call, as in
-  `row.text = await fs.read(row.path)`. Read it into a `const` first
+  `row.text = await fs.read(row.path)`. A `const` that reads `row` before the
+  update is refused too. Take the path from the original data, then declare
+  `const row = structuredClone(data)` and update that copy
 - an object or array literal that holds anything but literals and new results
 
 The assigned value must be text, a number, a boolean, `null`, a literal or a
