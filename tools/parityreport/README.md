@@ -92,7 +92,7 @@ Some memory rows are `partial` although Werk's programs do not run the lowered b
 
 ### Reviewed baseline for Werk `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`
 
-The regression gate protects 6,789 platform and scenario combinations. Of those, 3,286 run on Linux, 3,269 on macOS and 234 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
+The regression gate protects 7,771 platform and scenario combinations. Of those, 3,299 run on Linux, 3,282 on macOS and 1,190 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
 
 | Evidence run | BloodyWerk revision | SHA-256 of the downloaded BloodyWerk-parity archive |
 | --- | --- | --- |
@@ -102,6 +102,8 @@ The regression gate protects 6,789 platform and scenario combinations. Of those,
 | [52262681870](https://github.com/bernajaber/BloodyWerk/actions/runs/52262681870) | `72be58b9ad3233b190be097a74040ed5cf360648` | `01d57c4cfeea69233eccd03e88aed72aedc5e4da2a209463f584caf5cfd29565` |
 | [53051324535](https://github.com/bernajaber/BloodyWerk/actions/runs/53051324535) | `36e10f101190b9009d6bded4071f41d0508bd6f0` | `e48f9c84dc433ec356aa72e2b2dcc1fdded1025ea800341eb8dbd21eaf9d0f6e` |
 | [53057005160](https://github.com/bernajaber/BloodyWerk/actions/runs/53057005160) | `0e1bf4e14e4b9e8e649f0012a55e1d37ec286e24` | `f1e18f6c1f905e672e4f438b8e85acc733048f69eb5df52ebc3c0bc202fd17f2` |
+| [53073859852](https://github.com/bernajaber/BloodyWerk/actions/runs/53073859852) | `4b213e93bd01dd8552c904015829b00ad1baf46e` | `e0b04d17a376a845705b8bbb9536afe14fd8ab89e18ea1a98a65947c7bab9760` |
+| [53077379469](https://github.com/bernajaber/BloodyWerk/actions/runs/53077379469) | `f271e10dcbe7f04aa34e333ee0bd1ce4f0f1b6aa` | `883c1d54b47a63ceef35ab6c01bee2abdb9e211521e8359b1e055674b79f13b6` |
 
 The first two aggregate reports validated the same pin and retained all 361 earlier protections with zero evidence errors. Other jobs in these workflows had failures. For this review, 2,914 pairs were equivalent in both reports with unchanged native file and line, comparison detail, test name and full scope. The union with the previous baseline added 2,557 protections. Four earlier protections stayed in place despite line changes. Every retained pair appears in both reports. CI never promotes a candidate on its own.
 
@@ -112,3 +114,7 @@ The two Linux and macOS runs shared 5,710 full, uncached matches with the same o
 The third review added 1,660 protections: 750 on Linux, 728 on macOS and 182 on Windows. Both workflows passed completely on `main`, with no lost pair, no validation error and no incomplete run. Each added pair was equivalent in both aggregate reports with the same comparison detail. Only the revision differs, and for two added pairs on Linux and the same two on macOS also the line of the native test. All 5,805 earlier protections stay.
 
 A later review of the source removed eight of these additions, four scenarios of `packages/host/test/auto-gate.test.ts` (118, 204, 247 and 298) on Linux and macOS. Their tests pass, but the running app does not use the automatic review, so the behavior is not equal yet. Their rows are `partial`.
+
+The fourth review removed 668 protections, 321 on Linux, 320 on macOS and 27 on Windows. The owner decided this on 2027-01-01, because no program reaches that code or the programs do something different. Their rows are `partial` and say what is missing. A row can return when a program has the behavior and two validations find it equal.
+
+The same review added 982 protections: 13 on Linux, 13 on macOS and 956 on Windows. Each added pair was equivalent with the same comparison detail in the last two runs of the table. Both runs passed completely, on branches that `main` received without a change. The pairs that were in question in the review of the programs were not added.
