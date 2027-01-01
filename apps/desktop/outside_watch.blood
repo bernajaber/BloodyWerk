@@ -1,0 +1,147 @@
+/// One `werk --desktop-watch` child keeps the folder and checkout watches of
+/// this window open. It uses the watches of the host. Calls and events are
+/// JSON lines. The child ends when its stdin closes, also after a crash.
+namespace desktop
+
+priv const WATCH_RETRY: u64 = 15_000
+// Werk keeps a released folder for ten seconds. The child lives longer.
+priv const WATCH_IDLE: u64 = 60_000
+priv const WATCH_FRAME: u64 = 4 * 1024 * 1024
+
+priv struct FolderWatcher {
+    child: std.sys.IoChild
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn start_outside_watch(mut s: State) {
+    if s.startup.smoke || !s.startup.snapshot.is_empty() || std.os.windows() ||
+        !bw.local_path(s.data_root) || s.data_root == "/" { return }
+    s.outside.enabled = true
+}
+
+priv fn outside_command(worker: Worker) -> std.sys.Command {
+    let cmd = std.sys.command(worker.program)
+    std.sys.arg(mut cmd, "--desktop-watch")
+    cmd.env = worker.env.clone()
+    cmd
+}
+
+priv fn close_outside_watch(move watchers: Vec<FolderWatcher>) needs { std.sys.Process } {
+    watchers.drain_with { move watcher =>
+        let FolderWatcher { child, .. } = move watcher
+        child.close_stdin()
+        if (try child.wait_within(500_000_000)) is .Ok(.Some(_)) { let _ = try child.close_exit() } else { child.abort() }
+    }
+}
+
+/// The child knows nothing yet, so each open page asks again.
+priv fn outside_started(mut s: State) {
+    s.outside.live = true
+    s.outside.idle_at = 0
+    s.outside.calls.clear()
+    s.outside.tree = ""
+    s.outside.checkout = ""
+    s.outside.look_at = 0
+}
+
+priv fn outside_stopped(mut s: State) {
+    s.outside.live = false
+    s.outside.calls.clear()
+    s.outside.tree = ""
+    s.outside.tree_call = 0
+    s.outside.tree_ready = false
+    s.outside.checkout_call = 0
+}
+
+priv fn outside_line(mut s: State, line: str) {
+    if !bw.unique_json(line) { return }
+    let id = bw.num(line, "id")
+    if id == 0 { return }
+    let reply = bw.raw(line, "reply")
+    if !reply.is_empty() {
+        // Werk polls a tree that it cannot watch. A checkout still has the
+        // refresh of each minute.
+        if id == s.outside.tree_call {
+            s.outside.tree_ready = bw.flag(reply, "ok")
+            s.outside.tree_check = s.outside.tree_ready
+        }
+        // Read what changed between the page's own read and the watch.
+        if id == s.outside.checkout_call { s.outside.moved = true }
+        return
+    }
+    let name = bw.text(line, "event")
+    let value = bw.raw(line, "value")
+    if name == "checkoutChanged" && id == s.outside.checkout_call { s.outside.moved = true }
+    if name != "filesChanged" || id != s.outside.tree_call { return }
+    if bw.flag(value, "failed") { s.outside.tree_ready = false; return }
+    for dir in bw.items(bw.raw(value, "dirs")) {
+        let path = bw.unquote(dir)
+        if !s.outside.dirs.contains(path) { s.outside.dirs.push(path) }
+    }
+}
+
+/// False when the child is gone or sends something that is not a line.
+priv fn outside_read(mut s: State, mut watcher: FolderWatcher) -> bool needs { std.sys.Process } {
+    let chunk = std.bytes.Bytes.new()
+    for _i in 0..32u64 {
+        chunk.clear()
+        let n = watcher.child.read_stdout_within(mut chunk, 0) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 { return false }
+        watcher.text.push_bytes(chunk.view_of())
+        let start: u64 = 0
+        for i in 0..watcher.text.len() {
+            if watcher.text.view_of()[i] != 10 { continue }
+            let line = watcher.text.to_str_range(start, i) catch { std.Malformed { .. } => return false }
+            outside_line(mut s, line)
+            start = i + 1
+        }
+        let rest = watcher.text.len() - start
+        if rest > WATCH_FRAME { return false }
+        if start > 0 {
+            if rest > 0 { watcher.text.copy_within(0, start, rest) }
+            watcher.text.truncate(rest)
+        }
+    }
+    true
+}
+
+priv fn outside_write(mut s: State, mut watcher: FolderWatcher) -> bool needs { std.sys.Process } {
+    let calls = std.mem.replace<Vec<str>>(mut s.outside.calls, [])
+    for line in calls {
+        if (try watcher.child.write_all("$line\n")).is_err() { return false }
+    }
+    true
+}
+
+/// Start the child for an open Files or Changes page and exchange its lines.
+/// True when something new waits for the next outside_tick.
+priv fn drive_outside(mut s: State, mut watchers: Vec<FolderWatcher>, worker: Worker) -> bool needs { std.sys.Process } {
+    let wanted = s.outside.enabled && outside_watching(s)
+    if watchers.is_empty() {
+        if !wanted || s.now < s.outside.retry_at || !bw.local_path(worker.program) { return false }
+        let options = std.sys.SpawnOptions.piped()
+        options.stderr = .Null
+        let child = std.sys.spawn_io(outside_command(worker), options) catch {
+            std.sys.IoError { .. } => { s.outside.retry_at = s.now + WATCH_RETRY; return false }
+        }
+        watchers.push_linear(FolderWatcher { child: move child })
+        outside_started(mut s)
+        return true
+    }
+    if wanted { s.outside.idle_at = 0 }
+    else if s.outside.idle_at == 0 { s.outside.idle_at = s.now + WATCH_IDLE }
+    let unused = s.outside.idle_at != 0 && s.now >= s.outside.idle_at
+    let (moved, check, dirs) = (s.outside.moved, s.outside.tree_check, s.outside.dirs.len())
+    if !unused && outside_write(mut s, mut watchers[0]) && outside_read(mut s, mut watchers[0]) {
+        return moved != s.outside.moved || check != s.outside.tree_check || dirs != s.outside.dirs.len()
+    }
+    let watcher = watchers.pop_linear() catch { std.NotFound {} => return false }
+    let FolderWatcher { child, .. } = move watcher
+    child.abort()
+    outside_stopped(mut s)
+    if !unused { s.outside.retry_at = s.now + WATCH_RETRY }
+    false
+}
