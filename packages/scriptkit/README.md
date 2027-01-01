@@ -114,7 +114,9 @@ including compound arithmetic assignment and postfix `++ --`.
   `parseFloat`, `toFixed`, basic `Math` operations, `log` and
   `console.log/warn/error`. Use `throw Error(message)`, `try/catch` or
   `await fs.read(path).catch(() => null)` for recoverable failures.
-  Policy denials and interpreter budget failures terminate evaluation.
+  A script can also catch a policy denial, as in Werk. The denied operation
+  does not run, and each later operation gets its own check. An interpreter
+  budget failure or a host suspension stops evaluation and cannot be caught.
 
 ## File capabilities
 
