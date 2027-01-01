@@ -228,7 +228,7 @@ Private names, parent traversal and unrecognized selectors fail closed. The serv
 
 `POST /api/cloud-provider` takes `{"op":"create","args":[{"labels":{},"size":"medium"}]}` or the same envelope for another operation. Creation returns an opaque handle. Supplied labels do not confer ownership. Direct machines are independent of project machines.
 
-- `listMachines []` lists the caller's direct handles. `start`, `stop` and `delete` take one handle. `previewUrl` takes a handle and port.
+- `listMachines []` lists the caller's direct handles and the machines of removed projects. `start`, `stop` and `delete` take one handle. A removed project's machine accepts only `stop` and `delete`. `previewUrl` takes a handle and port.
 - `readFile`, `readBytes`, `list` and `stat` take a handle and absolute guest path under `/home/daytona/workspace`. `readBytes` returns standard base64. `writeFile` also takes text. Each file is limited to 4 MiB. Reads verify the physical parent and require a regular file with one link. Writes publish a temporary upload in the checked directory. Private paths and Git internals are excluded.
 - A missing file returns `code: "ENOENT"`. A missing stat returns `null`. A stat object contains `size` and `mtimeMs`, plus `dir` when the provider reports the type. Keep the saved machine when an individual file is missing.
 - If the account reports `cloudDirectory: true`, `mkdir` takes a handle and absolute guest directory. It creates missing components with owner-only permissions and succeeds when an ordinary directory already exists. No command permission is needed.

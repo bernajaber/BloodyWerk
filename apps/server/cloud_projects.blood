@@ -39,9 +39,50 @@ priv fn reserve(mut store: Store, project: str, size: str, sources: Vec<cloudpro
     machine_changed(mut store, project)?
     save_now(mut store)?
     remember_use(bank, machine.lease)
-    machine.lease = cloudproject.allocate(machine.lease, size)?
+    ask_provider(mut store, mut machine, size)?
     keep_lease(mut store, machine, bank)?
     machine
+}
+
+/// The provider can still finish a request for this long after it got no
+/// answer. Until then an empty lookup does not prove that it made nothing.
+priv const ASK_WAIT_MS: u64 = 90000
+
+priv fn unsettled(machine: cloudproject.Machine) -> bool needs { std.sys.Clock } {
+    let now = bw.now()
+    !cloudproject.placed(machine.lease) && machine.asked != 0 && now < machine.asked.saturating_add(ASK_WAIT_MS)
+}
+
+priv fn still_asking() -> cloudproject.Error {
+    project_failure(409, "CLOUD_WAIT", "The last request for a machine got no answer. Wait two minutes, then try again.")
+}
+
+/// Save the time before and after the request, so that an interruption at any
+/// point still makes the next one wait.
+priv fn ask_provider(mut store: Store, mut machine: cloudproject.Machine, size: str) needs { Projects } fails { Problem, cloudproject.Error } {
+    note_asked(mut store, mut machine, bw.now())?
+    machine.lease = cloudproject.allocate(machine.lease, size) catch {
+        err => {
+            // Any other code means that the provider refused or never heard it.
+            note_asked(mut store, mut machine, if err.code == "CLOUD_PROVIDER" { bw.now() } else { 0 }) ?? ()
+            fail err
+        }
+    }
+    machine.asked = 0
+}
+
+priv fn note_asked(mut store: Store, mut machine: cloudproject.Machine, at: u64) needs { Projects } fails { Problem } {
+    machine.asked = at
+    store.db.machines.insert(machine.lease.handle.clone(), machine.clone())
+    store.dirty = true
+    save_now(mut store)?
+}
+
+/// Delete a machine and everything under its label. The record of a request
+/// that can still make one stays, so that it is found later.
+priv fn delete_machine(machine: cloudproject.Machine) needs { cloudproject.Lifecycle } fails { cloudproject.Error } {
+    cloudproject.destroy(machine.lease)?
+    if unsettled(machine) { fail still_asking() }
 }
 
 priv fn keep_lease(mut store: Store, machine: cloudproject.Machine, bank: ListingBank) needs { Projects } fails { Problem } {
@@ -58,10 +99,9 @@ priv fn settle_lease(mut store: Store, mut machine: cloudproject.Machine, size: 
 {
     if cloudproject.placed(machine.lease) { return }
     remember_use(bank, machine.lease)
-    machine.lease = match cloudproject.recover(machine.lease)? {
-        .Some(found) => found
-        .None => cloudproject.allocate(machine.lease, size)?
-    }
+    if cloudproject.recover(machine.lease)? is .Some(found) { machine.lease = found }
+    else if unsettled(machine) { fail still_asking() }
+    else { ask_provider(mut store, mut machine, size)? }
     keep_lease(mut store, machine, bank)?
 }
 
@@ -71,7 +111,7 @@ priv fn drop_unanswered(mut store: Store) needs { Projects } fails { Problem, cl
     for key in store.db.machines.keys_view().to_vec() {
         let .Some(machine) = store.db.machines.lookup(key) else { fail corrupt_store() }
         if machine.lease.project != "" || cloudproject.placed(machine.lease) { continue }
-        cloudproject.destroy(machine.lease)?
+        delete_machine(machine)?
         let _ = store.db.machines.remove(key)
         machine_changed(mut store, "")?
         save_now(mut store)?
@@ -102,14 +142,28 @@ priv fn direct_call(mut store: Store, job: CloudJob, allow_exec: bool, bank: Lis
         let items: Vec<str> = []
         for key in store.db.machines.keys_view() {
             let .Some(machine) = store.db.machines.get_view(key) else { fail corrupt_store() }
-            if machine.lease.project == "" && cloudproject.placed(machine.lease) { items.push(key.clone()) }
+            if (machine.lease.project == "" && cloudproject.placed(machine.lease)) || left_over(store.db, machine) { items.push(key.clone()) }
         }
         return std.json.encode(items)
     }
     let handle = bw.unquote(bw.at(job.args, 0))
     if !cloudproject.valid_handle(handle) { fail unknown_machine() }
     let .Some(machine) = store.db.machines.lookup(handle) else { fail unknown_machine() }
-    if !cloudproject.valid_machine(machine, job.account, handle) || machine.lease.project != "" { fail unknown_machine() }
+    if !cloudproject.valid_machine(machine, job.account, handle) { fail unknown_machine() }
+    if machine.lease.project != "" {
+        if !left_over(store.db, machine) || bw.items(job.args).len() != 1 { fail unknown_machine() }
+        match job.method {
+            "stop" => cloudproject.stop(machine.lease)?
+            "delete" => {
+                delete_machine(machine)?
+                let _ = store.db.machines.remove(handle)
+                machine_changed(mut store, "")?
+            }
+            _ => fail unknown_machine()
+        }
+        forget_use(bank, machine.lease)
+        return "null"
+    }
     if job.method == "openTerminal" {
         if !allow_exec { fail unknown_machine() }
         return open_shell(bank, machine.lease, job.args)?
@@ -212,8 +266,9 @@ priv fn checkout_call(mut store: Store, target: CheckoutTarget, job: CloudJob, b
 priv fn managed_call(mut store: Store, job: CloudJob, bank: ListingBank) -> str needs { Projects } fails { Problem, cloudproject.Error } {
     let id = bw.unquote(bw.at(job.args, 0))
     if !cloudproject.identifier(id) { fail bad_request() }
-    let project = known_project(store, id)?
     let handle = project_handle(store.db, id)
+    // The machine of a removed project can still be deleted.
+    let project = if job.method == "resetCloud" && handle != "" { "null" } else { known_project(store, id)? }
     if handle == "" && (bw.at(job.args, 1) == "null" || bw.unquote(bw.at(job.args, 1)) == "cloud") {
         if job.method == "getWorktreeStatus" { return cloudproject.planned_status(project) }
         if job.method == "checkDefaultBranch" { return "{\"fetched\":false,\"pulled\":false}" }
@@ -225,7 +280,7 @@ priv fn managed_call(mut store: Store, job: CloudJob, bank: ListingBank) -> str 
     if job.method == "resetCloud" {
         if handle == "" { return "null" }
         let .Some(machine) = store.db.machines.lookup(handle) else { fail corrupt_store() }
-        cloudproject.destroy(machine.lease)?
+        delete_machine(machine)?
         forget_use(bank, machine.lease)
         let _ = store.db.machines.remove(handle)
         machine_changed(mut store, id)?
@@ -266,20 +321,6 @@ priv fn managed_call(mut store: Store, job: CloudJob, bank: ListingBank) -> str 
     value
 }
 
-/// Delete the machines of deleted projects and say which are gone. The main
-/// loop updates the registry, because the account stays open meanwhile.
-priv fn retire_orphans(config: Config, job: CloudJob, bank: ListingBank) -> Response needs { Projects } fails { Problem, cloudproject.Error } {
-    let store = open_store(config, job.account, bw.now())?
-    let gone: Vec<str> = []
-    for handle in orphaned(store.db) {
-        let .Some(machine) = store.db.machines.lookup(handle) else { continue }
-        cloudproject.destroy(machine.lease) catch { cloudproject.Error { .. } => continue }
-        forget_use(bank, machine.lease)
-        gone.push(handle.clone())
-    }
-    json(200, bw.ok(std.json.encode(gone)))
-}
-
 priv fn run_call(mut store: Store, config: Config, job: CloudJob, bank: ListingBank) -> str needs { Projects } fails { Problem, cloudproject.Error } {
     if job.target is .Some(target) { return checkout_call(mut store, target, job, bank)? }
     if job.direct { return direct_call(mut store, job, config.cloud_exec, bank)? }
@@ -295,7 +336,6 @@ priv fn after_failure(move reply: Response, job: CloudJob, store: Store) -> Resp
 
 priv fn project_request(config: Config, job: CloudJob, bank: ListingBank) -> Response needs { Projects } fails { Problem, cloudproject.Error } {
     if !cloud_allowed(config, job.account) { fail unknown_machine() }
-    if job.method == RETIRE { return retire_orphans(config, job, bank)? }
     let store = open_store(config, job.account, bw.now())?
     // Discard cached names before any guest mutation, including an operation
     // that may have taken effect despite a later provider failure.

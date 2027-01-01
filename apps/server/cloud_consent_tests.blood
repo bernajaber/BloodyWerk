@@ -88,6 +88,13 @@ test "No request of a listed account reaches the provider before Cloud is turned
         let _ = attempt(config, mut state, sync, document)
         assert attempt(config, mut state, sent(req, "/api/storage"), r#"{"op":"documents.read","args":["settings.json"]}"#).contains("featureFlags")
         assert bw.text(invoke_project(config, mut state, req, SETUP)?, "error") == CLOUD_OFF
+        // These work with Cloud off, but without a machine they ask nothing either.
+        let direct = sent(req, "/api/cloud-provider")
+        assert attempt(config, mut state, direct, r#"{"op":"listMachines","args":[]}"#) == bw.ok("[]")
+        for op in ["stop", "delete"] {
+            assert bw.text(attempt(config, mut state, direct, "{\"op\":\"$op\",\"args\":[\"$FAKE_TREE\"]}"), "code") == "CLOUD_DENIED"
+        }
+        assert ProviderFixture.requests().is_empty()
         // Deleting projects has nothing to delete and asks the provider nothing.
         let _ = attempt(config, mut state, req, r#"{"name":"deleteProject","args":["p"]}"#)
         std.r#test.assert_msg(attempt(config, mut state, req, RESET) == bw.ok("null"), "reset")
@@ -164,6 +171,13 @@ test "A machine request without an answer is found by its label, counts toward t
         let handle = project_handle(intent.db, "p")
         assert intent.db.machines.len() == 1 && !cloudproject.placed(intent.db.machines.get(handle)?.lease)
         assert bw.raw(first_project(cloud_call(config, mut state, req, "getWorkspace")?), "cloud") == "null"
+        // The first request can still succeed, so the second one waits for it.
+        for wire in [read.clone(), RESET.clone()] {
+            let early = attempt(config, mut state, req, wire)
+            std.r#test.assert_msg(bw.text(early, "code") == "CLOUD_WAIT", early)
+        }
+        assert request_count("/sandbox", "POST") == 1 && open_store(config, account, bw.now())?.db.machines.len() == 1
+        age_requests(config, account)?
         ProviderFixture.lose_create(.MadeUnanswered)
         assert !bw.flag(invoke_project(config, mut state, req, read)?, "ok")
         assert request_count("/sandbox", "POST") == 2 && open_store(config, account, bw.now())?.db.machines.len() == 1
@@ -176,7 +190,13 @@ test "A machine request without an answer is found by its label, counts toward t
 
         let direct = sent(req, "/api/cloud-provider")
         ProviderFixture.lose_create(.NotMade)
-        for _ in 0..3 { assert !bw.flag(invoke_project(config, mut state, direct, NEW_MACHINE)?, "ok") }
+        for _ in 0..3 {
+            let posts = request_count("/sandbox", "POST")
+            assert !bw.flag(invoke_project(config, mut state, direct, NEW_MACHINE)?, "ok")
+            assert bw.text(attempt(config, mut state, direct, NEW_MACHINE), "code") == "CLOUD_WAIT"
+            assert request_count("/sandbox", "POST") == posts + 1
+            age_requests(config, account)?
+        }
         assert open_store(config, account, bw.now())?.db.machines.len() == 2
         assert bw.raw(invoke_project(config, mut state, direct, r#"{"op":"listMachines","args":[]}"#)?, "value") == "[]"
         let full = open_store(config, account, bw.now())?
@@ -195,31 +215,66 @@ test "A machine request without an answer is found by its label, counts toward t
     }
 }
 
-test "Deleting a project deletes only its own recorded machine, and a failed deletion is tried again" {
-    provide { Offline, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.os.Libc, TestProvider, TestOAuth, FixedWorkspace } {
-        let config = first_use_config()
-        let state = State { registry: open_registry(config)? }
-        let (account, req) = managed_user(mut config, mut state)?
-        let (other, stranger) = fixture_account(config, mut state, "other")?
-        config.cloud_accounts.push(other.clone())
-        opt_in(config, other)?
-        let _ = invoke_project(config, mut state, sent(stranger, "/api/sync/meta"), MANAGED_META)?
-        assert bw.flag(invoke_project(config, mut state, req, guest_rpc("readFile", "[\"demo/hello.txt\"]"))?, "ok")
-        // Another account deletes its project of the same name.
-        let storage = "/api/storage"
-        assert bw.flag(invoke_project(config, mut state, sent(stranger, storage), DROP_PROJECTS)?, "ok")
-        assert request_count("/sandbox/private-box", "DELETE") == 0
-        // The provider no longer confirms the owner, so nothing is deleted.
-        ProviderFixture.owner_changed(true)
-        assert bw.flag(invoke_project(config, mut state, sent(req, storage), DROP_PROJECTS)?, "ok")
-        assert request_count("/sandbox/private-box", "DELETE") == 0 && state.active.ticket == ""
-        assert orphaned(open_store(config, account, bw.now())?.db).len() == 1
-        ProviderFixture.owner_changed(false)
-        let note = r#"{"version":1,"collections":{"projects":[{"id":"n","name":"Next","updatedAt":10,"sources":[]}]}}"#
-        let _ = invoke_project(config, mut state, sent(req, "/api/sync/meta"), note)?
-        assert request_count("/sandbox/private-box", "DELETE") == 1 && state.active.ticket == ""
-        let after = open_store(config, account, bw.now())?
-        assert after.db.machines.is_empty() && collection_size(after.db, "projects") == 1
+/// Let the time pass in which the provider can still answer.
+priv fn age_requests(config: Config, account: str) needs { ProjectTest } fails { Problem } {
+    let store = open_store(config, account, bw.now())?
+    for handle in store.db.machines.keys_view().to_vec() {
+        let .Some(machine) = store.db.machines.lookup(handle) else { continue }
+        if machine.asked != 0 { machine.asked -= ASK_WAIT_MS }
+        store.db.machines.insert(handle.clone(), machine.clone())
+    }
+    store.dirty = true
+    commit_store(store)?
+}
+
+priv const USE_MACHINE: str = "[\"demo/hello.txt\"]"
+priv const BOX_PATH: str = "/sandbox/private-box"
+
+test "A removed project keeps its machine, which stays counted, comes back with the project and can be deleted" {
+    for how in ["sync", "storage", "off"] {
+        provide { Offline, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.os.Libc, TestProvider, TestOAuth, FixedWorkspace } {
+            let config = first_use_config()
+            let state = State { registry: open_registry(config)? }
+            let (account, req) = managed_user(mut config, mut state)?
+            assert bw.flag(invoke_project(config, mut state, req, guest_rpc("readFile", USE_MACHINE))?, "ok")
+            let handle = project_handle(open_store(config, account, bw.now())?.db, "p")
+            let direct = sent(req, "/api/cloud-provider")
+            let named = "{\"op\":\"delete\",\"args\":[\"$handle\"]}"
+            // A machine of a live project belongs to the project alone.
+            assert !bw.flag(attempt(config, mut state, direct, named), "ok")
+            if how == "sync" {
+                let empty = bw.put(MANAGED_META.replace("\"updatedAt\":10", "\"updatedAt\":${bw.now() + 1000}").replace("\"id\":\"p\"", "\"id\":\"z\""), "mode", bw.q("replace"))
+                let answer = attempt(config, mut state, sent(req, "/api/sync/meta"), empty)
+                std.r#test.assert_msg(cloud_project(open_store(config, account, bw.now())?.db, "p").is_none(), answer)
+            } else {
+                if how == "off" { assert bw.flag(invoke_project(config, mut state, req, GUEST_OFF)?, "ok") }
+                let answer = attempt(config, mut state, sent(req, "/api/storage"), DROP_PROJECTS)
+                std.r#test.assert_msg(bw.flag(answer, "ok"), answer)
+                if how == "off" { assert bw.flag(invoke_project(config, mut state, req, GUEST_ON)?, "ok") }
+            }
+            std.r#test.assert_msg(request_count(BOX_PATH, "DELETE") == 0, how)
+            let left = open_store(config, account, bw.now())?
+            assert left.db.machines.len() == 1 && project_handle(left.db, "p") == handle
+            // Later changes do not touch it either.
+            let calls = ProviderFixture.requests().len()
+            let _ = attempt(config, mut state, sent(req, "/api/sync/meta"), MANAGED_META.replace("\"id\":\"p\"", "\"id\":\"y\""))
+            assert ProviderFixture.requests().len() == calls
+            assert bw.raw(invoke_project(config, mut state, direct, r#"{"op":"listMachines","args":[]}"#)?, "value") == "[\"$handle\"]"
+            for op in ["start", "stat", "exec", "previewUrl"] { assert !bw.flag(attempt(config, mut state, direct, named.replace("delete", op)), "ok") }
+            assert ProviderFixture.requests().len() == calls
+            // The same project finds its machine and work again.
+            let back = MANAGED_META.replace("\"updatedAt\":10", "\"updatedAt\":${bw.now() + 2000}")
+            let _ = attempt(config, mut state, sent(req, "/api/sync/meta"), back)
+            assert bw.flag(invoke_project(config, mut state, req, guest_rpc("readFile", USE_MACHINE))?, "ok")
+            assert request_count("/sandbox", "POST") == 1 && !bw.flag(attempt(config, mut state, direct, named), "ok")
+            assert bw.flag(attempt(config, mut state, sent(req, "/api/storage"), DROP_PROJECTS), "ok")
+            // The person deletes it, by project or by machine, also with Cloud off.
+            assert bw.flag(invoke_project(config, mut state, req, GUEST_OFF)?, "ok")
+            assert bw.flag(attempt(config, mut state, direct, named.replace("delete", "stop")), "ok")
+            let answer = if how == "sync" { attempt(config, mut state, req, RESET) } else { attempt(config, mut state, direct, named) }
+            std.r#test.assert_msg(answer == bw.ok("null"), answer)
+            assert request_count(BOX_PATH, "DELETE") == 1 && open_store(config, account, bw.now())?.db.machines.is_empty()
+        }
     }
 }
 
@@ -272,6 +327,7 @@ priv struct Meeting {
 priv layer MeetingWire: cloudproject.Wire needs { std.sys.Clock } {
     let room: std.sync.Mutex<Meeting> = std.sync.Mutex.new<Meeting>(Meeting {})
     fn send(request: cloudproject.Request) -> cloudproject.Reply fails { cloudproject.Error } {
+        if request.path.starts_with("/sandbox?") { return provider_response(200, "[]") }
         if request.path == "/sandbox" {
             return room.with { data =>
                 let id = "box-${data.labels.len()}"
@@ -308,4 +364,20 @@ test "Shutdown stops every used machine at the same time, so one that hangs cann
             assert stop_used_projects(config, bank) == 0
         }
     }
+}
+
+test "An account that never turned Cloud on does not see its synced cloud conversations" {
+    let db = SyncIndex {}
+    let rows: Map<str, str> = Map.new()
+    let cloud = r#"{"id":"t","projectId":"p","placement":"cloud"}"#
+    let local = r#"{"id":"u","projectId":"p"}"#
+    rows.insert("t", cloud.clone())
+    rows.insert("u", local.clone())
+    db.collections.insert("threads", move rows)
+    let view = "{\"projects\":[],\"threads\":[$cloud,$local],\"activeThreadId\":\"t\"}"
+    let hidden = cloud_view(db, view)
+    assert bw.raw(hidden, "threads") == "[$local]" && bw.raw(hidden, "activeThreadId") == "null"
+    assert cloud_hidden(db, "t") && !cloud_hidden(db, "u") && hidden_ids(db, "") == ["t"]
+    db.cloud_consent = true
+    assert bw.items(bw.raw(cloud_view(db, view), "threads")).len() == 2 && hidden_ids(db, "").is_empty()
 }
