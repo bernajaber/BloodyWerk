@@ -71,8 +71,39 @@ Use `state.name` or `state[key]` to save a JSON value for a later invocation
 on the same handle. Assigning `undefined` removes a field. State stays in
 memory and is limited to 256 KiB, 512 fields and 256 bytes per field name.
 Uncaught errors and timeouts discard the invocation's state changes.
-Changing the account root, project directory, thread, policy or review
-flag clears the object. An empty thread ID also clears it on each call.
+A field of a result can also be assigned, as in `rec.input.sql = 'x'`, when
+`rec` is a `const` in the same block that holds the direct result of an
+awaited `fs.*`, `history.*` or `call(...)`, of `JSON.parse` or of
+`structuredClone`. Before the update the script may only assign literals to
+other fields of it. Values are copies, so other forms could hide a change that
+JavaScript shows through a second name. These fail before the script starts:
+
+- an update of data that another name was given earlier, or of a `let`
+- an update whose value or key passes the updated name on, as in
+  `row.i = rows.push(row)`. Reading a member, as in `row.n = row.items.length`,
+  is accepted, but not as the argument of a call, as in
+  `row.text = await fs.read(row.path)`. A `const` that reads `row` before the
+  update is refused too. Take the path from the original data, then declare
+  `const row = structuredClone(data)` and update that copy
+- an object or array literal that holds anything but literals and new results
+
+The assigned value must be text, a number, a boolean, `null`, a literal or a
+new result of the calls above. An object or array that comes from a name, as in
+`row.tags = tags`, is found only when the update runs. It then stops the script,
+after any earlier operation. Use `structuredClone(tags)` instead.
+
+Assigning `undefined` removes the key from a result too, where JavaScript keeps
+it with the value `undefined`. An array item becomes `null`. A whole number
+names the same field as its JavaScript spelling, so `row[1.0]` is `row['1']`.
+An update refuses other numbers that have no known spelling, and a new numeric
+key on an object, because JavaScript would list it first. The host's own data
+never changes.
+
+Changing the account root, project directory, thread or review flag clears
+the `state` object. An empty thread ID also clears it on each call. A new approval
+policy clears it too, unless the host calls `follow_policy`. That call keeps
+the state, the commands and the background scripts of the session. After
+`ask_host_policy`, each edit and command first asks the host for the policy.
 
 ```text
 body       = statement*
@@ -106,6 +137,12 @@ including compound arithmetic assignment and postfix `++ --`.
   `repeat`, literal `replace` and `replaceAll`. `split` accepts strings or
   `/\n/`, `/\r?\n/` and `/\s+/`. Regex `test` and history search use the
   sandbox's bounded regular expression implementation.
+- `Number.NaN` as `limit`, `tail` or `offset` selects the default page size
+  when the options object is written directly as an argument of `history.*`.
+  Storing it in any other object, an array, `state` or a field fails, and so
+  does arithmetic with it. A script that returns it, in the foreground or the
+  background, returns `null`. `Object.getPrototypeOf` returns `null` for `fs`, `history`,
+  `state`, `bg` and `console` and rejects other values.
 - Other helpers include `JSON.parse/stringify`, `Object.keys/values/entries`,
   `Array.from/isArray`, finite numeric conversions, `parseInt`,
   `parseFloat`, `toFixed`, basic `Math` operations, `log` and
@@ -119,6 +156,9 @@ including compound arithmetic assignment and postfix `++ --`.
 
 File helpers use fixed sandbox operations with `approved=false`.
 The host controls the workspace, approvals and process lifetime.
+
+Unlike in Werk, these helpers reach only the workspace, so a subagent, which reads
+through them, cannot ask for a folder outside it.
 
 - `fs.list(dir?, glob?)` returns sorted workspace-relative filenames.
   Additional pages are read internally up to 16 pages per list, 64 extra
@@ -149,33 +189,36 @@ The host controls the workspace, approvals and process lifetime.
 Use `await sh(['cat', 'file name'], {cwd: 'sub', timeoutMs: 5000})` or
 `await sh('cat data')` in a local turn that offers both `run_script` and
 `run_command`. The result includes `ok`, `exitCode` and clean combined
-output. A nonzero exit returns a value with `ok: false`. The interpreter
-receives up to 1 MiB of captured bytes. Exceeding that cap stops the child
-and marks the result `truncated`. The trace keeps the command subject, exit
+output. A nonzero exit returns a value with `ok: false`. A long output does not
+stop the command. The host keeps up to 16 MiB of it, then only the start and the
+end, and marks the result `truncated`. The trace keeps the command subject, exit
 code and a bounded sample of the output.
 
-The host checks the live saved rules and exact command and folder before
-using the sandbox's fixed utility launcher. The ordinary interactive
-approval flow applies to gated actions. A prior mutation prevents replay.
-Literal vectors preserve empty arguments, quotes, dollar signs and backticks.
-Only data words of `echo` and `printf` accept literal line feeds. Shell
-syntax, interpreters, project tools and Git remain unavailable through
-`sh`. Review, read-only, child, bot, unattended, server, assigned and
-ephemeral turns have no scripted command access. Windows has no utility
-launcher. The one-shot and catalog-only interfaces also refuse `sh`.
+`sh` runs the command in the same shell and isolation as `run_command`, with the
+same decision. Pipes, Git and project tools work. See
+[the sandbox commands](../sandbox/README.md#commands). The host checks the live
+saved rules, the exact command and its folder just before the start. A folder outside
+the workspace has its own card, and the command then still gets its own decision. An
+Ask pauses the script, and a prior mutation prevents the replay after the answer. An array of
+words is quoted as Werk does, so empty arguments, quotes, dollar signs and
+backticks stay literal.
+
+Unlike in Werk, read-only, review, child, bot, unattended, server, assigned and
+ephemeral turns have no scripted commands yet. Windows has no commands. The
+one-shot and catalog-only interfaces also refuse `sh`.
 
 ## Commands in a live turn
 
-A timed inspection or `sleep` can return `{ok:false,running:true,job,exitCode:null,output}`.
+A command that passes its time in the foreground can return `{ok:false,running:true,job,exitCode:null,output}`.
 It remains supervised in the same turn. Check `running` before using the
 output. The active IDs also appear in `backgroundJobs` on successful,
 oversized and timed-out script results, and in error text after a throw.
 
-A direct `run_command` inspection or sleep can also continue as a job in
-an eligible local turn. It uses the same approval and sandbox rules. A
-message waiting before launch gives a slow utility up to 1.5 seconds in
+A direct `run_command` can also continue as a job in an eligible local
+turn. It uses the same approval and sandbox rules. A
+message waiting before launch gives a slow command up to 1.5 seconds in
 the foreground if a slot is free. A message arriving after launch leaves
-the foreground deadline in effect. A completed utility keeps its normal
+the foreground deadline in effect. A completed command keeps its normal
 status footer and output capture. A handoff gives the job ID and up to
 32,000 bytes of initial output. Use the following operations inside
 `run_script` during that turn.
@@ -196,13 +239,11 @@ the script's read position unchanged. The normal capture limit still
 applies to the complete result.
 
 The host supervises up to four detached commands and eight foreground
-commands. `Promise.all` can overlap independent inspections or sleeps in
+commands. `Promise.all` can overlap independent commands in
 an array of direct calls or a simple `.map` expression. Results and traces
-keep input order. Other expressions execute in order. File-changing
-commands always finish in the foreground or stop at the deadline. When
+keep input order. Other expressions execute in order. When
 all four slots are occupied, a further timeout stops the child and returns
-`timedOut` and a recovery hint. No shell interpreter or project tool is
-started by these APIs.
+`timedOut` and a recovery hint.
 
 Every child ends on turn completion, cancellation, an approval pause or
 session closure. A settings or workspace change drops the live registry.
@@ -223,7 +264,7 @@ script deadline.
 A background script can use simple local declarations, expressions,
 `log`, `return` and `throw`. Only top-level `sh`, `bg.wait` and literal promise
 timers can suspend. Each command goes through a fresh permission check.
-Only an inspection or sleep that can run without a new approval can start.
+Only a command that can run without a new approval can start.
 Requests for `fs.*`, history, session state, catalog tools, nested commands
 and arbitrary callbacks are refused. A foreground wait can wake on a user
 message. A background script waiting on another script keeps waiting.
@@ -321,7 +362,7 @@ sandbox operation can finish after the script's deadline. Values have
 copy semantics, Unicode scalar indexing, finite numeric arithmetic and no
 prototype chain. This subset omits the host JavaScript VM, arbitrary
 functions, TypeScript annotations, dynamic imports, durable session state,
-unregistered namespaces, arbitrary shell commands, persistent background scripts
+unregistered namespaces, persistent background scripts
 and cross-thread loading. Unsupported calls fail explicitly.
 
 ## Verification
