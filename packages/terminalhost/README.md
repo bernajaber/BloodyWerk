@@ -36,7 +36,7 @@ Each row gives the argument array and the successful value.
 | Method | Arguments | Value |
 | --- | --- | --- |
 | `getTabs` | `[place]` | Terminal tabs in order |
-| `openTerminalTab` | `[place, owner, 0?]` | New tab, awaiting its first size |
+| `openTerminalTab` | `[place, owner, folder?]` | New tab in the folder at that position, awaiting its first size |
 | `restartTab` | `[place, tabId]` | Same tab ID, fresh terminal ID |
 | `renameTab` | `[place, tabId, title]` | null |
 | `closeTab` | `[place, tabId]` | null after teardown, also for a missing tab |
@@ -51,6 +51,8 @@ Each row gives the argument array and the successful value.
 | `terminalAppearance` | `[]` | `{profiles,recommended}` |
 | `terminalPlace` (internal) | `[terminalId]` | Saved local place or null |
 | `terminalRead` (internal) | `[terminalId, afterEnd?]` | Incremental output and exit state, or null |
+
+`call` takes the folders of the checkout as its last argument. The host resolves them, in the order of the project. A caller sends only a position. An empty path means that the checkout has no copy of that folder, and the call fails. The place and its first folder stay the identity of each tab, so the other calls keep the same `cwd`. Scripts and hooks run in the first folder. A restart uses the folder of the tab again.
 
 Start by opening a tab, then send its first resize. This allocates a real controlling PTY and starts the configured shell at the supplied dimensions. Writes before the first resize queue behind the startup command. Columns range from 1 to 2000 and rows from 1 to 1000. A write may contain up to one million UTF-16 units, with a bounded pending byte queue. Clearing the buffer retains the current line and the cumulative offset. Normal shell exit keeps the last snapshot until restart or close.
 
