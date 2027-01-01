@@ -20,7 +20,7 @@ A subagent's history is at `root/agents/<thread>/<agent>.json.gz`, next to a pri
 - `fork_agent_records(root, source, target, events)` copies the histories that a fork refers to, up to the last turn that the fork contains.
 - `remove_agent_records(root, ids)` removes both forms and the checkpoint after the deletion is committed, without reading them. Other files and links in the folder stay.
 
-`remove_thread_files(root, ids)` removes the rest of a deleted conversation: `threads/<id>` with its previews, comments and code guides, the older files beside it, and `bundles/threads/<id>` from an import. It is the one function for this. It removes nothing if the index cannot be read or still has the conversation.
+`remove_thread_files(root, ids, folders)` removes the rest of a deleted conversation: `threads/<id>` with its previews, comments and code guides, the older files beside it, and `bundles/threads/<id>` from an import. It is the one function for this. It removes nothing if the index is missing, cannot be read or has the conversation. The project folders in `folders` stay.
 
 ## Wire reference
 
