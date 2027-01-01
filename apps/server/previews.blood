@@ -1,0 +1,244 @@
+/// Saved pages and attachments for a browser. A page runs in a sandbox with an
+/// opaque origin, so what it loads goes without the session cookie. Its frame is
+/// sent to the same page under a ticket, which the page's own URLs then carry.
+namespace server
+
+priv const PREVIEW_PATH: str = "/_preview/"
+priv const TICKET_LIMIT: u64 = 5000
+priv const TICKET_MS: u64 = 12 * 60 * 60 * 1000
+
+/// A ticket stands for one session on one preview host. The session is kept as its digest.
+priv struct Ticket {
+    id: str
+    session: str
+    host: str
+    expires: u64
+}
+
+/// Kept in memory, oldest first. After a restart a frame comes back for a new ticket.
+priv struct Tickets {
+    secret: Vec<u8> = []
+    held: Vec<Ticket> = []
+}
+
+/// Opening a page again gives the same ticket, for a fresh twelve hours.
+priv fn issue_ticket(mut tickets: Tickets, session: str, host_name: str, now: u64, ttl: u64 = TICKET_MS) -> str
+    needs { std.sys.Random } fails { Problem }
+{
+    if tickets.secret.is_empty() {
+        tickets.secret = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail server_error() }
+    }
+    let mark = std.crypto.hmac_sha256(tickets.secret, "$host_name\n$session")
+    let id = std.enc.base64_str(mark, .UrlNoPad)[0..32].clone()
+    tickets.held.retain { entry => entry.id != id && entry.expires > now }
+    tickets.held.push(Ticket { id: id.clone(), session: session.clone(), host: host_name.clone(), expires: now + ttl })
+    if tickets.held.len() > TICKET_LIMIT { let _ = tickets.held.try_remove(0) }
+    id
+}
+
+/// The session behind a ticket for this host. The kit's shared files take any ticket.
+priv fn ticket_session(tickets: Tickets, id: str, host_name: str, now: u64) -> str {
+    for entry in tickets.held {
+        if !std.crypto.ct_eq(entry.id, id) { continue }
+        if entry.expires <= now || (entry.host != host_name && host_name != "kit") { return "" }
+        return entry.session.clone()
+    }
+    ""
+}
+
+/// `/_preview/<host>/<file>`, or `/_preview/~<ticket>/<host>/<file>`.
+priv struct PreviewPlace {
+    ticket: str = ""
+    mount: str = "/_preview/"
+    host: str
+    file: str
+    rest: str
+}
+
+priv fn preview_place(path: str) -> PreviewPlace {
+    let place = PreviewPlace { host: "", file: "", rest: path[PREVIEW_PATH.len()..].clone() }
+    if place.rest.starts_with("~") {
+        let end = place.rest.find("/") ?? 0
+        if end >= 17 && end <= 65 && url_token(place.rest[1..end]) {
+            place.ticket = place.rest[1..end].clone()
+            place.mount = "$PREVIEW_PATH~${place.ticket}/"
+            place.rest = place.rest[end + 1..].clone()
+        }
+    }
+    let slash = place.rest.find("/") ?? place.rest.len()
+    place.host = lower(place.rest[0..slash].clone())
+    if slash < place.rest.len() { place.file = place.rest[slash + 1..].clone() }
+    place
+}
+
+/// A ticket is the only identity of a ticketed request. Otherwise a bearer
+/// comes first, then the session cookie, then the older preview cookie.
+priv fn preview_session(mut tickets: Tickets, mut req: Request, now: u64) {
+    let place = preview_place(req.path)
+    if place.ticket != "" {
+        req.bearer_hash = ticket_session(tickets, place.ticket, place.host, now)
+        return
+    }
+    if !req.bearer && req.session_cookie == "" && bearer_text(req.preview_cookie) {
+        req.bearer_hash = digest(req.preview_cookie)
+    }
+}
+
+priv fn preview_route(config: Config, mut state: State, req: Request, now: u64) -> Response
+    needs { std.os.Libc, DataIO, std.sys.Random } fails { Problem }
+{
+    if req.method != "GET" && req.method != "HEAD" { fail problem(405, "Method not allowed.") }
+    let place = preview_place(req.path)
+    if place.host == "kit" { return preview(config, req, Principal {})? }
+    let who = authenticate(config, mut state.registry, req, now)?
+    if who.operator && config.sign_in != "pairing" { fail refusal(config) }
+    let framed = req.fetch_dest == "iframe" || req.fetch_dest == "frame" || req.fetch_dest == "document"
+    if place.ticket == "" && framed {
+        let id = issue_ticket(mut state.tickets, req.bearer_hash, place.host, now)?
+        let target = "$PREVIEW_PATH~$id/${place.rest}"
+        if req.query != "" { target.push("?${req.query}") }
+        return redirect(target)
+    }
+    preview(config, req, who)?
+}
+
+priv fn request_origin(req: Request) -> str {
+    let name = proxied_host(req.host)
+    "${if req.https { "https" } else { "http" }}://${if name == "" { "localhost" } else { name }}"
+}
+
+/// A page loads only what `/_preview/` serves, never the API or the network. As
+/// in the desktop app, the sandbox also holds when a page is opened on its own.
+/// A PDF runs no code, and the browser's viewer does not open one in a sandbox.
+priv fn page_policy(origin: str, kind: str) -> str {
+    let policy = match kind {
+        "application/pdf" => return ""
+        "image/svg+xml" => "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+        _ => "default-src $origin$PREVIEW_PATH data: blob: 'unsafe-inline' 'unsafe-eval'; sandbox allow-scripts allow-forms; base-uri $origin$PREVIEW_PATH; form-action 'none'; object-src 'none'"
+    }
+    "Content-Security-Policy: $policy\r\n"
+}
+
+/// Whether `src=` or `href=`, in any case and as a whole word, ends just before `at`.
+priv fn link_attribute(html: str, at: u64) -> bool {
+    for name in ["src=", "href="] {
+        let size = name.len()
+        if at < size || !html.is_char_boundary(at - size) || lower(html[at - size..at].clone()) != name { continue }
+        if at == size { return true }
+        let before = html.byte(at - size - 1)
+        if !std.text.is_ascii_alnum(before) && before != '_' { return true }
+    }
+    false
+}
+
+/// Point a page's preview links at this server. With `home`, paths from the
+/// root (`/app.css`) also lead to the page's own files.
+priv fn rewrite_page(html: str, origin: str, mount: str, home: str) -> str {
+    let out = html.replace("rokura-preview://", "werk-preview://").replace("werk-preview://", "$origin$mount")
+    if home == "" { return out }
+    let text = ""
+    let start: u64 = 0
+    let from: u64 = 0
+    loop {
+        let at = out.find_from("/", from) catch { std.NotFound {} => break }
+        from = at + 1
+        if at == 0 { continue }
+        let quote = out.byte(at - 1)
+        if (quote != '"' && quote != '\'') || !link_attribute(out, at - 1) { continue }
+        let rest = out[at + 1..]
+        if rest.starts_with("/") || rest.starts_with("_preview/") { continue }
+        text.push(out[start..at])
+        text.push(home)
+        start = at + 1
+    }
+    text.push(out[start..])
+    text
+}
+
+/// The canvas kit is installed with the web client, or in `kit/` in the data
+/// folder. Without either, the app ships a kit of its own.
+priv fn kit_bytes(config: Config, installed: str, name: str) -> Vec<u8> needs { std.os.Libc, std.sys.Fs } fails { Problem } {
+    for base in [config.web.clone(), config.data.clone()] {
+        for file in [installed.clone(), name.clone()] {
+            let bytes = read_asset(base, "kit/$file", FILE_LIMIT) catch {
+                e => { if e.missing || base == "" { continue }; fail e }
+            }
+            return bytes
+        }
+    }
+    files.shipped_kit(config.kit_folders, name) ?? fail not_found()
+}
+
+priv fn preview(config: Config, req: Request, who: Principal) -> Response needs { std.os.Libc, DataIO } fails { Problem } {
+    let place = preview_place(req.path)
+    let host_name = place.host
+    let raw_path = place.file
+    let path = if raw_path == "" { "index.html" } else { decode_path(raw_path)? }
+    let root = account_root(config, who.account)
+    let kind = mime_type(path)
+    let bytes: Vec<u8> = []
+    let hash = ""
+    let saved = false
+    if host_name == "kit" {
+        let installed = match path {
+            "inter.woff2" => "inter-latin-wght-normal.woff2"
+            "mermaid.js" => "mermaid.min.js"
+            "elk.js" => "elk.bundled.js"
+            _ => fail not_found()
+        }
+        // Every page may load the kit, from its opaque origin and without a session.
+        let headers = "Access-Control-Allow-Origin: *\r\n"
+        let shared = kit_bytes(config, installed, path)?
+        return with_range(Response { status: 200, content_type: kind, cache: "public, max-age=86400", headers, body: shared }, req.range)
+    } else if host_name == "pending.attachments" {
+        let key = path[0..(path.find("/") ?? path.len())].clone()
+        if !uuid_key(key) { fail not_found() }
+        let meta = body_text(read_asset(root, "staged/$key.json", 65536)?)?
+        if !bw.valid(meta) || bw.raw(meta, "path") != "null" { fail not_found() }
+        if bw.flag(meta, "modDocument") && bw.flag(meta, "html") {
+            let name = if path == key { "index.html" } else { path[(key.len() + 1)..].clone() }
+            let headers = "Content-Security-Policy: ${bw.MOD_DOCUMENT_POLICY}\r\nX-Content-Type-Options: nosniff\r\n"
+            if name == "index.html" {
+                bytes = read_asset(root, "staged/$key", 262144)?
+                kind = "text/html; charset=utf-8"
+            } else {
+                let .Some(asset) = bw.mod_preview_asset(meta, name) else { fail not_found() }
+                headers.push("Access-Control-Allow-Origin: *\r\n")
+                kind = if name.ends_with(".css") { "text/css; charset=utf-8" } else { "application/json; charset=utf-8" }
+                bytes = std.bytes.of_str(asset)
+            }
+            return with_range(Response { status: 200, content_type: kind, headers, body: bytes }, req.range)
+        }
+        if key != path { fail not_found() }
+        kind = if bw.flag(meta, "html") { "text/html; charset=utf-8" } else { bw.text(meta, "type") }
+        if !safe_text(kind) || !(kind.starts_with("audio/") || kind.starts_with("video/") || kind == "application/pdf" || kind == "text/html; charset=utf-8") { fail not_found() }
+        bytes = read_asset(root, "staged/$path", FILE_LIMIT)?
+    } else {
+        let pieces = host_name.split(".")
+        if pieces.len() != 2 || !uuid_key(pieces[0]) { fail not_found() }
+        if pieces[1] == "attachments" {
+            if path.contains("/") || (!kind.starts_with("text/html") && !kind.starts_with("video/") && !kind.starts_with("audio/") && kind != "application/pdf" && kind != "image/svg+xml") { fail not_found() }
+            bytes = preview_file(config, who, "threads/${pieces[0]}/$path", FILE_LIMIT)?
+        } else {
+            if !valid_id(pieces[1]) { fail not_found() }
+            let asset = preview_asset(config, who, "threads/${pieces[0]}/previews/${pieces[1]}", path)?
+            hash = asset.hash.clone()
+            bytes = move asset.bytes
+            saved = true
+        }
+    }
+    let origin = request_origin(req)
+    if kind.starts_with("text/html") {
+        // Only a saved page has files of its own under its host.
+        let home = if saved { "${place.mount}$host_name/" } else { "" }
+        let page = rewrite_page(std.sys.decode_utf8_lossy(bytes), origin, place.mount, home)
+        bytes = std.bytes.of_str(files.reported_page(page) ?? "")
+        if bytes.is_empty() { fail too_large() }
+    }
+    let headers = page_policy(origin, kind)
+    if saved { headers.push("Access-Control-Allow-Origin: *\r\n") }
+    let addressable = !hash.is_empty() && !kind.starts_with("text/html") && !kind.starts_with("audio/") && !kind.starts_with("video/")
+    let reply = Response { status: 200, content_type: kind, headers, body: bytes }
+    if addressable { return serve_preview_asset(req, hash, move reply) }
+    with_range(move reply, req.range)
+}
