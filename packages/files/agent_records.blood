@@ -3,6 +3,8 @@
 namespace files
 
 priv const AGENT_BYTES: u64 = 64 * 1024 * 1024
+/// Incompressible text grows by a small frame when it is packed.
+priv const AGENT_PACKED_BYTES: u64 = AGENT_BYTES + 1024 * 1024
 
 priv fn agent_events(body: str, thread: str, agent: str) -> Vec<str> fails { Error } {
     if body.len() > AGENT_BYTES || !body.starts_with("[") || !bw.unique_json(body) { fail invalid() }
@@ -47,18 +49,56 @@ priv fn agent_folder(parent: std.os.DirFd, name: str, create: bool) -> std.os.Di
     dir
 }
 
-priv fn agent_file(dir: std.os.DirFd, name: str) -> str
+priv fn agent_bytes(dir: std.os.DirFd, name: str, limit: u64) -> std.bytes.Bytes
     needs { std.os.Libc, std.sys.Fs } fails { Error } {
     let .Some(info) = at_info(dir, name)? else { fail outside() }
-    if !(info.kind is .File) || info.nlink != 1 || info.len > AGENT_BYTES || info.file_id().is_none() { fail outside() }
-    let bytes = read_at(dir, name, AGENT_BYTES)?
+    if !(info.kind is .File) || info.nlink != 1 || info.len > limit || info.file_id().is_none() { fail outside() }
+    let bytes = read_at(dir, name, limit)?
     if bytes.len() != info.len || at_info(dir, name)? != .Some(info) { fail outside() }
-    bytes.to_str() catch { _ => fail invalid() }
+    bytes
 }
 
-priv fn existing_agent(dir: std.os.DirFd, thread: str, agent: str, name: str) -> str
+priv fn agent_file(dir: std.os.DirFd, name: str) -> str
     needs { std.os.Libc, std.sys.Fs } fails { Error } {
-    let body = agent_file(dir,name)?
+    agent_bytes(dir, name, AGENT_BYTES)?.to_str() catch { _ => fail invalid() }
+}
+
+/// Werk reads a .json.gz file without the gzip signature as plain text.
+priv fn packed_agent_file(dir: std.os.DirFd, name: str) -> str
+    needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let data = agent_bytes(dir, name, AGENT_PACKED_BYTES)?.into_vec()
+    if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+        data = std.compress.gzip.decompress(data, AGENT_BYTES) catch { _ => fail invalid() }
+    }
+    if data.len() > AGENT_BYTES { fail invalid() }
+    std.bytes.to_str(data) catch { _ => fail invalid() }
+}
+
+/// A compressed transcript is the newer one when both forms exist. If its
+/// contents are damaged, the plain file can still supply the history. A
+/// link in place of either form is refused and never falls back.
+priv fn existing_agent(dir: std.os.DirFd, thread: str, agent: str) -> str
+    needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let name = "$agent.json"
+    let plain = at_info(dir,name)?.is_some()
+    if at_info(dir,"$name.gz")?.is_some() {
+        if (try packed_agent(dir,thread,agent)) is .Ok(body) { return body }
+        if !plain { fail invalid() }
+    }
+    if (try agent_file(dir,name)) is .Ok(text) { return restored_agent(dir,thread,agent,text)? }
+    // A writer may have just replaced the plain file with the compressed one.
+    packed_agent(dir,thread,agent)?
+}
+
+priv fn packed_agent(dir: std.os.DirFd, thread: str, agent: str) -> str
+    needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    restored_agent(dir,thread,agent,packed_agent_file(dir,"$agent.json.gz")?)?
+}
+
+/// The checkpoint digest covers the plain text in both forms.
+priv fn restored_agent(dir: std.os.DirFd, thread: str, agent: str, public: str) -> str
+    needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let body = public.clone()
     let state = "$agent.host"
     if at_info(dir,state)?.is_some() {
         body = restore_checkpoint(body,agent_file(dir,state)?,thread,agent)?
@@ -81,7 +121,7 @@ pub fn load_agent_record(root: str, thread: str, agent: str) -> str needs { std.
     if !thread_key(thread) || !safe_id(agent, 100) { return "null" }
     let dir = open_agent(root, thread, false) catch { Error { .. } => return "null" }
     defer dir.close_quiet()
-    existing_agent(dir, thread, agent, "$agent.json") ?? "null"
+    existing_agent(dir, thread, agent) ?? "null"
 }
 
 priv fn write_agent(root: str, started: str, body: str) needs { Host, winfiles.System } fails { Error } {
@@ -110,12 +150,13 @@ priv fn write_agent(root: str, started: str, body: str) needs { Host, winfiles.S
     let dir = open_agent(root, thread, true)?
     defer dir.close_quiet()
     let name = "$agent.json"
-    let replace = at_info(dir, name)?.is_some()
+    let plain = at_info(dir, name)?.is_some()
+    let packed = at_info(dir, "$name.gz")?.is_some()
     let private = "$agent.host"
     let had_private = at_info(dir,private)?.is_some()
     let previous = ""
-    if replace {
-        let before = existing_agent(dir, thread, agent, name)?
+    if plain || packed {
+        let before = existing_agent(dir, thread, agent)?
         if before == body { return }
         previous = public_agent_events(before)
         // Repeating the public, unmodified first turn is an idempotent
@@ -137,10 +178,19 @@ priv fn write_agent(root: str, started: str, body: str) needs { Host, winfiles.S
         if state.len() > AGENT_BYTES { fail invalid() }
         publish_agent_file(dir,private,state,had_private)?
     } else if had_private { fail invalid() }
-    publish_agent_file(dir,name,public,replace)?
+    publish_packed_agent(dir,name,public,packed)?
+    if plain { dir.unlink_at(name, 0) catch { std.os.Errno { code } => fail io_failure(code) } }
 }
 
-priv fn publish_agent_file(dir: std.os.DirFd, name: str, body: str, replace: bool)
+/// Write the compressed form and read it back. The caller may remove the
+/// plain file only after this returns.
+priv fn publish_packed_agent(dir: std.os.DirFd, name: str, public: str, replace: bool)
+    needs { Host, winfiles.System } fails { Error } {
+    publish_agent_file(dir,"$name.gz",std.compress.gzip.compress(public),replace)?
+    if packed_agent_file(dir,"$name.gz")? != public { fail problem("Could not verify the subagent transcript.") }
+}
+
+priv fn publish_agent_file(dir: std.os.DirFd, name: str, body: [u8], replace: bool)
     needs { Host, winfiles.System } fails { Error } {
     if !publish_private(dir, name, body, replace)? { fail invalid() }
     if !std.os.windows() {
@@ -158,6 +208,24 @@ pub fn save_agent_record(root: str, started: str, body: str) -> str needs { Host
     bw.ok("null")
 }
 
+/// A readable record goes with both of its forms and its private state.
+priv fn drop_agent(folder: std.os.DirFd, thread: str, id: str) needs { std.os.Libc, std.sys.Fs } fails { Error } {
+    let names: Vec<str> = ["$id.json.gz", "$id.json", "$id.host"]
+    let before: Vec<Option<std.sys.Stat>> = []
+    for name in names {
+        let info = at_info(folder, name) catch { Error { .. } => return }
+        if info is .Some(st) && (!(st.kind is .File) || st.nlink != 1) { return }
+        before.push(info)
+    }
+    let _ = existing_agent(folder, thread, id) catch { Error { .. } => return }
+    for i in 0..names.len() { if at_info(folder, names[i])? != before[i] { return } }
+    for i in 0..names.len() {
+        if before[i].is_some() {
+            folder.unlink_at(names[i], 0) catch { std.os.Errno { code } => fail io_failure(code) }
+        }
+    }
+}
+
 /// Never recursively remove a directory. Unknown files, damaged records
 /// and links are left in place, even on a committed deletion.
 priv fn drop_agents(root: str, thread: str) needs { std.os.Libc, std.sys.Fs } fails { Error } {
@@ -169,17 +237,12 @@ priv fn drop_agents(root: str, thread: str) needs { std.os.Libc, std.sys.Fs } fa
     let folder = agent_folder(parent, thread, false)?
     defer folder.close_quiet()
     let original = at_info(parent, thread)?
+    let seen: Set<str> = Set.new()
     for name in names_in(folder, MAX_ENTRIES)? {
-        if !name.ends_with(".json") { continue }
-        let id = name[0..name.len() - 5].clone()
-        if !safe_id(id, 100) { continue }
-        let before = at_info(folder, name) catch { Error { .. } => continue }
-        let private = "$id.host"
-        let state = at_info(folder, private) catch { Error { .. } => continue }
-        let _ = existing_agent(folder, thread, id, name) catch { Error { .. } => continue }
-        if before.is_none() || at_info(folder, name)? != before || at_info(folder, private)? != state { continue }
-        folder.unlink_at(name, 0) catch { std.os.Errno { code } => fail io_failure(code) }
-        if state.is_some() { folder.unlink_at(private, 0) catch { std.os.Errno { code } => fail io_failure(code) } }
+        let end = if name.ends_with(".json.gz") { name.len() - 8 } else if name.ends_with(".json") { name.len() - 5 } else { 0 }
+        let id = name[0..end].clone()
+        if !safe_id(id, 100) || !seen.insert(id.clone()) { continue }
+        drop_agent(folder, thread, id)?
     }
     let .Some(start) = original else { return }
     let .Some(end) = at_info(parent, thread)? else { return }
