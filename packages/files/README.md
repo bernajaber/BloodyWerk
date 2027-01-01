@@ -18,7 +18,9 @@ A subagent's history is at `root/agents/<thread>/<agent>.json.gz`, next to a pri
 
 - `optimize_agent_records(root)` compresses the plain files. It takes the state lock for one record at a time, reads each copy back and only then removes the original. As in Werk, the plain file replaces a compressed file with the same name.
 - `fork_agent_records(root, source, target, events)` copies the histories that a fork refers to, up to the last turn that the fork contains.
-- `remove_agent_records(root, ids)` removes both forms after the deletion is committed.
+- `remove_agent_records(root, ids)` removes both forms and the checkpoint after the deletion is committed, without reading them. Other files and links in the folder stay.
+
+`remove_thread_files(root, ids)` removes the rest of a deleted conversation: `threads/<id>` with its previews, comments and code guides, the older files beside it, and `bundles/threads/<id>` from an import. It is the one function for this. It removes nothing if the index cannot be read or still has the conversation.
 
 ## Wire reference
 
