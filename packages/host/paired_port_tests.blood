@@ -1,0 +1,334 @@
+/// Werk packages/host/test/port-server.test.ts and host-socket.test.ts (Apache-2.0).
+namespace host
+
+priv fn port_ask(port: HostPort, mut server: PortableHost, events: std.sync.Mutex<HostEvents>, mut client: protocol.RpcPeer, name: str, args: str)
+    -> Result<str, protocol.HostError> needs { Services, HostLifecycle } {
+    let lost = protocol.HostError { message: "No reply came back over the port." }
+    let .Ok(frame) = client.begin(name,args) else { return .Err(lost) }
+    let .Reply { result,.. } = client.receive(port.receive(mut server,events,frame)) else { return .Err(lost) }
+    result
+}
+
+/// What a window reads from its side of the port, until the turn has ended.
+priv fn port_window(port: HostPort, events: std.sync.Mutex<HostEvents>, done: std.sync.Atomic<u32>) -> Vec<str> needs { std.sys.Clock } {
+    let seen: Vec<str> = []
+    let until = std.sys.Clock.now() + 15_000_000_000
+    while std.sys.Clock.now() < until {
+        let last = done.load(.Acquire) != 0
+        for frame in port.pushes(events) { seen.push(frame.clone()) }
+        if last { std.sys.Clock.sleep(std.time.millis(20)); for frame in port.pushes(events) { seen.push(frame.clone()) }; break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    seen
+}
+
+test "A window over a port runs a turn with its bytes intact and gets streamed events in batches" {
+    provide { GitTestHost, BootShell(false) } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-port")?
+        defer tmp.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let (main,helper,_) = app_fixture_models(h,std.sys.Net.local_port(listener)?)
+        let prefs = "[{\"defaultModelId\":${bw.q(main)},\"smallModelId\":${bw.q(helper)},\"policy\":\"read-only\",\"network\":\"off\"}]"
+        let _ = verified(call("updateSettings",prefs,h.root,h.cwd))
+        let server = boot_host(portable_options(h))?
+        let events = host_events()
+        defer close_events(move events)
+        let port = serve_port(server,events)
+        let client = protocol.RpcPeer.new()
+        let project = "[{\"name\":\"demo\",\"sources\":[{\"kind\":\"folder\",\"path\":${bw.q(h.cwd)}}]}]"
+        assert port_ask(port,mut server,events,mut client,"createProject",project).is_ok()
+        let text = "line one\nline two, with ünïcödé\n"
+        let input = "[{\"text\":\"read this\",\"attachments\":[{\"name\":\"notes.txt\",\"mediaType\":\"text/plain\",\"data\":${protocol.encode_bytes(text)}}]}]"
+        let stop = r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#
+        let reply = stream_reply([stream_delta("o"),stream_delta("k"),stream_delta("!"),stop,"[DONE]"])
+        let done = std.sync.Atomic.new<u32>(0)
+        let (sent,seen) = scope {
+            let fixture = fork { serve_steps(listener,[reply.clone(),title_reply(r#"{"title":"Notes"}"#)],done) }
+            let window = fork { port_window(port,events,done) }
+            let sent = port_ask(port,mut server,events,mut client,"sendMessage",input)
+            done.store(1,.Release)
+            let _ = fixture.join_ok()
+            (sent,window.join_ok())
+        }
+        assert sent.is_ok()
+        let batches: Vec<str> = []
+        let rows: Vec<str> = []
+        for frame in seen {
+            if bw.text(frame,"name") != "event" { continue }
+            let batch = bw.raw(frame,"payload")
+            assert batch.starts_with("[")
+            batches.push(batch.clone())
+            for row in bw.items(batch) { rows.push(row.clone()) }
+        }
+        let words = ""
+        for row in rows { if bw.text(row,"type") == "assistant.delta" { words.push(bw.text(row,"text")) } }
+        assert words == "ok!" && batches.len() < rows.len()
+        assert rows.any({ row => bw.text(row,"type") == "turn.finished" && bw.text(row,"status") == "completed" })
+        let .Ok(session) = port_ask(port,mut server,events,mut client,"getSession","[]") else { assert false; return }
+        let file = ""
+        for event in bw.items(bw.raw(session,"events")) {
+            if bw.text(event,"type") != "turn.started" { continue }
+            for item in bw.items(bw.raw(event,"attachments")) { if bw.text(item,"name") == "notes.txt" { file = bw.raw(item,"id") } }
+        }
+        assert !file.is_empty()
+        let saved = port_ask(port,mut server,events,mut client,"attachmentText","[${bw.raw(session,"threadId")},$file]")
+        assert saved is .Ok(raw) && bw.unquote(raw) == text
+        assert port_ask(port,mut server,events,mut client,"noSuchCall","[]") is .Err(error) && error.message.contains("Unknown call: noSuchCall")
+        // Once the port is closed nothing more is pushed to it.
+        let _ = port.pushes(events)
+        port.close(events)
+        push_event(events,"workspaceChanged","null")
+        std.sys.Clock.sleep(std.time.millis(30))
+        assert port.pushes(events).is_empty()
+        assert port.receive(mut server,events,r#"{"t":"call","id":99,"name":"getWorkspace","args":[]}"#).is_empty()
+        assert server.dispose(1000)
+    }
+}
+
+/// Serve a folder on host.sock while the body uses it, then close the socket.
+/// The body runs beside the server, so it returns what went wrong, if anything.
+priv fn with_host_socket(h: Home, events: std.sync.Mutex<HostEvents>, body: () -> str) -> str
+    needs { Services, HostLifecycle } fails { BootError, DataLockError, HostSocketError } {
+    let .Held(lock) = try_lock_data_dir(h.root)? else { fail BootError { message: "Expected a free folder." } }
+    defer lock.release()
+    let server = boot_host(portable_options(h))?
+    let socket = open_host_socket(lock)?
+    defer socket.close()
+    let stop = std.sync.Atomic.new<u32>(0)
+    let (served,problem) = scope {
+        let client = fork { let found = body(); stop.store(1,.Release); found }
+        let served = (try socket.serve(mut server,events,stop)).is_ok()
+        (served,client.join_ok())
+    }
+    if !served { return "The server failed. $problem" }
+    if !server.dispose(1000) { return "The host did not close. $problem" }
+    problem
+}
+
+priv fn demo_project(h: Home) -> str { "[{\"name\":\"demo\",\"sources\":[{\"kind\":\"folder\",\"path\":${bw.q(h.cwd)}}]}]" }
+
+priv fn owner_client(h: Home) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let info = std.sys.Fs.lstat("${h.root}/host.sock") ?? return "There is no socket."
+    if info.mode.to_u64() & 0o777 != 0o600 { return "Others can open the socket." }
+    let client = connect_host_socket(h.root) catch { error => return error.message.clone() }
+    defer client.close()
+    let changed: u64 = 0
+    let listener = client.on("workspaceChanged") ?? return "No listener."
+    let made = client.invoke("createProject",demo_project(h),{ _, _ => changed += 1 })
+    client.listen(200,{ _, _ => changed += 1 })
+    if made is .Err(error) { return error.message.clone() }
+    if changed == 0 { return "No workspaceChanged push came." }
+    client.off(listener)
+    let .Ok(view) = client.invoke("getWorkspace","[]",{ _, _ => () }) else { return "No workspace." }
+    let names = bw.items(bw.raw(view,"projects")).map { p => std.text.ascii_lower_str(bw.text(p,"name")) }
+    if !names.contains("demo") { return "The project is missing: $names" }
+    let .Err(error) = client.invoke("noSuchCall","[]",{ _, _ => () }) else { return "An unknown call was answered." }
+    if error.message.contains("Unknown call: noSuchCall") { "" } else { error.message.clone() }
+}
+
+test "A host on host.sock answers calls and pushes for its owner only and replaces a stale socket" {
+    if std.os.windows() { return }
+    provide { GitTestHost, BootShell(false) } {
+        let tmp = std.r#test.TempDir.with_prefix("bws")?
+        defer tmp.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+        let sock = "${h.root}/host.sock"
+        // Left by a host that died.
+        std.sys.write_text(sock,"")?
+        let events = host_events()
+        defer close_events(move events)
+        let problem = with_host_socket(h,events) { => owner_client(h) }?
+        std.r#test.assert_msg(problem.is_empty(),problem)
+        assert !std.sys.Fs.exists(sock)?
+        let gone = try connect_host_socket(h.root)
+        match move gone {
+            .Err(error) => { assert error.code == "ENOENT" }
+            .Ok(client) => { client.close(); assert false }
+        }
+    }
+}
+
+priv fn push_delta(events: std.sync.Mutex<HostEvents>, id: str, text: str, seq: u64) needs { std.sys.Clock } {
+    push_event(events,"event","{\"type\":\"assistant.delta\",\"sessionId\":${bw.q(id)},\"seq\":$seq,\"text\":${bw.q(text)}}")
+}
+
+/// The texts that a client of one thread is handed, and the other events.
+priv fn following_client(h: Home, events: std.sync.Mutex<HostEvents>, mine: str, other: str) -> str
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let client = connect_host_socket(h.root) catch { error => return error.message.clone() }
+    defer client.close()
+    let _ = client.on("event")
+    let got: Vec<str> = []
+    // An answered call shows that the server has taken this client in.
+    if client.invoke("getWorkspace","[]",{ _, _ => () }).is_err() { return "No workspace." }
+    push_delta(events,mine,"before",1)
+    let read = client.invoke("threadEventsSince","[${bw.q(mine)},-1]",{ _, push => got.push(bw.text(push.payload,"text")) })
+    if read is .Err(error) { return error.message.clone() }
+    push_delta(events,mine,"mine",2)
+    push_delta(events,other,"other",1)
+    // Not streamed: it sends the waiting frame at once.
+    push_event(events,"event","{\"type\":\"turn.finished\",\"sessionId\":${bw.q(mine)},\"seq\":3,\"status\":\"completed\",\"usage\":{\"inputTokens\":0,\"outputTokens\":0}}")
+    client.listen(100,{ _, push =>
+        got.push(if bw.text(push.payload,"type") == "assistant.delta" { bw.text(push.payload,"text") } else { bw.text(push.payload,"type") })
+    })
+    if got == ["mine","turn.finished"] { "" } else { "The client got $got" }
+}
+
+test "A client on host.sock streams the threads it works in and not only the open one" {
+    if std.os.windows() { return }
+    provide { GitTestHost, BootShell(false) } {
+        let tmp = std.r#test.TempDir.with_prefix("bws")?
+        defer tmp.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+        let project = bw.raw(verified(call("createProject",demo_project(h),h.root,h.cwd)),"id")
+        let mine = bw.text(verified(call("newThread","[$project,null,\"local\"]",h.root,h.cwd)),"id")
+        let other = bw.text(verified(call("newThread","[$project,null,\"local\"]",h.root,h.cwd)),"id")
+        // Neither may be the open thread, or its replies would stream anyway.
+        let shown = bw.text(verified(call("newThread","[$project,null,\"local\"]",h.root,h.cwd)),"id")
+        let _ = verified(call("openThread","[${bw.q(shown)}]",h.root,h.cwd))
+        assert mine != other && shown != mine && shown != other
+        let events = host_events()
+        defer close_events(move events)
+        let problem = with_host_socket(h,events) { => following_client(h,events,mine,other) }?
+        std.r#test.assert_msg(problem.is_empty(),problem)
+    }
+}
+
+test "A host that speaks another version or never greets is refused with the reason" {
+    if std.os.windows() { return }
+    assert socket_mismatch(protocol.HOST_API_VERSION,protocol.MIN_CLIENT_API_VERSION).is_empty()
+    assert socket_mismatch(9,9).contains("needs host API 9 or newer") && socket_mismatch(1,1).contains("speaks host API 1")
+    // A socket path is short, so this stays out of a long TMPDIR.
+    provide { GitTestHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bws")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let silent = std.os.unix_listen_with_mode("$dir/host.sock",4,0o600)?
+        defer std.sys.Net.close_quiet(move silent)
+        let result = try connect_host_socket(dir,50)
+        match move result {
+            .Err(error) => { assert error.message == "The host on this data folder did not answer." }
+            .Ok(client) => { client.close(); assert false }
+        }
+    }
+}
+
+/// Send calls and hang up at once, then ask over a new connection what came of them.
+priv fn hasty_client(h: Home) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let wanted = ["one","two","three","four","five"]
+    for name in wanted {
+        let fd = std.os.unix_connect("${h.root}/host.sock") catch { _ => return "Could not connect." }
+        defer std.sys.Net.close_quiet(move fd)
+        let args = "[{\"name\":${bw.q(name)},\"sources\":[{\"kind\":\"folder\",\"path\":${bw.q(h.cwd)}}]}]"
+        let frame = "{\"t\":\"call\",\"id\":1,\"name\":\"createProject\",\"args\":$args}\n"
+        std.sys.Net.send(fd,std.bytes.of_str(frame)) catch { _ => return "Could not send." }
+    }
+    let client = connect_host_socket(h.root) catch { error => return error.message.clone() }
+    defer client.close()
+    let missing = ""
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let .Ok(view) = client.invoke("getWorkspace","[]",{ _, _ => () }) else { return "No workspace." }
+        let names = bw.items(bw.raw(view,"projects")).map { p => std.text.ascii_lower_str(bw.text(p,"name")) }
+        missing = ""
+        for name in wanted { if !names.contains(name) { missing = name.clone() } }
+        if missing.is_empty() { return "" }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    "The call for $missing was lost."
+}
+
+test "A call sent just before the client hangs up still runs" {
+    if std.os.windows() { return }
+    provide { GitTestHost, BootShell(false) } {
+        let tmp = std.r#test.TempDir.with_prefix("bws")?
+        defer tmp.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+        let events = host_events()
+        defer close_events(move events)
+        let problem = with_host_socket(h,events) { => hasty_client(h) }?
+        std.r#test.assert_msg(problem.is_empty(),problem)
+    }
+}
+
+/// A host that greets one client, reads its call and sends these bytes back.
+priv fn scripted_host(listener: std.os.Fd, reply: str) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) catch { _ => return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let hello = "{\"version\":${protocol.HOST_API_VERSION},\"minClient\":${protocol.MIN_CLIENT_API_VERSION}}"
+    std.sys.Net.send(fd,std.bytes.of_str("${protocol.RpcPeer.new().push(SOCKET_HELLO,hello)}\n")) catch { _ => return false }
+    let rx = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(rx.view_of(),'\n').is_none() {
+        let size = std.sys.Net.recv_upto(fd,mut rx,65_536) catch { _ => return false }
+        if size == 0 { return false }
+    }
+    std.sys.Net.send(fd,std.bytes.of_str(reply)) catch { _ => return false }
+    // Stay until the client leaves, so that it does not see a closed socket instead.
+    while (std.sys.Net.recv_upto(fd,mut rx,65_536) ?? 0) > 0 {}
+    true
+}
+
+/// The results of two calls to a scripted host, or of one that was answered.
+priv fn scripted_calls(dir: str) -> Vec<str> needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let client = connect_host_socket(dir) catch { error => return [error.message.clone()] }
+    defer client.close()
+    let out: Vec<str> = []
+    for _ in 0..2u64 {
+        match client.invoke("getWorkspace","[]",{ _, _ => () }) {
+            .Ok(value) => { out.push(value.clone()); break }
+            .Err(error) => { out.push(error.message.clone()) }
+        }
+    }
+    out
+}
+
+priv fn with_scripted_host(path: str, reply: str) -> Vec<str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.os.Errno } {
+    let listener = std.os.unix_listen_with_mode("$path/host.sock",4,0o600)?
+    defer std.sys.Net.close_quiet(move listener)
+    scope {
+        let host = fork { scripted_host(listener,reply) }
+        let out = scripted_calls(path)
+        let _ = host.join_ok()
+        out
+    }
+}
+
+test "A broken reply ends the call and the connection and a long one arrives whole" {
+    if std.os.windows() { return }
+    // The host itself turns a result that is not JSON into an error for its caller.
+    let sent = portable_reply(protocol.RpcPeer.new(),7,r#"{"ok":true,"value":{"a":"#)
+    assert bw.unique_json(sent) && bw.num(sent,"id") == 7 && bw.text(sent,"error") == "Missing or invalid host reply."
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bws")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        for name in ["a","b"] { std.sys.Fs.make_dir_all("$dir/$name")? }
+        // What follows a broken line is not used either.
+        let broken = "{\"t\":\"reply\",\"id\":1,\"value\":\n{\"t\":\"reply\",\"id\":1,\"value\":5}\n"
+        let failed = with_scripted_host("$dir/a",broken)?
+        assert failed.len() == 2 && failed[0] == protocol.RPC_CLOSED && failed[1] == protocol.RPC_CLOSED
+        let long = bw.q(std.text.repeat("0123456789abcdef",200_000))
+        let whole = with_scripted_host("$dir/b","\n{\"t\":\"reply\",\"id\":1,\"value\":$long}\n")?
+        assert whole.len() == 1 && whole[0] == long
+    }
+}
+
+priv fn taken_name(work: std.sync.Mutex<SocketWork>, quick: bool) -> str {
+    match next_call(work,quick) { .Some(call) => call.name.clone(), .None => "" }
+}
+
+test "A request to stop is taken while every other worker runs a turn" {
+    let work = std.sync.Mutex.new<SocketWork>(SocketWork {})
+    work.with { mut w =>
+        for name in ["sendMessage","startThread","cancelBtw"] {
+            w.waiting.push(SocketCall { client: 1, id: 1, name: name.clone(), args: "[]" })
+        }
+    }
+    let quick = [taken_name(work,true),taken_name(work,true)]
+    let usual = [taken_name(work,false),taken_name(work,false),taken_name(work,false)]
+    let _ = std.sync.Mutex.into_inner(move work)
+    assert quick == ["cancelBtw",""] && usual == ["sendMessage","startThread",""]
+}

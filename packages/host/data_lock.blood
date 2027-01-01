@@ -1,0 +1,142 @@
+/// Werk's data-lock.ts (Apache-2.0): one host per data folder.
+/// host.lock names the process that holds it, in the format of Werk, so each
+/// app sees the other. A host first takes a kernel lock on a
+/// second file, which is never deleted, and keeps it while it holds the folder.
+namespace host
+
+@derive(Show)
+pub struct DataLockError { pub message: str }
+
+/// Release it with DataLock.release. A process that ends without a release
+/// leaves the file, and the next host takes it over.
+pub linear struct DataLock {
+    pub dir: str
+    priv file: str
+    priv guard: std.sys.Fs.Lock
+}
+
+priv const LOCK_GUARD: str = "host.lock.guard"
+
+pub enum DataLockResult {
+    Held(DataLock)
+    /// The live process that holds the folder, or 0 when it is unknown.
+    HeldBy(u64)
+}
+
+priv struct LockHolder { pid: u64, boot: u64 }
+
+priv fn lock_failure(message: str) -> DataLockError { DataLockError { message: message.clone() } }
+
+/// When the computer started, to the minute. After a restart the same pid is
+/// some other process.
+priv fn boot_minute() -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DataLockError } {
+    if std.os.windows() { fail lock_failure("A data folder lock is not available on Windows.") }
+    let unknown = lock_failure("Could not read when this computer started.")
+    if std.sys.Fs.exists("/proc/uptime") ?? false {
+        let row = std.sys.Fs.read_text("/proc/uptime") ?? fail unknown
+        let up = std.num.parse_f64(row.split(" ").get(0) ?? "") ?? fail unknown
+        return ((bw.now().to_f64() / 1000.0 - up) / 60.0).round().to_u64()
+    }
+    let cmd = std.sys.command("/usr/sbin/sysctl")
+    cmd.args = ["-n","kern.boottime"]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 3_000_000_000
+    let out = std.sys.Process.run(cmd) ?? fail unknown
+    // { sec = 1767200000, usec = 0 } Wed Dec 31 12:00:00 2026
+    let tail = out.stdout.split("sec = ").get(1) ?? fail unknown
+    let sec = std.num.parse_u64(tail.split(",").get(0) ?? "") ?? fail unknown
+    (sec + 30) / 60
+}
+
+priv fn lock_holder(file: str) -> Option<LockHolder> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,4096) ?? return .None
+    let raw = bytes.to_str() ?? return .None
+    if !bw.unique_json(raw) { return .None }
+    let pid = std.json.decode<u64>(bw.raw(raw,"pid")) ?? return .None
+    let boot = std.json.decode<u64>(bw.raw(raw,"boot")) ?? return .None
+    .Some(LockHolder { pid, boot })
+}
+
+priv fn holder_alive(holder: LockHolder, boot: u64) -> bool needs { std.sys.Process } {
+    // Two readings of the boot time differ by rounding. A restart moves it by far more.
+    let apart = if holder.boot > boot { holder.boot - boot } else { boot - holder.boot }
+    if apart > 2 || holder.pid == 0 || holder.pid > 2_147_483_647 { return false }
+    // Signal zero only asks. Any answer but "no such process" keeps the lock.
+    if (try std.sys.Process.kill(holder.pid,0)) is .Err(error) { return error.code != std.os.ESRCH }
+    true
+}
+
+/// Create the file only if it is absent. False means that it exists.
+priv fn create_lock(file: str, text: str) -> bool needs { std.sys.Fs } fails { DataLockError } {
+    let fd = std.sys.Fs.open(file,.CreateNew) catch {
+        std.sys.IoError { kind: .Exists, .. } => return false
+        _ => fail lock_failure("Could not create host.lock in the data folder.")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,text) catch { _ => fail lock_failure("Could not write host.lock in the data folder.") }
+    true
+}
+
+/// The live process that host.lock names, or 0.
+priv fn live_holder(file: str, boot: u64) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    if lock_holder(file) is .Some(holder) { if holder_alive(holder,boot) { return holder.pid } }
+    0
+}
+
+/// Write host.lock. The caller holds the guard. Returns the pid of a live
+/// holder, or none once the file is ours.
+priv fn claim_lock(file: str, boot: u64) -> Option<u64> needs { std.sys.Fs, std.sys.Process } fails { DataLockError } {
+    let pid = std.sys.Process.pid().to_u64()
+    for _ in 0..3u64 {
+        if create_lock(file,"{\"pid\":$pid,\"boot\":$boot}")? { return .None }
+        let holder = live_holder(file,boot)
+        // The guard is ours, so our own pid was left by an earlier process.
+        if holder != 0 && holder != pid { return .Some(holder) }
+        // The next attempt creates the file, or sees who holds it.
+        let _ = try std.sys.Fs.remove(file)
+    }
+    .Some(live_holder(file,boot))
+}
+
+/// Take the folder's lock, or name the live process that holds it. A lock left
+/// by a process that ended, by a crash halfway through a write, or by any
+/// process before the computer restarted is taken over.
+pub fn try_lock_data_dir(dir: str) -> DataLockResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DataLockError } {
+    if !bw.local_path(dir) { fail lock_failure("Expected an absolute data folder.") }
+    let boot = boot_minute()?
+    let file = std.path.join(dir,"host.lock")
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail lock_failure("Could not create the data folder.") }
+    let taken = std.sys.Fs.try_lock_path(std.path.join(dir,LOCK_GUARD)) catch {
+        _ => fail lock_failure("Could not lock the data folder.")
+    }
+    let .Some(guard) = move taken else { return .HeldBy(live_holder(file,boot)) }
+    let other = claim_lock(file,boot) catch { error => { std.sys.Fs.Lock.release(move guard); fail error } }
+    if other is .Some(pid) {
+        std.sys.Fs.Lock.release(move guard)
+        return .HeldBy(pid)
+    }
+    .Held(DataLock { dir: dir.clone(), file, guard: move guard })
+}
+
+/// Wait up to wait_ms for a holder that is on its way out.
+pub fn lock_data_dir(dir: str, wait_ms: u64 = 0) -> DataLockResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DataLockError } {
+    let until = std.sys.Clock.now().saturating_add(wait_ms.saturating_mul(1_000_000))
+    loop {
+        match try_lock_data_dir(dir)? {
+            .Held(lock) => return .Held(move lock)
+            .HeldBy(pid) => { if std.sys.Clock.now() >= until { return .HeldBy(pid) } }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Remove only our own file. That of another holder stays.
+pub fn DataLock.release(move lock: DataLock) needs { std.sys.Fs, std.sys.Process } {
+    let DataLock { file, guard, .. } = move lock
+    defer std.sys.Fs.Lock.release(move guard)
+    if lock_holder(file) is .Some(holder) {
+        if holder.pid == std.sys.Process.pid().to_u64() { let _ = try std.sys.Fs.remove(file) }
+    }
+}
