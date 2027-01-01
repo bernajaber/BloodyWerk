@@ -127,7 +127,7 @@ The integrated host also supports a saved Plain connection. Sync requests the cu
 
 ### Desktop and CLI runner
 
-Automatic polling starts disabled. A running desktop can poll while the saved switch is on. Saving a routine schedules its next occurrence. An explicit manual run can start its own queued dispatch while polling is off. A selected dispatch waits behind earlier work in the same conversation.
+Automatic polling starts disabled. On macOS and Linux, a running desktop can poll while the saved switch is on. The Windows desktop doesn't poll yet, so queued work waits there for `runNextTask` or `runDueTasks`. Saving a routine schedules its next occurrence. An explicit manual run can start its own queued dispatch while polling is off. A selected dispatch waits behind earlier work in the same conversation.
 
 | Host RPC | Arguments | Result |
 | --- | --- | --- |

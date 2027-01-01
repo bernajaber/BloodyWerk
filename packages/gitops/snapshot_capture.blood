@@ -4,18 +4,13 @@ namespace gitops
 
 priv const MAX_SNAPSHOT_FILES: u64 = 20_000
 
-/// Names that commonly hold secrets. A copy can leave this computer when the
-/// person turns that on, so this list is longer than Werk's.
+/// Werk's own list of files that commonly hold secrets. They stay out of a
+/// copy without a message. Only the file's name counts, with its exact case.
 priv fn secret_name(path: str) -> bool {
-    for part in path.split("/") {
-        let name = std.text.ascii_lower_str(part)
-        if name == ".env" || name.starts_with(".env.") || name == ".npmrc" || name == ".netrc" ||
-            name == ".ssh" || name == ".aws" || name == ".gnupg" || name.starts_with("id_rsa") ||
-            name.starts_with("id_ed25519") || name.ends_with(".pem") || name.ends_with(".key") ||
-            name.ends_with(".p12") || name.ends_with(".pfx") || name == ".envrc" || name == "credentials.json" ||
-            name == "secrets.yaml" || name == "secrets.yml" ||
-            (name.starts_with("service-account") && name.ends_with(".json")) { return true }
-    }
+    let name = std.path.file_name(path) ?? path
+    for whole in [".env", ".npmrc", ".netrc"] { if name == whole { return true } }
+    for start in [".env.", "id_rsa", "id_ed25519"] { if name.starts_with(start) { return true } }
+    for ending in [".pem", ".key", ".p12"] { if name.ends_with(ending) { return true } }
     false
 }
 
@@ -35,50 +30,39 @@ priv struct SnapshotTree {
     tree: str
 }
 
-priv fn snapshot_checkout(r: Repo) needs { Disk } fails { Problem } {
+/// Enough to drop a history, which reads no working file and no object.
+priv fn snapshot_root(r: Repo) needs { Disk } fails { Problem } {
     let local = std.sys.Fs.stat("${r.dir}/.git") catch { _ => fail problem("Select a Git checkout root.") }
     if !(local.kind is .Dir | .File) || canonical(r.dir)? != r.dir || repo_top(r) != r.dir {
         fail problem("Snapshots require the registered Git checkout root.")
     }
-    // Reject the repository's own filters before Git examines working files.
-    // A filter such as git-crypt keeps plain text out of the repository, and
-    // capture stores the literal bytes.
-    let options = run(r, ["config", "--name-only", "--get-regexp", "^(filter\\.|extensions\\.partialclone$|remote\\..*\\.promisor$)"])?
-    if options.status != .Code(1) {
-        fail problem("Snapshots require a complete checkout without custom filters.")
-    }
-    let replacements = run(r, ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace"])?
-    if replacements.status != .Code(0) || !replacements.stdout.is_empty() || !replacements.stderr.is_empty() {
-        fail problem("Snapshot verification requires a repository without Git replacement objects.")
-    }
+}
+
+/// Like Werk, do not look for filters or hooks in the configuration. Git runs
+/// the programs that they name, without an approval.
+priv fn snapshot_checkout(r: Repo) needs { Disk } fails { Problem } {
+    snapshot_root(r)?
     if tip(r, "HEAD") == "" { fail problem("The repository has no commits yet.") }
+}
+
+/// A partial clone lacks files that the person never opened. The tree still
+/// names them, so Git must not ask for their contents here.
+priv fn written_tree(r: Repo) -> str needs { GitIO } fails { Problem } {
+    line(git(r, ["write-tree", "--missing-ok"])?)
 }
 
 /// The top folder of the repository around a folder, or empty without one.
 pub fn repository_root(folder: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let path = canonical(folder) catch { Problem { .. } => return "" }
     let top = repo_top(repo(path))
-    if top.is_empty() { "" } else { canonical(top) ?? "" }
-}
-
-/// The files the person ignores everywhere, such as .DS_Store. Capture runs
-/// without their Git configuration, so it needs the location of this one.
-pub fn personal_excludes(cwd: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    if home.is_empty() { return "" }
-    let chosen = optional(repo(cwd), ["config", "--type=path", "--get", "core.excludesFile"])
-    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
-    let path = if !chosen.is_empty() { chosen } else if !config.is_empty() { "$config/git/ignore" } else { "$home/.config/git/ignore" }
-    if std.path.is_abs(path) && exists(path) { path } else { "" }
+    if top.is_empty() { "" } else { native(canonical(top) ?? "") }
 }
 
 // A type change can leave a tracked name below a link or a file. The reader
 // reports such a name as gone, as Git does, and never follows the link.
-priv fn snapshot_paths(r: Repo, excludes: str) -> Vec<str> needs { Disk } fails { Problem } {
-    let args: Vec<str> = []
-    if !excludes.is_empty() { args.push("-c"); args.push("core.excludesFile=$excludes") }
-    for arg in ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all",
-        "--untracked-files=all", "--", "."] { args.push(arg.clone()) }
+priv fn snapshot_paths(r: Repo) -> Vec<str> needs { Disk } fails { Problem } {
+    let args: Vec<str> = ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all",
+        "--untracked-files=all", "--", "."]
     let paths: Vec<str> = []
     let seen = Set.new<str>()
     for row in parse_status(git(r, args)?) {
@@ -102,19 +86,19 @@ priv fn snapshot_revisions(r: Repo, paths: Vec<str>) -> Vec<str> needs { std.sys
     out
 }
 
-// Only literal bytes ever reach attributes that name a filter. Git LFS keeps
-// large files out of the way, so its content is safe to store as it is.
-// Another filter, set up for the whole account, may be there to hide it.
-priv fn guard_filters(r: Repo, paths: Vec<str>) needs { GitIO } fails { Problem } {
-    if paths.is_empty() { return }
-    let fields = feed(r, ["check-attr", "-z", "--stdin", "filter"], "${std.text.join(paths, "\0")}\0")?.split("\0")
+/// The files whose contents Git changes on the way in through a filter, such
+/// as git-crypt, a keyword or another text encoding.
+priv fn converted_paths(r: Repo, paths: Vec<str>) -> Set<str> needs { GitIO } fails { Problem } {
+    let out = Set.new<str>()
+    if paths.is_empty() { return out }
+    let args: Vec<str> = ["check-attr", "-z", "--stdin", "filter", "ident", "working-tree-encoding"]
+    let fields = feed(r, args, "${std.text.join(paths, "\0")}\0")?.split("\0")
     let i: u64 = 2
     while i < fields.len() {
-        if fields[i] != "unspecified" && fields[i] != "unset" && fields[i] != "lfs" {
-            fail problem("Snapshots require a complete checkout without custom filters.")
-        }
+        if fields[i] != "unspecified" && fields[i] != "unset" { let _ = out.insert(fields[i - 2].clone()) }
         i += 3
     }
+    out
 }
 
 priv fn snapshot_bytes(r: Repo, paths: Vec<str>) -> u64 needs { std.sys.Fs } {
@@ -164,9 +148,9 @@ priv fn snapshot_blobs(temp: Repo, contents: Vec<Vec<u8>>) -> Vec<str> needs { D
 /// checks and byte budget cover staged, unstaged and new files alike.
 /// A `settled` tree matches the checkout at one moment. Otherwise files may
 /// come from slightly different moments, as in a plain `git add`.
-priv fn working_tree_snapshot(r: Repo, state: str, base: str, limit: u64, excludes: str, settled: bool,
+priv fn working_tree_snapshot(r: Repo, state: str, base: str, limit: u64, settled: bool,
     read: |str, str, u64| -> Option<SnapshotFile>) -> str needs { Access } fails { Problem } {
-    let paths = snapshot_paths(r, excludes)?
+    let paths = snapshot_paths(r)?
     let revisions = snapshot_revisions(r, paths)
     let total = snapshot_bytes(r, paths)
     let allowed = std.num.min(MAX_SNAPSHOT_BYTES, limit)
@@ -174,7 +158,7 @@ priv fn working_tree_snapshot(r: Repo, state: str, base: str, limit: u64, exclud
         let mb: u64 = 1024 * 1024
         fail problem("Uncommitted files take ${(total + mb - 1) / mb} MB, over the ${allowed / mb} MB limit.")
     }
-    guard_filters(r, paths)?
+    let converted = converted_paths(r, paths)?
     let temp = temp_index(r, state)?
     defer cleanup_file(temp.index)
     defer cleanup_file("${temp.index}.lock")
@@ -183,7 +167,11 @@ priv fn working_tree_snapshot(r: Repo, state: str, base: str, limit: u64, exclud
     let zero = "0".repeat(base.len())
     let modes: Vec<str> = []
     let contents: Vec<Vec<u8>> = []
-    for path in paths {
+    // Files that Git adds itself, because it may store other contents. Their
+    // plain contents never reach the repository.
+    let added = ""
+    for i in 0..paths.len() {
+        let path = paths[i].clone()
         let .Some(file) = read(r.dir, path, remaining) else {
             fail problem("An entry is unsafe, changed during capture, or exceeds the snapshot limit.")
         }
@@ -193,6 +181,12 @@ priv fn working_tree_snapshot(r: Repo, state: str, base: str, limit: u64, exclud
             fail problem("Snapshot byte limit exceeded.")
         }
         remaining -= file.data.len()
+        // A carriage return can be a Windows line ending that Git removes.
+        if file.mode != "120000" && (converted.contains(path) || file.data.contains(13)) {
+            modes.push("git")
+            added.push("$path\0")
+            continue
+        }
         modes.push(file.mode.clone())
         contents.push(move file.data)
     }
@@ -202,14 +196,15 @@ priv fn working_tree_snapshot(r: Repo, state: str, base: str, limit: u64, exclud
     // Deletions first, so a folder can take the place of a file.
     for i in 0..paths.len() { if modes[i].is_empty() { records.push("0 $zero\t${paths[i]}\0") } }
     for i in 0..paths.len() {
-        if modes[i].is_empty() { continue }
+        if modes[i].is_empty() || modes[i] == "git" { continue }
         records.push("${modes[i]} ${ids[next]}\t${paths[i]}\0")
         next += 1
     }
     if !records.is_empty() { let _ = feed(temp, ["update-index", "-z", "--index-info"], records)? }
-    let tree = line(git(temp, ["write-tree"])?)
+    if !added.is_empty() { let _ = feed(temp, ["update-index", "--add", "--replace", "-z", "--stdin"], added)? }
+    let tree = written_tree(temp)?
     if !valid_sha(tree) || tip(r, "HEAD") != base || (settled &&
-        (snapshot_paths(r, excludes)? != paths || snapshot_revisions(r, paths) != revisions)) {
+        (snapshot_paths(r)? != paths || snapshot_revisions(r, paths) != revisions)) {
         fail problem("The checkout changed during capture. Retry when it is idle.")
     }
     tree

@@ -1,8 +1,8 @@
 /// Git subprocess boundary. No process-wide chdir, shell, or inherited Git routing variables.
 namespace gitops
 
-priv bundle GitIO = { std.sys.Env, std.sys.Process }
-priv bundle Disk = { GitIO, std.sys.Fs }
+priv bundle GitIO = { std.sys.Env, std.sys.Process, std.sys.Fs }
+priv bundle Disk = { GitIO }
 priv bundle Access = { Disk, std.sys.Random, std.sys.Clock }
 
 @derive(Show)
@@ -16,35 +16,67 @@ priv struct Repo {
     dir: str
     index: str = ""
     refresh_index: bool = false
+    /// Settings for one command, as "key value". They win over every file.
+    settings: Vec<str> = []
+    program: str = ""
 }
 
-priv fn repo(dir: str) -> Repo { Repo { dir: dir.clone() } }
+// Git prints paths with forward slashes on every system. Use the same form
+// inside this package, so that a path from Git and one from disk compare equal.
+priv fn slashes(path: str) -> str {
+    if std.os.windows() { path.replace("\\", "/") } else { path.clone() }
+}
 
-priv fn command(r: Repo, argv: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
-    let cmd = std.sys.command("git")
+// Give other packages the system's own form, as they store and compare it.
+priv fn native(path: str) -> str {
+    if std.os.windows() { path.replace("/", "\\") } else { path.clone() }
+}
+
+priv fn repo(dir: str) -> Repo { Repo { dir: slashes(dir) } }
+
+/// Find Git before an empty Env hides where the user installed it.
+priv fn find_program(r: Repo) -> Repo needs { std.sys.Env, std.sys.Fs } {
+    if !std.os.windows() { return r.clone() }
+    let found = r.clone()
+    found.program = windows_git(r.dir)
+    found
+}
+
+priv fn command(r: Repo, argv: Vec<str>) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let windows = std.os.windows()
+    let program = if r.program != "" { r.program.clone() } else if windows { windows_git(r.dir) } else { "git" }
+    let cmd = std.sys.command(program)
     cmd.cwd = r.dir.clone()
     cmd.timeout_ns = 120_000_000_000
     // A project can hold files that look like a bare repository in its own
     // folder. Git must not take its settings, and the programs in them, from there.
+    // On Windows /dev/null is a folder name on the current drive, where another
+    // user could put hooks. A file, such as Git itself, has no folder entries.
+    let no_hooks = if windows { slashes(program) } else { "/dev/null" }
     cmd.args = [
         "--no-pager", "-c", "safe.bareRepository=explicit",
-        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=$no_hooks", "-c", "core.fsmonitor=false",
         "-c", "maintenance.auto=false", "-c", "gc.auto=0",
         "-c", "color.ui=false", "-c", "log.showSignature=false",
         "-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false",
     ]
+    if windows { cmd.args.push("-c"); cmd.args.push("core.longpaths=true") }
     // stash push -u internally uses magic pathspecs to clean untracked files (Git 2.56).
     // No stash call takes paths from a caller. Other verbs use literal filenames throughout.
     if (argv.get(0) ?? "") != "stash" { cmd.args.push("--literal-pathspecs") }
     for a in argv { cmd.args.push(a.clone()) }
     let env: Vec<str> = [
-        "PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "LC_ALL=C",
+        "LC_ALL=C",
         "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=true",
         "GIT_MERGE_AUTOEDIT=no", "GIT_NO_LAZY_FETCH=1",
         if r.refresh_index && r.index == "" { "GIT_OPTIONAL_LOCKS=1" } else { "GIT_OPTIONAL_LOCKS=0" },
     ]
+    if windows { env.append_cloned(windows_git_env(program)) }
+    else { env.push("PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin") }
     // An empty Env is the hermetic, local-files-only mode used by every fixture.
-    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+    let home = if windows { windows_home() } else { std.sys.Env.var("HOME") ?? "" }
+    if !home.is_empty() {
+        if windows { env.append_cloned(windows_profile_env()) }
         env.push("HOME=$home")
         env.push("GIT_ALLOW_PROTOCOL=file:https:http:ssh:git")
         for key in ["XDG_CONFIG_HOME", "SSH_AUTH_SOCK"] {
@@ -57,6 +89,15 @@ priv fn command(r: Repo, argv: Vec<str>) -> std.sys.Command needs { std.sys.Env 
         env.push("GIT_ATTR_NOSYSTEM=1")
     }
     if r.index != "" { env.push("GIT_INDEX_FILE=${r.index}") }
+    // Unlike -c, this also takes a key with "=" in its name.
+    if !r.settings.is_empty() {
+        env.push("GIT_CONFIG_COUNT=${r.settings.len()}")
+        for i in 0..r.settings.len() {
+            let at = r.settings[i].rfind(" ") ?? continue
+            env.push("GIT_CONFIG_KEY_$i=${r.settings[i][..at]}")
+            env.push("GIT_CONFIG_VALUE_$i=${r.settings[i][at + 1..]}")
+        }
+    }
     cmd.env = .Some(env)
     cmd
 }
@@ -223,8 +264,11 @@ priv fn default_branch(r: Repo) -> str needs { GitIO } {
 priv fn repo_top(r: Repo) -> str needs { GitIO } { optional(r, ["rev-parse", "--show-toplevel"]) }
 
 priv fn canonical(path: str) -> str needs { std.sys.Fs } fails { Problem } {
-    if !std.path.is_abs(path) || path.contains("\0") { fail problem("Expected an absolute local folder path.") }
-    std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => fail problem("Could not resolve the local path.") }
+    if !bw.local_path(path) { fail problem("Expected an absolute local folder path.") }
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => fail problem("Could not resolve the local path.") }
+    // A drive letter or a link can lead to a network share.
+    if !bw.local_path(real) { fail problem("Expected an absolute local folder path.") }
+    slashes(real)
 }
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
