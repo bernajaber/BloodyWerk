@@ -55,69 +55,87 @@ priv fn reclaim_checkout(home: Home, candidate: str, aborted_start: Option<str> 
     result
 }
 
-/// Remove a worktree that no thread uses after its archived threads expired.
-/// Its unsaved changes go with it. One that the person added from disk only
-/// leaves the project, and its folder stays.
+// Werk waits for the Git work that already runs. A sweep has its own worker.
+priv const PURGE_WAIT: i64 = 600_000
+
+/// Remove a worktree that no thread uses after its archived threads expired,
+/// as Werk does. Its unsaved changes go with it, and so does a folder of
+/// another project inside it. One that the person added from disk only leaves
+/// the project, and its folder stays.
 priv fn purge_checkout(home: Home, candidate: str) -> str needs { Services } fails { Problem } {
-    let path = bw.text(candidate, "path")
     let ref = place(bw.text(candidate, "projectId"), bw.text(candidate, "worktreeId"))
-    let where = bound_git(home, ref)?
-    let gate = git_lock(where, 0)?
+    let where = bound_git(home, ref) catch {
+        // The project folder is gone, so Git cannot answer.
+        Problem { .. } => {
+            let folder = bw.text(candidate, "folder")
+            purge_hooks(home, ref, candidate, folder)
+            return purge_finish(home, ref, folder, purge_directly(home, candidate, "")?)
+        },
+    }
+    let project = ordered_git_lock(worktree_key(where), PURGE_WAIT, "Another worktree operation on this project is still running.")?
+    defer std.sys.Fs.Lock.release(move project)
+    let gate = git_lock(where, PURGE_WAIT)?
     defer std.sys.Fs.Lock.release(move gate)
     verify_binding(where, ref)?
-    require_released(where)?
-    let view = git_view(where, true)?
-    if view.tree_root != path || !view.tree_busy.is_empty() {
-        fail problem("The worktree binding changed or is still active.")
+    let folder = bw.text(candidate, "folder")
+    if (try git_view(where, true)) is .Ok(view) { folder = first(view.linked, folder) }
+    purge_hooks(home, ref, candidate, folder)
+    let result = purge_with_git(home, where, candidate) catch {
+        Problem { .. } => purge_directly(home, candidate, where.local.cwd)?
     }
-    let folder = first(view.linked, path)
-    if !view.adopted {
-        managed_checkout(home, where.tree, path)?
-        protect_project_folders(view, path)?
-        // As in a removal that the person asks for. A hook that fails does
-        // not keep the worktree.
-        if std.sys.Fs.exists(folder) ?? false {
-            trigger_hooks(at_home(home.root, folder), ref, "worktree:archive", "{}") catch {
-                Problem { message } => git_notice(home, "worktree:archive", message),
-            }
-            managed_checkout(home, where.tree, path)?
-        }
+    // A job that waits for this worktree fails now, as it does in Werk.
+    retire_tree_jobs(where, "Worktree not found.") catch {
+        Problem { message } => { result = git_warning(result, message) },
     }
-    let request = gitops.Removal {
-        project: where.project.clone(), tree: where.tree.clone(), folder: where.local.cwd.clone(), force: !view.adopted
+    purge_finish(home, ref, folder, result)
+}
+
+/// As in a removal that the person asks for. A hook that fails does not keep
+/// the worktree.
+priv fn purge_hooks(home: Home, ref: str, candidate: str, folder: str) needs { Services } {
+    if bw.flag(candidate, "adopted") || !(std.sys.Fs.exists(folder) ?? false) { return }
+    trigger_hooks(at_home(home.root, folder), ref, "worktree:archive", "{}") catch {
+        Problem { message } => git_notice(home, "worktree:archive", message),
     }
-    // Git may refuse a locked or damaged checkout. The second step then
-    // verifies and deletes the managed folder itself.
-    let checked = gitops.host_remove(home.root, request)
-    request.expected = if bw.flag(checked, "ok") { bw.raw(checked, "value") } else {
-        if view.adopted { fail problem(bw.text(checked, "error")) }
-        "{\"root\":${bw.q(path)}}"
+}
+
+priv fn purge_request(candidate: str, folder: str) -> gitops.Removal {
+    gitops.Removal {
+        project: bw.text(candidate, "projectId"), tree: bw.text(candidate, "worktreeId"), folder: folder.clone()
+        force: !bw.flag(candidate, "adopted"), expired: true
     }
-    if bw.text(request.expected, "root") != path { fail problem("The worktree binding changed.") }
+}
+
+priv fn purge_with_git(home: Home, where: GitPlace, candidate: str) -> str needs { Services } fails { Problem } {
+    let request = purge_request(candidate, where.local.cwd)
+    request.expected = unwrap(gitops.host_remove(home.root, request))?
     let change = workspace.GitChange {
         project: where.project.clone(), tree: where.tree.clone(), folder: where.local.cwd.clone(),
         action: "remove", expired: true, removal: .Some(request),
     }
-    let result = unwrap(workspace.git_change(home.root, change))?
-    stop_git_place(home, ref, folder) catch {
-        Problem { message } => { result = git_warning(result, message) },
-    }
-    let cleared = gitops.forget_evidence(home.root, folder)
-    if !bw.flag(cleared, "ok") { result = git_warning(result, bw.text(cleared, "error")) }
-    result
+    unwrap(workspace.git_change(home.root, change))?
 }
 
-/// The exact managed path, without a link in it. A folder that is already
-/// gone is accepted, because only its registration remains.
-priv fn managed_checkout(home: Home, tree: str, path: str) needs { Services } fails { Problem } {
-    let parent = std.path.join(home.root, "gitops/worktrees")
-    let real = std.sys.Fs.resolve(path) catch {
-        std.sys.IoError { kind: .NotFound, .. } => path.clone(),
-        _ => "",
+/// Git refused or has no repository to ask. The workspace checks again that
+/// nothing uses the worktree, and only the exact managed folder is deleted.
+priv fn purge_directly(home: Home, candidate: str, folder: str) -> str needs { Services } fails { Problem } {
+    let request = purge_request(candidate, folder)
+    request.expected = "{\"root\":${bw.raw(candidate, "path")}}"
+    let change = workspace.GitChange {
+        project: request.project.clone(), tree: request.tree.clone(), folder: folder.clone(),
+        action: "remove", expired: true, direct: true, removal: .Some(request),
     }
-    if path != std.path.join(parent, tree) || real != path || (std.sys.Fs.resolve(parent) ?? "") != parent {
-        fail problem("Worktree is outside the managed checkout directory.")
+    unwrap(workspace.git_change(home.root, change))?
+}
+
+priv fn purge_finish(home: Home, ref: str, folder: str, move result: str) -> str needs { Services } {
+    let report = result
+    stop_git_place(home, ref, folder) catch {
+        Problem { message } => { report = git_warning(report, message) },
     }
+    let cleared = gitops.forget_evidence(home.root, folder)
+    if !bw.flag(cleared, "ok") { report = git_warning(report, bw.text(cleared, "error")) }
+    report
 }
 
 priv fn archive_index(root: str, now: u64) -> str needs { Services } fails { Problem } {
