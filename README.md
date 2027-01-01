@@ -17,8 +17,10 @@ git clone https://github.com/bernajaber/BloodyWerk.git
 cd BloodyWerk
 ./scripts/build.sh desktop
 ./scripts/package-macos.sh --from-build
-open dist/BloodyWerk.app
+open --env BLOODYWERK_HOME="$(mktemp -d)" dist/BloodyWerk.app
 ```
+
+That start uses a temporary data folder. Without `BLOODYWERK_HOME` the app uses `~/.bloodywerk`, and there it also deletes [archived conversations](packages/workspace/README.md#storage-and-scope) after their time.
 
 The script creates an ad-hoc signed application, ZIP and DMG and checks the extracted binaries against the app. The local build has no Developer ID signature or notarization. The desktop launches the bundled `werk` process for each request. Keep the app bundle together.
 
@@ -26,12 +28,13 @@ The script creates an ad-hoc signed application, ZIP and DMG and checks the extr
 
 ```sh
 ./scripts/build.sh cli
+export BLOODYWERK_HOME="$(mktemp -d)"
 build/bin/werk --help
 build/bin/werk rpc methods
 build/bin/werk --model ollama/llama3.2 --policy read-only -p 'Describe this project'
 ```
 
-The last example needs a running local Ollama server with the selected model. Choose the [provider and credentials](packages/models/README.md) appropriate to your setup. Use a dedicated `BLOODYWERK_HOME` to separate test data. The app can send workspace context to the configured model and approved tools can change files. Review permissions before using a new project.
+The last example needs a running local Ollama server with the selected model. Choose the [provider and credentials](packages/models/README.md) appropriate to your setup. The temporary `BLOODYWERK_HOME` keeps test data apart. The app can send workspace context to the configured model and approved tools can change files. Review permissions before using a new project.
 
 ## Test and inspect
 
