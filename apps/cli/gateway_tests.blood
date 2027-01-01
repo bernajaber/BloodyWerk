@@ -56,33 +56,82 @@ test "CLI ephemeral Bifrost routes preserve the parent and child default in eith
     }
 } }
 
-priv fn local_price(id: str, cached: bool) -> str
+/// Count the registry requests of one run. Without a body, refuse each of them.
+priv fn price_registry(listener: std.os.Fd, stop: std.sync.Atomic<u32>, body: str) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let seen: Vec<str> = []
+    let end = std.sys.Clock.now().saturating_add(30_000_000_000)
+    loop {
+        let .Some(peer) = move accept_fixture(listener, stop, end) else { return seen }
+        defer std.sys.Net.close_quiet(move peer)
+        let bytes = std.bytes.Bytes.new()
+        while bytes.len() < 65536 && !(bytes.to_str() ?? "").contains("\r\n\r\n") {
+            let size = std.sys.Net.recv_upto(peer, mut bytes, 4096) catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .WouldBlock) { break }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue
+                }
+            }
+            if size == 0 { break }
+        }
+        seen.push(bytes.to_str() ?? "")
+        let status = if body.is_empty() { "503 Service Unavailable" } else { "200 OK" }
+        std.sys.Net.send(peer, fixture_http(status, "", body)) ?? ()
+    }
+}
+
+/// The registry lists the route at 10 and 20 dollars for a million tokens.
+priv fn listed_route(id: str) -> str {
+    let model = "{\"tool_call\":true,\"limit\":{\"context\":200000},\"cost\":{\"input\":10,\"output\":20}}"
+    "{\"anthropic\":{\"npm\":\"@ai-sdk/anthropic\",\"models\":{${bw.q(id)}:$model}}}"
+}
+
+/// The cost of one local one-shot run, and the registry requests it made.
+priv fn local_price(id: str, cached: bool, listed: bool = false) -> (str, Vec<str>)
     needs { host.Services, std.r#test.Asserts, std.Unsafe } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("cli-rates")?
     defer tmp.close_quiet()
     let root = fixture_root(tmp.path())?
-    if cached {
-        let model = "{\"id\":${bw.q(id)},\"name\":\"Opus\",\"window\":200000,\"cost\":\"{\\\"input\\\":10,\\\"output\\\":20}\"}"
-        let provider = "{\"id\":\"anthropic\",\"name\":\"Anthropic\",\"adapter\":\"anthropic\",\"models\":[$model]}"
-        assert bw.save("$root/profile/models/catalog.json", "{\"version\":1,\"providers\":[$provider]}")
-    }
+    if cached { assert bw.save("$root/profile/models-catalog.json", listed_route(id)) }
+    let registry = model_listener()?
+    defer std.sys.Net.close_quiet(move registry)
     let listener = model_listener()?
     defer std.sys.Net.close_quiet(move listener)
     let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
-    let call = Invocation { root: root.clone(), vars: ["BIFROST_API_KEY=offline-only", "BIFROST_BASE_URL=$base"],
+    let prices = "http://127.0.0.1:${std.sys.Net.local_port(registry)?}/api.json"
+    let call = Invocation { root: root.clone(), vars: ["BIFROST_API_KEY=offline-only", "BIFROST_BASE_URL=$base", "BLOODYWERK_MODEL_REGISTRY_URL=$prices"],
         args: ["-p", "reply", "--local", "--one-shot", "--model", "bifrost/vertex/$id", "--base-url", base.clone(),
             "--data-dir", "$root/profile", "--output", "json"] }
-    let (run, seen) = run_gateway(listener, call, [completion(r#"{"content":"Done."}"#, "stop", 100, 20)])?
-    assert run.code == 0 && run.err.is_empty() && bw.text(run.out, "text") == "Done."
-    assert bw.text(seen.models[0], "model") == "vertex/$id" && seen.paths.is_empty()
-    bw.raw(bw.raw(run.out, "usage"), "costUsd")
+    let stop = std.sync.Atomic.new<u32>(0)
+    scope {
+        let service = fork { price_registry(registry, stop, if listed { listed_route(id) } else { "" }) }
+        let result = try run_gateway(listener, call, [completion(r#"{"content":"Done."}"#, "stop", 100, 20)])
+        stop.store(2, .Release)
+        let asked = service.join_ok()
+        let (run, seen) = result?
+        assert run.code == 0 && run.err.is_empty() && bw.text(run.out, "text") == "Done."
+        assert bw.text(seen.models[0], "model") == "vertex/$id" && seen.paths.is_empty()
+        assert std.sys.Fs.exists("$root/profile/models-catalog.json")? == (cached || listed)
+        (bw.raw(bw.raw(run.out, "usage"), "costUsd"), asked)
+    }
 }
 
-test "CLI local one shot uses bundled and cached Bifrost rates and preserves unknown cost" { provide { std.Unsafe } {
+test "CLI local one shot uses bundled and cached Bifrost rates and looks up an unknown route once" { provide { std.Unsafe } {
     provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
         let known = "claude-opus-5-5"
-        assert (std.num.parse_f64(local_price(known, false)?) ?? 0.0) > 0.0
-        assert (std.num.parse_f64(local_price(known, true)?) ?? 0.0) == 0.0014
-        assert local_price("unlisted-route", false)? == "null"
+        let (bundled, none) = local_price(known, false)?
+        assert (std.num.parse_f64(bundled) ?? 0.0) > 0.0 && none.is_empty()
+        let (saved, quiet) = local_price(known, true)?
+        assert (std.num.parse_f64(saved) ?? 0.0) == 0.0014 && quiet.is_empty()
+        let (unknown, asked) = local_price("unlisted-route", false)?
+        assert unknown == "null" && asked.len() == 1 && asked[0].starts_with("GET /api.json HTTP/1.1")
+        for part in ["unlisted", "offline-only", "reply", "Cookie", "Authorization"] { assert !asked[0].contains(part) }
+    }
+} }
+
+test "CLI local one shot prices a route from the registry that it just loaded" { provide { std.Unsafe } {
+    provide { CliHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (cost, asked) = local_price("unlisted-route", false, true)?
+        assert (std.num.parse_f64(cost) ?? 0.0) == 0.0014 && asked.len() == 1
     }
 } }

@@ -120,14 +120,26 @@ try {
                        'saveFile', 'saveFileAsset', 'createEntry', 'searchFiles', 'watchFiles',
                        'listUserEdits', 'attachmentText', 'attachmentImage', 'listProjectArtifacts',
                        'stagePendingPage', 'stagePendingFile', 'readPreview', 'clearPendingPreviews',
-                       'listComments', 'editComments', 'commitChanges', 'createWorktree', 'listBranches') {
+                       'listComments', 'editComments', 'commitChanges', 'createWorktree', 'listBranches', 'addCredential', 'removeCredential') {
         if ($name -cnotin $methods) { throw "Missing Windows method $name." }
     }
-    foreach ($name in 'deletePath', 'renamePath', 'openTerminalTab', 'terminalWrite', 'setGitThreads', 'addCredential') {
+    foreach ($name in 'deletePath', 'renamePath', 'openTerminalTab', 'terminalWrite', 'setGitThreads') {
         if ($name -cin $methods) { throw "Unexpected Windows method $name." }
     }
     $null = Invoke-WerkRpc updateSettings @(@{ policy = 'ask' })
     if ((Invoke-WerkRpc getSettings).policy -cne 'ask') { throw 'Settings were not saved.' }
+
+    # As in Werk, keys are clear text in auth.json and nowhere else.
+    $added = Invoke-WerkRpc addCredential @(@{ providerId = 'custom'; name = 'Fixture'; baseURL = 'http://127.0.0.1:9/v1'; apiKey = 'fixture-key' })
+    $credential = $added.credentials[0]
+    $auth = Join-Path $fixture.BLOODYWERK_HOME 'settings/auth.json'
+    if (!$credential.hasKey -or ($added | ConvertTo-Json -Depth 20).Contains('fixture-key') -or
+        (Get-Content -Raw -LiteralPath $auth | ConvertFrom-Json).credentials.($credential.id) -cne 'plain:fixture-key') {
+        throw 'The provider key was not saved.'
+    }
+    if (@((Invoke-WerkRpc removeCredential @($credential.id)).credentials).Count -ne 0 -or
+        (Get-Content -Raw -LiteralPath $auth).Contains('fixture-key')) { throw 'The provider key was not removed.' }
+
     $project = Invoke-WerkRpc createProject @(@{ name = 'Fixture'; folders = @($checkout) })
     $thread = Invoke-WerkRpc newThread @($project.id)
     if (!$thread.id -or (Invoke-WerkRpc getSession @($thread.id)).threadId -cne $thread.id) {

@@ -21,6 +21,8 @@ To search conversations directly, press Command+E on macOS or Control+E on Linux
 
 On macOS, [voice input](../../docs/voice.md) requires activation in Settings and confirmation for each recording. Review the transcript in the composer before sending it.
 
+The packaged app opens `werk://` and `loop://` links. An `import` link downloads a thread from DevHub and shows its preview. An `mcp/install` link fills in a new connection. Each one waits for your confirmation. If the app is already open, a second launch gives the link to the open window. On Linux, a second launch without an option shows the open window. Windows does not register these links yet, and ignores an `import` link.
+
 | Launch option | Behavior |
 | --- | --- |
 | `--project DIR` | Open a local folder. An absolute path also works as a positional argument. |
@@ -44,6 +46,12 @@ Paste an API key into a new Anthropic, OpenAI, Google or OpenRouter connection a
 ## Appearance
 
 On macOS and Linux, open **Appearance and mods → Appearance** to pick a theme and file icon pack. **Light** and **Dark** keep their setting when the computer changes appearance. On macOS, **System** follows the application appearance. A theme that supplies just one color mode temporarily overrides the preference. Other windows read a saved preference when you return to them. A failed save leaves the choice in effect for the current session.
+
+A theme applies as soon as you select it. The host then keeps the choice. If the host refuses, the window shows an error and keeps the theme until it reads the settings again. Opening Customize does not change it. If a color mode cannot be saved and another window changes the saved mode, this window uses the saved mode.
+
+The desktop keeps a private copy of the last color mode and theme in `window-theme.json` in the local profile. The first frame uses this copy. The answers of the host replace it. Smoke and snapshot modes ignore this file.
+
+On macOS, the desktop follows the system events for appearance, reduced motion and increased contrast. It reads a change immediately, also in a window without focus. No event reports VoiceOver, so an active window looks for it every two seconds. With reduced motion, a jump to a message scrolls to it and shows no mark.
 
 **Open themes folder** prepares missing examples. Each theme folder can contain a `theme.css` file with native color overrides. Hex colors, CSS color names, RGB, OKLCH and two-color sRGB mixes are supported. Use `--color-attention-ink` for text and `--color-primary` for artwork. Use `--color-floor-hover` for hover and `--color-selected` for selected controls. A theme can set `color-scheme` to `light` or `dark` to lock the mode. Selected packs reload when you return to a local window. Use **Refresh** to rescan all folders after editing.
 
@@ -120,6 +128,8 @@ From Chat, press **Command+Shift+E** on macOS or **Control+Shift+E** on Linux an
 **Back** returns to the tab you covered, even if you picked a tab in another group. Moving focus between visible panes keeps **Forward** available. The toolbar skips closed tabs and deleted threads. An arrow dims when no destination remains in that direction. Navigation remembers up to 100 places in the current window.
 
 In a split, selecting a file or comparison reuses a clean preview in the target group. Look for the eye icon. To keep a tab while browsing, Command-click on macOS or Control-click on Linux and Windows. You can also right-click its tab and choose **Keep this preview**. Editing a file, adding review notes, pinning a tab or assigning a color protects the document.
+
+On macOS, the back and forward buttons of a mouse operate the same history as the arrows in the title bar. The UI toolkit does not report these buttons on Linux and Windows.
 
 Right-click a tab to pin it or set its color. Pinned tabs appear first. Closing the selected tab returns to the previous tab in its group if it is still open. A second close chooses a neighbor. **W** with Command or Control leaves pinned tabs open. Hiding a terminal tab keeps its shell running. Use **Close terminal** in the terminal panel to end it.
 
