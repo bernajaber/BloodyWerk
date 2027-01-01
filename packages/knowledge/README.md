@@ -27,11 +27,13 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `skill_runs(session, name)`, `skill_evals(session, name)` | Ordered usage records or evaluation cases | Fs |
 | `log_skill_run(session, name, run)`, `add_skill_eval(session, name, item)` | Saves an individual usage record or evaluation case | Fs |
 | `observe(root, cwd, thread, events)` | `{observed, saved, proposed}` | Fs, Env, Clock, Random |
+| `observe_records(root, cwd, thread, events, skills, secrets)` | The same record without new memories or suggestions. Uses of skills are kept if `skills` is set, whatever the watch says | Fs, Env, Clock, Random |
 | `run_observer(messages, input)` | Observation log, covered message count, reflection status, durable candidates and usage | Fs, Clock, host-provided `MemoryModel` |
 | `run_memory_turn(mut session, turn)` | Turn status, answer, usage, duration and optional error | `SessionDriver`, `SessionObserver`, `ObservationFiles` |
 | `recall(root, cwd, thread, request_json)` | `{text, entries, last}` | Fs, Clock |
 | `memory(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Clock, Random |
 | `memory_scanned(root, cwd, thread, input, policy, approved, secrets)` | The same tool with host-supplied protected values | Fs, Clock, Random |
+| `memory_outcome(root, cwd, thread, input, policy, secrets)` | The same tool for a host that asks the person itself: a change is saved at once, and one for a named project returns the id of its suggestion in `meta` | Fs, Clock, Random |
 | `memory_changes(root, query)` | Newest revisions first with optional scopes, actor, since and limit | Fs, Clock |
 | `import_legacy_memory(root, legacy, remotes, secrets)` | Imported, moved and rejected counts or `null` when already imported or unavailable | Fs, Clock, Random |
 | `move_repo_memory(root, workspace)` | Counts of moved entries and placed remotes | Fs, Clock |
@@ -45,6 +47,12 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `cleanup_deleted_groups(root, workspace, removed)` | Removed entry count, with durable retry on failure | Fs, Clock |
 | `thread_memory_scopes(workspace, project, thread)` | Project, additional scopes and optional current named group | None |
 | `sync_memory_workspace(root, cwd, project, workspace)` | `null` after replacing membership metadata for one checkout | Fs, Clock |
+| `follow_named_projects(root, workspace)` | `null` after following the groups and the place of every known conversation, without changing its turns | Fs, Clock |
+| `changes_named_project(root, cwd, thread, input)` | Whether a tool call changes the memory of the named project, which has its own approval | Fs, Clock |
+| `involves_named_project(root, input)` | Whether the recorded named projects can matter to a memory tool call | Fs, Clock |
+| `recorded_group(root, cwd, thread)` | The named project that memory last recorded for a conversation, or an empty string | Fs, Clock |
+| `memory_target(root, cwd, thread, input)` | The scope that a memory tool call changes, or `null` | Fs, Clock |
+| `suggests_named_project(root, id)` | Whether a suggestion is for a named project's memory | Fs, Clock |
 | `thread_memory_context(root, cwd, thread)` | Rendered index including the thread's current named group | Fs, Clock |
 | `named_memory(root, cwd, thread, input, policy, ask_first, secrets)` | Group write result with approval decision, output and optional card id | Fs, Clock, Random |
 | `memory_model(thread, choices)` | A one-shot model descriptor or `null` | None |
@@ -72,7 +80,7 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 
 ### Protected writes and optional telemetry
 
-The two scanned variants take a final `Vec<str>` of protected values for this request. The host supplies these separately from the user's input. The values are excluded from snapshots. They are checked when writing memory fields, approving pending proposals and restoring revisions. Use the regular calls when no additional values need screening.
+The two scanned variants take a final `Vec<str>` of protected values for this request. The host supplies these separately from the user's input. The values are excluded from snapshots. They are checked when writing memory fields, approving pending proposals and restoring revisions. `skill_scanned` checks the text that a learned skill, its files or its notes receive. `screens_saved_keys(name, input)` tells the host which tool calls need the values, so that it reads them only then. Use the regular calls when no additional values need screening.
 
 `memory_with_usage` and `call_with_usage` take the same parameters as their scanned counterparts and require the host service `MemoryTelemetry.track(record)`. The tool reports the operation, scope kind and search counts. The IPC wrapper reports success for manual changes, decisions and cleanup. No host telemetry service is used by the default calls.
 
@@ -86,7 +94,7 @@ For a host with its own workspace index, pass `projectsOn`, a `projects` array w
 
 Setting `memoryOff` on a workspace hides its context and disables thread tools, observations and model-assisted watch for that workspace. Re-enabling memory restores access to existing entries. Settings and manual management calls remain available. Turning off `projectsOn` alone leaves ordinary workspace and user memory available.
 
-Call `named_memory` only for group changes. The host may include a positive `typedTurn` on the active thread during a user-started turn and must clear it when the turn ends. The tool cannot supply it. The alternative incremental `observe` path uses the `typed` flag at turn start. A new fact from that turn can save unless the policy is `ask` or the host sets `ask_first` to true. Edits, removals and other additions receive a nonblocking inbox card. Check the nested tool result's `ok` for earlier dismissals and `meta.memoryProposal.id` for a card. The `secrets` vector supplies additional protected values.
+Call `named_memory` only for group changes. The host may include a positive `typedTurn` on the active thread during a user-started turn and must clear it when the turn ends. The tool cannot supply it. The alternative incremental `observe` path uses the `typed` flag at turn start. A new fact from that turn is saved unless the host sets `ask_first` to true. The policy does not change this. Edits, removals and other additions receive a nonblocking inbox card. Check the nested tool result's `ok` for earlier dismissals and `meta.memoryProposal.id` for a card. The `secrets` vector supplies additional protected values.
 
 The workspace package already journals group deletion and retries `delete_group_memory`. A standalone host can instead call `cleanup_deleted_groups` with its complete current projects and groups and an array of deleted group scopes, then pass an empty array at startup to retry. Existing groups are protected.
 
@@ -210,7 +218,7 @@ The default scheduler starts observing at 20 percent of the window and waits for
 
 ### Memory and skill tools
 
-`input` is a JSON object encoded as a string. `approved` and `policy` are separate, trusted host arguments. The package rejects attempts to set them in the input. Unknown policies fail closed. `read-only` exposes only memory `search`, `open` and skill `history`. `ask` requires host approval for every mutation. `auto` asks before memory updates, user-scope writes, removals, learned file writes, skill updates and restores. `yolo` bypasses those interactive approval checks. Independent review gates can still create a pending proposal, for example for unapproved knowledge from a web or MCP source. The host should show that outcome as pending.
+`input` is a JSON object encoded as a string. `approved` and `policy` are separate, trusted host arguments. The package rejects attempts to set them in the input. Unknown policies fail closed. `read-only` exposes the whole memory tool and only the `history` of skills, and `memory` requires host approval for every change to it. A host that asks the person itself calls `memory_outcome`, as the app does. `ask` requires host approval for every mutation. `auto` asks before memory updates, user-scope writes, removals, learned file writes, skill updates and restores. `yolo` bypasses those interactive approval checks. Independent review gates can still create a pending proposal, for example for unapproved knowledge from a web or MCP source. The host should show that outcome as pending.
 
 | Tool | Actions and example inputs |
 | --- | --- |
