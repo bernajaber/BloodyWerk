@@ -55,7 +55,7 @@ The host keeps the last processed helper event sequence and pending labels in a 
 
 For a local commit preview, pass authorized `CommitFolder` entries to `staged_diff`. The result contains the staged stat and patch plus up to fifteen recent commit subjects. The default limit is 60,000 UTF-16 units. A trailing notice counts omitted units. This helper reads only the requested folders and never sends patches to a model.
 
-The host's `suggestCommitMessage` sends this preview to a model, only when the person asks for a suggestion. It uses the small model from Settings, or the small model of the thread's own connection, with the credential that the model is registered with. An account plan stays on that plan and never falls back to an API key. The call appears in the usage ledger of the thread. With nothing staged or no model, it returns an error and sends nothing.
+The host's `suggestCommitMessage` sends this preview to a model, only when the person asks for a suggestion. It uses the small model from Settings, or the small model of the thread's own connection, with the credential that the model is registered with. If that plan or key is not available, it returns an error and does not use another account. The default model, or else the first model, is used only when the saved model no longer exists. The call appears in the usage ledger of the thread. With nothing staged or no model, it returns an error and sends nothing.
 
 Thread diffs resolve successful tool edits by file and replay them against the same pinned Git blobs used to display each diff. Batches contain up to 32 paths. Each blob is read by byte length and checked for binary data before decoding. A missing HEAD entry stays distinct from a tracked empty file.
 
