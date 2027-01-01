@@ -92,7 +92,7 @@ Some memory rows are `partial` although Werk's programs do not run the lowered b
 
 ### Reviewed baseline for Werk `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`
 
-The regression gate protects 7,765 platform and scenario combinations. Of those, 3,299 run on Linux, 3,282 on macOS and 1,184 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
+The regression gate protects 7,760 platform and scenario combinations. Of those, 3,297 run on Linux, 3,280 on macOS and 1,183 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
 
 | Evidence run | BloodyWerk revision | SHA-256 of the downloaded BloodyWerk-parity archive |
 | --- | --- | --- |
@@ -118,3 +118,7 @@ A later review of the source removed eight of these additions, four scenarios of
 The fourth review removed 668 protections, 321 on Linux, 320 on macOS and 27 on Windows. The owner decided this on 2027-01-01, because no program reaches that code or the programs do something different. Their rows are `partial` and say what is missing. A row can return when a program has the behavior and two validations find it equal.
 
 The same review added 976 protections: 13 on Linux, 13 on macOS and 950 on Windows. Each added pair was equivalent with the same comparison detail in the last two runs of the table. Both runs passed completely, on branches that `main` received without a change. Pairs with the status `not connected yet` were not added. Of the added Windows pairs, 22 have the status `reachable, test incomplete`.
+
+The scenario `packages/host/test/checks-gh.test.ts` 417 is no longer protected, by decision of the owner on 31 December 2026. The app adds "Made with BloodyWerk" to the pull requests that it creates, and Werk adds its own name and logo. The row is `divergent`.
+
+The scenario `packages/host/test/file-watch.test.ts` 60 is no longer protected on Linux and macOS. No screen uses the file watch, only `werk rpc watchFiles`. The row is `partial`.
