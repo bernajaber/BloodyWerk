@@ -106,7 +106,7 @@ As in Werk, an `auth.json` that is not JSON is renamed to `auth.json.corrupt-MIL
 
 Earlier builds kept keys in macOS Keychain or Linux Secret Service. On the first load the references to them are dropped and the user enters each key once more. The entries in the keychain are neither read nor removed. Each connection says so until its key is entered. As in Werk, a ChatGPT account without a saved sign-in registers again and keeps its ID and models.
 
-The server sets `settings.REFUSE_SECRETS` for its whole process, because it cannot encrypt secrets yet. A call that would save a key, a token or a sign-in then fails and saves nothing. Reading and deleting still work.
+The server sets `bw.REFUSE_CLEAR_SECRETS` for its whole process, including workers with their own environment, because it cannot encrypt secrets yet. A call that would save a key, a token or a sign-in then fails and saves nothing. Reading and deleting still work, and a saved ChatGPT sign-in is used until it expires, without renewal.
 
 On loading an older BloodyWerk settings document, the store removes legacy account hints from metadata and generated names. A legacy ChatGPT grant without verified scope and audience requires reconnection.
 
