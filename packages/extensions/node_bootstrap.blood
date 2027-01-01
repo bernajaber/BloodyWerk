@@ -1,0 +1,367 @@
+/// The script of the one Node process that runs the code of every mod. It loads
+/// the modules, calls their handlers and sends each call of a context to the
+/// host. The host decides every one of these calls. See mod_process.blood.
+namespace extensions
+
+priv const NODE_BOOTSTRAP: str = r##"'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const nodeModule = require('node:module');
+const {pathToFileURL} = require('node:url');
+const {Readable} = require('node:stream');
+const {Worker, MessageChannel, receiveMessageOnPort} = require('node:worker_threads');
+
+const START_MS = 15000;
+const ACTION_MS = 30000;
+const RELOAD = 'werkModV';
+const ENTRY = 'werkModEntry';
+const signal = new Int32Array(new SharedArrayBuffer(4));
+const {port1: port, port2} = new MessageChannel();
+
+// The host's messages move to a descriptor of their own. A program that a mod
+// starts with the stdin of this process finds it empty.
+let input = 0;
+try {
+  const own = fs.openSync('/dev/fd/0', 'r');
+  fs.closeSync(0);
+  fs.openSync('/dev/null', 'r');
+  input = own;
+} catch {
+  // Windows has no such path.
+}
+
+// The reader blocks on stdin, so the host is heard while mod code waits.
+// Without a host there is nobody left to stop a busy mod.
+const reader = new Worker(`
+  const fs = require('node:fs');
+  const {workerData} = require('node:worker_threads');
+  const {port, signal, input} = workerData;
+  const tell = line => { port.postMessage(line); Atomics.add(signal, 0, 1); Atomics.notify(signal, 0); };
+  const chunk = Buffer.alloc(65536);
+  let parts = [];
+  for (;;) {
+    let size = 0;
+    try { size = fs.readSync(input, chunk, 0, chunk.length, null); }
+    catch (err) { if (err.code === 'EAGAIN') { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); continue; } }
+    if (size === 0) break;
+    let from = 0;
+    for (let at = chunk.indexOf(10); at !== -1 && at < size; at = chunk.indexOf(10, from)) {
+      parts.push(Buffer.from(chunk.subarray(from, at)));
+      tell(Buffer.concat(parts).toString('utf8'));
+      parts = [];
+      from = at + 1;
+    }
+    if (from < size) parts.push(Buffer.from(chunk.subarray(from, size)));
+  }
+  tell('{"t":"end"}');
+  setTimeout(() => process.kill(process.pid, 'SIGKILL'), 2000);
+`, {eval: true, workerData: {port: port2, signal, input}, transferList: [port2], stdin: false});
+
+// Stdout belongs to the host. What a mod prints goes to stderr.
+Object.defineProperty(process, 'stdout', {configurable: true, get: () => process.stderr});
+Object.defineProperty(process, 'stdin', {configurable: true, value: Readable.from([])});
+globalThis.console = new console.Console(process.stderr, process.stderr);
+
+let token = '';
+let calls = 0;
+let draining = false;
+let ended = false;
+const inbox = [];
+const waiting = new Map();
+const running = new Map();
+
+function send(message) {
+  const data = Buffer.from(`\n${token}${JSON.stringify(message)}\n`);
+  for (let at = 0; at < data.length; ) {
+    try {
+      at += fs.writeSync(1, data, at);
+    } catch (err) {
+      if (err.code === 'EPIPE') process.exit(0);
+      if (err.code !== 'EAGAIN') throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+    }
+  }
+}
+
+const errorText = err => (err instanceof Error ? err.message : String(err));
+
+function answer(reply) {
+  if (reply.ok) return reply.value;
+  throw new Error(reply.error);
+}
+
+/** Ask the host and wait for the answer, as the calls of Werk's context do. */
+function ask(run, name, ...args) {
+  if (ended) throw new Error('The host stopped.');
+  const n = ++calls;
+  send({t: 'call', n, run, name, args: args.map(arg => (arg === undefined ? null : arg))});
+  for (;;) {
+    const seen = Atomics.load(signal, 0);
+    const got = receiveMessageOnPort(port);
+    if (!got) {
+      Atomics.wait(signal, 0, seen);
+      continue;
+    }
+    const message = JSON.parse(got.message);
+    if (message.t === 'reply' && message.n === n) {
+      if (inbox.length) setImmediate(drain);
+      return answer(message);
+    }
+    inbox.push(message);
+    if (message.t === 'end') {
+      ended = true;
+      setImmediate(drain);
+      throw new Error('The host stopped.');
+    }
+  }
+}
+
+function within(promise, ms, text) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Object.assign(new Error(text), {timeout: true})), ms);
+    Promise.resolve(promise).then(
+      value => (clearTimeout(timer), resolve(value)),
+      err => (clearTimeout(timer), reject(err)),
+    );
+  });
+}
+
+// An edited mod reloads with its own modules, but not with its dependencies.
+nodeModule.registerHooks({
+  resolve(specifier, context, next) {
+    const found = next(specifier, context);
+    if (!context.parentURL || !found.url.startsWith('file:')) return found;
+    try {
+      const version = new URL(context.parentURL).searchParams.get(RELOAD);
+      const target = new URL(found.url);
+      if (!version || target.searchParams.has(RELOAD) || target.pathname.toLowerCase().includes('/node_modules/')) return found;
+      target.searchParams.set(RELOAD, version);
+      return {...found, url: target.href};
+    } catch {
+      return found;
+    }
+  },
+  load(url, context, next) {
+    if (!url.startsWith('file:') || !url.includes(ENTRY)) return next(url, context);
+    const target = new URL(url);
+    if (!target.searchParams.has(ENTRY) || !/\.m?ts$/i.test(target.pathname)) return next(url, context);
+    const source = nodeModule.stripTypeScriptTypes(fs.readFileSync(target, 'utf8'), {mode: 'strip'});
+    return {format: 'module', source, shortCircuit: true};
+  },
+});
+
+const inside = (root, target) => {
+  const rel = path.relative(root, target);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+};
+
+function entryOf(folder, rel) {
+  const root = path.resolve(folder);
+  const full = path.resolve(root, rel);
+  if (!inside(root, full)) throw new Error(`Mod entrypoint "${rel}" escapes its folder.`);
+  if (!fs.existsSync(full)) throw new Error(`Host entrypoint "${rel}" was not found.`);
+  const real = fs.realpathSync(full);
+  if (!inside(fs.realpathSync(root), real)) throw new Error(`Mod entrypoint "${rel}" resolves outside its folder.`);
+  return real;
+}
+
+async function definition(mod) {
+  const url = pathToFileURL(entryOf(mod.folder, mod.entry));
+  url.searchParams.set(RELOAD, String(mod.run));
+  if (/\.m?ts$/i.test(url.pathname)) url.searchParams.set(ENTRY, '1');
+  const loaded = await within(import(url.href), START_MS, `Loading mod "${mod.id}" timed out after ${START_MS}ms.`);
+  const def = loaded.default ?? loaded;
+  if (!def || (typeof def.onStart !== 'function' && typeof def.onStop !== 'function')) {
+    throw new Error(`Host entrypoint "${mod.entry}" must export an object with onStart or onStop.`);
+  }
+  return def;
+}
+
+function logText(args) {
+  return args
+    .map(arg => {
+      if (typeof arg === 'string') return arg;
+      if (arg instanceof Error) return arg.stack ?? arg.message;
+      try {
+        return JSON.stringify(arg);
+      } catch {
+        return String(arg);
+      }
+    })
+    .join(' ');
+}
+
+const LATER = ['tools', 'triggers', 'onThreadEvent', 'onTurnFinished', 'onBotEvent', 'extendBotPrompt',
+  'extendThreadPrompt', 'bots', 'threads', 'emit', 'ui', 'workspace', 'mcp', 'tasks'];
+
+function context(mod) {
+  const {run, id} = mod;
+  // The host leaves the value out when a key has none.
+  const storage = space => ({
+    get: key => ask(run, 'storage.get', key, space),
+    set: (key, value) => void (value === undefined
+      ? ask(run, 'storage.delete', key, space)
+      : ask(run, 'storage.set', key, value, space)),
+    delete: key => void ask(run, 'storage.delete', key, space),
+    all: () => ask(run, 'storage.all', space),
+  });
+  const methods = () => {
+    if (!mod.starting) send({t: 'methods', run, methods: [...mod.rpc.keys()]});
+  };
+  const log = level => (...args) => {
+    console[level](`[mod:${id}]`, ...args);
+    send({t: 'log', run, level, message: logText(args)});
+  };
+  const ctx = {
+    modId: id,
+    manifest: mod.manifest,
+    folderPath: mod.folder,
+    storage: {
+      ...storage(),
+      forWorkspace: space => storage(ask(run, 'workspace.id', space)),
+    },
+    secrets: {
+      get: key => ask(run, 'secrets.get', key),
+      has: key => ask(run, 'secrets.has', key),
+    },
+    settings: {
+      get: (key, space) => ask(run, 'settings.get', key, space),
+      all: space => ask(run, 'settings.all', space),
+      forWorkspace: space => {
+        const clean = ask(run, 'workspace.id', space);
+        return {get: key => ask(run, 'settings.get', key, clean), all: () => ask(run, 'settings.all', clean)};
+      },
+      onChange: fn => {
+        mod.settings.add(fn);
+        return () => mod.settings.delete(fn);
+      },
+    },
+    rpc: {
+      handle: (method, fn) => {
+        mod.rpc.set(method, fn);
+        methods();
+        return () => {
+          if (mod.rpc.get(method) !== fn) return;
+          mod.rpc.delete(method);
+          methods();
+        };
+      },
+    },
+    log: {info: log('info'), warn: log('warn'), error: log('error')},
+  };
+  for (const name of LATER) {
+    Object.defineProperty(ctx, name, {
+      enumerable: false,
+      get: () => {
+        throw new Error(`ctx.${name} is not available in this version yet.`);
+      },
+    });
+  }
+  return ctx;
+}
+
+async function stop(run) {
+  const mod = running.get(run);
+  if (!mod) return;
+  running.delete(run);
+  mod.rpc.clear();
+  mod.settings.clear();
+  for (const end of mod.pending) end();
+  try {
+    await mod.def.onStop?.();
+  } catch (err) {
+    console.warn(`[mod:${mod.id}] onStop threw:`, err);
+  }
+}
+
+async function load(message) {
+  const mod = {...message, rpc: new Map(), settings: new Set(), pending: new Set(), starting: true};
+  let def;
+  try {
+    def = mod.def = await definition(mod);
+    running.set(mod.run, mod);
+    if (def.onStart) {
+      await within(def.onStart(context(mod)), START_MS, `Starting mod "${mod.id}" timed out after ${START_MS}ms.`);
+    }
+    mod.starting = false;
+    return [...mod.rpc.keys()];
+  } catch (err) {
+    running.delete(mod.run);
+    try {
+      await def?.onStop?.();
+    } catch (stopErr) {
+      console.error(`[mod:${mod.id}] error cleaning up after failed start:`, stopErr);
+    }
+    throw err;
+  }
+}
+
+async function rpc({run, method, payload}) {
+  const mod = running.get(run);
+  if (!mod) throw Object.assign(new Error('This mod is not active.'), {caller: true});
+  const fn = mod.rpc.get(method);
+  if (!fn) throw Object.assign(new Error(`Mod "${mod.id}" has no RPC method "${method}".`), {caller: true});
+  const name = mod.manifest.name ?? mod.id;
+  let end;
+  const stopped = new Promise((_, reject) => {
+    end = () => reject(Object.assign(new Error(`${name} stopped before this finished.`), {caller: true}));
+  });
+  mod.pending.add(end);
+  try {
+    const work = (async () => fn(payload))();
+    return await within(Promise.race([work, stopped]), ACTION_MS,
+      `${name} didn't answer within ${ACTION_MS / 1000} seconds. It may still be running.`);
+  } finally {
+    mod.pending.delete(end);
+  }
+}
+
+// Without a run, the host ends and stops every mod.
+const stopSome = async ({run}) => {
+  await Promise.all((run === undefined ? [...running.keys()] : [run]).map(stop));
+};
+
+const requests = {load, rpc, stop: stopSome, ping: () => null};
+
+async function serve(message) {
+  const {t, n} = message;
+  try {
+    const value = await requests[t](message);
+    send({t: 'done', n, ok: true, value});
+  } catch (err) {
+    send({t: 'done', n, ok: false, error: errorText(err), timeout: Boolean(err?.timeout), caller: Boolean(err?.caller)});
+  }
+}
+
+function drain() {
+  if (draining) return;
+  draining = true;
+  while (inbox.length) {
+    const message = inbox.shift();
+    if (message.t === 'end') process.exit(0);
+    else if (message.t === 'hello') {
+      token = message.token;
+      if (message.options) process.env.NODE_OPTIONS = message.options;
+      send({t: 'ready', version: process.version});
+    } else if (message.t === 'settings') {
+      for (const fn of running.get(message.run)?.settings ?? []) {
+        Promise.resolve()
+          .then(() => fn(message.changed, message.workspaceId))
+          .then(
+            () => send({t: 'event', run: message.run, ok: true}),
+            err => send({t: 'event', run: message.run, ok: false, error: errorText(err)}),
+          );
+      }
+    } else if (Object.hasOwn(requests, message.t)) void serve(message);
+  }
+  draining = false;
+}
+
+port.on('message', line => {
+  inbox.push(JSON.parse(line));
+  drain();
+});
+reader.unref();
+// A failed timer or promise of one mod must not stop the others.
+process.on('uncaughtException', err => console.error('[mods] uncaught:', err));
+process.on('unhandledRejection', err => console.error('[mods] unhandled:', err));"##
