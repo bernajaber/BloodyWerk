@@ -92,7 +92,7 @@ Some memory rows are `partial` although Werk's programs do not run the lowered b
 
 ### Reviewed baseline for Werk `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`
 
-The regression gate protects 7,860 platform and scenario combinations. Of those, 3,346 run on Linux, 3,327 on macOS and 1,187 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
+The regression gate protects 7,894 platform and scenario combinations. Of those, 3,363 run on Linux, 3,344 on macOS and 1,187 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
 
 | Evidence run | BloodyWerk revision | SHA-256 of the downloaded BloodyWerk-parity archive |
 | --- | --- | --- |
@@ -106,6 +106,8 @@ The regression gate protects 7,860 platform and scenario combinations. Of those,
 | [53077379469](https://github.com/bernajaber/BloodyWerk/actions/runs/53077379469) | `f271e10dcbe7f04aa34e333ee0bd1ce4f0f1b6aa` | `883c1d54b47a63ceef35ab6c01bee2abdb9e211521e8359b1e055674b79f13b6` |
 | [53081362387](https://github.com/bernajaber/BloodyWerk/actions/runs/53081362387) | `a45102ea77f99e23d3bc235d9f2a19a134b9d249` | `230b11bc2f1c28be7cf5cc65165f072a119536fa4bd484bc22f67b604e5d89b6` |
 | [53085357416](https://github.com/bernajaber/BloodyWerk/actions/runs/53085357416) | `f905ab44eff0a5f9e2ed9fb852db54a0cf603c11` | `b12d6d95e296ddb6edc63e21a1e7a7298b09ae2d12522470149e973f89cbcd31` |
+| [53088059843](https://github.com/bernajaber/BloodyWerk/actions/runs/53088059843) | `f86d0fc869b7d5f3ee287f6cec96d2584e4c3035` | `1c7cef075a2e9ba1e67f9e9854bb1e4baaea4775bd9d3962f9fbebf6c6e5d206` |
+| [53091375435](https://github.com/bernajaber/BloodyWerk/actions/runs/53091375435) | `c266522437e375f750bc2694425b0f474ca8e637` | `a4b047d6e51dffc89a1007879659e675501dbb31280871b06210bfa4424e7526` |
 
 The first two aggregate reports validated the same pin and retained all 361 earlier protections with zero evidence errors. Other jobs in these workflows had failures. For this review, 2,914 pairs were equivalent in both reports with unchanged native file and line, comparison detail, test name and full scope. The union with the previous baseline added 2,557 protections. Four earlier protections stayed in place despite line changes. Every retained pair appears in both reports. CI never promotes a candidate on its own.
 
@@ -121,7 +123,9 @@ The fourth review removed 668 protections, 321 on Linux, 320 on macOS and 27 on 
 
 The same review added 976 protections: 13 on Linux, 13 on macOS and 950 on Windows. Each added pair was equivalent with the same comparison detail in runs 53073859852 and 53077379469. Both runs passed completely, on branches that `main` received without a change. Pairs with the status `not connected yet` were not added. Of the added Windows pairs, 22 have the status `reachable, test incomplete`.
 
-The fifth review added 100 protections: 49 on Linux, 47 on macOS and 4 on Windows. Each added pair was equivalent with the same comparison detail in runs 53081362387 and 53085357416. Both runs passed completely, on branches that `main` received without a change. Pairs with the status `not connected yet` were not added.
+The fifth review added 100 protections: 49 on Linux, 47 on macOS and 4 on Windows. Each added pair was equivalent with the same comparison detail in runs 53081362387 and 53085357416. Both runs passed completely, on branches that `main` received without a change. Equal pairs with the status `not connected yet`, `reachable, test incomplete` or `not used by Werk's programs` were not added.
+
+The sixth review added 34 protections: 17 on Linux and 17 on macOS. They cover the reuse of transcripts, the themes, the accessibility settings and the design rules of the desktop. The rule is the same, with runs 53088059843 and 53091375435.
 
 The scenario `packages/host/test/checks-gh.test.ts` 417 is no longer protected, by decision of the owner on 31 December 2026. The app adds "Made with BloodyWerk" to the pull requests that it creates, and Werk adds its own name and logo. The row is `divergent`.
 
