@@ -1,0 +1,110 @@
+/// Stop during work that must not stay half done. The repository makes its
+/// checkout slower than the time a stopped worker gets.
+namespace desktop
+
+priv const SLOW_CALL: str = r#"{"action":"create","branch":"slow","from":"main","reason":"Keep this apart"}"#
+
+priv fn answer_tree_call(listener: std.os.Fd) -> bool needs { VerifyServices } fails { std.sys.IoError } {
+    let client = std.sys.Net.accept_nonblocking(listener) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return false
+        e => fail e
+    }
+    defer std.sys.Net.close_quiet(move client)
+    let _ = fixture_request(client, std.sys.Clock.now() + 5_000_000_000)?
+    std.sys.Net.set_nonblocking(client, false)?
+    let call = "{\"id\":\"tree-one\",\"type\":\"function\",\"function\":{\"name\":\"werk_worktree\",\"arguments\":${bw.q(SLOW_CALL)}}}"
+    let body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[$call]},\"finish_reason\":\"tool_calls\"}]}"
+    std.sys.Net.send(client, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+    true
+}
+
+test "Desktop end to end a stop waits for a worktree that is being created and keeps its late result" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let .Some(bin) = std.sys.Env.var_non_empty("BLOODYWERK_TEST_BIN") else { std.r#test.skip("Set BLOODYWERK_TEST_BIN to the built werk."); return }
+        let dir = std.r#test.TempDir.with_prefix("desktop-stop-tree")?
+        defer dir.close_quiet()
+        let root = std.sys.Fs.resolve(dir.path())?
+        let cwd = "$root/checkout"
+        std.sys.Fs.make_dir_all(cwd)?
+        assert bw.save("$cwd/.gitattributes", "slow.txt filter=slow\n") && bw.save("$cwd/slow.txt", "slow\n") && bw.save("$cwd/zz.txt", "last\n")
+        assert fixture_git(cwd, ["init", "-q", "-b", "main"])? && fixture_git(cwd, ["add", "-A"])? && fixture_git(cwd, ["commit", "-qm", "start"])?
+        // Only a checkout runs this. It takes longer than the stop allows.
+        assert fixture_git(cwd, ["config", "filter.slow.smudge", "sleep 12; cat"])?
+        let worker = Worker { program: bin, env: .Some(["HOME=$root", "BLOODYWERK_HOME=$root/state", "TMPDIR=$root", "PATH=/usr/bin:/bin",
+            "SHELL=/bin/sh", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]) }
+        let s = State { loading: false, home: root.clone(), cwd: cwd.clone(), data_root: "$root/state" }
+        let jobs = Vec.new_linear<Process>()
+        defer shutdown(move jobs, worker)
+        project_request(mut s, cwd)
+        let problem = verify_idle(mut s, mut jobs, worker)
+        std.r#test.assert_msg(problem.is_empty(), problem)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        s.model = "custom/local-test"
+        s.base_url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+        s.changed_model = true
+        s.policy = "yolo"
+        s.changed_policy = true
+        s.draft = "Make a worktree."
+        submit_turn(mut s, "")
+        let limit = std.sys.Clock.now() + 45_000_000_000
+        let asked = false
+        let stopped: u64 = 0
+        while s.running && std.sys.Clock.now() < limit {
+            verify_step(mut s, mut jobs, worker)
+            if !asked { asked = answer_tree_call(listener)? }
+            if asked && stopped == 0 && !s.run_thread.is_empty() && (std.sys.Fs.exists("$root/state/gitops/worktrees") ?? false) &&
+                !(std.sys.Fs.list("$root/state/gitops/worktrees") ?? []).is_empty() {
+                stopped = s.now
+                cancel_turn(mut s)
+            }
+        }
+        let seen = core_events(s)
+        std.r#test.assert_msg(asked && stopped > 0 && !s.running && s.error.is_empty(), "${s.error} $seen")
+        std.r#test.assert_msg(s.now - stopped > CANCEL_GRACE, "The checkout was not slow: ${s.now - stopped} ms")
+        assert bw.text(s.events[s.events.len() - 1], "status") == "cancelled"
+        std.r#test.assert_msg(seen.contains("\"type\":\"tool.finished\"") && !seen.contains("\"ok\":false"), seen)
+        let trees = std.sys.Fs.list("$root/state/gitops/worktrees")?
+        assert trees.len() == 1
+        let tree = "$root/state/gitops/worktrees/${trees[0].name}"
+        assert bw.load("$tree/slow.txt", "") == "slow\n" && bw.load("$tree/zz.txt", "") == "last\n"
+        assert fixture_git(tree, ["diff", "--quiet", "HEAD"])? && !(std.sys.Fs.exists("$root/state/turns/${s.thread_id}.held") ?? true)
+    }
+}
+
+priv fn core_events(s: State) -> str { std.text.join(s.events, "\n") }
+
+test "Held work restarts the limit of a stopped worker and a dead worker's note does not" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-stop-held")?
+        defer dir.close_quiet()
+        let child = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions.piped())?
+        let pid = child.pid()
+        let note = "${dir.path()}/turns/a.held"
+        let s = sample_state()
+        s.data_root = dir.path().clone()
+        s.draft = "Go"
+        s.now = bw.now()
+        submit_turn(mut s, "")
+        let request = s.queue.remove(0)?
+        s.run_thread = "a"
+        let jobs = Vec.new_linear<Process>()
+        defer shutdown(move jobs, Worker { program: "" })
+        jobs.push_linear(Process { request: move request, child: move child })
+        cancel_turn(mut s)
+        assert s.cancel && bw.save(note, "$pid")
+        s.now += 3 * CANCEL_GRACE
+        assert !poll_children(mut jobs, mut s) && jobs.len() == 1
+        // The work ended. Its worker has the whole limit to finish the turn.
+        std.sys.Fs.remove(note)?
+        s.now += CANCEL_GRACE - 1
+        assert !poll_children(mut jobs, mut s) && jobs.len() == 1
+        assert bw.save(note, "${pid + 1}")
+        s.now += 1
+        assert poll_children(mut jobs, mut s) && jobs.is_empty() && !s.running
+        assert s.error.contains("Stop request timed out")
+    }
+}
