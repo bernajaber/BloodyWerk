@@ -202,33 +202,164 @@ test "A queued Git job does not keep an expired worktree and leaves the queue wi
     }
 }
 
-test "A worktree that waits too long for Git work goes at a later pass unless somebody uses it again" {
+priv fn thread_gone(h: Home, id: str) -> bool needs { GitTest } {
+    !bw.flag(call("getSession", "[$id]", h.root, h.cwd), "ok")
+}
+
+priv fn transfer_free(h: Home) -> bool needs { GitTest } {
+    let .Some(lock) = remote.try_archive_lock(h.root) catch { _ => return false } else { return false }
+    std.sys.Fs.Lock.release(move lock)
+    true
+}
+
+test "The cleanup waits for the Git work of others, blocks nothing meanwhile and then checks the use again" {
     if std.os.windows() { return }
-    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { GitTestHost } {
         let temp = std.r#test.TempDir.with_prefix("purge-wait")?
+        defer temp.close_quiet()
+        let (h, p) = git_fixture(temp.path())?
+        let (tree, path) = git_test_tree(h, p, "late")
+        let (reused, reused_path) = git_test_tree(h, p, "reused")
+        let a = git_test_thread(h, p, tree)
+        let b = git_test_thread(h, p, reused)
+        let _ = git_test_thread(h, p, "null")
+        archive_at(h, "[$a,$b]", ARCHIVE_NOW - 4 * ARCHIVE_DAY)
+        let key = worktree_key(bound_git(h, place(bw.unquote(p), bw.unquote(tree)))?)
+        let held = ordered_git_lock(key, 0, "The fixture project is busy.")?
+        scope {
+            let pass = fork { try run_archive_sweep(h, ARCHIVE_NOW) }
+            let until = std.sys.Clock.now() + 10_000_000_000
+            while !(gate_held("$key.entry") ?? false) && std.sys.Clock.now() < until {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            // The conversations are gone and the folders wait. A transfer of
+            // the account and the workspace stay free.
+            let gone = thread_gone(h, a) && thread_gone(h, b)
+            let free = transfer_free(h)
+            let waiting = (std.sys.Fs.exists(path) ?? false) && (std.sys.Fs.exists(reused_path) ?? false)
+            let next = call("newThread", "[$p,$reused,\"local\"]", h.root, h.cwd)
+            std.sys.Fs.Lock.release(move held)
+            let result = pass.join_ok()?
+            assert gone && free && waiting && bw.flag(next, "ok")
+            assert bw.raw(result, "deletedThreads") == "[$a,$b]" && bw.raw(result, "removedWorktrees") == "[$tree]"
+            assert bw.raw(result, "warnings").contains("in use again")
+        }
+        assert !std.sys.Fs.exists(path)? && std.sys.Fs.exists(reused_path)?
+    }
+}
+
+test "With the archive window on Never the cleanup deletes no conversation and no worktree" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let temp = std.r#test.TempDir.with_prefix("purge-never")?
         defer temp.close_quiet()
         provide { std.sys.Env.Empty } {
             let (h, p) = git_fixture(temp.path())?
-            let (tree, path) = git_test_tree(h, p, "late")
-            let (reused, reused_path) = git_test_tree(h, p, "reused")
-            let a = git_test_thread(h, p, tree)
-            let b = git_test_thread(h, p, reused)
+            let (tree, path) = git_test_tree(h, p, "archived")
+            let (empty, empty_path) = git_test_tree(h, p, "empty")
+            let old = git_test_thread(h, p, tree)
             let _ = git_test_thread(h, p, "null")
-            archive_at(h, "[$a,$b]", ARCHIVE_NOW - 4 * ARCHIVE_DAY)
-            {
-                let gate = git_lock(bound_git(h, place(bw.unquote(p), bw.unquote(tree)))?, 0)?
-                defer std.sys.Fs.Lock.release(move gate)
-                let busy = run_archive_sweep(h, ARCHIVE_NOW, 0, 50)?
-                assert bw.raw(busy, "deletedThreads") == "[$a,$b]" && bw.raw(busy, "removedWorktrees") == "[]"
-                assert bw.raw(busy, "warnings").contains("Another Git operation is in progress")
-                assert std.sys.Fs.exists(path)? && std.sys.Fs.exists(reused_path)?
+            archive_at(h, "[$old]", ARCHIVE_NOW - 400 * ARCHIVE_DAY)
+            let _ = git_test_call(h, "updateSettings", r#"[{"archiveRetentionDays":0}]"#)
+            for _ in 0..2 {
+                let result = sweep_at(h, ARCHIVE_NOW)
+                assert bw.raw(result, "deletedThreads") == "[]" && bw.raw(result, "removedWorktrees") == "[]"
             }
-            assert saved_retries(h.root).len() == 2
-            let _ = git_test_thread(h, p, reused)
-            let next = sweep_at(h, ARCHIVE_NOW)
-            assert bw.raw(next, "deletedThreads") == "[]" && bw.raw(next, "removedWorktrees") == "[$tree]"
-            assert !std.sys.Fs.exists(path)? && std.sys.Fs.exists(reused_path)?
-            assert saved_retries(h.root).is_empty()
+            assert std.sys.Fs.exists(path)? && std.sys.Fs.exists(empty_path)?
+            let trees = purge_trees(h, p)
+            assert trees.contains(tree) && trees.contains(empty) && bw.raw(git_test_meta(h, old), "id") == old
+        }
+    }
+}
+
+test "A worktree whose conversation was deleted by hand is never removed, also after a pass that failed there" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("purge-by-hand")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let (h, p) = git_fixture(temp.path())?
+            let (tree, path) = git_test_tree(h, p, "failed")
+            let (other, other_path) = git_test_tree(h, p, "other")
+            let old = git_test_thread(h, p, tree)
+            let plain = git_test_thread(h, p, other)
+            let _ = git_test_thread(h, p, "null")
+            assert bw.save("$path/fixed/draft.txt", "unsaved")
+            folder_mode("$path/fixed", "500")?
+            archive_at(h, "[$old]", ARCHIVE_NOW - 4 * ARCHIVE_DAY)
+            let failed = sweep_at(h, ARCHIVE_NOW)
+            folder_mode("$path/fixed", "700")?
+            assert bw.raw(failed, "deletedThreads") == "[$old]" && bw.raw(failed, "removedWorktrees") == "[]"
+            // New work in the same worktree, and then its conversation goes.
+            let next = git_test_thread(h, p, tree)
+            assert bw.save("$path/new.txt", "new work") && bw.save("$other_path/new.txt", "new work")
+            for id in [next, plain] { let _ = git_test_call(h, "deleteThread", "[$id]") }
+            for day in [0u64, 1, 30] {
+                let result = sweep_at(h, ARCHIVE_NOW + day * ARCHIVE_DAY)
+                assert bw.raw(result, "deletedThreads") == "[]" && bw.raw(result, "removedWorktrees") == "[]"
+            }
+            assert bw.load("$path/new.txt", "") == "new work" && bw.load("$other_path/new.txt", "") == "new work"
+        }
+    }
+}
+
+test "Pages go with their contents from the folder that the conversation used and never through a link" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("purge-pages")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let (h, p) = git_fixture(temp.path())?
+            let (tree, path) = git_test_tree(h, p, "pages")
+            let old = git_test_thread(h, p, tree)
+            let local = git_test_thread(h, p, "null")
+            let linked = git_test_thread(h, p, "null")
+            let kept = git_test_thread(h, p, tree)
+            let (a, b, c) = (bw.unquote(old), bw.unquote(local), bw.unquote(linked))
+            let pages = ".n8n-werk/pages"
+            for file in ["$path/$pages/$a/site/index.html", "$path/$pages/${bw.unquote(kept)}/index.html",
+                "${h.cwd}/$pages/$a/index.html", "${h.cwd}/$pages/$b/site/index.html", "${h.cwd}/.n8n-loop/pages/$b/old.html"] {
+                assert bw.save(file, "<h1>page</h1>")
+            }
+            let away = "${std.sys.Fs.resolve(temp.path())?}/away"
+            assert bw.save("$away/index.html", "<h1>other</h1>")
+            std.sys.Fs.symlink(away, "${h.cwd}/$pages/$c")?
+            archive_at(h, "[$old,$local,$linked]", ARCHIVE_NOW - 4 * ARCHIVE_DAY)
+            let result = sweep_at(h, ARCHIVE_NOW)
+            assert bw.items(bw.raw(result, "deletedThreads")).len() == 3 && bw.num(result, "removedPageDirs") == 3
+            assert !std.sys.Fs.exists("$path/$pages/$a")? && !std.sys.Fs.exists("${h.cwd}/$pages/$b")?
+            assert !std.sys.Fs.exists("${h.cwd}/.n8n-loop/pages/$b")?
+            // The conversation worked in the worktree, and another one still does.
+            assert std.sys.Fs.exists("${h.cwd}/$pages/$a/index.html")?
+            assert std.sys.Fs.exists("$path/$pages/${bw.unquote(kept)}/index.html")?
+            assert bw.load("$away/index.html", "") == "<h1>other</h1>"
+        }
+    }
+}
+
+test "A turn that waits for an answer keeps its conversation until the host starts again" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("purge-waiting")?
+        defer temp.close_quiet()
+        provide { std.sys.Env.Empty } {
+            let h = isolated_home(std.sys.Fs.resolve(temp.path())?)?
+            let r = app_live(h, "ask")?
+            let id = r.turn.id.clone()
+            app_step(h, mut r, "write_file", r#"{"path":"note.txt","content":"reviewed"}"#, "")?
+            assert bw.text(finalize_run(h, mut r)?, "status") == "awaiting-approval"
+            let now = bw.now()
+            {
+                // Archived while the approval was still being saved.
+                let lease = lock_thread(h, id)?
+                defer std.sys.Fs.Lock.release(move lease)
+                archive_at(h, "[${bw.q(id)}]", now - 4 * ARCHIVE_DAY)
+            }
+            assert std.sys.Fs.exists(pause_file(h, id))?
+            let same = run_archive_sweep(h, now + 7_200_000, now - 60_000)?
+            assert bw.raw(same, "deletedThreads") == "[]" && !thread_gone(h, bw.q(id))
+            let later = run_archive_sweep(h, now + 7_200_000, now + 3_600_000)?
+            assert bw.raw(later, "deletedThreads") == "[${bw.q(id)}]" && thread_gone(h, bw.q(id))
         }
     }
 }
@@ -270,10 +401,27 @@ test "Only the conversation of a bot is reserved from the cleanup" {
             let input = r#"{"name":"Local reader","job":"","mcpServers":[],"policy":"ask","routines":[],"workspaces":[]}"#
             let bot = unwrap(tasks.call("saveBot", "[null,$input]", h.root, h.cwd))?
             let thread = bw.text(bot, "threadId")
+            // Everything else that can name a conversation, one each.
+            let (card, routine, queued, origin, overlay) = (bw.id(), bw.id(), bw.id(), bw.id(), bw.id())
+            let file = "${h.root}/tasks.json"
+            let saved = bw.load(file, "")
+            for (table, row) in [
+                ("threads", "{\"id\":${bw.q(queued)},\"workspaceThreadId\":${bw.q(queued)},\"origin\":\"workspace\"}"),
+                ("cards", "{\"threadId\":${bw.q(card)},\"title\":\"Card\"}"),
+                ("routines", "{\"id\":${bw.q(bw.id())},\"threadId\":${bw.q(routine)}}"),
+                ("queue", "{\"id\":${bw.q(bw.id())},\"kind\":\"board\",\"status\":\"queued\",\"prompt\":\"Go\",\"taskThreadId\":${bw.q(queued)},\"originThreadId\":${bw.q(origin)}}"),
+                ("overlays", "{\"id\":${bw.q(bw.id())},\"linkedThreadId\":${bw.q(overlay)}}"),
+            ] {
+                let rows = bw.items(bw.raw(saved, table))
+                rows.push(row.clone())
+                saved = bw.put(saved, table, core.array(rows))
+            }
+            assert bw.save(file, saved)
             let ids: Vec<str> = []
             let guard = tasks.lock_archive_dependencies(h.root, mut ids)?
             std.sys.Fs.Lock.release(move guard)
             assert !thread.is_empty() && ids.contains(thread) && ids.len() <= 2
+            for id in [card, routine, queued, origin, overlay] { assert !id.is_empty() && !ids.contains(id) }
         }
     }
 }
@@ -331,6 +479,47 @@ test "The archive hook runs before the cleanup deletes unsaved changes and its f
             let result = sweep_at(h, ARCHIVE_NOW)
             assert bw.raw(result, "removedWorktrees") == "[$tree]" && !std.sys.Fs.exists(path)?
             assert bw.load("${h.cwd}/../rescued", "") == "unsaved"
+        }
+    }
+}
+
+/// A project script that keeps writing in its checkout, also when the folder
+/// is gone.
+priv fn writing_script(h: Home, p: str, tree: str, path: str) needs { GitTest } {
+    let command = r#"while :; do mkdir -p "$PWD/live" && echo x >> "$PWD/live/log"; sleep 0.02; done"#
+    let made = git_test_call(h, "createScript", "[$p,{\"name\":\"Server\",\"command\":${bw.q(command)}}]")
+    let input = "{\"id\":${bw.raw(made, "id")},\"kind\":\"script\"}"
+    let _ = git_test_call(h, "runScript", "[${git_test_place(p, tree)},$input]")
+    let until = std.sys.Clock.now() + 6_000_000_000
+    while bw.load("$path/live/log", "").is_empty() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(10)) }
+    assert !bw.load("$path/live/log", "").is_empty()
+}
+
+@tag("integration")
+test "The project scripts of a worktree stop before its folder goes, in the cleanup and by hand" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let worker = std.sys.Env.var_non_empty("BLOODYWERK_TERMINAL_WORKER") ?? ""
+        if worker.is_empty() { std.r#test.skip("Requires a local build of terminalhost.worker.main.") }
+        let temp = std.r#test.TempDir.with_prefix("purge-script")?
+        defer temp.close_quiet()
+        let env = std.sys.EnvMap.from([("BLOODYWERK_TERMINAL_WORKER", worker.clone()), ("SHELL", "/bin/sh"),
+            ("BLOODYWERK_SCRIPT_TIMEOUT_MS", "30000")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let (h, p) = git_fixture(temp.path())?
+            defer { let _ = terminalhost.retire_project(h.root, bw.unquote(p)) }
+            let (expired, expired_path) = git_test_tree(h, p, "expired")
+            let (closed, closed_path) = git_test_tree(h, p, "closed")
+            let old = git_test_thread(h, p, expired)
+            let _ = git_test_thread(h, p, "null")
+            writing_script(h, p, expired, expired_path)
+            writing_script(h, p, closed, closed_path)
+            archive_at(h, "[$old]", ARCHIVE_NOW - 4 * ARCHIVE_DAY)
+            let result = sweep_at(h, ARCHIVE_NOW)
+            assert bw.raw(result, "removedWorktrees") == "[$expired]" && bw.raw(result, "warnings") == "[]"
+            let _ = git_test_call(h, "removeWorktree", "[$p,$closed,{\"threads\":\"local\",\"force\":true}]")
+            std.sys.Clock.sleep(std.time.millis(200))
+            assert !std.sys.Fs.exists(expired_path)? && !std.sys.Fs.exists(closed_path)?
         }
     }
 }

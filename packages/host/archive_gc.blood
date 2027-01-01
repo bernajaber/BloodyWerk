@@ -55,50 +55,30 @@ priv fn reclaim_checkout(home: Home, candidate: str, aborted_start: Option<str> 
     result
 }
 
-// Werk waits without a limit for the Git work that already runs. A sweep has
-// its own worker, which waits this long and leaves the rest to a later pass.
-priv const PURGE_WAIT: i64 = 600_000
-
-/// The worktrees that this or an earlier pass still has to remove. Their
-/// threads are gone, so nothing else would bring a later pass back to them.
-priv fn retry_path(root: str) -> str { std.path.join(root, "archive-retry.json") }
-
-priv fn purge_key(candidate: str) -> str { "${bw.text(candidate, "projectId")}/${bw.text(candidate, "worktreeId")}" }
-
-priv fn saved_retries(root: str) -> Vec<str> needs { std.sys.Fs } {
-    std.json.decode<Vec<str>>(bw.load(retry_path(root), "[]")) ?? []
-}
-
-priv fn save_retries(root: str, keys: Vec<str>) -> bool needs { std.sys.Fs } {
-    if keys.is_empty() && !(std.sys.Fs.exists(retry_path(root)) ?? true) { return true }
-    bw.save(retry_path(root), std.json.encode(keys))
-}
-
 /// Remove a worktree that no thread uses after its archived threads expired,
 /// as Werk does. Its unsaved changes go with it, and so does a folder of
 /// another project inside it. One that the person added from disk only leaves
-/// the project, and its folder stays.
-/// `waiting` stays true if the time for the Git work of others ran out.
-priv fn purge_checkout(home: Home, candidate: str, wait: i64, mut waiting: bool) -> str needs { Services } fails { Problem } {
+/// the project, and its folder stays. As in Werk, it waits without a limit for
+/// the Git work that already runs, and holds no workspace lock while it waits.
+priv fn purge_checkout(home: Home, candidate: str) -> str needs { Services } fails { Problem } {
     let ref = place(bw.text(candidate, "projectId"), bw.text(candidate, "worktreeId"))
     let where = bound_git(home, ref) catch {
         // The project folder is gone, so Git cannot answer.
         Problem { .. } => {
             let folder = bw.text(candidate, "folder")
-            purge_hooks(home, ref, candidate, folder)
-            return purge_finish(home, ref, folder, purge_directly(home, candidate, "")?)
+            let notes = prepare_purge(home, ref, candidate, folder)?
+            return purge_finish(home, ref, folder, purge_directly(home, candidate, "")?, notes)
         },
     }
-    waiting = true
-    let project = ordered_git_lock(worktree_key(where), wait, "Another worktree operation on this project is still running.")?
+    let project = patient_git_lock(worktree_key(where))?
     defer std.sys.Fs.Lock.release(move project)
-    let gate = git_lock(where, wait)?
+    let gate = patient_git_lock(where.gate)?
     defer std.sys.Fs.Lock.release(move gate)
-    waiting = false
+    detach_status(where)
     verify_binding(where, ref)?
     let folder = bw.text(candidate, "folder")
     if (try git_view(where, true)) is .Ok(view) { folder = first(view.linked, folder) }
-    purge_hooks(home, ref, candidate, folder)
+    let notes = prepare_purge(home, ref, candidate, folder)?
     let result = purge_with_git(home, where, candidate) catch {
         Problem { .. } => purge_directly(home, candidate, where.local.cwd)?
     }
@@ -106,7 +86,19 @@ priv fn purge_checkout(home: Home, candidate: str, wait: i64, mut waiting: bool)
     retire_tree_jobs(where, "Worktree not found.") catch {
         Problem { message } => { result = git_warning(result, message) },
     }
-    purge_finish(home, ref, folder, result)
+    purge_finish(home, ref, folder, result, notes)
+}
+
+/// Everything before the removal, in the order of Werk: nobody uses the
+/// worktree again after the wait, its hooks run, and then its scripts stop, so
+/// that no server of the project writes in a folder that disappears.
+priv fn prepare_purge(home: Home, ref: str, candidate: str, folder: str) -> Vec<str> needs { Services } fails { Problem } {
+    if !workspace.worktree_expired(home.root, bw.text(candidate, "projectId"), bw.text(candidate, "worktreeId")) {
+        fail problem("This worktree is in use again or already gone.")
+    }
+    purge_hooks(home, ref, candidate, folder)
+    stop_git_scripts(home, ref, folder) catch { Problem { message } => return [message] }
+    []
 }
 
 /// As in a removal that the person asks for. A hook that fails does not keep
@@ -147,8 +139,9 @@ priv fn purge_directly(home: Home, candidate: str, folder: str) -> str needs { S
     unwrap(workspace.git_change(home.root, change))?
 }
 
-priv fn purge_finish(home: Home, ref: str, folder: str, move result: str) -> str needs { Services } {
-    let report = result
+priv fn purge_finish(home: Home, ref: str, folder: str, result: str, notes: Vec<str>) -> str needs { Services } {
+    let report = result.clone()
+    for note in notes { report = git_warning(report, note) }
     stop_git_place(home, ref, folder) catch {
         Problem { message } => { report = git_warning(report, message) },
     }
@@ -157,15 +150,8 @@ priv fn purge_finish(home: Home, ref: str, folder: str, move result: str) -> str
     report
 }
 
-priv fn finish_retry(root: str, mut left: Vec<str>, candidate: str) needs { std.sys.Fs } {
-    let key = purge_key(candidate)
-    left.retain { item => item != key }
-    // A stale entry is harmless: the next pass checks the worktree again.
-    let _ = save_retries(root, left)
-}
-
 priv fn archive_index(root: str, now: u64, since: u64 = 0) -> str needs { Services } fails { Problem } {
-    let policy = workspace.ArchivePolicy { now, retention_days: 0, since, retry: saved_retries(root) }
+    let policy = workspace.ArchivePolicy { now, retention_days: 0, since }
     let preferences = settings.lock_archive_policy(root, mut policy.retention_days) catch {
         _ => fail problem("Cannot verify the archive retention setting."),
     }
@@ -177,20 +163,33 @@ priv fn archive_index(root: str, now: u64, since: u64 = 0) -> str needs { Servic
     unwrap(files.sweep_archives(root, policy))?
 }
 
-priv fn run_archive_sweep(home: Home, now: u64, started: u64 = 0, wait: i64 = PURGE_WAIT) -> str needs { Services } fails { Problem } {
+/// The part of a pass that changes the index. An account transfer cannot run at
+/// the same time, so this part never waits for Git work.
+priv fn sweep_index(home: Home, now: u64, since: u64) -> Option<str> needs { Services } fails { Problem } {
+    let .Some(operation) = remote.try_archive_lock(home.root) catch {
+        _ => fail problem("Cannot verify the storage operation lock."),
+    } else { return .None }
+    defer std.sys.Fs.Lock.release(move operation)
+    let result = archive_with_snapshots(home, now, since)?
+    let previews = remote.sweep_archive_assets(home.root, now)
+    if !bw.flag(previews, "ok") { result = git_warning(result, bw.text(previews, "error")) }
+    .Some(bw.put(result, "removedPreviewAssets", bw.raw(previews, "value")))
+}
+
+priv fn run_archive_sweep(home: Home, now: u64, started: u64 = 0) -> str needs { Services } fails { Problem } {
     if std.os.windows() || !bw.local_path(home.root) || !bw.local_path(home.cwd) || home.root == "/" {
         fail problem("Archive cleanup requires a local application directory.")
     }
     let root = std.sys.Fs.resolve(home.root) catch { _ => fail problem("Cannot verify the application directory.") }
     let info = std.sys.Fs.stat(home.root) catch { _ => fail problem("Cannot inspect the application directory.") }
     if root == "/" || !(info.kind is .Dir) { fail problem("Unsafe application directory.") }
-    let .Some(operation) = remote.try_archive_lock(root) catch {
-        _ => fail problem("Cannot verify the storage operation lock."),
-    } else { return r#"{"skipped":true,"deletedThreads":[],"removedWorktrees":[]}"# }
-    defer std.sys.Fs.Lock.release(move operation)
-    // A start in the future would remove the protection of a live turn.
+    // A marker counts if it is newer than the start. None is newer than a start
+    // in the future, so use zero there, which counts every marker.
     let since = if started > now { 0 } else { started }
-    let result = archive_with_snapshots(at_home(root,home.cwd), now, since)?
+    let .Some(swept) = sweep_index(at_home(root,home.cwd), now, since)? else {
+        return r#"{"skipped":true,"deletedThreads":[],"removedWorktrees":[]}"#
+    }
+    let result = swept.clone()
     // archive_index releases the task dependency lock before delivery.
     provide { Quiet } { task_removed(at_home(root,home.cwd),bw.raw(result,"deletedThreads")) }
     for thread in bw.items(bw.raw(result, "deletedThreads")) {
@@ -202,27 +201,17 @@ priv fn run_archive_sweep(home: Home, now: u64, started: u64 = 0, wait: i64 = PU
     // Worktree paths and the internal removal hints never cross the boundary.
     result = bw.put(result, "candidateWorktrees", "[]")
     let removed: Vec<str> = []
-    // Recorded before the first wait, so the end of this process loses none.
-    let left: Vec<str> = []
-    for candidate in candidates { left.push(purge_key(candidate)) }
-    if !save_retries(root, left) { result = git_warning(result, "Could not record the worktrees that still wait for cleanup.") }
     for candidate in candidates {
-        let waiting = false
-        let receipt = purge_checkout(at_home(root, home.cwd), candidate, wait, mut waiting) catch {
+        let receipt = purge_checkout(at_home(root, home.cwd), candidate) catch {
             Problem { message } => {
-                if !waiting { finish_retry(root, mut left, candidate) }
                 result = git_warning(result, "Kept worktree ${bw.text(candidate, "worktreeId")}. $message")
                 continue
             },
         }
-        finish_retry(root, mut left, candidate)
         removed.push(bw.raw(candidate, "worktreeId"))
         for note in bw.items(bw.raw(receipt, "warnings")) { result = git_warning(result, bw.unquote(note)) }
     }
-    result = bw.put(result, "removedWorktrees", core.array(removed))
-    let previews = remote.sweep_archive_assets(root, now)
-    if !bw.flag(previews, "ok") { result = git_warning(result, bw.text(previews, "error")) }
-    bw.put(result, "removedPreviewAssets", bw.raw(previews, "value"))
+    bw.put(result, "removedWorktrees", core.array(removed))
 }
 
 /// Explicit entry for the trusted local CLI worker. Deliberately absent
