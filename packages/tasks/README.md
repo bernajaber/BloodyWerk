@@ -164,6 +164,7 @@ The following names are available directly via `tasks.call`. They are absent fro
 | `tasksModMessage` | `[message]` | Queue a message from an active channel with the bot’s current grants and a read-only policy |
 | `tasksSource` | `[mirror]` | Attach, read or detach a local source mirror |
 | `tasksLinkedTodo` | `[{source,id}]` | Look up a saved task outside the visible board for an explicitly linked thread |
+| `tasksLinkOf` | `[taskId]` | `{id,source,externalId,key,threadId}` for an unlink, also if the source is off. Null if the task is unknown or Tasks is off |
 | `tasksAttachThread` | `[{id,threadId}]` | Save the blank thread that a project start created for a task |
 | `tasksClearOverlay` | `[{source,threadId,id?,keepId?}]` | Clear the removed task link and preserve planning details and unrelated links |
 | `tasksSnapshot` | `[]` | Read boards, cards, routines, threads, queue and history without raw runner results or event logs |

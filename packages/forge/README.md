@@ -118,7 +118,7 @@ The ordinary `launchProjectTickets` RPC persists an untyped message for the work
 
 Return `Started` after delivery or `Queue` while a Git job holds the thread. Use `Declined` only for a definite rejection. Forge then asks the host to discard the unstarted thread. The host must check that it still owns a fresh, unused thread. An unconfirmed delivery, failed cleanup or ambiguous queue receipt preserves the thread for inspection. Created checkouts are always retained on failure.
 
-A start of a Todo task saves the new thread in the task store through the private `tasksAttachThread` operation, so `todosSnapshot` shows it after a restart. The thread's side of the link stays in Forge's book. If a direct start fails after creating its blank thread, Forge deletes that thread and keeps the checkout. `forge.project_task_snapshot(root, cwd)` also joins starts that an older version saved only in the book. `forge.release_task_thread` drops the thread's side when a task is unlinked from the Todo view.
+A start of a Todo task saves the new thread in the task store through the private `tasksAttachThread` operation, so `todosSnapshot` shows it after a restart. The thread's side of the link stays in Forge's book. If a direct start fails after creating its blank thread, Forge deletes that thread and keeps the checkout. `forge.project_task_snapshot(root, cwd)` also joins starts that an older version saved only in the book. When a task is unlinked from the Todo view, the host calls `forge.release_task(root, cwd, task)` before the task store drops its link. Only a Plain link leaves a record of the removal. A thread's Linear issue is cleared only if it is that task's issue.
 
 ## Host integration and limits
 
