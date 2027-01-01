@@ -49,7 +49,7 @@ Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline commen
 
 | Trusted host variable | Behavior |
 | --- | --- |
-| `BLOODYWERK_GH` | Optional absolute path to trusted gh. Defaults to common Homebrew and system locations. |
+| `BLOODYWERK_GH` | Optional absolute path to trusted gh. Defaults to common Homebrew and system locations, and on Windows to the folders of `PATH` and the standard install folders. |
 | `BLOODYWERK_GITHUB_WRITE` | Exact `owner/repo` allowed for GitHub mutations. Disabled when absent. The checkout repository and GitHub URL must match. |
 | `BLOODYWERK_GITHUB_CLONE=1` | Enables cloning credential-free GitHub.com HTTPS or SSH URLs. Clones default to `root/repos`. |
 | `BLOODYWERK_CLONE_PARENT` | Explicitly allows one additional absolute clone parent. |
@@ -64,7 +64,7 @@ Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline commen
 
 Use an already authenticated GitHub CLI. Only gh receives `GH_TOKEN` or `GITHUB_TOKEN` in the child environment. Commands use structured arguments, bounded capture and timeouts. Mutating request bodies and the Linear curl configuration travel on stdin. Clone URLs with embedded credentials are rejected. Command stderr is classified into fixed messages. Forge checks for configured GitHub and Linear credentials in command arguments, RPC inputs and returned text. The log viewer and PR draft input mask common credential markers and PEM blocks. Masking cannot identify every secret, so treat CI logs and committed changes as sensitive.
 
-The production command adapter targets Unix systems with `/usr/bin/git` and `/usr/bin/curl`. On Windows it finds Git with `gitops.windows_git` and reports `gh` and curl as unavailable unless `BLOODYWERK_GH` names a trusted gh. PR creation requires an existing remote branch and preserves the submitted body by default. It does not push commits. Edits and deletions require matching viewer ownership. On ambiguous write responses, inspect GitHub before retrying.
+The production command adapter targets Unix systems with `/usr/bin/git` and `/usr/bin/curl`. On Windows it finds Git with `gitops.windows_git` and the GitHub CLI with `gitops.windows_gh`, and it reports curl as unavailable. Neither program is taken from the project or another checkout. PR creation requires an existing remote branch and preserves the submitted body by default. It does not push commits. Edits and deletions require matching viewer ownership. On ambiguous write responses, inspect GitHub before retrying.
 
 Checks cache successful repository discovery for one minute per checkout and origin. Writes verify the repository again. On a review head mismatch, Forge compares the two commits locally. If the live object is missing it attempts to fetch just the approved repository’s PR head over HTTPS, without moving a branch or replacing `FETCH_HEAD`. A failed comparison still refuses the review.
 
