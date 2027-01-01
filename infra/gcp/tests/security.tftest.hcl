@@ -37,7 +37,7 @@ run "bootstrap_is_private_and_has_no_server_or_managed_services" {
     condition = (
       output.public_url == "" && output.google_oauth_redirect_uri == null &&
       output.service_url == null && output.iap_tunnel == null &&
-      toset(keys(output.secret_ids)) == toset(["operator", "tls-cert", "tls-key"]) &&
+      toset(keys(output.secret_ids)) == toset(["operator", "secret-key", "tls-cert", "tls-key"]) &&
       alltrue([for s in google_secret_manager_secret.runtime : s.deletion_protection]) &&
       alltrue([for grant in google_secret_manager_secret_iam_member.read : grant.role == "roles/secretmanager.secretAccessor"])
     )
@@ -65,7 +65,7 @@ run "pairing_has_one_private_writer_and_a_loopback_backend" {
     public_url      = "https://werk.example.org:8443/"
     iap_members     = ["group:operators@example.org"]
     container_image = "europe-west1-docker.pkg.dev/example-werk-test/bloodywerk/server@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    secret_versions = { operator = 3, tls-cert = 5, tls-key = 4 }
+    secret_versions = { operator = 3, secret-key = 1, tls-cert = 5, tls-key = 4 }
   }
 
   assert {
@@ -108,7 +108,7 @@ run "pairing_has_one_private_writer_and_a_loopback_backend" {
         "BLOODYWERK_HOST=127.0.0.1", "BLOODYWERK_PORT=4317", "BLOODYWERK_TOKEN_FILE=/run/secrets/operator",
         "BLOODYWERK_SIGN_IN='pairing'", "BLOODYWERK_PUBLIC_URL='https://werk.example.org:8443'",
         "healthz?verbose=1", ".signIn == \"pairing\"", ".storage == \"local\"", "BindsTo=bloodywerk.service",
-        "fetch_secret 'operator' '3'", "listen 8443 ssl", "ssl_protocols TLSv1.2 TLSv1.3",
+        "fetch_secret 'operator' '3'", "fetch_secret 'secret-key' '1'", "N8N_WERK_SECRET_KEY=$(cat /run/secrets/secret-key)", "listen 8443 ssl", "ssl_protocols TLSv1.2 TLSv1.3",
         "proxy_pass http://127.0.0.1:4317", "proxy_set_header Authorization $http_authorization",
         "access_log off", "proxy_buffering off", "proxy_read_timeout 90s", "docker stop --time 30 bloodywerk",
       ] : strcontains(google_compute_instance.server[0].metadata_startup_script, text)
@@ -144,7 +144,7 @@ run "named_google_accounts_get_a_login_only_bearer" {
     allowed_emails   = ["guest+test@example.net"]
     enable_mcp_oauth = true
     secret_versions = {
-      operator         = 1, tls-cert = 2, tls-key = 2, login = 9,
+      operator         = 1, secret-key = 1, tls-cert = 2, tls-key = 2, login = 9,
       google-client-id = 4, google-client-secret = 7, mcp-oauth-clients = 8
     }
   }
@@ -185,7 +185,7 @@ run "snapshot_recovery_never_formats_a_disk" {
     public_url      = "https://werk.example.org:8443/"
     iap_members     = ["group:operators@example.org"]
     container_image = "europe-west1-docker.pkg.dev/example-werk-test/bloodywerk/server@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    secret_versions = { operator = 3, tls-cert = 5, tls-key = 4 }
+    secret_versions = { operator = 3, secret-key = 1, tls-cert = 5, tls-key = 4 }
   }
 
   assert {

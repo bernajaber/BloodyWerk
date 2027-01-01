@@ -27,7 +27,7 @@ The package declares `ffi: Ffi {}` and grants its `host` and `files` dependencie
 
 ## Start on loopback
 
-Use a new private service directory and a high-entropy bearer. The example creates the token once and avoids printing it or passing it on a command line. Run the server in the foreground.
+Use a new private service directory and a high-entropy bearer. The example creates the token and the key for saved secrets once and avoids printing them or passing them on a command line. Run the server in the foreground.
 
 ```sh
 umask 077
@@ -38,6 +38,10 @@ export BLOODYWERK_DATA_DIR="$service_dir/state"
 if ! test -e "$BLOODYWERK_TOKEN_FILE"; then
     (set -C; openssl rand -hex 32 > "$BLOODYWERK_TOKEN_FILE") || exit 1
 fi
+if ! test -e "$service_dir/secret.key"; then
+    (set -C; openssl rand -base64 32 > "$service_dir/secret.key") || exit 1
+fi
+export N8N_WERK_SECRET_KEY="$(cat "$service_dir/secret.key")"
 apps/server/dist/server
 ```
 
@@ -66,6 +70,7 @@ The table gives suffixes for `BLOODYWERK_`. Empty values fall through to `N8N_WE
 | `SIGN_IN` | `pairing` by default. `local` is an unverified email flow for isolated HTTP loopback tests. `google` enables account sign-in. |
 | `PUBLIC_URL` | Canonical origin, default `http://localhost:<port>`. Use an HTTPS origin for a proxy. No user info, base path, query or fragment. |
 | `ALLOWED_EMAILS` and `ALLOWED_DOMAINS` | Comma-separated, case-insensitive. A match in either list allows the address. Empty lists allow every address accepted by the configured sign-in provider. |
+| `SECRET_KEY` | Required key for saved secrets: the base64 of 32 random bytes. Here the prefix `BLOODYWERK_` comes after the three prefixes of Werk, and `WERK_SECRET_KEY` is the last fallback. With another key, saved secrets can no longer be opened. |
 | `LOGIN_TOKEN_FILE` or `LOGIN_TOKEN` | Optional, independent Google sign-in bearer restricted to `/auth/`. It must differ from the operator token. The same file permissions apply. |
 | `FOLDERS` | Existing directory shared with all paired devices. Pairing mode only. Without it the server creates an isolated working directory and rejects machine-local project sources. |
 | `WEB_DIR` | Optional existing directory containing trusted web files and any `kit/` resources. Leave unset for a headless service. |
@@ -129,7 +134,7 @@ The private storage index holds machine ownership, checkout metadata and the acc
 
 ## Data and deployment
 
-The service creates `DATA_DIR/server` with mode 0700. In local mode it stores a versioned `registry.json` with account metadata and SHA-256 bearer digests, the owner profile in `owner/` (or `owner-<folder-digest>/` when a shared folder is configured), signed-in profiles in `accounts/<id>/`, isolated working directories in `working/`, and portable data in `sync/<id>/`. The registry allows 4,096 accounts and 4,096 device/session credentials with an 8 MiB limit. Tokens persist until revoked. Pending pairing codes and login attempts live only in memory. The process rejects malformed registries and insecure state directory modes. Once a directory has been initialized, local markers guard against silently recreating a missing registry or account index. Local data, including conversations, is sensitive and is stored in plaintext. As in Werk, provider keys and connector secrets are in `settings/auth.json` of each profile, and mod secrets in `settings/mod-secrets.json`, with mode 0600. Set `N8N_WERK_SECRET_KEY` to the base64 of 32 random bytes to encrypt them. Without it the server saves none of them, and a call that contains one returns `ok:false`. See [the key](../../packages/settings/README.md#key-for-the-server-and-werk). Use OS access controls and encrypted storage.
+The service creates `DATA_DIR/server` with mode 0700. In local mode it stores a versioned `registry.json` with account metadata and SHA-256 bearer digests, the owner profile in `owner/` (or `owner-<folder-digest>/` when a shared folder is configured), signed-in profiles in `accounts/<id>/`, isolated working directories in `working/`, and portable data in `sync/<id>/`. The registry allows 4,096 accounts and 4,096 device/session credentials with an 8 MiB limit. Tokens persist until revoked. Pending pairing codes and login attempts live only in memory. The process rejects malformed registries and insecure state directory modes. Once a directory has been initialized, local markers guard against silently recreating a missing registry or account index. Local data, including conversations, is sensitive and is stored in plaintext. As in Werk, provider keys and connector secrets are in `settings/auth.json` of each profile, and mod secrets in `settings/mod-secrets.json`, with mode 0600. They are encrypted with `N8N_WERK_SECRET_KEY`, the base64 of 32 random bytes. As in Werk, the server does not start without it. See [the key](../../packages/settings/README.md#key-for-the-server-and-werk). Use OS access controls and encrypted storage.
 
 ### Account persistence
 

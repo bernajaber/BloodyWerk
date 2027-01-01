@@ -7,7 +7,7 @@ variables {
   iap_members     = ["user:alice@example.org"]
   sign_in         = "google"
   allowed_domains = ["example.org"]
-  secret_versions = { operator = 1, tls-cert = 1, tls-key = 1, login = 1, google-client-id = 1, google-client-secret = 1 }
+  secret_versions = { operator = 1, secret-key = 1, tls-cert = 1, tls-key = 1, login = 1, google-client-id = 1, google-client-secret = 1 }
   container_image = "europe-west1-docker.pkg.dev/example-werk-test/bloodywerk/server@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }
 
