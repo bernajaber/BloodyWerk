@@ -55,7 +55,7 @@ When `setViewState` commits a change, subscribers on the same account receive `v
 
 In account modes, `GET /api/sync/events` carries change notices such as `data: {"scope":"thread","threadId":"t1","origin":"laptop"}`. Scopes include `workspace`, `thread`, `documents` and `all`. Send the same non-secret `X-Werk-Origin` on the stream and writes to suppress the writer’s own notices. The server also accepts `X-Loop-Origin`. Both headers must agree when present. Each account sees only its own changes. Streams emit comment heartbeats about every 25 seconds. Reconnect and refresh state or the manifest after a disconnect. There is no event replay cursor.
 
-`memoryCleanup` waits for a model and answers when the tidy ends, without a time limit. Two workers run these calls and `discoverProjectMemory`, which needs an operator opt-in. Other requests are answered meanwhile. A review sends `projectMemoryDiscoveryProgress` events. Closing the connection does not end a run. A call that arrives during a turn or a managed project call starts when that one ends.
+`memoryCleanup` waits for a model and answers when the tidy ends, without a time limit. Two workers run these calls and `discoverProjectMemory`, which needs an operator opt-in. Other requests are answered meanwhile. A review sends `projectMemoryDiscoveryProgress` events. `cancelProjectDiscovery`, or a new review of the same project, ends a review that runs or waits. Closing the connection does not end a run. A call that arrives during a turn or a managed project call starts when that one ends.
 
 ## Text-only turns
 
