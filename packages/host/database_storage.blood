@@ -1,0 +1,163 @@
+/// A stored host on the shared files and PostgreSQL storage. The session
+/// is the one of an embedded local host. This file moves its records,
+/// documents, logs and conversations between that session and the storage.
+namespace host
+
+pub struct DatabaseHost {
+    priv host: StoredHost
+    priv profile: hostdata.Profile
+    priv store: hoststore.Storage
+    priv records: hoststore.Records
+    priv versions: Map<str,u64>
+}
+
+priv fn database_problem(error: hoststore.Failure) -> hostdata.Error { storage_error(error.message) }
+
+priv fn database_documents() -> Vec<str> { ["settings.json","memory/memory.json"] }
+
+priv fn database_logs(store: hoststore.Storage, data: hostdata.Backend) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process } fails { hostdata.Error } {
+    let names = store.log_streams("usage/") catch { e => fail database_problem(e) }
+    for name in hostdata.streams(data, "usage/")? { if !names.contains(name) { names.push(name.clone()) } }
+    names.push("memory/history.jsonl")
+    names
+}
+
+/// Attachments, themes, skills and bot files stay files in the data
+/// directory, for either storage.
+priv fn database_blobs(from: hostdata.Backend, mut to: hostdata.Backend) needs { std.sys.Fs } fails { hostdata.Error } {
+    let bucket = hostdata.bucket()
+    for prefix in ["threads/","themes/","skills/","bots/"] {
+        for key in hostdata.list_blobs(from, bucket, prefix)? {
+            if hostdata.get_blob(from, bucket, key)? is .Some(bytes) { hostdata.put_blob(mut to, bucket, key, bytes)? }
+        }
+    }
+}
+
+priv fn document_versions(given: hoststore.Storage) -> Map<str,u64>
+    needs { std.sys.Fs, std.sys.Process } fails { hostdata.Error } {
+    let store = given.clone()
+    let versions = Map.new<str,u64>()
+    for name in database_documents() {
+        versions.insert(name.clone(), store.document_version(name) catch { e => fail database_problem(e) })
+    }
+    versions
+}
+
+/// A turn that did not finish is closed first, as on every start.
+priv fn load_database(given: hoststore.Storage, records: hoststore.Records, data_dir: str) -> hostdata.Backend
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { hostdata.Error } {
+    let store = given.clone()
+    let data = hostdata.memory()
+    for table in profile_tables() {
+        let rows = records.rows(table.kind)
+        if !rows.is_empty() { hostdata.write_records(mut data, [hostdata.Write { kind: table.kind.clone(), put: rows }])? }
+    }
+    for name in database_documents() {
+        let saved = store.document(name) catch { e => fail database_problem(e) }
+        if saved is .Some(text) { hostdata.write_document(mut data, name, text)? }
+    }
+    for name in database_logs(store, data)? {
+        let rows = store.log(name) catch { e => fail database_problem(e) }
+        if !rows.is_empty() { hostdata.replace_log(mut data, name, rows)? }
+    }
+    let log = hoststore.thread_log(store)
+    for row in records.rows("threads") {
+        let id = bw.text(row, "id")
+        let saved = log.recover(id, bw.now()) catch { e => fail database_problem(e) }
+        if saved.deferred { fail storage_error("Another host runs a turn in this storage.") }
+        hostdata.write_thread(mut data, id, hostdata.Conversation { history: saved.data.history, events: saved.data.events })?
+    }
+    database_blobs(hostdata.files(data_dir)?, mut data)?
+    data
+}
+
+pub fn open_database_storage(store: hoststore.Storage, data_dir: str, cache_parent: str, cwd: str) -> DatabaseHost
+    needs { Services } fails { hostdata.Error } {
+    let records = hoststore.open_records(store) catch { e => fail database_problem(e) }
+    let versions = document_versions(store)?
+    let data = load_database(store, records, storage_root(data_dir)?)?
+    let profile = hostdata.memory_profile()
+    hostdata.publish_profile(mut profile, "", move data)?
+    let opened = open_storage(profile, data_dir, cache_parent, cwd)?
+    DatabaseHost { host: opened, profile, store: store.clone(), records, versions }
+}
+
+pub fn database_call(h: DatabaseHost, name: str, args: str) -> str needs { Services } { storage_call(h.host, name, args) }
+
+pub fn database_send(h: DatabaseHost, message: str, options: str) -> str needs { Services } {
+    storage_send(h.host, message, options)
+}
+
+/// A session saves only over the storage that it opened. Another writer
+/// wins, and the live session stays available.
+priv fn require_unchanged(h: DatabaseHost) needs { std.sys.Fs, std.sys.Process } fails { hostdata.Error } {
+    let current = hoststore.open_records(h.store) catch { e => fail database_problem(e) }
+    let same = document_versions(h.store)? == h.versions
+    for table in profile_tables() {
+        if current.rows(table.kind) != h.records.rows(table.kind) { same = false }
+    }
+    if !same { fail storage_error("Host storage changed. Reopen before saving.") }
+}
+
+/// Conversations, documents and logs come first. The records make a new
+/// thread visible, so a reader never sees a thread without its log.
+priv fn save_database(mut h: DatabaseHost) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { hostdata.Error } {
+    let next = hostdata.profile_data(h.profile)
+    let log = hoststore.thread_log(h.store)
+    let retired: Vec<str> = []
+    let batch: Vec<hoststore.RecordChange> = []
+    for table in profile_tables() {
+        let change = hoststore.RecordChange { kind: table.kind.clone(), upsert: hostdata.load_records(next, table.kind)? }
+        let kept: Vec<str> = []
+        for row in change.upsert { kept.push(bw.text(row, "id")) }
+        for row in h.records.rows(table.kind) {
+            let id = bw.text(row, "id")
+            if kept.contains(id) { continue }
+            if table.kind == "threads" { retired.push(id.clone()) }
+            change.remove.push(id)
+        }
+        if table.ordered { change.order = move kept }
+        batch.push(change)
+    }
+    for row in hostdata.load_records(next, "threads")? {
+        let id = bw.text(row, "id")
+        let saved = hostdata.read_thread(next, id)?
+        let value = hoststore.ThreadData { history: saved.history, events: saved.events }
+        let before = log.read(id) catch { e => fail database_problem(e) }
+        if before == value && (log.version(id) catch { e => fail database_problem(e) }) != 0 { continue }
+        log.write(id, value, bw.now()) catch { e => fail database_problem(e) }
+    }
+    for name in database_documents() {
+        let .Some(text) = hostdata.read_document(next, name)? else { continue }
+        if (h.store.document(name) catch { e => fail database_problem(e) }) == .Some(text.clone()) { continue }
+        h.store.write_document(name, text) catch { e => fail database_problem(e) }
+        h.versions = document_versions(h.store)?
+    }
+    for name in database_logs(h.store, next)? {
+        let rows = hostdata.read_log(next, name)?
+        if (h.store.log(name) catch { e => fail database_problem(e) }) == rows { continue }
+        h.store.replace_log(name, rows) catch { e => fail database_problem(e) }
+    }
+    let _ = h.records.save(batch, true) catch { e => fail database_problem(e) }
+    for id in retired { log.remove(id, bw.now()) catch { e => fail database_problem(e) } }
+}
+
+/// Save the session between turns.
+pub fn checkpoint_database(mut h: DatabaseHost) needs { Services } fails { hostdata.Error } {
+    require_unchanged(h)?
+    checkpoint_storage(mut h.host, mut h.profile)?
+    let files = hostdata.files(h.host.data_dir)?
+    database_blobs(hostdata.profile_data(h.profile), mut files)?
+    save_database(mut h)?
+}
+
+pub fn close_database(mut h: DatabaseHost) needs { Services } fails { hostdata.Error } {
+    checkpoint_database(mut h)?
+    discard_storage(mut h.host)?
+}
+
+/// Drop the session without saving it.
+pub fn discard_database(mut h: DatabaseHost) needs { std.sys.Fs } fails { hostdata.Error } {
+    discard_storage(mut h.host)?
+}
