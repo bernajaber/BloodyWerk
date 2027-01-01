@@ -104,7 +104,7 @@ Keys are where Werk keeps them: in clear text in `settings/auth.json`, found by 
 
 As in Werk, an `auth.json` that is not JSON is renamed to `auth.json.corrupt-MILLISECONDS` and the keys start again. Two differences from Werk remain, because they avoid the loss of keys. In Werk, a file that cannot be read counts as empty, and JSON that is not an object is accepted, so the next save replaces either one. Here both refuse the operation and leave the file in place.
 
-Earlier builds kept keys in macOS Keychain or Linux Secret Service. On the first load the references to them are dropped and the user enters each key once more. The entries in the keychain are neither read nor removed.
+Earlier builds kept keys in macOS Keychain or Linux Secret Service. On the first load the references to them are dropped and the user enters each key once more. The entries in the keychain are neither read nor removed. Each connection says so until its key is entered. As in Werk, a ChatGPT account without a saved sign-in registers again and keeps its ID and models.
 
 On loading an older BloodyWerk settings document, the store removes legacy account hints from metadata and generated names. A legacy ChatGPT grant without verified scope and audience requires reconnection.
 
@@ -116,7 +116,7 @@ Static provider definitions select environment keys, including `ANTHROPIC_API_KE
 
 As in Werk, `werk` and the server can encrypt what they save in `auth.json` and `mod-secrets.json`. `werk` takes the key from `WERK_SECRET_KEY`, then `LOOP_SECRET_KEY`. The server takes it from `BLOODYWERK_SECRET_KEY`, then `N8N_WERK_SECRET_KEY` and its older prefixes. The key is the base64 of 32 random bytes, for example from `openssl rand -base64 32`. A value is then `k1:` with the base64 of the initialization vector, the tag and the AES-256-GCM ciphertext. Clear values still open, and a value of another key counts as missing. A key of another size stops the program. The app never uses a key, so it cannot read what `werk` encrypted in the same profile.
 
-Werk's server does not start without a key. Here the key is optional, because existing installations have none. Without it the server saves clear text in the private folder of its profile.
+Werk's server does not start without a key. Here it starts, because existing installations have none, but it saves no secret. It sets `bw.REFUSE_CLEAR_SECRETS` for its whole process, so a call that would save a key, a token or a sign-in fails. Reading and deleting still work.
 
 ## Provider sign-in
 
