@@ -47,7 +47,7 @@ Paste an API key into a new Anthropic, OpenAI, Google or OpenRouter connection a
 
 On macOS and Linux, open **Appearance and mods → Appearance** to pick a theme and file icon pack. **Light** and **Dark** keep their setting when the computer changes appearance. On macOS, **System** follows the application appearance. A theme that supplies just one color mode temporarily overrides the preference. Other windows read a saved preference when you return to them. A failed save leaves the choice in effect for the current session.
 
-A theme applies as soon as you select it. The host then keeps the choice. If the host refuses, the window shows an error and keeps the theme for the session. If a color mode cannot be saved and another window changes the saved mode, this window uses the saved mode.
+A theme applies as soon as you select it. The host then keeps the choice. If the host refuses, the window shows an error and keeps the theme until it reads the settings again. Opening Customize does not change it. If a color mode cannot be saved and another window changes the saved mode, this window uses the saved mode.
 
 The desktop keeps a private copy of the last color mode and theme in `window-theme.json` in the local profile. The first frame uses this copy. The answers of the host replace it. Smoke and snapshot modes ignore this file.
 
