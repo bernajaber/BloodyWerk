@@ -1,0 +1,126 @@
+/// The link of a second launch goes to the open window over a local socket in
+/// the data folder. As with Werk's second-instance event, both sides keep it in
+/// memory only, and a window that closes before the decision forgets it.
+namespace desktop
+
+priv const INSTALL_SOCKET: str = "mcp.sock"
+priv const INSTALL_LINE: u64 = 16_384
+priv const INSTALL_READ: u64 = 250_000_000
+/// The open window looks every two seconds, and it can be busy.
+priv const INSTALL_ANSWER: u64 = 10_000_000_000
+
+/// The commands that the app starts do not get this socket, and an answer to a
+/// sender that has gone is an error, not a signal. False when that sender went
+/// before the socket could be set.
+priv fn install_guard(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    if std.os.target() is .MacOs | .Linux {
+        let _ = std.os.Libc.fcntl(fd.borrow().raw_fd(), std.os.F_SETFD, std.os.FD_CLOEXEC) catch { std.os.Errno { .. } => return false }
+    }
+    if std.os.target() is .MacOs {
+        let on = std.os.SockOpt { value: 1 }
+        let _ = std.os.Libc.setsockopt(fd.borrow().raw_fd(), std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, on, 4) catch { std.os.Errno { .. } => return false }
+    }
+    true
+}
+
+/// Only the copy that holds the folder listens, so a socket that is already
+/// there was left by a copy that died.
+priv fn open_install_socket(s: State) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    if std.os.windows() || s.mcp_installs.role != .Receiver { return .None }
+    let path = std.path.join(s.data_root, INSTALL_SOCKET)
+    if (try std.sys.Fs.lstat(path)) is .Ok(left) {
+        if left.kind is .Dir { return .None }
+        let _ = try std.sys.Fs.remove(path)
+    }
+    let listener = std.sys.Unix.listen_with_mode(path, 16, 0o600) catch { std.sys.IoError { .. } => return .None }
+    if !install_guard(listener) || (try std.sys.Net.set_nonblocking(listener, true)).is_err() {
+        std.sys.Net.close_quiet(move listener)
+        return .None
+    }
+    .Some(move listener)
+}
+
+priv fn close_install_socket(move held: Option<std.os.Fd>, root: str) needs { std.sys.Fs, std.sys.Net } {
+    if move held is .Some(listener) {
+        std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Fs.remove(std.path.join(root, INSTALL_SOCKET))
+    }
+}
+
+/// One line, or nothing when it does not arrive whole in time.
+priv fn install_line(fd: std.os.Fd, deadline: u64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let input = std.bytes.Bytes.new()
+    while input.len() < INSTALL_LINE && std.sys.Clock.now() < deadline {
+        let size = std.sys.Net.recv_upto(fd, mut input, INSTALL_LINE - input.len()) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue }
+            _ => return ""
+        }
+        if size == 0 { return "" }
+        if std.bytes.find_byte_opt(input.view_of(), '\n') is .Some(end) { return std.bytes.to_str(input.view_of()[..end]) ?? "" }
+    }
+    ""
+}
+
+/// Sends at least once, also when the time is over, and never waits longer.
+priv fn install_send(fd: std.os.Fd, line: str, deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$line\n")
+    let sent: u64 = 0
+    while sent < out.len() {
+        sent += std.sys.Net.send_from(fd, out, sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if std.sys.Clock.now() >= deadline { return false }
+                std.sys.Clock.sleep(std.time.millis(2))
+                0
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Take each link that waits. The latest valid one stays, as in Werk. The
+/// answer goes out once the link is here. All senders of one look share its
+/// time. The others wait for the next look.
+priv fn receive_installs(mut inbox: McpInstallInbox, listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let got = false
+    let limit = std.sys.Clock.now() + INSTALL_READ
+    for _ in 0..16 {
+        if std.sys.Clock.now() >= limit { break }
+        let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => break }
+        let open = install_guard(fd)
+        let line = install_line(fd, limit)
+        let name = bw.text(line, "name")
+        let url = bw.text(line, "url")
+        let valid = bw.unique_json(line) && bw.keys(line).len() == 2 && mcp_install_relayable(name, url)
+        if valid {
+            inbox.pending = .Some(bw.McpInstallRequest { name, url })
+            got = true
+        }
+        if open { let _ = install_send(fd, if valid { "ok" } else { "no" }, limit) }
+        std.sys.Net.close_quiet(move fd)
+    }
+    got
+}
+
+/// A link that comes before the window listens waits in the inbox, like the
+/// link of its own launch.
+priv fn install_socket_tick(mut s: State, held: Option<std.os.Fd>) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if held is .Some(listener) {
+        if !receive_installs(mut s.startup.installs, listener) { return false }
+        s.import_link.show = true
+        let window = s.mcp_installs.listener
+        if window != 0 { mcp_install_push(mut s, window, protocol.MCP_INSTALL_REQUESTED_CHANNEL, "null") }
+        return true
+    }
+    false
+}
+
+priv fn forward_install_socket(s: State) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let .Some(request) = s.startup.installs.pending else { return false }
+    let fd = std.sys.Unix.connect(std.path.join(s.data_root, INSTALL_SOCKET)) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Net.close_quiet(move fd)
+    if !install_guard(fd) || (try std.sys.Net.set_nonblocking(fd, true)).is_err() { return false }
+    let deadline = std.sys.Clock.now() + INSTALL_ANSWER
+    install_send(fd, "{\"name\":${bw.q(request.name)},\"url\":${bw.q(request.url)}}", deadline) && install_line(fd, deadline) == "ok"
+}

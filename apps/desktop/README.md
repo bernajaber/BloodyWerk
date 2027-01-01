@@ -21,7 +21,7 @@ To search conversations directly, press Command+E on macOS or Control+E on Linux
 
 On macOS, [voice input](../../docs/voice.md) requires activation in Settings and confirmation for each recording. Review the transcript in the composer before sending it.
 
-The packaged app opens `werk://` and `loop://` links. An `import` link downloads a thread from DevHub and shows its preview. An `mcp/install` link fills in a new connection. Each one waits for your confirmation. If the app is already open, a second launch gives its links to the open window, which comes forward and ignores the other options. On Linux and Windows, a second launch without a link also shows the open window. Windows does not register these links yet, so pass them as an argument.
+The packaged app opens `werk://` and `loop://` links. An `import` link downloads a thread from DevHub and shows its preview. An `mcp/install` link fills in a new connection. Each one waits for your confirmation. If the app is already open, a second launch gives its links to the open window, which comes forward and ignores the other options. The window keeps an `mcp/install` link in memory until you decide, so closing the app before that forgets it. On Linux and Windows, a second launch without a link also shows the open window. Windows does not register these links yet, so pass them as an argument.
 
 | Launch option | Behavior |
 | --- | --- |
