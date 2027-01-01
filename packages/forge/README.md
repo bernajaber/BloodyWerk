@@ -53,8 +53,6 @@ Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline commen
 | `BLOODYWERK_GITHUB_WRITE` | Exact `owner/repo` allowed for GitHub mutations. Disabled when absent. The checkout repository and GitHub URL must match. |
 | `BLOODYWERK_GITHUB_CLONE=1` | Enables cloning credential-free GitHub.com HTTPS or SSH URLs. Clones default to `root/repos`. |
 | `BLOODYWERK_CLONE_PARENT` | Explicitly allows one additional absolute clone parent. |
-| `BLOODYWERK_GH_STACK=1` | Allows an installed, trusted gh stack extension. |
-| `BLOODYWERK_WERK_PR_FOOTER=1` | Adds the upstream n8n Werk attribution to new PRs. Existing Werk and Loop footers are preserved. |
 | `BLOODYWERK_LINEAR_KEY` | Optional personal Linear API key for read-only GraphQL over system TLS. This takes priority over MCP. |
 | `BLOODYWERK_LINEAR_MCP` | Trusted Linear server name. Defaults to `linear`. The host verifies the requested read grant, connection and tool definition without replacing an active model’s discovery receipt. |
 | `BLOODYWERK_LINEAR_ACCOUNT` | Stable, account-specific MCP identity, changed on account switches. Without it, MCP display caches are disabled. Direct API caches use a digest of the key. |
@@ -62,9 +60,11 @@ Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline commen
 | `BLOODYWERK_PLAIN_MCP` | Enable Plain lookups on this trusted server. The reader prefers `get_thread`, `getThread` or `thread` and falls back to `search_threads` or `searchThreads`. |
 | `BLOODYWERK_FORGE_LAUNCH=1` | Allows local project worktree, thread and queue creation. |
 
-Use an already authenticated GitHub CLI. Only gh receives `GH_TOKEN` or `GITHUB_TOKEN` in the child environment. Commands use structured arguments, bounded capture and timeouts. Mutating request bodies and the Linear curl configuration travel on stdin. Clone URLs with embedded credentials are rejected. Command stderr is classified into fixed messages. Forge checks for configured GitHub and Linear credentials in command arguments, RPC inputs and returned text. The log viewer and PR draft input mask common credential markers and PEM blocks. Masking cannot identify every secret, so treat CI logs and committed changes as sensitive.
+Use an already authenticated GitHub CLI. Only gh receives `GH_TOKEN` or `GITHUB_TOKEN` in the child environment. Commands use structured arguments, bounded capture and timeouts. Checks use the same gh arguments as Werk, so the text of a comment or a pull request is a command line argument that other processes of this computer can read while gh runs. The Linear curl configuration travels on stdin. Clone URLs with embedded credentials are rejected. Command stderr is classified into fixed messages. Forge checks for configured GitHub and Linear credentials in command arguments, RPC inputs and returned text. The log viewer and PR draft input mask common credential markers and PEM blocks. Masking cannot identify every secret, so treat CI logs and committed changes as sensitive.
 
-The production command adapter targets Unix systems with `/usr/bin/git` and `/usr/bin/curl`. PR creation requires an existing remote branch and preserves the submitted body by default. It does not push commits. Edits and deletions require matching viewer ownership. On ambiguous write responses, inspect GitHub before retrying.
+The production command adapter targets Unix systems with `/usr/bin/git` and `/usr/bin/curl`. PR creation runs `gh pr create` and adds the n8n Werk attribution, unless the body already has a Werk or Loop footer. It does not push commits. Each comment action and thread resolution sends one gh call. Forge does not read the comment or the thread first. GitHub decides if the account may edit or delete it, and the desktop offers these actions only for the comments of the viewer. The thread ID of a resolution is not compared with the allowed repository.
+
+Forge asks the `gh stack` extension for the stack when it is installed. Pull request addresses in a stack are the ones that gh returns.
 
 Checks cache successful repository discovery for one minute per checkout and origin. Writes verify the repository again. On a review head mismatch, Forge compares the two commits locally. If the live object is missing it attempts to fetch just the approved repository’s PR head over HTTPS, without moving a branch or replacing `FETCH_HEAD`. A failed comparison still refuses the review.
 
