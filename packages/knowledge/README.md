@@ -27,7 +27,7 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `skill_runs(session, name)`, `skill_evals(session, name)` | Ordered usage records or evaluation cases | Fs |
 | `log_skill_run(session, name, run)`, `add_skill_eval(session, name, item)` | Saves an individual usage record or evaluation case | Fs |
 | `observe(root, cwd, thread, events)` | `{observed, saved, proposed}` | Fs, Env, Clock, Random |
-| `observe_records(root, cwd, thread, events)` | The same record without new memories or suggestions | Fs, Env, Clock, Random |
+| `observe_records(root, cwd, thread, events, skills, secrets)` | The same record without new memories or suggestions. Uses of skills are kept if `skills` is set, whatever the watch says | Fs, Env, Clock, Random |
 | `run_observer(messages, input)` | Observation log, covered message count, reflection status, durable candidates and usage | Fs, Clock, host-provided `MemoryModel` |
 | `run_memory_turn(mut session, turn)` | Turn status, answer, usage, duration and optional error | `SessionDriver`, `SessionObserver`, `ObservationFiles` |
 | `recall(root, cwd, thread, request_json)` | `{text, entries, last}` | Fs, Clock |
