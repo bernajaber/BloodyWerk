@@ -125,7 +125,9 @@ function Install-PairReference {
         $revision, '--', 'workspace.blood', 'package.lock', 'apps', 'packages', 'tools') $Repo $setup
     [IO.Compression.ZipFile]::ExtractToDirectory($source, $implementation)
     $null = Invoke-PairProcess $Pair @('plan-windows', $dir) $Repo $setup -Summary
-    $null = Invoke-PairProcess $pnpm @('--filter', '@n8n-werk/protocol', 'install', '--prod', '--frozen-lockfile',
+    # The host closure holds every package whose tests run here, including
+    # their development dependencies. No package scripts run.
+    $null = Invoke-PairProcess $pnpm @('--filter', '@n8n-werk/host...', 'install', '--frozen-lockfile',
         '--ignore-scripts', '--store-dir', (Join-Path $dir 'store')) $ref $setup -Seconds 600
 }
 
@@ -139,18 +141,66 @@ function Invoke-NativePairs {
     $cache = $env:BLOOD_CACHE_DIR ?? (Join-Path $env:LOCALAPPDATA 'blood/cache')
     $native.BLOOD_PKG_CACHE = $env:BLOOD_PKG_CACHE ?? (Join-Path $cache 'v1/pkgs')
     $native.BLOOD_NO_VERDICT_CACHE = '1'
-    $arguments = @('--frozen', '--json', 'test', '--engine', 'native', '--exact')
-    $arguments += [IO.File]::ReadAllLines((Join-Path $dir 'targets.txt'), $Utf8)
-    foreach ($name in [IO.File]::ReadAllLines((Join-Path $dir 'native.txt'), $Utf8)) {
-        $arguments += @('-k', $name)
+    # PairWerk splits the selection at the command-line limit. Every batch is
+    # a complete run with its own verdict.
+    for ($i = 0; ; $i++) {
+        $slot = if ($i) { "-$i" } else { '' }
+        if (!(Test-Path -LiteralPath (Join-Path $dir "native$slot.txt"))) { break }
+        $arguments = @('--frozen', '--json', 'test', '--engine', 'native', '--exact')
+        $arguments += [IO.File]::ReadAllLines((Join-Path $dir "targets$slot.txt"), $Utf8)
+        foreach ($name in [IO.File]::ReadAllLines((Join-Path $dir "native$slot.txt"), $Utf8)) {
+            $arguments += @('-k', $name)
+        }
+        # Preserve a complete failed verdict so PairWerk can report a divergence.
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $run = Invoke-PairProcess $Blood $arguments $implementation $native -Seconds 600 -KeepExit
+        Write-Host "Native run $($i + 1) took $([int]$clock.Elapsed.TotalSeconds) s"
+        [IO.File]::WriteAllText((Join-Path $dir "native$slot.json"), $run.Text, $Utf8)
+        [IO.File]::WriteAllText((Join-Path $dir "native$slot.exit"), "$($run.Code)`n", $Utf8)
     }
-    # Preserve a complete failed verdict so PairWerk can report a divergence.
-    $run = Invoke-PairProcess $Blood $arguments $implementation $native -Seconds 600 -KeepExit
-    [IO.File]::WriteAllText((Join-Path $dir 'native.json'), $run.Text, $Utf8)
-    [IO.File]::WriteAllText((Join-Path $dir 'native.exit'), "$($run.Code)`n", $Utf8)
 }
 
+# Werk's own runner is tsx, which starts a worker. Resolve its extensionless
+# TypeScript imports in process instead, so the permission model can stay on.
+# That model also disables fsync. A flush to disk has no result that a test
+# can read, so check the handle and skip only the flush.
+$ReferenceHooks = @'
+import fs from 'node:fs';
+import {registerHooks, syncBuiltinESMExports} from 'node:module';
+
+registerHooks({
+  resolve(spec, context, next) {
+    try {
+      return next(spec, context);
+    } catch (err) {
+      if (!['ERR_MODULE_NOT_FOUND', 'ERR_UNSUPPORTED_DIR_IMPORT'].includes(err.code) ||
+          !/^\.{1,2}\//.test(spec) || context.parentURL.includes('/node_modules/')) throw err;
+      const base = spec.replace(/\.js$/, '');
+      for (const end of ['.ts', '/index.ts']) {
+        if (fs.existsSync(new URL(base + end, context.parentURL))) return next(base + end, context);
+      }
+      throw err;
+    }
+  },
+});
+for (const name of ['fsync', 'fdatasync']) {
+  fs[name] = (fd, done) => fs.fstat(fd, err => done(err ?? null));
+  fs[name + 'Sync'] = fd => { fs.fstatSync(fd); };
+}
+const self = await fs.promises.open(new URL(import.meta.url), 'r');
+const handle = Object.getPrototypeOf(self);
+await self.close();
+handle.sync = handle.datasync = async function () { await this.stat(); };
+syncBuiltinESMExports();
+'@
+
 function Invoke-ReferencePairs {
+    # Node 24.22.3 refuses the reference folder when a second permitted path
+    # starts with the same name, so neither path here starts with 'ref'.
+    $hooks = Join-Path $dir 'hooks.mjs'
+    [IO.File]::WriteAllText($hooks, $ReferenceHooks, $Utf8)
+    $hooksUrl = [Uri]::new($hooks).AbsoluteUri
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     # Node 24's permission model restricts files and child processes, but
     # does not gate sockets. Block traffic for this run's private copy only.
     $rules = @()
@@ -169,14 +219,18 @@ function Invoke-ReferencePairs {
         }
         foreach ($row in [IO.File]::ReadAllLines((Join-Path $dir 'plan.tsv'), $Utf8)) {
             $id, $file, $pattern = $row.Split("`t")
-            $testEnv = New-PairEnvironment "reference-$id"
+            $testEnv = New-PairEnvironment "case-$id"
             Write-Host "Running $file"
-            $result = Invoke-PairProcess $privateNode @('--permission', "--allow-fs-read=$ref",
-                '--experimental-transform-types', '--test', '--test-timeout=30000', '--test-isolation=none', '--test-reporter=tap',
-                "--test-name-pattern=$pattern", $file) $ref $testEnv -KeepExit
+            # Each file can write only to its own temporary profile.
+            $own = $testEnv.HOME
+            $result = Invoke-PairProcess $privateNode @('--permission', "--allow-fs-read=$ref", "--allow-fs-read=$hooks",
+                "--allow-fs-read=$own", "--allow-fs-write=$own", '--experimental-transform-types',
+                '--import', $hooksUrl, '--import', './packages/host/raw-loader.mjs', '--test', '--test-timeout=30000', '--test-isolation=none', '--test-reporter=tap',
+                "--test-name-pattern=$pattern", $file) $ref $testEnv -Seconds 120 -KeepExit
             [IO.File]::WriteAllText((Join-Path $dir "$id.tap"), $result.Text, $Utf8)
             [IO.File]::WriteAllText((Join-Path $dir "$id.exit"), "$($result.Code)`n", $Utf8)
         }
+        Write-Host "Werk reference took $([int]$clock.Elapsed.TotalSeconds) s"
     } finally {
         if ($rules.Count) { Remove-NetFirewallRule -Name $rules }
     }
