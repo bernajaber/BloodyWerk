@@ -21,6 +21,8 @@ To search conversations directly, press Command+E on macOS or Control+E on Linux
 
 On macOS, [voice input](../../docs/voice.md) requires activation in Settings and confirmation for each recording. Review the transcript in the composer before sending it.
 
+The packaged app opens `werk://` and `loop://` links. An `import` link downloads a thread from DevHub and shows its preview. An `mcp/install` link fills in a new connection. Each one waits for your confirmation. If the app is already open, a second launch gives the link to the open window. On Linux, a second launch without an option shows the open window. Windows does not register these links yet, and ignores an `import` link.
+
 | Launch option | Behavior |
 | --- | --- |
 | `--project DIR` | Open a local folder. An absolute path also works as a positional argument. |
@@ -118,6 +120,8 @@ From Chat, press **Command+Shift+E** on macOS or **Control+Shift+E** on Linux an
 **Back** returns to the tab you covered, even if you picked a tab in another group. Moving focus between visible panes keeps **Forward** available. The toolbar skips closed tabs and deleted threads. An arrow dims when no destination remains in that direction. Navigation remembers up to 100 places in the current window.
 
 In a split, selecting a file or comparison reuses a clean preview in the target group. Look for the eye icon. To keep a tab while browsing, Command-click on macOS or Control-click on Linux and Windows. You can also right-click its tab and choose **Keep this preview**. Editing a file, adding review notes, pinning a tab or assigning a color protects the document.
+
+On macOS, the back and forward buttons of a mouse operate the same history as the arrows in the title bar. The UI toolkit does not report these buttons on Linux and Windows.
 
 Right-click a tab to pin it or set its color. Pinned tabs appear first. Closing the selected tab returns to the previous tab in its group if it is still open. A second close chooses a neighbor. **W** with Command or Control leaves pinned tabs open. Hiding a terminal tab keeps its shell running. Use **Close terminal** in the terminal panel to end it.
 
