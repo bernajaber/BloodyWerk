@@ -118,6 +118,9 @@ including compound arithmetic assignment and postfix `++ --`.
 File helpers use fixed sandbox operations with `approved=false`.
 The host controls the workspace, approvals and process lifetime.
 
+Unlike in Werk, these helpers reach only the workspace, so a subagent, which reads
+through them, cannot ask for a folder outside it.
+
 - `fs.list(dir?, glob?)` returns sorted workspace-relative filenames.
   Additional pages are read internally up to 16 pages per list, 64 extra
   pages per invocation, and the array and data budgets.

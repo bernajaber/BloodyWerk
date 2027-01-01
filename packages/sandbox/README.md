@@ -111,8 +111,9 @@ A file tool can also name a folder outside the workspace, as in Werk.
 `outside_action` returns the card for it, or `null`. After a yes, the host calls
 `FolderGrants.allow`, and `bind_outside` binds the call to that folder. The folder is
 the Git repository that holds the path, or else the folder of the file. The
-permission covers that folder and one thread, stays in memory and ends with the
-program. A link that leaves the workspace or an allowed folder needs its own card.
+permission covers that folder and one thread and ends with the program. The desktop
+starts a worker for each answer, so its workers share `desktop-folders.json`, which
+only the same run of the app accepts. A link that leaves the workspace or an allowed folder needs its own card.
 Protected names, such as `.git`, `.env` and private keys, stay refused for file
 tools in every folder. Windows does not offer outside folders.
 
