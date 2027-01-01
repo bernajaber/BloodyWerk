@@ -177,6 +177,6 @@ After building the desktop, run the unit tests and the live integration fixture 
 build/bin/verify-desktop "$PWD/build/bin/werk"
 ```
 
-The [fixture](exercise.blood) creates a private profile and checkout. It serves model responses on loopback, runs the supplied worker and checks streaming, a question and answer round trip, cancellation, editing and layout restoration. On macOS and Linux it also exercises Git in a repository with no remotes, a real terminal, and active and background pane requests. It needs no model account or microphone access.
+The [fixture](exercise.blood) creates a private profile and checkout. It serves model responses on loopback, runs the supplied worker and checks streaming, a question and answer round trip, cancellation, editing and layout restoration. It also exercises Git in a repository with no remotes. On macOS and Linux it adds a real terminal, and active and background pane requests. It needs no model account or microphone access.
 
 To check a packaged macOS build, pass the absolute path to `dist/BloodyWerk.app/Contents/MacOS/werk` to the same fixture. Platform-specific startup checks live in the [Linux](../../scripts/linux/smoke.sh) and [Windows](../../scripts/windows/smoke.ps1) smoke scripts.

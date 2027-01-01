@@ -58,7 +58,9 @@ and makes no permanent PATH changes.
 - Git state, diffs, staging, commits, branches and worktrees work when
   [Git for Windows](https://gitforwindows.org) is in a folder of `PATH` or
   in a standard install folder. The preview never runs a `git.exe` from a
-  checkout.
+  checkout. The desktop shows them in **Changes**, **Worktrees** and
+  **Manage worktrees**. Cloud worktrees, pull requests and code review
+  stay hidden, and the agent has no worktree tool yet.
 - Rename, deletion, shell commands, terminal tabs, port management, forge
   integration, local MCP command transports,
   imports, session bundle export, and Unix platform helpers are unavailable.
