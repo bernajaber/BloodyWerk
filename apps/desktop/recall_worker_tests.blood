@@ -74,6 +74,37 @@ priv fn recall_drain_model(mut s: State, mut jobs: Vec<Process>, worker: Worker,
     received
 }
 
+/// Close the app while the model holds its answer. Returns true when the
+/// model sees the end of its connection.
+priv fn recall_closed_early(mut s: State, mut jobs: Vec<Process>, worker: Worker, listener: std.os.Fd) -> bool
+    needs { VerifyServices, std.r#test.Asserts } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    while std.sys.Clock.now() < deadline {
+        verify_step(mut s, mut jobs, worker)
+        let model = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => continue }
+        defer std.sys.Net.close_quiet(move model)
+        let _ = fixture_request(model, deadline)?
+        let closing = Vec.new_linear<Process>()
+        while !jobs.is_empty() {
+            let job = jobs.swap_remove(0) catch { std.NotFound {} => break }
+            closing.push_linear(move job)
+        }
+        assert closing.len() == 1 && closing[0].stream.memory
+        shutdown(move closing, worker)
+        std.sys.Net.set_nonblocking(model, true)?
+        let rest = std.bytes.Bytes.new()
+        while std.sys.Clock.now() < deadline {
+            let n = std.sys.Net.recv(model, mut rest) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(5)); continue }
+                std.sys.IoError { .. } => return true
+            }
+            if n == 0 { return true }
+        }
+        return false
+    }
+    false
+}
+
 priv fn recall_host_value(worker: Worker, folder: str, method: str, args: str) -> str
     needs { VerifyServices, std.r#test.Asserts } fails { std.sys.IoError } {
     let child = launch(worker, Request { purpose: .Change, method: method.clone(), args: args.clone(), cwd: folder.clone() })?
@@ -102,7 +133,7 @@ test "Recall gives a long model request its own slot and never starts two of the
     recall_event(mut s, .Discover)
     let review = recall_take(mut s, "discoverProjectMemory")
     let limit = worker_command(Worker { program: "/bin/cat" }, review).timeout_ns
-    assert recall_long_request(review) && limit == 900_000_000_000
+    assert recall_long_request(review) && limit == 0
     let tidy = Request { purpose: .RecallPanel, method: "memoryCleanup", args: "[\"p\"]", cwd: "/" }
     assert recall_long_request(tidy) && recall_shutdown_request(tidy).is_none()
     let .Some(stop) = recall_shutdown_request(review) else {
@@ -120,9 +151,15 @@ test "Recall gives a long model request its own slot and never starts two of the
         defer shutdown(move jobs, worker)
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
         jobs.push_linear(Process { request: move review, child: move child })
-        let second: Vec<Request> = [tidy]
+        let second: Vec<Request> = [tidy.clone()]
         assert start_jobs(mut jobs, mut second, worker).is_empty()
         assert jobs.len() == 1 && second.len() == 1
+        let behind: Vec<Request> = [tidy, Request { purpose: .Workspace, method: "getWorkspace", args: "[]", cwd: "/" }]
+        assert start_jobs(mut jobs, mut behind, worker).is_empty()
+        assert jobs.len() == 2 && jobs[1].request.method == "getWorkspace"
+        assert behind.len() == 1 && behind[0].method == "memoryCleanup"
+        let Process { request: _, child: finished, stream: _ } = jobs.swap_remove(1)?
+        finished.abort()
         let other: Vec<Request> = [Request { purpose: .Workspace, method: "getWorkspace", args: "[]", cwd: "/" }]
         assert start_jobs(mut jobs, mut other, worker).is_empty()
         assert jobs.len() == 2 && other.is_empty()
@@ -146,6 +183,7 @@ test "Recall isolated native CLI round trip covers learning, proposals, editing,
             program: binary, env: .Some(["HOME=$root","CFFIXED_USER_HOME=$root","BLOODYWERK_HOME=$root/state","TMPDIR=$root",
                 "PATH=/usr/bin:/bin","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_TERMINAL_PROMPT=0",
                 "GIT_ALLOW_PROTOCOL=file","LC_ALL=C"])
+            bundled_cli: true
         }
         let jobs = Vec.new_linear<Process>()
         defer shutdown(move jobs, worker)
@@ -256,6 +294,7 @@ test "Recall isolated native CLI round trip covers learning, proposals, editing,
         let asked = recall_drain_model(mut s, mut jobs, worker, listener, facts)?
         assert asked.len() == 1 && asked[0].contains("We use pnpm for release builds.")
         assert s.recall_panel.candidates.len() == 2 && s.recall_panel.selected.len() == 2
+        assert recall_review_status(s.recall_panel) == "Reviewing threads… 1 of 1 done"
         recall_event(mut s, .Select(bw.text(s.recall_panel.candidates[1], "id")))
         recall_event(mut s, .SaveSelection)
         recall_test_confirm(mut s, .Discoveries)
@@ -270,5 +309,44 @@ test "Recall isolated native CLI round trip covers learning, proposals, editing,
         recall_test_confirm(mut s, .Tidy)
         let _ = recall_drain_model(mut s, mut jobs, worker, listener, "NONE")?
         assert s.notice.contains("Checked 1") && s.thread_id == thread && s.project_id == project
+        // Closing the app ends the worker and the model request that waits.
+        recall_event(mut s, .Tidy)
+        recall_test_confirm(mut s, .Tidy)
+        assert recall_closed_early(mut s, mut jobs, worker, listener)?
     }
+}
+
+test "Recall shows the progress of its own review only" {
+    let s = recall_fixture()
+    recall_test_place(mut s, recall_group("p", "alpha"))
+    if std.os.windows() { return }
+    recall_event(mut s, .Discover)
+    let review = recall_take(mut s, "discoverProjectMemory")
+    assert recall_review_status(s.recall_panel) == "Reading threads…"
+    let stream = Stream { memory: true }
+    let rows: Vec<str> = []
+    let push = r#"{"t":"push","name":"projectMemoryDiscoveryProgress","payload":{"projectId":"p","groupId":"alpha","done":3,"total":8}}"#
+    let other = push.replace("alpha", "beta").replace("3", "7")
+    stream_bytes(mut stream, as_bytes("$push\n$other\n${bw.ok("null")}\n").view_of(), true, mut rows)
+    assert stream.failure.is_empty() && stream.final == bw.ok("null") && rows.len() == 2
+    assert recall_reviewing(mut s, review, rows)
+    assert recall_review_status(s.recall_panel) == "Reviewing threads… 3 of 8 done"
+    let replaced = review.clone()
+    replaced.context = "old"
+    assert !recall_reviewing(mut s, replaced, [r#"{"projectId":"p","groupId":"alpha","done":8,"total":8}"#])
+    assert s.recall_panel.reviewed == 3
+    for bad in ["text\n", "$push\n", "${bw.ok("null")}\n$push\n"] {
+        let broken = Stream { memory: true }
+        stream_bytes(mut broken, as_bytes(bad).view_of(), true, mut rows)
+        assert !broken.failure.is_empty()
+    }
+}
+
+test "Only the bundled client is asked for the progress of memory work" {
+    let tidy = Request { purpose: .RecallPanel, method: "memoryCleanup", args: "[\"p\"]", cwd: "/" }
+    let review = Request { purpose: .RecallPanel, method: "discoverProjectMemory", args: "[\"p\",\"g\"]", cwd: "/" }
+    let bundled = Worker { program: "/bin/cat", bundled_cli: true }
+    assert worker_command(bundled, tidy).args[1] == "streamMemoryCleanup"
+    assert worker_command(bundled, review).args[1] == "streamProjectDiscovery"
+    assert worker_command(Worker { program: "/bin/cat" }, tidy).args[1] == "memoryCleanup"
 }
