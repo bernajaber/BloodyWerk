@@ -1,0 +1,132 @@
+/// The steps of the protected release workflow. Each one reads its input
+/// from the job environment and from files in RUNNER_TEMP.
+namespace releasewerk
+
+priv const MAIN: str = "refs/heads/main"
+
+priv fn variable(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn say(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$message\n") catch { std.sys.IoError { .. } => return }
+}
+
+priv fn append_file(path: str, text: str) needs { std.sys.Fs } fails { releasecheck.Problem } {
+    let message = "Could not write $path."
+    let fd = std.sys.Fs.open(path, .Append) catch { std.sys.IoError { .. } => fail problem(message) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text) catch { std.sys.IoError { .. } => fail problem(message) }
+}
+
+priv fn job_env() -> str needs { std.sys.Env } {
+    let fields: Vec<str> = []
+    for name in ["SOURCE", "BUILD_RUN", "CI_RUN", "PLAN_HASH", "VERSION", "TARGET"] { fields.push("${bw.q(name)}:${bw.q(variable(name))}") }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn runner_file(name: str) -> str needs { std.sys.Env } fails { releasecheck.Problem } {
+    let dir = variable("RUNNER_TEMP")
+    require(dir.starts_with("/"), "RUNNER_TEMP must be an absolute path.")?
+    "$dir/$name"
+}
+
+priv fn job_plan(env: str) -> releasecheck.Release needs { std.sys.Env, std.sys.Fs } fails { releasecheck.Problem } {
+    releasecheck.read_plan(env, small_file(runner_file("release-plan.json")?)?)?
+}
+
+/// Verify the staged files. A build also writes the evidence of its bytes.
+priv fn check_staged() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { releasecheck.Problem } {
+    let version = variable("VERSION")
+    let dir = runner_file("assets")?
+    let hashes = staged_hashes(dir, version)?
+    verify_metadata(version, hashes, staged_feeds(dir, version)?)?
+    if variable("OPERATION") == "build" {
+        let env = job_env()
+        let evidence = bw.put(release_context(env, job_plan(env)?), "hashes", std.json.encode(hashes))
+        std.sys.write_text(runner_file("release-evidence.json")?, evidence) catch { _ => fail problem("Could not write the release evidence.") }
+    }
+    say("Verified every staged asset for $version.")
+}
+
+priv fn read_evidence(env: str, plan: releasecheck.Release) -> Evidence needs { std.sys.Env, std.sys.Fs } fails { releasecheck.Problem } {
+    let raw = small_file(runner_file("release-evidence.json")?)?
+    require(bw.unique_json(raw), "Invalid release evidence.")?
+    let hashes = std.json.decode<Map<str, releasecheck.Digest>>(bw.raw(raw, "hashes")) catch { _ => fail problem("Invalid release evidence.") }
+    let context = release_context(env, plan)
+    require(releasecheck.same_document(raw, bw.put(context, "hashes", bw.raw(raw, "hashes"))), "Release evidence belongs to another build.")?
+    Evidence { context, hashes }
+}
+
+/// The proposal on main must still be the one in this checkout.
+priv fn check_current(api: Api, root: str) needs { Web, std.sys.Fs } fails { releasecheck.Problem } {
+    let path = "apps/desktop/release.json"
+    let local: Option<str> = if std.sys.Fs.exists("$root/$path") ?? false { .Some(small_file("$root/$path")?) } else { .None }
+    let route = if local.is_none() { "/commits?sha=main&path=$path&per_page=1" } else { "/contents/$path?ref=main" }
+    let found: Map<str, str> = []
+    found.insert("${api.repo}$route", get(api, route)?)
+    let captured = planner(found)?
+    releasecheck.current_release(mut captured, local)?
+}
+
+priv fn publish_job(root: str, work: str) needs { Web, std.sys.Env, std.sys.Fs, std.sys.Process } fails { releasecheck.Problem } {
+    let api = Api { repo: releasecheck.REPO.clone(), token: variable("GH_TOKEN") }
+    require(variable("GITHUB_REPOSITORY") == api.repo && variable("GITHUB_REF") == MAIN && variable("GITHUB_RUN_ATTEMPT") == "1" &&
+        api.token != "", "Expected a first attempt on main in the Werk repository.")?
+    releasecheck.require_werk(root)?
+    let env = job_env()
+    let plan = job_plan(env)?
+    let evidence = read_evidence(env, plan)?
+    check_current(api, root)?
+    let operation = variable("OPERATION")
+    let cloud: Option<Cloud> = if variable("CLOUD_REVISION") == "" { .None }
+        else { .Some(Cloud { revision: variable("CLOUD_REVISION"), digest: variable("CLOUD_DIGEST") }) }
+    let release = publish(Publication {
+        api: api.clone(), legacy: Api { repo: releasecheck.LEGACY.clone() }, plan: plan.clone(), evidence: evidence.clone(),
+        operation: operation.clone(), dir: runner_file("assets")?, work: work.clone(), approved_id: variable("RELEASE_ID"), cloud,
+        actions: variable("GITHUB_ACTIONS") == "true"
+    })?
+    let repo = get(api, "")?
+    require(bw.text(repo, "full_name") == api.repo, "Unexpected repository.")?
+    let open = bw.flag(release, "draft")
+    let visibility = bw.text(repo, "visibility")
+    let id = bw.raw(release, "id")
+    append_file(variable("GITHUB_OUTPUT"), "id=$id\nlive=${!open}\npublic=${visibility == "public"}\n")?
+    let tag = bw.text(release, "tag_name")
+    let context = evidence.context
+    let build = bw.text(context, "build")
+    let lines: Vec<str> = [
+        "## [$tag](${bw.text(release, "html_url")}) · ${if open { "draft" } else { "published" }} · $visibility",
+        "${plan.previous.tag} → $tag · ${plan.target} · ${bw.text(context, "source")}",
+        "[CI](https://github.com/${api.repo}/actions/runs/${bw.text(context, "ci")}) · Build run $build · Release ID $id",
+        plan.notes.clone()
+    ]
+    for name in evidence.hashes.keys_view() { lines.push("- $name `${hash_of(evidence.hashes, name)?.digest}`") }
+    if open && variable("AUTOPUBLISH") != "true" && operation != "publish" {
+        lines.push("Approve with Release → publish using build run $build.")
+    }
+    append_file(variable("GITHUB_STEP_SUMMARY"), "${std.text.join(lines, "\n\n")}\n")?
+}
+
+/// A hosted job waits for the public routes and tries at most five times.
+priv fn delivery_job(work: str, bridge: bool) needs { Web, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { releasecheck.Problem } {
+    let input = Delivery { id: variable("RELEASE_ID"), bridge, token: variable("GH_TOKEN"), work: work.clone() }
+    let attempt: u64 = 1
+    loop {
+        match (try verify_delivery(input)) {
+            .Ok(tag) => {
+                let summary = if tag is .Some(name) { "Verified anonymous delivery of $name." }
+                    else { "No stable native release yet. Leave downloads on the existing feed." }
+                say(summary)
+                let file = variable("GITHUB_STEP_SUMMARY")
+                if file != "" { append_file(file, "$summary\n")? }
+                return
+            }
+            .Err(e) => {
+                if variable("GITHUB_ACTIONS") != "true" || attempt >= 5 { fail problem(e.message) }
+                std.sys.Stdio.eprintln(e.message)
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000_000 })
+        attempt += 1
+        continue
+    }
+}
