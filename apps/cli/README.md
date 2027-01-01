@@ -11,7 +11,7 @@ blood build werkcli.main --release -o ./werk
 
 ## Use a project
 
-Running `./werk` in a terminal opens chat. Type `/help` for commands, `/memory` to review pending memory changes, and `/exit` or Ctrl-D to leave. Use `./werk threads` to see the twenty most recent visible threads for the closest enclosing project. Add `--all` to include all visible threads across projects. `./werk resume ID` replays the last three turns and opens any outstanding approval. Closing the input before answering leaves that approval pending.
+Running `./werk` in a terminal opens chat. Type `/help` for commands, `/memory` to review pending memory changes, and `/exit` or Ctrl-D to leave. Use `./werk threads` to see the twenty most recent visible threads for the closest enclosing project. Add `--all` to include all visible threads across projects. `./werk resume ID` replays the last three turns and opens any outstanding approval. Closing the input before answering leaves that approval pending. `--model`, `--effort`, `--policy` and `--context-limit` apply to the thread that a chat creates. A resumed thread keeps its own settings.
 
 In a saved conversation, `/btw QUESTION` asks the selected model a side question using prior messages. The question and answer stay outside the thread transcript. The host keeps the latest answer in the profile and records usage. A detached worker has no tools and uses the configured model or environment. Ctrl-C cancels the side question. The terminal streams its response by byte offset. Resuming also renders saved cards, code guides and page links. The host serves compressed pages through the `werk-preview` scheme.
 
