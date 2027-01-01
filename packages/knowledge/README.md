@@ -94,7 +94,7 @@ For a host with its own workspace index, pass `projectsOn`, a `projects` array w
 
 Setting `memoryOff` on a workspace hides its context and disables thread tools, observations and model-assisted watch for that workspace. Re-enabling memory restores access to existing entries. Settings and manual management calls remain available. Turning off `projectsOn` alone leaves ordinary workspace and user memory available.
 
-Call `named_memory` only for group changes. The host may include a positive `typedTurn` on the active thread during a user-started turn and must clear it when the turn ends. The tool cannot supply it. The alternative incremental `observe` path uses the `typed` flag at turn start. A new fact from that turn is saved unless the host sets `ask_first` to true. The policy does not change this, except that `read-only` refuses every change. Edits, removals and other additions receive a nonblocking inbox card. Check the nested tool result's `ok` for earlier dismissals and `meta.memoryProposal.id` for a card. The `secrets` vector supplies additional protected values.
+Call `named_memory` only for group changes. The host may include a positive `typedTurn` on the active thread during a user-started turn and must clear it when the turn ends. The tool cannot supply it. The alternative incremental `observe` path uses the `typed` flag at turn start. A new fact from that turn is saved unless the host sets `ask_first` to true. The policy does not change this. Edits, removals and other additions receive a nonblocking inbox card. Check the nested tool result's `ok` for earlier dismissals and `meta.memoryProposal.id` for a card. The `secrets` vector supplies additional protected values.
 
 The workspace package already journals group deletion and retries `delete_group_memory`. A standalone host can instead call `cleanup_deleted_groups` with its complete current projects and groups and an array of deleted group scopes, then pass an empty array at startup to retry. Existing groups are protected.
 
@@ -218,7 +218,7 @@ The default scheduler starts observing at 20 percent of the window and waits for
 
 ### Memory and skill tools
 
-`input` is a JSON object encoded as a string. `approved` and `policy` are separate, trusted host arguments. The package rejects attempts to set them in the input. Unknown policies fail closed. `read-only` exposes only memory `search`, `open` and skill `history`. `ask` requires host approval for every mutation. `auto` asks before memory updates, user-scope writes, removals, learned file writes, skill updates and restores. `yolo` bypasses those interactive approval checks. Independent review gates can still create a pending proposal, for example for unapproved knowledge from a web or MCP source. The host should show that outcome as pending.
+`input` is a JSON object encoded as a string. `approved` and `policy` are separate, trusted host arguments. The package rejects attempts to set them in the input. Unknown policies fail closed. `read-only` exposes the whole memory tool and only the `history` of skills, and requires host approval for every change to memory. `ask` requires host approval for every mutation. `auto` asks before memory updates, user-scope writes, removals, learned file writes, skill updates and restores. `yolo` bypasses those interactive approval checks. Independent review gates can still create a pending proposal, for example for unapproved knowledge from a web or MCP source. The host should show that outcome as pending.
 
 | Tool | Actions and example inputs |
 | --- | --- |
