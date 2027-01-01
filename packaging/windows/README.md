@@ -59,12 +59,12 @@ and makes no permanent PATH changes.
   [Git for Windows](https://gitforwindows.org) is in a folder of `PATH` or
   in a standard install folder. The preview never runs a `git.exe` from a
   checkout. The desktop shows them in **Changes**, **Worktrees** and
-  **Manage worktrees**. Cloud worktrees, pull requests and code review
-  stay hidden.
-- Themes, icon packs, key bindings, mods, and import and export work as on the
-  other systems.
-- Rename, deletion, shell commands, terminal tabs, port management, forge
-  integration, local MCP command transports, and Unix platform helpers are
+  **Manage worktrees**. Cloud worktrees stay hidden.
+- Themes, icon packs, key bindings, mods, import and export, code review,
+  pull requests and Linear tickets work as on the other systems. GitHub needs
+  the GitHub CLI, signed in.
+- Rename, deletion, shell commands, terminal tabs, port management, local MCP
+  command transports, and Unix platform helpers are
   unavailable.
   Approval cannot enable an unsupported command.
 - Use local drive paths and ordinary filenames. UNC and device paths, NTFS
