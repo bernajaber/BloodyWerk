@@ -17,7 +17,7 @@ BloodyWerk is a native port of [n8n Werk](https://github.com/n8n-io/werk) in Blo
 - Port the behavior of the commit in [werk.rev](upstream/werk.rev). Bring its edge cases over as tests.
 - Claim parity only from measured evidence. A name, a route or a test count that matches is not evidence. See [behavioral parity](tools/parityreport/README.md).
 - The client and the host share one implementation of projects, conversations, approvals and tools. Do not make a second one for one client.
-- Keep the work of the user. Do not discard a draft or an unsaved edit without a decision from the user.
+- Treat the unsaved work of the user as Werk treats it in `werk.rev`. Where Werk discards it, do the same, and record the risk for after the port.
 
 ## Design
 
