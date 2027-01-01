@@ -68,7 +68,7 @@ The table gives suffixes for `BLOODYWERK_`. Empty values fall through to `N8N_WE
 | `ALLOWED_EMAILS` and `ALLOWED_DOMAINS` | Comma-separated, case-insensitive. A match in either list allows the address. Empty lists allow every address accepted by the configured sign-in provider. |
 | `LOGIN_TOKEN_FILE` or `LOGIN_TOKEN` | Optional, independent Google sign-in bearer restricted to `/auth/`. It must differ from the operator token. The same file permissions apply. |
 | `FOLDERS` | Existing directory shared with all paired devices. Pairing mode only. Without it the server creates an isolated working directory and rejects machine-local project sources. |
-| `WEB_DIR` | Optional existing directory containing trusted web files and any `kit/` resources. Everyone who can reach the server can read it. Without it the canvas kit comes from `DATA_DIR/kit/`. |
+| `WEB_DIR` | Optional existing directory containing trusted web files and any `kit/` resources. Everyone who can reach the server can read it. Without it the canvas kit comes from `DATA_DIR/kit/`, and then from the kit that the package contains. |
 | `EXTRA_METHODS` | Comma-separated upstream remote invoke names. Only the operator in pairing mode can use this extension. Leave empty unless the host methods and their side effects have been reviewed. |
 | `ENABLE_TURNS` and `TURN_MODEL` | Turns are off by default. Set `ENABLE_TURNS=1` and a trusted `provider/model` to enable the authenticated text-only endpoint. |
 | `DATABASE_URL_FILE` or `DATABASE_URL` | PostgreSQL connection URL for account storage. Prefer a private file. See the storage requirements below. |
