@@ -14,6 +14,7 @@ The fast checks aim to finish within 120 seconds. The last job prints the elapse
 
 - macOS and Windows.
 - Tests that need a release program. They report a skip and run in the full workflow.
+- Tests that run the code of mods, if the machine does not have the pinned Node.js. The job of their shard prints how many of them started it, and warns if some did not. The Linux machines have it, and the macOS machines do not.
 - UI evidence, packages, size and runtime budgets, storage, infrastructure and paired parity.
 
 Every change that lands on `main` starts a full run. Runs on `main` go one at a time. A change that lands during a run waits, and a newer one takes its place in the queue, so the last revision is always validated but an intermediate one may not be.

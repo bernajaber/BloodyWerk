@@ -178,7 +178,7 @@ One process runs the code of all mods of a data folder:
 - As in Werk, an exception that nobody catches ends the process. It starts again after 500 ms. Each further end doubles the wait, up to 15 seconds. After 60 seconds of life the wait is 500 ms again. The mods load again, and the calls that wait fail. That counts against no mod.
 - The log of a mod stays in memory: 100 entries of at most 2,000 characters.
 
-Set `BLOODYWERK_TEST_NODE` to a Node.js 24.22.3 program to run the tests of this code. Without it, they are skipped.
+Set `BLOODYWERK_TEST_NODE` to a Node.js 24.22.3 program to run the tests of this code. Without it, they are skipped. `./scripts/ci.sh` takes a Node.js of this version that the machine already has, and prints how many of these tests started it.
 
 ### Static mod documents
 
