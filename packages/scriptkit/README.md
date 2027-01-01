@@ -71,7 +71,13 @@ Use `state.name` or `state[key]` to save a JSON value for a later invocation
 on the same handle. Assigning `undefined` removes a field. State stays in
 memory and is limited to 256 KiB, 512 fields and 256 bytes per field name.
 Uncaught errors and timeouts discard the invocation's state changes.
-Changing the account root, project directory, thread, policy or review
+A field of a result can also be assigned, as in `rec.input.sql = 'x'`, when
+`rec` is a `const` in the same block that holds the direct result of an
+awaited `fs.*`, `history.*` or `call(...)`, of `JSON.parse` or of
+`structuredClone`. Before the update the script may only assign literals to
+other fields of it. Values are copies, so any other form could hide a change
+that JavaScript shows through a second name. It fails before the script starts.
+The host's own data never changes. Changing the account root, project directory, thread, policy or review
 flag clears the object. An empty thread ID also clears it on each call.
 
 ```text
@@ -106,6 +112,9 @@ including compound arithmetic assignment and postfix `++ --`.
   `repeat`, literal `replace` and `replaceAll`. `split` accepts strings or
   `/\n/`, `/\r?\n/` and `/\s+/`. Regex `test` and history search use the
   sandbox's bounded regular expression implementation.
+- `Number.NaN` is a page size that selects the default in `history.*`
+  options `limit`, `tail` and `offset`. It cannot enter other objects, arrays
+  or arithmetic.
 - Other helpers include `JSON.parse/stringify`, `Object.keys/values/entries`,
   `Array.from/isArray`, finite numeric conversions, `parseInt`,
   `parseFloat`, `toFixed`, basic `Math` operations, `log` and

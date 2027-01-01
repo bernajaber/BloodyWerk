@@ -1,0 +1,144 @@
+/// A script may change fields of data it has just read from the host, like
+/// the clones the original hands out. Values here are copies, so a change
+/// that JavaScript would also show through a second name must be refused.
+/// The check runs on the whole tree, before any operation starts.
+namespace scriptkit
+
+priv const MAX_UPDATE_DEPTH: u64 = 32
+
+priv fn update_root(nodes: Vec<Node>, target: u64) -> str {
+    let id = target
+    while nodes[id].kind is .Field | .Index { id = nodes[id].kids[0] }
+    if nodes[id].kind is .Name { nodes[id].word.clone() } else { "" }
+}
+
+priv fn state_field(nodes: Vec<Node>, target: u64) -> bool {
+    if !(nodes[target].kind is .Field | .Index) { return false }
+    let owner = nodes[nodes[target].kids[0]]
+    owner.kind is .Name && owner.word == "state"
+}
+
+// Member chains can be as long as the source, so walk with an explicit stack.
+priv fn mentions(nodes: Vec<Node>, id: u64, name: str) -> bool {
+    let pending: Vec<u64> = [id]
+    while !pending.is_empty() {
+        let next = pending[pending.len() - 1]
+        pending.truncate(pending.len() - 1)
+        if nodes[next].kind is .Name && nodes[next].word == name { return true }
+        for kid in nodes[next].kids { pending.push(kid) }
+    }
+    false
+}
+
+// Each of these calls returns data that no other name refers to.
+priv fn fresh_result(nodes: Vec<Node>, source: u64) -> bool {
+    let awaited = nodes[source].kind is .Unary && nodes[source].word == "await"
+    let call = nodes[if awaited { nodes[source].kids[0] } else { source }]
+    if !(call.kind is .Call) { return false }
+    let callee = nodes[call.kids[0]]
+    if callee.kind is .Name { return callee.word == "structuredClone" || (awaited && callee.word == "call") }
+    if !(callee.kind is .Field) { return false }
+    let owner = nodes[callee.kids[0]]
+    if !(owner.kind is .Name) { return false }
+    (owner.word == "JSON" && callee.word == "parse") || (awaited && (owner.word == "fs" || owner.word == "history"))
+}
+
+priv fn literal_update(nodes: Vec<Node>, statement: u64, name: str) -> bool {
+    if !(nodes[statement].kind is .Expression) { return false }
+    let change = nodes[nodes[statement].kids[0]]
+    if !(change.kind is .Assign) || change.word != "=" || !(nodes[change.kids[1]].kind is .Value) { return false }
+    let id = change.kids[0]
+    while nodes[id].kind is .Field | .Index {
+        if nodes[id].kind is .Index && !(nodes[nodes[id].kids[1]].kind is .Value) { return false }
+        id = nodes[id].kids[0]
+    }
+    nodes[id].kind is .Name && nodes[id].word == name
+}
+
+priv fn updates_fresh_result(nodes: Vec<Node>, assignment: u64, name: str) -> bool {
+    for block in nodes {
+        if !(block.kind is .Block | .Program) { continue }
+        for at in 0..block.kids.len() {
+            let statement = nodes[block.kids[at]]
+            if !(statement.kind is .Expression) || statement.kids[0] != assignment { continue }
+            let i = at
+            while i > 0 {
+                i -= 1
+                let id = block.kids[i]
+                if literal_update(nodes, id, name) || !mentions(nodes, id, name) { continue }
+                // Only the declaration itself may come before the update.
+                if !(nodes[id].kind is .Declare) || nodes[id].kids.len() != 1 { return false }
+                let bind = nodes[nodes[id].kids[0]]
+                return bind.word == "const" && nodes[bind.kids[0]].kind is .Name &&
+                    nodes[bind.kids[0]].word == name && fresh_result(nodes, bind.kids[1])
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn check_updates(nodes: Vec<Node>) fails { Fault } {
+    for i in 0..nodes.len() {
+        let change = nodes[i]
+        if !(change.kind is .Assign) || nodes[change.kids[0]].kind is .Name || state_field(nodes, change.kids[0]) { continue }
+        let name = update_root(nodes, change.kids[0])
+        if name.is_empty() || reserved(name) || change.word != "=" || !updates_fresh_result(nodes, i, name) {
+            fail syntax(change.at, "Only local bindings, state fields and fields of a result just read into a const may be assigned")
+        }
+    }
+}
+
+priv fn replaced(value: str, keys: Vec<str>, depth: u64, item: str) -> str fails { Fault } {
+    if depth == keys.len() { return item.clone() }
+    let key = keys[depth]
+    let current = access(value, key)?
+    if depth + 1 < keys.len() && nullish(current) {
+        fail problem("Cannot set '${clip(keys[depth + 1], 80)}' on ${display(current)}")
+    }
+    let next = replaced(current, keys, depth + 1, item)?
+    if value.starts_with("[") {
+        let items = elements(value)?
+        let index = std.num.parse_u64(key) ?? items.len()
+        if index >= items.len() { fail problem("Only an existing array item may be assigned") }
+        items[index] = next
+        return array(items)?
+    }
+    if !value.starts_with("{") { fail problem("Cannot set '${clip(key, 80)}' on this value") }
+    let fields = Fields {}
+    let cursor = std.json.Cursor.new(value)
+    loop {
+        let .Some(field) = (cursor.next_field() ?? .None) else { break }
+        let name = field.key_str() ?? ""
+        if name == key && next == "" { continue }
+        let raw = field.value.raw() catch { std.json.Bad { .. } => fail problem("Invalid object field") }
+        insert_field(mut fields, name, std.bytes.to_str(raw) ?? "null")?
+    }
+    if next != "" { insert_field(mut fields, key, next)? }
+    "{${std.text.join(fields.values, ",")}}"
+}
+
+priv fn update_field(program: Program, mut r: Runtime, catalog: CatalogCall -> CatalogReply, n: Node) -> str
+    needs { SandboxServices } fails { Fault } {
+    let parts: Vec<u64> = []
+    let id = n.kids[0]
+    while program.nodes[id].kind is .Field | .Index {
+        if parts.len() == MAX_UPDATE_DEPTH { fail stopped("Assignment nesting limit reached") }
+        parts.push(id)
+        id = program.nodes[id].kids[0]
+    }
+    let index = binding(r, program.nodes[id].word)?
+    let keys: Vec<str> = []
+    while keys.len() < parts.len() {
+        let part = program.nodes[parts[parts.len() - 1 - keys.len()]]
+        keys.push(if part.kind is .Index { display(evaluate(program, mut r, catalog, part.kids[1])?) } else { part.word.clone() })
+    }
+    let item = evaluate(program, mut r, catalog, n.kids[1])?
+    r.at = n.at
+    let value = replaced(r.locals[index].value, keys, 0, item)?
+    bounded(value.len())?
+    charge(mut r, value.len())?
+    if !bw.valid(value) { fail stopped("Invalid value or JSON nesting limit reached") }
+    r.locals[index].value = move value
+    item
+}
