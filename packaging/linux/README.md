@@ -34,8 +34,8 @@ sudo apt-get install --no-install-recommends \
 ```
 
 Optional features use system tools. These include `bubblewrap` for sandboxed
-commands, `libsecret-tools` with a running Secret Service for credential
-storage, `xdg-utils` for desktop links, `zenity` for supported platform
+commands, `libsecret-tools` with a running Secret Service for connector
+secrets, `xdg-utils` for desktop links, `zenity` for supported platform
 dialogs, `libglib2.0-bin` for trash, `libgdk-pixbuf2.0-bin` for thumbnails,
 `lsof` for port discovery and `sqlite3` for setup databases. A restricted
 kernel or container may prevent Bubblewrap from creating namespaces. Keep
