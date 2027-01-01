@@ -92,7 +92,7 @@ Use the first result's `sessionId` as `thread_id`. Omit `--thread-id` to begin a
 
 ## Local desktop transport
 
-`werk rpc NAME` accepts a JSON argument array via stdin or as a single additional argument. Use stdin for sensitive requests. `completeChatGptSignIn` requires its array on stdin. Omit an empty array at a terminal. Object keys must be distinct. A normal response is a single line of the form `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. RPC exits are 0 for a successful envelope, 1 for a host error and 2 for invalid CLI input. This interface grants the same local access as the user running the program. Pass only trusted requests.
+`werk rpc NAME` accepts a JSON argument array via stdin or as a single additional argument. Use stdin for sensitive requests. `completeChatGptSignIn` requires its array on stdin. Omit an empty array at a terminal. Object keys must be distinct. A normal response is a single line of the form `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`. RPC exits are 0 for a successful envelope, 1 for a host error and 2 for invalid CLI input. This interface grants the same local access as the user running the program. Pass only trusted requests. The bundled desktop uses two more names, `streamProjectDiscovery` and `streamMemoryCleanup`. They run `discoverProjectMemory` and `memoryCleanup`, and write the progress of a review as JSON lines before the response.
 
 ```sh
 ./werk rpc getWorkspace '[]'
