@@ -74,51 +74,103 @@ priv fn dev_state(dev: Dev) -> str needs { std.sys.Fs } fails { Error } {
     "{\"active\":$active,\"onStable\":false,\"stablePath\":${bw.q(dev.base)},\"path\":${bw.q(path)},\"appearance\":${bw.q(dev.selection.appearance)},\"profiles\":${std.json.encode(saved)}}"
 }
 
-@derive(Copy)
-priv struct CopyBudget {
-    files: u64 = 4096
-    bytes: u64 = 67_108_864
+/// The entries that make up the app's own state. Caches, locks and worktrees
+/// stay out, and so does a database set aside by a failed upgrade.
+priv fn clone_entries() -> Vec<str> {
+    ["auth.json", "bots", "bots.json", "thread-routines.json", "canvas-themes.json", "database", "host-id",
+        "memory", "models-catalog.json", "questioners.json", "settings.json", "skills", "threads", "usage",
+        "usage-cache.json", "workspace.json"]
 }
 
-/// Clone a bounded snapshot, rejecting links, devices and ambiguous files.
-/// Database servers, authentication, caches and worktrees are never cloned.
-priv fn clone_entry(src: str, dst: str, depth: u64, mut budget: CopyBudget)
-    needs { std.sys.Fs } fails { Error } {
-    if depth > 16 || budget.files == 0 { fail problem("Development profile snapshot is too large.") }
-    budget.files -= 1
-    let info = std.sys.Fs.lstat(src) catch { std.sys.IoError { .. } => fail storage() }
-    if info.kind == .Dir {
-        ensure_dir(dst)?
-        let entries = std.sys.Fs.list(src) catch { std.sys.IoError { .. } => fail storage() }
-        for e in entries {
-            if e.name.ends_with(".lock") || e.name.ends_with(".pid") || e.name.starts_with(".") { continue }
-            clone_entry(std.path.join(src, e.name), std.path.join(dst, e.name), depth + 1, mut budget)?
+/// Copy a tree without following links. Each folder keeps its permissions,
+/// which the database server checks. A relative link gets the absolute path
+/// of its original target, as Node's cpSync writes it.
+priv fn copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(src)?
+    match info.kind {
+        .Dir => {
+            std.sys.Fs.create_dir_mode(dst, (info.mode.to_u32() & 0o777) | 0o700)?
+            for entry in std.sys.Fs.list(src)? {
+                copy_tree(std.path.join(src, entry.name), std.path.join(dst, entry.name))?
+            }
         }
-        return
+        .Symlink => {
+            let target = std.sys.Fs.read_link(src)?
+            if !std.path.is_abs(target) { target = std.path.normalize(std.path.join(std.path.parent(src) ?? "/", target)) }
+            std.sys.Fs.symlink(target, dst)?
+        }
+        .File => {
+            let _ = std.sys.Fs.copy_file(src, dst)?
+            std.sys.Fs.set_times(dst, .Omit, .At(info.modified))?
+        }
+        _ => {}
     }
-    if info.kind != .File || info.nlink > 1 { fail problem("Only ordinary, unlinked files can be cloned.") }
-    if info.len > budget.bytes { fail problem("Development profile snapshot is too large.") }
-    let contents = std.sys.Fs.read_regular_bounded_nofollow(src, budget.bytes) catch {
-        std.sys.IoError { .. } => fail storage()
-    }
-    budget.bytes -= contents.len()
-    std.sys.Fs.write_atomic(dst, contents.view_of()) catch { std.sys.IoError { .. } => fail storage() }
 }
 
-priv fn clone_stable(base: str, dst: str) needs { std.sys.Fs } fails { Error } {
-    let budget = CopyBudget {}
-    // These are upstream's portable userData entries. Never recurse into base
-    // or the platform control directory, or guess native store locations.
-    for leaf in ["workspace.json", "settings.json", "threads", "memory", "usage",
-        "bots.json", "canvas-themes.json", "thread-routines.json", "questioners.json", "usage-cache.json"] {
-        let src = std.path.join(base, leaf)
-        if exists(src)? { clone_entry(src, std.path.join(dst, leaf), 0, mut budget)? }
+/// True when there is something to copy. A link to a missing target counts
+/// as absent, as in Werk.
+priv fn clone_present(path: str) -> bool needs { std.sys.Fs } {
+    let target = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.exists(target) ?? false
+}
+
+/// On a Mac, APFS clones share the disk blocks, so threads and a database of
+/// several gigabytes take a moment. Another volume gets an ordinary copy.
+priv fn clone_entry(src: str, dst: str) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if std.os.macos() {
+        let cmd = std.sys.command("/bin/cp")
+        cmd.env = .Some(["LC_ALL=C"])
+        cmd.args = ["-cR", src.clone(), dst.clone()]
+        if (try std.sys.Process.run_status(cmd)) is .Ok(done) && done.status is .Code(0) { return }
+        if exists(dst)? { std.sys.Fs.remove_tree(dst) catch { std.sys.IoError { .. } => fail storage() } }
     }
-    if budget.files == 4096 { fail problem("No supported Werk data found to clone. Use a fresh profile.") }
+    copy_tree(src, dst) catch { std.sys.IoError { .. } => fail storage() }
+}
+
+/// BloodyWerk can run on a folder of the original app, when the variables of
+/// that app are set or when the folder has one of its usual names.
+priv fn original_folder(base: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let real = std.sys.Fs.resolve(base) ?? base.clone()
+    for path in [base.clone(), real.clone()] {
+        let name = (std.path.file_name(path) ?? "").lower()
+        for known in ["n8n werk", "n8n loop", "rokura", "n8n-werk", "n8n-loop"] {
+            if name == known || name == ".$known" { return true }
+        }
+    }
+    for key in ["WERK_DATA_DIR", "LOOP_DATA_DIR"] {
+        let value = std.sys.Env.var(key) ?? ""
+        if !value.is_empty() && (std.sys.Fs.resolve(value) ?? value.clone()) == real { return true }
+    }
+    false
+}
+
+priv fn clone_stable(base: str, dst: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let original = original_folder(base)
+    for leaf in clone_entries() {
+        let src = std.path.join(base, leaf)
+        if original {
+            for path in [src.clone(), "$src/in-use", "$src/pg"] {
+                let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+                if info.kind == .Symlink { fail problem("A folder of the original app with a link in its data cannot be cloned.") }
+            }
+        }
+        if !clone_present(src) { continue }
+        if leaf != "database" { clone_entry(src, std.path.join(dst, leaf))?; continue }
+        ensure_dir("$dst/database")?
+        if clone_present("$src/in-use") { clone_entry("$src/in-use", "$dst/database/in-use")? }
+        if clone_present("$src/pg") {
+            clone_entry("$src/pg", "$dst/database/pg")?
+            // The running app's server leaves this file. Without it the
+            // clone starts its own server cleanly.
+            if exists("$dst/database/pg/postmaster.pid")? {
+                std.sys.Fs.remove("$dst/database/pg/postmaster.pid") catch { std.sys.IoError { .. } => fail storage() }
+            }
+        }
+    }
 }
 
 priv fn new_profile(dev: Dev, clone: bool) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } fails { Error } {
     let prefix = if clone { "stable" } else { "fresh" }
     let label = if clone { "Clone of stable" } else { "Fresh" }
     let id = "$prefix-${new_id()?}"
@@ -135,7 +187,7 @@ priv fn new_profile(dev: Dev, clone: bool) -> str
 }
 
 priv fn select_profile(mut dev: Dev, input: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } fails { Error } {
     if input == "null" { dev.selection.id = .None }
     else {
         let value = string_arg(input, 200)?
@@ -222,7 +274,7 @@ priv fn worktrees(dev: Dev) -> str needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn profiles(name: str, args: Vec<str>, root: str) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Desktop } fails { Error } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, Desktop } fails { Error } {
     let dir = platform_dir(root)?
     let base = std.path.parent(dir) catch { std.NotFound {} => fail storage() }
     let pointer = std.path.join(dir, "active.json")
