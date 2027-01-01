@@ -1,0 +1,200 @@
+/// The app closes while a tool runs. A call that ended before keeps its
+/// result. For one that did not, the model later reads that the call was
+/// interrupted, not that the user stopped it.
+namespace host
+
+/// Close the app at the poll after the chosen number of polls. Zero closes
+/// it as soon as the first call starts.
+priv layer CloseDuringTool(root: str, after: u64, polls: std.sync.Atomic<u64>): Progress needs { std.sys.Fs } {
+    let thread: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+
+    fn event(row: str) {
+        if bw.text(row, "type") != "tool.started" { return }
+        thread.with { mut id => id = bw.text(row, "sessionId") }
+        if after == 0 { save_quit(root, bw.text(row, "sessionId")) }
+    }
+
+    fn cancelled() -> bool {
+        let id = thread.with { mut current => current.clone() }
+        if !id.is_empty() && after > 0 && polls.fetch_add(1, std.sync.Ordering.Relaxed) + 1 == after { save_quit(root, id) }
+        false
+    }
+}
+
+priv fn save_quit(root: str, id: str) needs { std.sys.Fs } {
+    let token = bw.load(turn_path(root, id, "active"), "")
+    let _ = bw.save(turn_path(root, id, "closed"), token) && bw.save(turn_path(root, id, "cancel"), token)
+}
+
+priv fn closed_turn(h: Home, calls: Vec<str>, after: u64, polls: std.sync.Atomic<u64>) -> str
+    needs { Services, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    let listener = fixture_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let options = bw.put(loop_prompt(std.sys.Net.local_port(listener)?, "check the files"), "policy", "\"auto\"")
+    let done = std.sync.Atomic.new<u32>(0)
+    let replies: Vec<str> = [batch_reply(calls), text_reply("never asked")]
+    let (outcome, requests) = scope {
+        let server = fork { serve_steps(listener, replies, done) }
+        let outcome = provide { CloseDuringTool(h.root, after, polls) } { try run(h, options) }
+        done.store(1, std.sync.Ordering.Release)
+        let requests = server.join_ok()
+        (outcome, requests)
+    }
+    assert requests.len() == 1
+    let result = match outcome { .Ok(value) => value, .Err(e) => fail e }
+    std.r#test.assert_msg(bw.text(result, "status") == "interrupted", result)
+    result
+}
+
+priv fn check_open_calls(h: Home, result: str, count: u64)
+    needs { Services, std.r#test.Asserts } fails { Problem } {
+    let events = bw.raw(result, "events")
+    let kinds: Vec<str> = []
+    for row in bw.items(events) { kinds.push(bw.text(row, "type")) }
+    std.r#test.assert_msg(kinds.contains("tool.started") && !kinds.contains("tool.finished"), events)
+    let saved = selected_session(h, bw.text(result, "threadId"))?
+    let notes: u64 = 0
+    for row in bw.items(context.history(bw.raw(saved, "events"))) {
+        if bw.text(row, "role") != "tool" { continue }
+        std.r#test.assert_msg(bw.text(row, "content").starts_with("Interrupted: BloodyWerk stopped while this call was running"), row)
+        notes += 1
+    }
+    assert notes == count
+}
+
+test "Closing the app during a group leaves every call open and records it as interrupted" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("quit-group")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let result = closed_turn(h, pair_of_writes(), 0, std.sync.Atomic.new<u64>(0))?
+        check_open_calls(h, result, 2)?
+        assert !std.sys.Fs.exists("${h.cwd}/first.txt")? && !std.sys.Fs.exists("${h.cwd}/second.txt")?
+    }
+}
+
+test "Closing the app during a chain of read commands leaves the call open and records it as interrupted" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("quit-chain")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let chain = batch_call("c1", "run_command", r#"{"command":"echo a | cat | cat | cat | cat | cat; echo b | cat | cat | cat"}"#)
+        // Every command of a chain asks at least twice. The tenth poll is inside it.
+        let polls = std.sync.Atomic.new<u64>(0)
+        let result = closed_turn(h, [chain], 10, polls)?
+        assert polls.load(std.sync.Ordering.Relaxed) >= 10
+        check_open_calls(h, result, 1)?
+    }
+}
+
+/// The first call outlasts the others. The app closes after they ended and
+/// before it does.
+priv layer CloseBetweenCalls(root: str, id: str, slow: str, fast: u64):
+    IndependentTools needs { IndependentTools, std.sys.Clock, std.sys.Fs } {
+    let ended: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn invoke(job: ToolJob) -> str {
+        let reply = IndependentTools.invoke(job)
+        if job.call.id != slow {
+            let _ = ended.fetch_add(1, std.sync.Ordering.AcqRel)
+            return reply
+        }
+        let polls = 0u64
+        while ended.load(std.sync.Ordering.Acquire) < fast && polls < 2000 {
+            std.sys.Clock.sleep(std.time.millis(5))
+            polls += 1
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+        save_quit(root, id)
+        std.sys.Clock.sleep(std.time.millis(50))
+        reply
+    }
+    ..
+}
+
+test "Closing the app during a group keeps the calls that ended before and leaves only the slow one open" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("quit-between")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        assert bw.save("${h.cwd}/first.txt", "first words") && bw.save("${h.cwd}/second.txt", "second words")
+        let r = app_live(h, "read-only")?
+        let id = r.turn.id
+        let marker = turn_path(h.root, id, "active")
+        assert bw.save(marker, r.token)
+        defer discard_file(marker)
+        let calls: Vec<str> = []
+        for (call, name, input) in [
+            ("slow", "read_file", r#"{"path":"first.txt"}"#),
+            ("found", "search", r#"{"path":"second.txt","pattern":"second"}"#),
+            ("read", "read_file", r#"{"path":"second.txt"}"#),
+        ] { calls.push("{\"id\":${bw.q(call)},\"name\":${bw.q(name)},\"arguments\":$input}") }
+        core.receive(mut r.turn, "{\"toolCalls\":${core.array(calls)}}", bw.now())
+        let outputs = turn_outputs(output_binding(h, r, true))
+        defer close_turn_outputs(move outputs)
+        provide { CloseBetweenCalls(h.root, id, "slow", 2) } { assert independent_step(h, mut r, outputs)? }
+        let result = finalize_run(h, mut r)?
+        std.r#test.assert_msg(bw.text(result, "status") == "interrupted", result)
+        for call in ["found", "read"] {
+            let event = r.turn.events[output_event(r.turn, "tool.finished", call)]
+            std.r#test.assert_msg(bw.flag(event, "ok") && bw.text(event, "output").contains("second words"), event)
+        }
+        for event in r.turn.events {
+            assert bw.text(event, "type") != "tool.finished" || bw.text(event, "callId") != "slow"
+        }
+        let saved = selected_session(h, id)?
+        let seen: Vec<str> = []
+        for row in bw.items(context.history(bw.raw(saved, "events"))) {
+            if bw.text(row, "role") != "tool" { continue }
+            let call = bw.text(row, "tool_call_id")
+            let text = bw.text(row, "content")
+            let open = text.starts_with("Interrupted: BloodyWerk stopped while this call was running")
+            std.r#test.assert_msg(open == (call == "slow"), row)
+            if !open { std.r#test.assert_msg(text.contains("second words"), row) }
+            seen.push(call)
+        }
+        assert seen.len() == 3
+    }
+}
+
+/// True once the clock of the saved times is this many milliseconds past `at`.
+priv fn clock_passes(at: u64, gap: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < until {
+        if bw.now() >= at + gap { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "Closing the app keeps the answer of a subagent call that ended before and leaves the other one open" {
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks, Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("quit-agents")?
+        defer dir.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(dir.path())?)?
+        let r = app_live(h, "read-only")?
+        let marker = turn_path(h.root, r.turn.id, "active")
+        assert bw.save(marker, r.token)
+        defer discard_file(marker)
+        let call = r#""name":"spawn_agent","arguments":{"description":"Look","prompt":"Look around"}"#
+        core.receive(mut r.turn, "{\"toolCalls\":[{\"id\":\"open\",$call},{\"id\":\"ended\",$call}]}", bw.now())
+        assert core.begin_tool_group(mut r.turn, 2, bw.now())
+        let outputs = turn_outputs(.None)
+        defer close_turn_outputs(move outputs)
+        let before = bw.now()
+        assert clock_passes(before, 50)
+        save_quit(h.root, r.turn.id)
+        r.agents = [
+            AgentSlot { reply: bw.err("Cancelled before the subagent started.") },
+            AgentSlot { reply: bw.ok(bw.q("Found it")), ended: before },
+        ]
+        settle_agents(h, mut r, outputs)
+        let event = r.turn.events[output_event(r.turn, "tool.finished", "ended")]
+        assert bw.text(event, "output") == "Found it"
+        for row in r.turn.events {
+            assert bw.text(row, "type") != "tool.finished" || bw.text(row, "callId") == "ended"
+        }
+        assert bw.text(finalize_run(h, mut r)?, "status") == "interrupted"
+    }
+}

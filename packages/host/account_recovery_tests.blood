@@ -1,0 +1,172 @@
+/// Werk packages/host/test/interrupted-turn-lease-recovery.test.ts
+/// (Apache-2.0). Two stored hosts share one account, as two computers do.
+namespace host
+
+priv struct LeaseHosts {
+    root: str
+    work: str
+    store: hoststore.Storage
+}
+
+priv fn lease_hosts(tmp: std.r#test.TempDir) -> LeaseHosts
+    needs { std.sys.Fs } fails { std.sys.IoError, hoststore.Failure } {
+    let root = std.sys.Fs.resolve(tmp.path())?
+    for name in ["left","right","repo","cache"] { std.sys.Fs.make_dir_all("$root/$name")? }
+    LeaseHosts { root:root.clone(), work:"$root/repo", store:hoststore.file_store(root,"team")? }
+}
+
+/// Start a host on a data folder. The same folder gives the same host ID.
+priv fn lease_host(h: LeaseHosts, folder: str) -> StoredHost needs { Services } fails { hostdata.Error } {
+    open_storage(hostdata.memory_profile(),"${h.root}/$folder","${h.root}/cache",h.work)?
+}
+
+priv fn lease_thread(mut account: hoststore.AccountWorkspace, h: LeaseHosts, name: str, title: str) -> str
+    needs { Services } fails { hoststore.Failure, workspace.BindingError } {
+    let project = account.checkout(workspace.HostCheckout { name:name.clone(),folder:h.work.clone() })?
+    bw.text(account.create_thread(bw.text(project.project,"id"),title)?,"id")
+}
+
+priv fn cut_journal(h: LeaseHosts, id: str, prompt: str, partial: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { hoststore.Failure } {
+    let start = "{\"type\":\"turn.started\",\"seq\":1,\"sessionId\":\"s1\",\"text\":${bw.q(prompt)}}"
+    let delta = "{\"type\":\"assistant.delta\",\"seq\":2,\"sessionId\":\"s1\",\"text\":${bw.q(partial)}}"
+    let entry = "{\"pid\":999999,\"events\":[$start,$delta]}"
+    let log = hoststore.thread_log(h.store,0,true)
+    log.append_journal(id,entry)?
+    entry
+}
+
+priv fn give_thread(h: LeaseHosts, mut account: hoststore.AccountWorkspace, id: str, owner: str)
+    needs { Services } fails { hoststore.Failure } {
+    let row = bw.put(account.thread(id)?.metadata,"owner","{\"hostId\":${bw.q(owner)},\"since\":${bw.now()}}")
+    let records = hoststore.open_records(h.store)?
+    records.commit([hoststore.RecordChange { kind:"threads",upsert:[row] }])?
+}
+
+priv fn cut_turn(tail: hoststore.EventTail, entry: str) -> bool {
+    let rows = bw.items(bw.raw(entry,"events"))
+    tail.events.len() == 3 && tail.events[0] == rows[0] && tail.events[1] == rows[1] &&
+        bw.text(tail.events[2],"type") == "turn.finished" && bw.text(tail.events[2],"status") == "interrupted" && !tail.has_journal
+}
+
+test "A restarted host reclaims its own stale lease at once and marks the turn interrupted before it is opened" {
+    if std.os.windows() { return }
+    provide { GitTestHost } {
+        let tmp = std.r#test.TempDir.with_prefix("lease-local")?
+        defer tmp.close_quiet()
+        let h = lease_hosts(tmp)?
+        let first = lease_host(h,"left")?
+        let before = first.open_account(h.store)?
+        let id = lease_thread(mut before.account,h,"Crash Recovery","Interrupted Thread")?
+        let entry = cut_journal(h,id,"run long migration","Starting migration step 1...")?
+        let log = hoststore.thread_log(h.store,0,true)
+        assert log.acquire_lease(id,first.machine,60_000,bw.now())?
+        assert log.acquire_lease("other","another-host",60_000,bw.now())?
+        // The first process never closed. Its lease and journal stay behind.
+        let second = lease_host(h,"left")?
+        assert second.machine == first.machine
+        let opened = second.open_account(h.store)?
+        assert log.lease_info(id,bw.now())?.is_none()
+        assert log.lease_info("other",bw.now())? is .Some(kept) && kept.owner == "another-host"
+        let row = opened.account.thread(id)?
+        assert bw.flag(row.metadata,"interrupted") && row.journal == [entry.clone()]
+        assert cut_turn(opened.event_tail(id,100)?,entry)
+        assert log.journal(id)?.is_empty() && opened.next_check().is_none()
+        discard_storage(mut second)?
+        discard_storage(mut first)?
+    }
+}
+
+test "A second process that shares the host ID leaves the live lease, the journal and the flag alone" {
+    if std.os.windows() { return }
+    provide { GitTestHost } {
+        let tmp = std.r#test.TempDir.with_prefix("lease-cloud")?
+        defer tmp.close_quiet()
+        let h = lease_hosts(tmp)?
+        let first = lease_host(h,"left")?
+        let one = first.open_account(h.store,true)?
+        let id = lease_thread(mut one.account,h,"Cloud Workspace","Live Cloud Turn")?
+        let entry = cut_journal(h,id,"cloud task","Working on cloud instance 1...")?
+        let log = hoststore.thread_log(h.store,0,true)
+        assert log.acquire_lease(id,first.machine,60_000,bw.now())?
+        let second = lease_host(h,"left")?
+        let two = second.open_account(h.store,true)?
+        assert log.lease_info(id,bw.now())? is .Some(lease) && lease.owner == first.machine
+        let row = two.account.thread(id)?
+        assert !bw.flag(row.metadata,"interrupted") && row.journal == [entry]
+        discard_storage(mut second)?
+        discard_storage(mut first)?
+    }
+}
+
+/// What the timed check reports once the lease is over, or nothing in time.
+priv fn lease_outcomes(mut opened: hoststore.AccountConversations) -> Vec<hoststore.JournalOutcome>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let outcomes: Vec<hoststore.JournalOutcome> = []
+    let deadline = std.sys.Clock.now()+3_000_000_000
+    while outcomes.is_empty() && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(25))
+        outcomes = opened.check_leases()
+    }
+    outcomes
+}
+
+test "A foreign lease defers recovery at startup and on opening, and its expiry marks and recovers the turn" {
+    if std.os.windows() { return }
+    provide { GitTestHost } {
+        let tmp = std.r#test.TempDir.with_prefix("lease-foreign")?
+        defer tmp.close_quiet()
+        let h = lease_hosts(tmp)?
+        let left = lease_host(h,"left")?
+        let right = lease_host(h,"right")?
+        assert left.machine != right.machine
+        let a = left.open_account(h.store)?
+        let id = lease_thread(mut a.account,h,"Foreign Lease Demo","Foreign Turn Thread")?
+        give_thread(h,mut a.account,id,right.machine)?
+        let entry = cut_journal(h,id,"build release","Running step 2 on Host A...")?
+        let log = hoststore.thread_log(h.store,0,true)
+        assert log.acquire_lease(id,left.machine,900,bw.now())?
+        let b = right.open_account(h.store)?
+        let row = b.account.thread(id)?
+        assert !bw.flag(row.metadata,"interrupted") && row.journal == [entry.clone()]
+        assert b.event_tail(id,100)?.events.is_empty() && log.journal(id)? == [entry.clone()]
+        assert b.check_leases().is_empty() && b.next_check().is_some()
+        let outcomes = lease_outcomes(mut b)
+        assert outcomes == [hoststore.JournalOutcome { thread_id:id.clone(),interrupted:true }]
+        // The owner only learns of the interruption here. Opening recovers it.
+        let marked = b.account.thread(id)?
+        assert bw.flag(marked.metadata,"interrupted") && marked.journal == [entry.clone()] && b.next_check().is_none()
+        assert cut_turn(b.event_tail(id,100)?,entry) && log.journal(id)?.is_empty()
+        discard_storage(mut right)?
+        discard_storage(mut left)?
+    }
+}
+
+test "Reopening after the foreign lease is released recovers at once without waiting for the timed check" {
+    if std.os.windows() { return }
+    provide { GitTestHost } {
+        let tmp = std.r#test.TempDir.with_prefix("lease-reopen")?
+        defer tmp.close_quiet()
+        let h = lease_hosts(tmp)?
+        let left = lease_host(h,"left")?
+        let right = lease_host(h,"right")?
+        let a = left.open_account(h.store)?
+        let id = lease_thread(mut a.account,h,"Cache Poison Demo","Cache Poison Thread")?
+        give_thread(h,mut a.account,id,right.machine)?
+        let b = right.open_account(h.store)?
+        let entry = cut_journal(h,id,"late turn","Partial output...")?
+        let log = hoststore.thread_log(h.store,0,true)
+        assert log.acquire_lease(id,left.machine,60_000,bw.now())?
+        assert b.event_tail(id,100)?.events.is_empty()
+        let version = log.version(id)?
+        log.release_lease(id,left.machine)?
+        assert log.version(id)? == version && b.check_leases().is_empty()
+        assert b.next_check() is .Some(due) && due > bw.now()+30_000
+        // The other computer still cannot close a turn it does not own.
+        assert a.event_tail(id,100)?.events.is_empty()
+        assert cut_turn(b.event_tail(id,100)?,entry)
+        assert a.event_tail(id,100)?.events.len() == 3
+        discard_storage(mut right)?
+        discard_storage(mut left)?
+    }
+}
