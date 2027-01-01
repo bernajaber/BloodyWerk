@@ -29,6 +29,8 @@ priv struct CodeLoad {
     item: Mod
     /// The text of mod.json, for `ctx.manifest`.
     manifest: str
+    /// What Node.js must find in the folder. See review_hash.blood.
+    hash: str
 }
 
 priv struct CodeRun {
@@ -38,7 +40,8 @@ priv struct CodeRun {
     ready: bool = false
 }
 
-/// A connection that waits for its answer.
+/// A connection that waits for its answer. One that holds a mod stays open
+/// after its answer, and the mod is off until it closes.
 priv struct Caller {
     fd: std.os.Fd
     request: str
@@ -54,9 +57,14 @@ priv struct ModHost {
     /// The version of the state file that `targets` shows.
     stamp: str = ""
     targets: Vec<CodeTarget> = []
-    /// Activations that failed to start. A scan or the person gives the mod a
-    /// new one. Also the mod that is being removed.
+    /// Activations that failed to start, while the saved state still has them.
     stale: Set<str> = Set.new()
+    /// The activations that open connections hold.
+    held: Vec<str> = []
+    /// The activation whose files changed between its check and its load.
+    refused: str = ""
+    /// Werk scans when its server starts, also after a crash.
+    scan: bool = true
     runs: Vec<CodeRun> = []
     /// Every run of this process. As in Werk, the context of a stopped mod
     /// still reaches the data of that mod.
@@ -208,10 +216,10 @@ priv fn run_index(h: ModHost, activation: str) -> Option<u64> {
     .None
 }
 
-/// The mod that a record runs, as its folder is now.
-priv fn found_mod(root: str, run: ModRun, key: str) -> Option<Mod> needs { std.sys.Fs } {
+/// The mod of a record, as its folder is now.
+priv fn found_mod(root: str, folder: str, key: str) -> Option<Mod> needs { std.sys.Fs } {
     let budget: u64 = 67108864
-    let item = discover(run.code, bw.path_parent(run.code) != bw.path_join(root, "mods"), mut budget) catch {
+    let item = discover(folder, bw.path_parent(folder) != bw.path_join(root, "mods"), mut budget) catch {
         Problem { .. } => return .None
     }
     if item.identity != key { return .None }
@@ -232,7 +240,7 @@ priv fn checked_mod(root: str, dir: str, target: CodeTarget) -> Option<CodeLoad>
     let .Some(saved) = rec.run else { return .None }
     let run = saved.clone()
     if run.code.is_empty() || mod_activation(target.key, run.fingerprint, rec.starts) != target.activation { return .None }
-    let .Some(item) = found_mod(root, run, target.key) else {
+    let .Some(item) = found_mod(root, run.code, target.key) else {
         stop_mod(mut rec)
         cancel_prompts(mut store, target.key)
         store.mods.insert(target.key.clone(), move rec)
@@ -242,13 +250,35 @@ priv fn checked_mod(root: str, dir: str, target: CodeTarget) -> Option<CodeLoad>
     if item.hash == run.fingerprint && approved(rec, item) {
         let manifest = source_text(item.files, "mod.json")?
         item.files = []
-        return .Some(CodeLoad { item: move item, manifest: move manifest })
+        let hash = if item.review.is_empty() { review_hash(item.folder) } else { item.review.clone() }
+        return .Some(CodeLoad { item: move item, manifest: move manifest, hash: move hash })
     }
     start_mod(item, mut rec, store.paused)
     cancel_prompts(mut store, target.key)
     store.mods.insert(target.key.clone(), move rec)
     save_state(dir, store)?
     .None
+}
+
+/// Start every enabled mod that has no run, as the scan of a new server does.
+/// A mod can wait so after its files went back to what the person approved.
+priv fn scan_again(root: str, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    if !(enabled(dir) ?? false) { return }
+    let lock = lock_store(dir)?
+    defer { lock.release() }
+    let store = open_state(dir)?
+    if store.paused { return }
+    let changed = false
+    for key in store.mods.keys() {
+        let .Some(rec) = store.mods.lookup(key) else { continue }
+        if !rec.enabled || rec.run.is_some() || rec.stopped.is_some() || rec.approved_path.is_empty() { continue }
+        let .Some(item) = found_mod(root, rec.approved_path, key) else { continue }
+        start_mod(item, mut rec, false)
+        if rec.run.is_none() && rec.enabled { continue }
+        store.mods.insert(key.clone(), move rec)
+        changed = true
+    }
+    if changed { save_state(dir, store)? }
 }
 
 /// Every process of the application can change the saved state. Follow it.
@@ -259,6 +289,7 @@ priv fn follow_state(mut h: ModHost) needs { std.sys.Fs, std.sys.Env } {
     let store = load_store(h.dir) catch { Problem { .. } => return }
     let next: Vec<CodeTarget> = []
     let waiting: Vec<str> = []
+    let stale: Set<str> = Set.new()
     if on && !store.paused {
         for key in store.mods.keys_view() {
             let .Some(rec) = store.mods.lookup(key) else { continue }
@@ -267,12 +298,15 @@ priv fn follow_state(mut h: ModHost) needs { std.sys.Fs, std.sys.Env } {
             let run = saved.clone()
             let activation = mod_activation(key, run.fingerprint, rec.starts)
             if !run.settings.is_empty() { waiting.push(activation.clone()) }
-            if h.stale.contains(activation) { continue }
+            if h.stale.contains(activation) { let _ = stale.insert(activation.clone()); continue }
+            if h.held.contains(activation) { continue }
             next.push(CodeTarget { key: key.clone(), activation: move activation })
         }
     }
     h.targets = move next
     h.waiting = move waiting
+    // The same files installed again can get the same activation.
+    h.stale = move stale
     h.stamp = stamp
 }
 
@@ -372,10 +406,17 @@ priv fn finish_change(mut h: ModHost) needs { std.sys.Fs, std.sys.Env, std.sys.C
     }
     if bw.flag(message, "ok") {
         h.runs[at].ready = true
+        h.refused = ""
         let _ = try save_news(h.dir, owner, .Started { methods: text_items(bw.raw(message, "value")) })
         return
     }
     let _ = try h.runs.remove(at)
+    if bw.flag(message, "changed") && h.refused != owner.activation {
+        // No code ran. The next change checks the files and the state again.
+        h.refused = owner.activation.clone()
+        return
+    }
+    h.refused = ""
     let _ = h.stale.insert(owner.activation.clone())
     h.targets.retain { target => target.activation != owner.activation }
     let text = bw.text(message, "error")
@@ -404,7 +445,7 @@ priv fn next_change(mut h: ModHost, mut child: std.sys.IoChild) needs { std.sys.
             return
         }
         h.last_run += 1
-        let fields = "{\"run\":${h.last_run},\"id\":${bw.q(load.item.manifest.id)},\"folder\":${bw.q(load.item.folder)},\"entry\":${bw.q(load.item.manifest.host)},\"manifest\":${load.manifest}}"
+        let fields = "{\"run\":${h.last_run},\"id\":${bw.q(load.item.manifest.id)},\"folder\":${bw.q(load.item.folder)},\"entry\":${bw.q(load.item.manifest.host)},\"hash\":${bw.q(load.hash)},\"manifest\":${load.manifest}}"
         let owner = CodeRun { run: h.last_run, item: load.item.clone(), activation: target.activation.clone() }
         h.contexts.insert(h.last_run, owner.clone())
         h.runs.push(move owner)
@@ -467,12 +508,14 @@ priv fn restart_later(mut h: ModHost, mut children: Vec<std.sys.IoChild>, mut ca
     let k = callers.len()
     while k > 0 {
         k -= 1
-        if callers[k].sent == 0 && bw.text(callers[k].request, "op") == "rpc" { continue }
+        let op = bw.text(callers[k].request, "op")
+        if op == "hold" || (callers[k].sent == 0 && op == "rpc") { continue }
         let Caller { fd, .. } = callers.swap_remove(k) catch { std.NotFound {} => continue }
         link_answer(move fd, bw.err(reason))
     }
     h.runs = []
     h.stamp = ""
+    h.scan = true
     h.contexts = Map.new()
     h.logs = Map.new()
     h.change = 0
@@ -527,8 +570,15 @@ priv fn answer_callers(mut h: ModHost, mut callers: Vec<Caller>, running: bool)
     let k = callers.len()
     while k > 0 {
         k -= 1
+        let hold = bw.text(callers[k].request, "op") == "hold"
+        if hold && callers[k].sent != 0 { continue }
         let body = caller_answer(mut h, callers[k].request.clone(), callers[k].sent, running)
         if body.is_empty() { continue }
+        if hold {
+            let _ = link_send(callers[k].fd, body)
+            callers[k].sent = 1
+            continue
+        }
         let Caller { fd, .. } = callers.swap_remove(k) catch { std.NotFound {} => continue }
         link_answer(move fd, body)
     }
@@ -540,13 +590,7 @@ priv fn accept_calls(listener: std.os.Fd, mut h: ModHost, mut callers: Vec<Calle
         let request = if link_peer(fd) { link_receive(fd, 1_000_000_000) } else { "" }
         match bw.text(request, "op") {
             "logs" => link_answer(move fd, bw.ok(take_logs(mut h, bw.text(request, "id"), bw.flag(request, "clear"))))
-            "release" => {
-                let _ = h.stale.remove(bw.text(request, "activation"))
-                h.stamp = ""
-                link_answer(move fd, bw.ok("null"))
-            }
             "rpc" | "settle" | "hold" => {
-                if bw.text(request, "op") == "hold" { let _ = h.stale.insert(bw.text(request, "activation")) }
                 // The caller saved its change before it connected.
                 h.stamp = ""
                 // Node.js can be there since the last try.
@@ -558,8 +602,26 @@ priv fn accept_calls(listener: std.os.Fd, mut h: ModHost, mut callers: Vec<Calle
     }
 }
 
+/// A mod is held as long as the connection that asked for it.
+priv fn follow_holds(mut h: ModHost, mut callers: Vec<Caller>) needs { std.sys.Net } {
+    let held: Vec<str> = []
+    let k = callers.len()
+    while k > 0 {
+        k -= 1
+        if bw.text(callers[k].request, "op") != "hold" { continue }
+        if !link_closed(callers[k].fd) { held.push(bw.text(callers[k].request, "activation")); continue }
+        let Caller { fd, .. } = callers.swap_remove(k) catch { std.NotFound {} => continue }
+        std.sys.Net.close_quiet(move fd)
+    }
+    if held == h.held { return }
+    h.held = move held
+    h.stamp = ""
+}
+
 priv fn host_step(listener: std.os.Fd, mut h: ModHost, mut children: Vec<std.sys.IoChild>, mut callers: Vec<Caller>) needs { CodeServices } {
     accept_calls(listener, mut h, mut callers)
+    follow_holds(mut h, mut callers)
+    if h.scan && (try scan_again(h.root, h.dir)).is_ok() { h.scan = false; h.stamp = "" }
     follow_state(mut h)
     if children.is_empty() { begin_child(mut h, mut children) }
     if !children.is_empty() {
