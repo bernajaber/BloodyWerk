@@ -26,7 +26,10 @@ Set `BLOODYWERK_REVIEW_MODEL` on the host process to the exact ID of a model sav
 
 For example, with an existing local thread, a checkout containing `src/total.blood` and an Ollama server running the chosen model, replace `thread-id` with the actual thread ID.
 
+Set `BLOODYWERK_HOME` to the test data folder that holds this thread.
+
 ```sh
+export BLOODYWERK_HOME="/path/to/test-data"
 export BLOODYWERK_REVIEW_MODEL=ollama/llama3.2
 build/bin/werk rpc generateReviewGuide '["thread-id",["src/total.blood"],"change-1"]'
 build/bin/werk rpc askReview '["thread-id",{"path":"src/total.blood","question":"Why did the total change?"}]'
