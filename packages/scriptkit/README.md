@@ -152,28 +152,30 @@ receives up to 1 MiB of captured bytes. Exceeding that cap stops the child
 and marks the result `truncated`. The trace keeps the command subject, exit
 code and a bounded sample of the output.
 
-The host checks the live saved rules and exact command and folder before
-using the sandbox's fixed utility launcher. The ordinary interactive
-approval flow applies to gated actions. A prior mutation prevents replay.
-Literal vectors preserve empty arguments, quotes, dollar signs and backticks.
-Only data words of `echo` and `printf` accept literal line feeds. Shell
-syntax, interpreters, project tools and Git remain unavailable through
-`sh`. Review, read-only, child, bot, unattended, server, assigned and
-ephemeral turns have no scripted command access. Windows has no utility
-launcher. The one-shot and catalog-only interfaces also refuse `sh`.
+`sh` runs the command in the same shell and isolation as `run_command`, with the
+same decision. Pipes, Git and project tools work. See
+[the sandbox commands](../sandbox/README.md#commands). The host checks the live
+saved rules, the exact command and its folder just before the start. An Ask pauses
+the script, and a prior mutation prevents the replay after the answer. An array of
+words is quoted as Werk does, so empty arguments, quotes, dollar signs and
+backticks stay literal.
+
+Unlike in Werk, read-only, review, child, bot, unattended, server, assigned and
+ephemeral turns have no scripted commands yet. Windows has no commands. The
+one-shot and catalog-only interfaces also refuse `sh`.
 
 ## Commands in a live turn
 
-A timed inspection or `sleep` can return `{ok:false,running:true,job,exitCode:null,output}`.
+A command that passes its time in the foreground can return `{ok:false,running:true,job,exitCode:null,output}`.
 It remains supervised in the same turn. Check `running` before using the
 output. The active IDs also appear in `backgroundJobs` on successful,
 oversized and timed-out script results, and in error text after a throw.
 
-A direct `run_command` inspection or sleep can also continue as a job in
-an eligible local turn. It uses the same approval and sandbox rules. A
-message waiting before launch gives a slow utility up to 1.5 seconds in
+A direct `run_command` can also continue as a job in an eligible local
+turn. It uses the same approval and sandbox rules. A
+message waiting before launch gives a slow command up to 1.5 seconds in
 the foreground if a slot is free. A message arriving after launch leaves
-the foreground deadline in effect. A completed utility keeps its normal
+the foreground deadline in effect. A completed command keeps its normal
 status footer and output capture. A handoff gives the job ID and up to
 32,000 bytes of initial output. Use the following operations inside
 `run_script` during that turn.
@@ -194,13 +196,11 @@ the script's read position unchanged. The normal capture limit still
 applies to the complete result.
 
 The host supervises up to four detached commands and eight foreground
-commands. `Promise.all` can overlap independent inspections or sleeps in
+commands. `Promise.all` can overlap independent commands in
 an array of direct calls or a simple `.map` expression. Results and traces
-keep input order. Other expressions execute in order. File-changing
-commands always finish in the foreground or stop at the deadline. When
+keep input order. Other expressions execute in order. When
 all four slots are occupied, a further timeout stops the child and returns
-`timedOut` and a recovery hint. No shell interpreter or project tool is
-started by these APIs.
+`timedOut` and a recovery hint.
 
 Every child ends on turn completion, cancellation, an approval pause or
 session closure. A settings or workspace change drops the live registry.
@@ -221,7 +221,7 @@ script deadline.
 A background script can use simple local declarations, expressions,
 `log`, `return` and `throw`. Only top-level `sh`, `bg.wait` and literal promise
 timers can suspend. Each command goes through a fresh permission check.
-Only an inspection or sleep that can run without a new approval can start.
+Only a command that can run without a new approval can start.
 Requests for `fs.*`, history, session state, catalog tools, nested commands
 and arbitrary callbacks are refused. A foreground wait can wake on a user
 message. A background script waiting on another script keeps waiting.
@@ -319,7 +319,7 @@ sandbox operation can finish after the script's deadline. Values have
 copy semantics, Unicode scalar indexing, finite numeric arithmetic and no
 prototype chain. This subset omits the host JavaScript VM, arbitrary
 functions, TypeScript annotations, dynamic imports, durable session state,
-unregistered namespaces, arbitrary shell commands, persistent background scripts
+unregistered namespaces, persistent background scripts
 and cross-thread loading. Unsupported calls fail explicitly.
 
 ## Verification
