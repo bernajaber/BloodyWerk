@@ -92,6 +92,8 @@ For creation, supply a new `branch` with optional `from`, an `existing` local or
 
 An old app data path may be a symlink to the current data directory. A saved path under that alias resolves to a live managed worktree only when its ID, canonical location and Git repository identity agree. A symlink replacing one checkout or its worktrees folder does not qualify.
 
+When the data folder was renamed, moved or copied, a managed worktree opens from the current data folder by its ID. After a move, the host runs `git worktree repair` for that one checkout, so that Git lists it in its new place. In a copy, the record in Git stays with the original. Removing a worktree from the copy only forgets it there: the original, its branch and the copied files stay.
+
 The host resolves the account's worktree copy patterns (default `.env*`) and the project's add or replace setting before creation. Only ignored files listed by Git inside the project are eligible. A pattern without a slash matches at any depth. The last matching pattern wins, and `!` excludes a match. Ignored folders that Git reports as directories stay closed. Copies use private permissions, preserve existing files and reject redirected paths. Failures are warnings. Direct RPC callers and adopted worktrees get no copies. Move any ignored files you want to keep before removing a managed tree.
 
 The local host helper `create_for_new_thread` checks for a Git checkout before requesting an optional branch suggestion. It picks a free `werk/` name from the suggestion, message or worktree ID, checking both local and cached origin branches. The caller owns the suggestion and thread assignment.
