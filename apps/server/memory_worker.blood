@@ -1,0 +1,189 @@
+/// Tidying memory and reviewing the threads of a project wait for a model. Two
+/// scoped workers run them, so the poll loop keeps answering every other
+/// request. As in Werk, a run has no time limit and does not end with the
+/// connection that asked for it. It ends when the server stops.
+namespace server
+
+priv const MEMORY_WAIT_MS: u64 = 31_536_000_000
+priv const STOPPED_REVIEW: str = r#"{"candidates":[],"threads":0,"cancelled":true}"#
+
+priv struct MemoryJob {
+    name: str
+    args: str
+    root: str
+    cwd: str
+    account: str
+    bearer_hash: str = ""
+    ticket: str = ""
+}
+
+priv struct MemoryAnswer {
+    ticket: str
+    bearer_hash: str
+    result: str
+}
+
+/// What the poll loop and the workers share. Only the loop opens and closes it.
+priv struct MemoryDesk {
+    open: bool = false
+    stop: bool = false
+    running: u64 = 0
+    waiting: Vec<MemoryJob> = []
+    answers: Vec<MemoryAnswer> = []
+    notices: Vec<Push> = []
+}
+
+priv layer MemoryProgress(desk: std.sync.Mutex<MemoryDesk>, account: str): host.Progress {
+    fn event(json: str) {
+        if bw.text(json, "t") != "push" || bw.text(json, "name") != "projectMemoryDiscoveryProgress" { return }
+        let row = bw.raw(json, "payload").replace("\n", " ").replace("\r", " ")
+        let notice = Push { account: account.clone(), payload: "{\"name\":\"projectMemoryDiscoveryProgress\",\"payload\":$row}" }
+        desk.with { mut board => board.notices.push(notice.clone()) }
+    }
+    fn cancelled() -> bool { desk.with { board => board.stop } }
+}
+
+priv fn memory_job(name: str) -> bool { name == "memoryCleanup" || name == "discoverProjectMemory" }
+
+/// Keep the request open until its run ends.
+priv fn queue_memory(mut state: State, req: Request, wanted: MemoryJob) -> Response needs { std.sys.Random } fails { Problem } {
+    let job = wanted.clone()
+    job.ticket = random_token(32)?
+    job.bearer_hash = req.bearer_hash.clone()
+    let reply = Response { status: 200, deferred: job.ticket.clone(), wait_ms: MEMORY_WAIT_MS }
+    state.memory.push(job)
+    reply
+}
+
+priv fn next_memory_job(bank: ListingBank) -> Option<MemoryJob> {
+    bank.memory.with { mut board =>
+        if board.stop || board.waiting.is_empty() { return .None }
+        let job = board.waiting[0].clone()
+        board.waiting = board.waiting.slice(1, board.waiting.len())
+        board.running += 1
+        .Some(job)
+    }
+}
+
+priv fn memory_open(bank: ListingBank) -> bool { bank.memory.with { board => board.open && !board.stop } }
+
+/// One worker. It waits for the next run until the loop closes the desk.
+priv fn memory_lane(bank: ListingBank) needs { TurnRunner, std.sys.Clock } {
+    while memory_open(bank) {
+        let .Some(job) = next_memory_job(bank) else {
+            std.sys.Clock.sleep(std.time.millis(15))
+            continue
+        }
+        let result = TurnRunner.maintain(job, bank.memory)
+        let answer = MemoryAnswer { ticket: job.ticket.clone(), bearer_hash: job.bearer_hash.clone(), result }
+        bank.memory.with { mut board =>
+            board.running -= 1
+            board.answers.push(answer.clone())
+        }
+    }
+}
+
+priv fn answer_memory(config: Config, mut state: State, mut peers: Vec<Peer>, answer: MemoryAnswer) needs { std.sys.Clock } {
+    for i in 0..peers.len() {
+        if peers[i].closing || peers[i].turn_ticket != answer.ticket { continue }
+        if usable(config, state.registry, answer.bearer_hash).is_none() { peers[i].closing = true; return }
+        let flag = bw.raw(answer.result, "ok")
+        let reply = if bw.valid(answer.result) && (flag == "true" || flag == "false") { json(200, answer.result) }
+            else { http_failure(mut state, server_error(), "POST") }
+        response_ready(mut peers[i], move reply, bw.now(), mut state.notices)
+        return
+    }
+}
+
+priv fn same_review(a: MemoryJob, b: MemoryJob) -> bool {
+    a.name == "discoverProjectMemory" && a.root == b.root && bw.at(a.args, 0) == bw.at(b.args, 0) &&
+        bw.unquote(bw.at(a.args, 1)).trim() == bw.unquote(bw.at(b.args, 1)).trim()
+}
+
+/// A cancel, or a new review of the same project, ends a review that still
+/// waits for a worker. One that runs finds out by itself.
+priv fn take_memory_job(mut board: MemoryDesk, job: MemoryJob) {
+    if job.name != "memoryCleanup" {
+        let kept: Vec<MemoryJob> = []
+        let waiting = board.waiting.clone()
+        for old in waiting {
+            if same_review(old, job) {
+                board.answers.push(MemoryAnswer { ticket: old.ticket.clone(), bearer_hash: old.bearer_hash.clone(), result: bw.ok(STOPPED_REVIEW) })
+            } else { kept.push(old.clone()) }
+        }
+        board.waiting = kept
+    }
+    if memory_job(job.name) { board.waiting.push(job.clone()) }
+}
+
+/// Hand new runs to the workers, and their progress and answers to the clients.
+priv fn exchange_memory(config: Config, mut state: State, mut peers: Vec<Peer>, bank: ListingBank) needs { std.sys.Clock } {
+    if !memory_open(bank) { return }
+    let jobs = std.mem.replace<Vec<MemoryJob>>(mut state.memory, [])
+    for job in jobs {
+        bank.memory.with { mut board => take_memory_job(mut board, job) }
+    }
+    let notices = bank.memory.with { mut board => std.mem.replace<Vec<Push>>(mut board.notices, []) }
+    for notice in notices { state.notices.push(notice.clone()) }
+    let answers = bank.memory.with { mut board => std.mem.replace<Vec<MemoryAnswer>>(mut board.answers, []) }
+    for answer in answers { answer_memory(config, mut state, mut peers, answer) }
+}
+
+/// The workers must not miss a run that arrives as they end, so the check and
+/// the close are one step.
+priv fn memory_finished(bank: ListingBank) -> bool {
+    bank.memory.with { mut board =>
+        if board.running != 0 || !board.waiting.is_empty() || !board.answers.is_empty() || !board.notices.is_empty() { return false }
+        board.open = false
+        true
+    }
+}
+
+/// Serve every other request, a turn and a cloud call included, until no memory
+/// run is left. Returns true when the server must stop.
+priv fn run_memory_jobs(
+    config: Config, mut state: State, listener: std.os.Fd, mut poller: std.sys.Poller,
+    mut sockets: Vec<Option<std.os.Fd>>, mut peers: Vec<Peer>, signals: std.sys.SignalWatcher, bank: ListingBank
+) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, DataIO, std.sys.Random, std.os.Libc,
+    std.sys.Signals, std.tasks.Tasks, Dispatch, OAuthTransport, TurnRunner, cloudproject.Wire, ledger.TelemetryObservers, std.sys.Env
+} fails { std.sys.IoError }
+{
+    bank.memory.with { mut board => board.open = true }
+    exchange_memory(config, mut state, mut peers, bank)
+    let stopped = false
+    let failure: Option<std.sys.IoError> = .None
+    scope {
+        let first = fork { memory_lane(bank) }
+        let second = fork { memory_lane(bank) }
+        while !memory_finished(bank) {
+            let signal = std.sys.Signals.try_recv(signals) catch { e => { failure = .Some(e); .None } }
+            if signal.is_some() { stopped = true }
+            if !stopped && failure.is_none() {
+                poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 15000000) catch { e => { failure = .Some(e) } }
+                report_failures(config, mut state)
+                exchange_terminals(config, mut state, mut peers, bank)
+                exchange_memory(config, mut state, mut peers, bank)
+            }
+            if !stopped && failure.is_none() {
+                if state.active.cloud.is_some() {
+                    stopped = run_queued_cloud(config, mut state, listener, mut poller, mut sockets, mut peers, signals, bank) catch {
+                        e => { failure = .Some(e); true }
+                    }
+                } else if state.active.queued.is_some() {
+                    stopped = run_queued_turn(config, mut state, listener, mut poller, mut sockets, mut peers, signals, bank) catch {
+                        e => { failure = .Some(e); true }
+                    }
+                }
+            }
+            if stopped || failure.is_some() {
+                bank.memory.with { mut board => board.stop = true }
+                break
+            }
+        }
+        first.join_ok()
+        second.join_ok()
+    }
+    if failure is .Some(e) { fail e }
+    stopped
+}
