@@ -21,7 +21,8 @@ test "Verbose health exposes diagnostics only with a valid bearer" {
         }
         let device = bw.text(test_device(config, mut state, "Other client")?, "token")
         let ordinary = serve_fixture(config, mut state, request_wire("GET", "/healthz?verbose=1", device, ""))?
-        assert bw.raw(response_text(ordinary), "memoryMb") == "null" && bw.flag(response_text(ordinary), "ok")
+        assert (bw.raw(response_text(ordinary), "memoryMb") != "null") == (process_memory() != "{}") && bw.flag(response_text(ordinary), "ok")
+        assert bw.raw(response_text(ordinary), "connections") == "null" && bw.raw(response_text(ordinary), "errors") == "null"
         assert response_text(serve_fixture(config, mut state, request_wire("GET","/healthz",TEST_SECRET,""))?) == r#"{"ok":true}"#
     }
 }
@@ -62,7 +63,9 @@ test "Unexpected HTTP failures count once for the operator and retain no request
         let peers: Vec<Peer> = []
         let wire = request_wire("POST", "/api/call?private-request", token, r#"{"name":"getWorkspace","args":[]}"#)
         let failed = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, wire)?
-        assert failed.starts_with("HTTP/1.1 500") && !failed.contains("private") && !failed.contains(token)
+        assert failed.starts_with("HTTP/1.1 500") && !failed.contains("private")
+        // The caller's own session is renewed, and the error text never repeats it.
+        assert !failed.split("\r\n\r\n")[1].contains(token)
         assert !response_text(answer_error(problem(500,"private database failure"))).contains("private")
         let miss = serve_fixture(config, mut state, request_wire("GET","/api/missing",token,""))?
         assert miss.status == 404 && state.http_failures == 1
@@ -111,6 +114,7 @@ test "Operator health counts the connections and live streams the listener reall
             let busy = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, probe)?
             let seen = bw.raw(reply_body(busy), "connections")
             assert bw.num(seen, "open") == 2 && bw.num(seen, "streams") == 1
+            for peer in peers { if peer.stream { assert peer.address == LOCAL_PEER } }
             for key in [token, ""] {
                 let other = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, request_wire("GET", "/healthz?verbose=1", key, ""))?
                 assert !reply_body(other).contains("connections")
@@ -119,5 +123,111 @@ test "Operator health counts the connections and live streams the listener reall
         for _ in 0..3 { poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, 10000000)? }
         let quiet = loopback_exchange(config, mut state, listener, mut poller, mut sockets, mut peers, probe)?
         assert bw.num(bw.raw(reply_body(quiet), "connections"), "streams") == 0
+    }
+}
+
+priv layer CrashingExchange: OAuthTransport {
+    fn exchange(_request: Exchange) -> Upstream fails { Problem } { fail problem(500, "unexpected route crash") }
+}
+
+priv service Captures {
+    fn seen() -> Vec<ledger.TelemetrySample>
+}
+
+priv layer RecordedCaptures: ledger.TelemetryObservers, Captures {
+    let samples: std.sync.Mutex<Vec<ledger.TelemetrySample>> = std.sync.Mutex.new<Vec<ledger.TelemetrySample>>([])
+    fn notify(_name: str, message: ledger.TelemetryNotice) -> bool fails { ledger.TelemetryFault } {
+        if message is .Capture(sample) { samples.with { mut held => held.push(sample.clone()) } }
+        true
+    }
+    fn seen() -> Vec<ledger.TelemetrySample> { samples.with { mut held => held.clone() } }
+}
+
+/// Run the server's own loop until the client has both answers.
+priv fn serve_crash(config: Config, mut state: State, crash: str) -> str needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, DataIO, std.sys.Random, std.os.Libc, std.sys.Signals, std.sys.Signals.TestControl,
+    std.tasks.Tasks, Dispatch, OAuthTransport, TurnRunner, cloudproject.Wire, ledger.TelemetryObservers, std.sys.Env
+} fails { std.sys.IoError, Problem } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let listener = std.sys.Net.listen(address(config), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    register_listener(listener, mut poller)?
+    let sockets = Vec.new_linear<Option<std.os.Fd>>()
+    defer close_peers(move sockets)
+    let peers: Vec<Peer> = []
+    let bank = open_listings()
+    defer close_listings(move bank)
+    let (served, answers) = scope {
+        let client = fork {
+            let result = try {
+                let failed = smoke_http(port, crash.clone(), 500)?
+                // A refusal is an answer, not a crash.
+                let _ = smoke_http(port, request_wire("GET", "/api/me", "", ""), 401)?
+                failed
+            }
+            std.sys.Signals.TestControl.inject(.Term)
+            result
+        }
+        let served = try serve_requests(config, mut state, listener, mut poller, mut sockets, mut peers, signals, bank)
+        (served, client.join_ok())
+    }
+    served?
+    answers?
+}
+
+test "A route crash reaches the telemetry observer once as a handled cloud_http error" {
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch, CrashingExchange, RecordedCaptures,
+        TestProvider, IdleTurns, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Signals.Test, std.sys.Env.Empty } {
+            let config = test_config("google")
+            config.google_id = "client"
+            config.public_url = "https://host.invalid"
+            config.port = 0
+            for on in [true, false] {
+                let state = State { registry: Registry { version: 1, accounts: [], credentials: [] }, telemetry: ledger.TelemetryClient.new([ledger.TelemetryTarget { name: "test" }], on) }
+                let _ = start_login(config, mut state.attempts, "challenge=${s256("v")}", bw.now())?
+                let crash = request_wire("GET", "/auth/google/callback?state=${state.attempts.pending[0].state}&code=x", "", "")
+                assert !serve_crash(config, mut state, crash)?.contains("crash")
+                assert state.failures.is_empty() && state.http_failures == 1
+                let seen = Captures.seen()
+                assert seen.len() == 1 && bw.text(seen[0].error, "message") == "unexpected route crash"
+                assert bw.text(seen[0].properties, "error_source") == "cloud_http" && bw.flag(seen[0].properties, "handled")
+                assert bw.text(seen[0].properties, "method") == "GET" && bw.num(seen[0].properties, "status_code") == 500
+            }
+        }
+    }
+}
+
+test "A failed job is reported, a made-up method is not, and a saved choice applies without a restart" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, RecordedCaptures } {
+        let config = test_config("pairing")
+        let state = State { registry: Registry { version: 1, accounts: [], credentials: [] }, telemetry: ledger.TelemetryClient.new([ledger.TelemetryTarget { name: "test" }], false) }
+        note_failed_reply(mut state, answer_error(server_error()))
+        assert state.http_failures == 1 && state.failures.is_empty()
+        assert ledger.set_telemetry(account_root(config, ""), true)
+        provide { Offline, std.os.Libc, std.sys.Random.Live, EchoDispatch, TestOAuth } {
+            let who = Principal { operator: true }
+            let _ = open_registry(config)?
+            let edit = Request { method: "POST", path: "/api/call", version: "2" }
+            let _ = api_route(config, mut state, edit, who, r#"{"name":"updateSettings","args":[{"telemetryEnabled":true}]}"#, bw.now())?
+        }
+        assert state.telemetry_edited
+        report_failures(config, mut state)
+        note_failed_reply(mut state, answer_error(server_error()))
+        note_failed_reply(mut state, answer_error(problem(409, "Busy")))
+        note_failure(mut state, server_error(), "SECRET-TEXT")
+        report_failures(config, mut state)
+        let seen = Captures.seen()
+        assert seen.len() == 2 && state.http_failures == 3
+        assert bw.text(seen[0].properties, "method") == "POST" && bw.text(seen[1].properties, "method") == "other"
+        assert ledger.set_telemetry(account_root(config, ""), false)
+        state.telemetry_edited = true
+        report_failures(config, mut state)
+        note_failure(mut state, server_error(), "GET")
+        assert state.failures.is_empty()
     }
 }
