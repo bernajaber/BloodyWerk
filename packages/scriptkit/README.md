@@ -71,8 +71,11 @@ Use `state.name` or `state[key]` to save a JSON value for a later invocation
 on the same handle. Assigning `undefined` removes a field. State stays in
 memory and is limited to 256 KiB, 512 fields and 256 bytes per field name.
 Uncaught errors and timeouts discard the invocation's state changes.
-Changing the account root, project directory, thread, policy or review
-flag clears the object. An empty thread ID also clears it on each call.
+Changing the account root, project directory, thread or review flag clears
+the object. An empty thread ID also clears it on each call. A new approval
+policy clears it too, unless the host calls `follow_policy`. That call keeps
+the state, the commands and the background scripts of the session. After
+`ask_host_policy`, each edit and command first asks the host for the policy.
 
 ```text
 body       = statement*
