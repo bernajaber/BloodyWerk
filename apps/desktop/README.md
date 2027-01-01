@@ -139,7 +139,7 @@ On macOS and Linux, a connected window can receive `werk_panes` requests from a 
 
 - Files resolve through the host's workspace lookup. A requested line is highlighted. Unsaved file buffers survive switching views within the running app.
 - Artifacts come from completed versions in the selected conversation. Opening an artifact does not launch an external web page.
-- Browser requests with a URL require approval for that URL and a macOS browser helper.
+- Browser requests with a URL require a macOS browser helper. Under read-only, they also require approval for that URL.
 - A temporary pane normally closes at the end of the turn. Choose **Keep this tab open** to retain it. Editing the file, changing the dock or dragging the divider also retains it.
 - A request can address an existing pane, move an owned terminal tab or split a group. The renderer protects Chat, terminal termination and unsaved file edits. Windows uses manual panes without the model-driven renderer.
 

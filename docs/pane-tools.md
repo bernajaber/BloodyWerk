@@ -24,12 +24,12 @@ Use IDs from the latest **Workspace layout** snapshot. The provider receives a b
 | --- | --- | --- |
 | File | `path`, optional one-based `line` | Opens a displayable local text file or image. The host checks the relative path against the thread checkout at submission and delivery. |
 | Artifact | `group`, optional `version` and zero-based `page` | Opens a captured artifact from this thread. A missing or null version follows the newest. The native viewer shows the full artifact and accepts only the first page. |
-| Browser | Optional HTTP(S) `url` without credentials | Opens a browser tab on macOS. A URL requires explicit interactive approval. |
+| Browser | Optional HTTP(S) `url` without credentials | Opens a browser tab on macOS. Under read-only policy, a URL needs approval. |
 | Mod | `modId`, `artifactId`, optional `title`, `instanceKey` and object `params` | The host verifies a currently active workspace contribution. The native desktop currently rejects mod tabs. |
 
 The native desktop has chat and one workspace pane, with four docking edges. Moving a tab requires `pane`, `split` or both. The host rejects a disallowed split, unknown pane, missing tab or attempt to close chat. A new background thread may open a tab without a prior snapshot. Its request cannot name an unreported pane or tab. An opened tab normally remains after the turn. With `keep_open: false`, the desktop can close a newly opened, untouched tab at turn end.
 
-Closing a terminal is denied under read-only policy. Other policies require explicit interactive approval, and the desktop currently directs the user to close terminals manually. The desktop can also refuse a stale target, dirty file or unsupported action. Opening a URL and closing a terminal use one-use approval cards with the original target. These checks are stricter than upstream's automatic approval defaults. Model-supplied approval flags and the standalone terminal package's environment grant cannot approve a model call.
+Closing a terminal is denied under read-only policy. Ask shows a card, and yolo does not. Auto shows one unless a decision model of the embedding host allows the action. For a bot, its access to the `werk` app decides in place of that model: `ask`, the default, shows a card in auto and yolo too, `auto` shows none and `read` denies. The desktop currently directs the user to close terminals manually. Opening a URL needs a card only under read-only policy. A saved permission answers in place of a card, and a saved denial always wins. Without a person to ask, an action that needs a card does not run. The desktop can also refuse a stale target, dirty file or unsupported action. A card is for one use and holds the original target. These are the rules of upstream. Model-supplied approval flags and the standalone terminal package's environment grant cannot approve a model call.
 
 ## Renderer handoff
 
