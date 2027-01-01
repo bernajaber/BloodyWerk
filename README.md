@@ -47,7 +47,7 @@ The last example needs a running local Ollama server with the selected model. Ch
 **Green fast checks are not a validated release.** They cover Linux only, without release programs. A release needs a green Full validation run for its `v*` tag. [Continuous integration](docs/ci.md) lists what each workflow runs.
 
 - [Upstream tracking](docs/upstream.md) explains the recorded revision, source inventory, API changes, patch review and explicit acceptance.
-- [Behavioral parity](tools/parityreport/README.md) explains the dashboard and regression checks. [Paired trials](tools/pairwerk/README.md) documents isolation and verified reference reuse.
+- [Behavioral parity](tools/parityreport/README.md) explains the dashboard and regression checks. [Paired trials](tools/pairwerk/README.md) documents isolation and verified reference reuse. [Rows without a path to a program](tools/reachcheck/README.md) lists claims that no shipped program supports yet.
 - [Test turnaround](benchmarks/turnaround.md) records the cold and warm measurements and the build queue settings on both Macs.
 - [Apple Silicon launch comparison](benchmarks/macos-66a1e77/README.md) includes six paired rounds, package sizes, raw samples and failed size limits.
 - [Measurement guide](tools/benchwerk/README.md) defines the macOS comparison and raw samples.
