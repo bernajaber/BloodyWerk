@@ -56,8 +56,8 @@ and makes no permanent PATH changes.
   require NTFS support for handle-relative replacement on Windows 10 1709
   or newer. Use an external editor for files with special metadata.
 - Git state, diffs, staging, commits, branches and worktrees work when
-  [Git for Windows](https://gitforwindows.org) is installed in
-  `C:\Program Files\Git`. The preview never runs a `git.exe` from a
+  [Git for Windows](https://gitforwindows.org) is in a folder of `PATH` or
+  in a standard install folder. The preview never runs a `git.exe` from a
   checkout.
 - Rename, deletion, shell commands, terminal tabs, port management, forge
   integration, local MCP command transports,
