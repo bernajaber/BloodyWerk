@@ -182,6 +182,7 @@ BLOODYWERK_OPERATOR_FILE="$BLOODYWERK_TOKEN_FILE" docker compose -f apps/server/
 | `accounts.ts`, `account-gate.ts`, `account-hosts.ts`, `devices.ts`, `device-gate.ts` | `registry.blood` and `routes.blood` select identities, credentials and host roots |
 | `sign-in.ts`, `mcp-oauth-proxy.ts` | `sign_in.blood` and `oauth.blood` implement login and provider exchanges |
 | Authenticated turn extension | `turns.blood` and `turn_worker.blood` call `host.stream_server_turn` and publish progress through SSE |
+| Memory tidying and thread reviews | `memory_worker.blood` runs `host.maintain_memory` beside the poll loop |
 | Managed projects and Daytona | `cloud_policy.blood`, `cloud_projects.blood`, `cloud_registry.blood` and `cloud_worker.blood` use the `cloudproject` package |
 | PostgreSQL and GCS account storage | `backend.blood` delegates to the workspace’s `cloudstore` package |
 | Storage and sync adapters used by `server.ts` | `store.blood`, `sync.blood`, `meta.blood`, `blobs.blood`, `workspace.blood`, `storage.blood`, `scratchpad.blood`, `records.blood`, `thread_log.blood`, `patch.blood`, `search.blood` and `recovery.blood` |
