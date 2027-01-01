@@ -1,0 +1,125 @@
+/// A detached worker checks and stores the package while the app keeps
+/// working. The files below its private folder survive between RPC calls:
+/// the progress it last reported and the one package that is ready.
+namespace platform
+
+@derive(std.Json)
+priv struct StagedUpdate {
+    version: str
+    folder: str
+    package: str
+    size: u64
+    sha256: str
+}
+
+priv fn save_progress(dir: str, state: UpdateProgress) needs { std.sys.Fs } fails { Error } {
+    save_json("$dir/update-progress.json", std.json.encode(state))?
+}
+
+priv fn staged_file(dir: str, staged: StagedUpdate) -> str { "$dir/updates/${staged.folder}/${staged.package}" }
+
+/// Accept only a newer version of this exact package, at the path this file
+/// would have chosen. The digest is checked again before installation.
+priv fn staged_update(dir: str, app: InstalledApp) -> Option<StagedUpdate> needs { std.sys.Fs } {
+    let raw = load_json("$dir/update-ready.json", "", 4096) ?? ""
+    let staged = std.json.decode<StagedUpdate>(raw) ?? return .None
+    if !newer(staged.version, VERSION) || !valid_uuid(staged.folder) || staged.package != app.package ||
+        !sha256_text(staged.sha256) { return .None }
+    let info = std.sys.Fs.lstat(staged_file(dir, staged)) ?? return .None
+    if info.kind != .File || info.nlink != 1 || info.len != staged.size { return .None }
+    .Some(staged)
+}
+
+priv fn staged_payload(dir: str, staged: StagedUpdate) -> UpdatePayload {
+    UpdatePayload {
+        version: staged.version.clone(), downloaded: staged_file(dir, staged)
+        sha256: staged.sha256.clone(), size: staged.size
+    }
+}
+
+/// The published checksum file and GitHub's own digest must both agree with
+/// the bytes on disk. Nothing in the package runs or is unpacked here.
+priv fn download_package(dir: str, release: Release) -> StagedUpdate
+    needs { std.sys.Fs, std.sys.Random, PackageFetch } fails { Error } {
+    let size = release.size ?? fail invalid()
+    if release.package.is_empty() || size == 0 || size > PACKAGE_LIMIT { fail invalid() }
+    let updates = "$dir/updates"
+    ensure_dir(updates)?
+    let folder = new_id()?
+    let path = "$updates/$folder"
+    std.sys.Fs.create_dir_mode(path, 0o700) catch { std.sys.IoError { .. } => fail storage() }
+    errdefer std.sys.Fs.remove_tree(path) ?? ()
+    let sums = "$path/checksums"
+    fetch_asset(release.version, checksum_name(release.package), sums, CHECKSUM_LIMIT)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(sums, CHECKSUM_LIMIT) catch { std.sys.IoError { .. } => fail storage() }
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail problem("Invalid package checksum.") }
+    let expected = listed_digest(text, release.package)
+    if expected.is_empty() || (!release.digest.is_empty() && release.digest != expected) {
+        fail problem("Invalid package checksum.")
+    }
+    let file = "$path/${release.package}"
+    fetch_asset(release.version, release.package, file, size, true)?
+    if file_digest(file, size)? != expected { fail problem("Package checksum mismatch.") }
+    StagedUpdate { version: release.version.clone(), folder, package: release.package.clone(), size, sha256: expected }
+}
+
+/// Keep only the ready package. Names that this worker did not create stay.
+priv fn sweep_updates(dir: str, keep: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("$dir/updates") ?? return
+    for item in entries {
+        if item.kind == .Dir && item.name != keep && valid_uuid(item.name) {
+            std.sys.Fs.remove_tree("$dir/updates/${item.name}") ?? ()
+        }
+    }
+}
+
+priv layer PublishedPackages(dir: str, releases: Vec<Release>): ReleaseProvider
+    needs { std.sys.Fs, std.sys.Random, PackageFetch } {
+    fn list(_feed: str) -> Vec<Release> fails { UpdateIssue } { releases.clone() }
+
+    fn stage(version: str) -> UpdatePayload fails { UpdateIssue } {
+        for release in releases {
+            if release.version != version { continue }
+            let staged = download_package(dir, release) catch { Error { message } => fail UpdateIssue { message } }
+            save_json("$dir/update-ready.json", std.json.encode(staged)) catch { Error { message } => {
+                std.sys.Fs.remove_tree("$dir/updates/${staged.folder}") ?? ()
+                fail UpdateIssue { message }
+            } }
+            sweep_updates(dir, staged.folder)
+            return staged_payload(dir, staged)
+        }
+        fail UpdateIssue { message: "Missing published package and checksum." }
+    }
+
+    fn changed(state: UpdateProgress) { save_progress(dir, state) ?? () }
+}
+
+/// Only one worker transfers at a time. A lock outlives no process, so a
+/// stopped worker cannot leave a download that never ends.
+priv fn stage_checked(dir: str, app: InstalledApp) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PackageFetch } fails { Error } {
+    // A status read holds the lock for an instant. Wait for that one only.
+    let guard = std.sys.Fs.lock_path_within("$dir/update-stage", std.time.millis(500)) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.Lock.release(move guard)
+    let cache = release_cache("$dir/releases.json")
+    let flow = UpdateFlow { policy: app.policy.clone(), cache: cache.clone() }
+    if staged_update(dir, app) is .Some(staged) {
+        flow.ready = .Some(staged_payload(dir, staged))
+        flow.progress = UpdateProgress { status: "ready", next: staged.version, percent: 100 }
+    } else { sweep_updates(dir, "") }
+    provide { PublishedPackages(dir.clone(), cache.releases.clone()) } { check_releases(mut flow, cache.checkedAt) }
+}
+
+priv fn staging(dir: str) -> bool needs { std.sys.Fs } {
+    let slot = std.sys.Fs.try_lock_path("$dir/update-stage") catch { std.sys.IoError { .. } => return false }
+    if move slot is .Some(guard) { std.sys.Fs.Lock.release(move guard); return false }
+    true
+}
+
+priv fn stage_progress(dir: str, app: InstalledApp) -> UpdateProgress needs { std.sys.Fs } {
+    let raw = load_json("$dir/update-progress.json", "", 16384) ?? ""
+    let state = std.json.decode<UpdateProgress>(raw) ?? UpdateProgress {}
+    if state.status == "downloading" && state.percent <= 100 && version_parts(state.next).is_some() && staging(dir) { return state }
+    if staged_update(dir, app) is .Some(staged) { return UpdateProgress { status: "ready", next: staged.version, percent: 100 } }
+    if state.status == "error" { return state }
+    UpdateProgress {}
+}
