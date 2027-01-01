@@ -1,6 +1,6 @@
 # macOS WebKit panel
 
-BloodyWerk uses this optional Apple Silicon helper for thread-owned browser tabs, thumbnails and static project page previews. All source and tests are Blood. The helper uses the system Objective-C runtime, AppKit, Foundation and WebKit, plus the system curl executable for HTTP. Its only package dependencies are the workspace packages `bw` and `platform`.
+BloodyWerk uses this optional Apple Silicon helper for thread-owned browser tabs, thumbnails, static project page previews and windows for interactive pages. All source and tests are Blood. The helper uses the system Objective-C runtime, AppKit, Foundation and WebKit, plus the system curl executable for HTTP. Its only package dependencies are the workspace packages `bw` and `platform`.
 
 ## Build and test
 
@@ -27,6 +27,22 @@ A transfer has a separate 45-second limit. The helper checks the pending WebKit 
 Each loaded tab uses a real WKWebView. Positive bounds request a separate titled NSWindow in screen points, constrained to the visible screen. Null or empty bounds hide it. The desktop and helper are separate processes, so a panel is a companion window. Closing that window leaves the tab available. The desktop can show a hidden tab using its 640-pixel-wide JPEG. A blank, displayed, closed or uncapturable tab returns `null` for a thumbnail. Static HTML previews return a 1280 × 800 JPEG. Both JPEG paths use WKWebView's snapshot API at quality 0.75. Reviewed mod previews use the same offline renderer and return a PNG at the requested width of 420 or 1200 pixels. Other mod widths are refused before a view is created.
 
 The service keeps at most 100 tabs, 100 history entries per tab, 16 MiB of page and address data, four hidden views, eight displayed placements and four concurrent loads. A discarded view can be rebuilt from its in-memory passive document without repeating a request. Closing the last tab or losing the original desktop or shell ends the session. No page or history file is written by the service. WebKit can store its fixed content filter in the helper's private home.
+
+## Interactive pages
+
+`--live` opens one saved page in its own titled window with its scripts running. `--inspect` draws the same page in a borderless window outside every screen, runs Werk's page check for at most fifteen seconds and returns the errors, problems, text and a picture up to 960 pixels wide. These modes share nothing with the static previews and browser tabs, whose JavaScript stays off.
+
+- The host sends one record on standard input: the page's files as the preview service answered them, with their type and policy, and the kit files that are installed. The limits are 50 MiB and 5,000 files for the page and 16 MiB for the kit. A file the preview service refuses, such as one above its own 20 MiB limit, is absent and answers 404.
+- `live_rules.blood` holds every decision as a pure function, tested on all systems. `live_view.blood` only carries the answers to and from WebKit.
+- Each window is a separate process. It takes a lock named after a digest of the page, so a second launch brings the first window forward. It ends when its window closes, WebKit's content process dies or the app that opened it is gone.
+- Before a page loads, the helper opens an inert document under the same rules and asks WebKit whether the origin is opaque, storage and cookies are refused, and peer connections, the clipboard and media devices are missing, also in a new frame. If any answer is wrong, or a required WebKit switch cannot be found, no window opens.
+
+- `execCommand` keeps only the commands that edit the page's own text, and the page's listeners never hear of a copy or a cut. `media-src` admits only the bundle, and a playlist or a movie file that refers to another address is left out of it, because the system's player follows those addresses itself. Werk plays `data:` and `blob:` media.
+- The page's script, drawing and network processes may hold 2 GiB together. Every wait of the helper reads their footprint and ends the page over the limit. The helper also ends the page's process when it closes. That second use is a precaution. On macOS 27 the hostile page test passes without it, because WebKit ends the process by itself.
+
+The guards use nine private WebKit names: `_features`, `_setEnabled:forFeature:`, `_isEnabledForFeature:`, `_setAllowedNetworkHosts:`, `_setDNSPrefetchingEnabled:`, `_dnsPrefetchingEnabled`, `_webProcessIdentifier`, `_gpuProcessIdentifier` and `_networkProcessIdentifier`. Nothing public turns off peer connections, closes the socket that `<link rel=preconnect>` opens or says which processes serve a page. The helper needs the two DNS names only where WebKit does not list that feature. The other seven exist in the WebKit source for macOS 15, the oldest supported system. macOS 27 no longer lists `DNSPrefetchingEnabled` among its features, so there the helper turns it off through the property with that name and reads it back.
+
+The test `WebKit end to end runs a hostile page's scripts…` needs a Mac. It tries each escape from inside a page and checks a loopback listener for connections.
 
 ## Trust boundaries
 
