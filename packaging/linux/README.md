@@ -15,9 +15,15 @@ cd "$name"
 ./bin/BloodyWerk
 ```
 
+The desktop looks for a newer release, checks it against the published
+SHA-256 and replaces this directory when you choose **Restart**. Keep your own
+files elsewhere, because a directory with other entries does not update itself.
+See [Self-update](../../packages/platform/README.md#self-update).
+
 Keep the extracted directory together. The desktop uses its sibling `werk`
 for local requests and finds wgpu-native in `../lib` relative to the executable.
-The terminal helper is `bin/bloodywerk-terminal`. The API server and web UI
+The drawing libraries and the font of agent pages are in `share/bloodywerk/kit`,
+two of them compressed. The terminal helper is `bin/bloodywerk-terminal`. The API server and web UI
 are separate programs. Neither starts automatically. The compiler is only
 needed for source builds.
 
@@ -34,8 +40,8 @@ sudo apt-get install --no-install-recommends \
 ```
 
 Optional features use system tools. These include `bubblewrap` for sandboxed
-commands, `libsecret-tools` with a running Secret Service for credential
-storage, `xdg-utils` for desktop links, `zenity` for supported platform
+commands, `libsecret-tools` with a running Secret Service for connector
+secrets, `xdg-utils` for desktop links, `zenity` for supported platform
 dialogs, `libglib2.0-bin` for trash, `libgdk-pixbuf2.0-bin` for thumbnails,
 `lsof` for port discovery and `sqlite3` for setup databases. A restricted
 kernel or container may prevent Bubblewrap from creating namespaces. Keep
@@ -158,6 +164,14 @@ validates distinct dark and light PNGs rendered without a display. The
 dark image is saved at `build/linux-smoke.png`. Run
 `./scripts/linux/smoke.sh` to exercise `build/bin` directly, or supply an
 extracted archive's `bin` directory as its only argument.
+
+## Page kit provenance
+
+`scripts/page-kit.sh` fetches Mermaid 11.17.2, elkjs 0.12.1 and Inter 5.3.0
+from the npm registry, the versions pinned by Werk's lockfile. It checks each
+archive against the lockfile's SHA-512 and each extracted file against its
+SHA-256, again on every run, and packages the files unchanged. Their licenses
+are in `notices/werk.txt`.
 
 ## Renderer provenance
 
