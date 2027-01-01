@@ -11,7 +11,7 @@ locals {
   use_gcs      = contains(["postgres-gcs", "gcs"], var.storage)
 
   secret_names = toset(concat(
-    ["operator", "tls-cert", "tls-key"],
+    ["operator", "secret-key", "tls-cert", "tls-key"],
     local.google_login ? ["login", "google-client-id", "google-client-secret"] : [],
     var.enable_mcp_oauth ? ["mcp-oauth-clients"] : [],
   ))

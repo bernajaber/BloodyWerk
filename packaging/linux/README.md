@@ -61,10 +61,12 @@ The archive installs nothing automatically.
 UI and server run without a display, Vulkan, Node or a static asset directory.
 For web use alone, install `ca-certificates`, `curl`, `git` and `openssl`.
 
-Run the following once to create two independent keys in a new private
+Run the following once to create three independent keys in a new private
 directory outside any workspace. Keep these files for subsequent starts.
 The API bearer authorizes access to the workspace. Only the separate
-browser key belongs in the sign-in form.
+browser key belongs in the sign-in form. `secret.key` encrypts the
+provider keys and sign-ins that the server saves. With another key, they
+can no longer be opened.
 
 ```sh
 (
@@ -74,19 +76,24 @@ browser key belongs in the sign-in form.
   mkdir "$dir"
   openssl rand -hex 32 > "$dir/operator.token"
   openssl rand -hex 32 > "$dir/browser.key"
+  openssl rand -base64 32 > "$dir/secret.key"
 )
 ```
 
 From the extracted archive, start the API server in one terminal. This
 example uses a new local data directory and the default pairing mode.
 The clean environment keeps other service and provider settings out of
-both processes. No model turns are enabled by these commands.
+both processes. No model turns are enabled by these commands. The server
+does not start without `N8N_WERK_SECRET_KEY`. The inner shell reads it from
+the file, so that the key is not in the arguments of a process.
 
 ```sh
 env -i HOME="$HOME" PATH=/usr/bin:/bin \
   BLOODYWERK_TOKEN_FILE="$HOME/.bloodywerk-service/operator.token" \
   BLOODYWERK_DATA_DIR="$HOME/.bloodywerk-service/state" \
-  ./bin/bloodywerk-server
+  sh -c 'N8N_WERK_SECRET_KEY=$(cat "$HOME/.bloodywerk-service/secret.key") || exit
+    export N8N_WERK_SECRET_KEY
+    exec ./bin/bloodywerk-server'
 ```
 
 From the same archive in a second terminal, start the web UI.
@@ -101,7 +108,7 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin \
 
 Open the printed address (by default `http://127.0.0.1:4318`) locally and
 sign in with the contents of `browser.key`. Keep the token and key private.
-Both files must be regular, single-link files with mode 0400 or 0600. The
+`operator.token` and `browser.key` must be regular, single-link files with mode 0400 or 0600. The
 browser connection uses plain HTTP on loopback. Do not forward the port or
 expose it through a public proxy. Use Ctrl+C in each terminal to stop.
 Signing out ends the browser session and leaves the API bearer valid.

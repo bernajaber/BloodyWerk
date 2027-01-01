@@ -72,17 +72,19 @@ Secret values stay outside Terraform. Put the following files in a private direc
 | File | Content |
 | --- | --- |
 | `operator` | One newly generated random 32-byte bearer as 64 lowercase hex characters |
+| `secret-key` | The base64 of 32 random bytes. It encrypts the secrets that the server saves. Keep it: with another key they can no longer be opened |
 | `tls-cert`, `tls-key` | Full certificate chain and matching unencrypted PEM private key |
 | `login` | Google mode only. An independently generated 64-character hex bearer distinct from the operator |
 | `google-client-id`, `google-client-secret` | Google mode only. Web OAuth client values with the exact `google_oauth_redirect_uri` output registered |
 | `mcp-oauth-clients` | Only with `enable_mcp_oauth = true`. The server's MCP OAuth JSON object |
 
-For example, with `SECRET_DIR` set to that directory, use a private shell without tracing. The no-clobber setting protects existing bearer files. Keep the operator file for secure provisioning. For Google mode run the same generator once for `login`.
+For example, with `SECRET_DIR` set to that directory, use a private shell without tracing. The no-clobber setting protects existing files. Keep the operator file for secure provisioning. For Google mode run the same generator once for `login`.
 
 ```bash
 set -euo pipefail
 umask 077
 (set -C; openssl rand -hex 32 > "${SECRET_DIR:?}/operator")
+(set -C; openssl rand -base64 32 > "$SECRET_DIR/secret-key")
 terraform -chdir=infra/gcp output -json secret_ids |
   jq -r 'to_entries[] | [.key, .value] | @tsv' |
   while IFS=$'\t' read -r name id; do
@@ -90,7 +92,7 @@ terraform -chdir=infra/gcp output -json secret_ids |
   done
 ```
 
-Record the numeric versions returned. Each configured secret must have exactly one pinned version in `secret_versions`. The guest reads them on boot into private tmpfs files. Only the app's files are mounted read-only into the container. The TLS private key stays on the host. Google and MCP client settings enter the runtime environment from those files inside the container. Restrict host, process-inspection and Docker access accordingly.
+Record the numeric versions returned. Each configured secret must have exactly one pinned version in `secret_versions`. The guest reads them on boot into private tmpfs files. Only the app's files are mounted read-only into the container. The TLS private key stays on the host. The key for saved secrets and the Google and MCP client settings enter the runtime environment from those files inside the container. Restrict host, process-inspection and Docker access accordingly.
 
 ### Build and publish
 

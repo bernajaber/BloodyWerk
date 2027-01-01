@@ -5,7 +5,7 @@ variables {
   deploy_server   = true
   public_url      = "https://werk.example.org:8443"
   iap_members     = ["user:alice@example.org"]
-  secret_versions = { operator = 1, tls-cert = 1, tls-key = 1 }
+  secret_versions = { operator = 1, secret-key = 1, tls-cert = 1, tls-key = 1 }
   container_image = "europe-west1-docker.pkg.dev/example-werk-test/bloodywerk/server@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }
 
@@ -65,19 +65,19 @@ run "no_named_operator" {
 
 run "no_private_tls_key" {
   command = plan
-  variables { secret_versions = { operator = 1, tls-cert = 1 } }
+  variables { secret_versions = { operator = 1, secret-key = 1, tls-cert = 1 } }
   expect_failures = [var.secret_versions]
 }
 
 run "no_floating_or_invalid_version" {
   command = plan
-  variables { secret_versions = { operator = 0, tls-cert = 1.5, tls-key = 1 } }
+  variables { secret_versions = { operator = 0, secret-key = 1, tls-cert = 1.5, tls-key = 1 } }
   expect_failures = [var.secret_versions]
 }
 
 run "unused_login_secret_in_pairing_mode" {
   command = plan
-  variables { secret_versions = { operator = 1, tls-cert = 1, tls-key = 1, login = 1 } }
+  variables { secret_versions = { operator = 1, secret-key = 1, tls-cert = 1, tls-key = 1, login = 1 } }
   expect_failures = [var.secret_versions]
 }
 
@@ -97,7 +97,7 @@ run "google_requires_allowlist" {
   command = plan
   variables {
     sign_in         = "google"
-    secret_versions = { operator = 1, tls-cert = 1, tls-key = 1, login = 1, google-client-id = 1, google-client-secret = 1 }
+    secret_versions = { operator = 1, secret-key = 1, tls-cert = 1, tls-key = 1, login = 1, google-client-id = 1, google-client-secret = 1 }
   }
   expect_failures = [var.sign_in]
 }
@@ -108,7 +108,7 @@ run "google_rejects_wildcard_and_multiline_configuration" {
     sign_in         = "google"
     allowed_domains = ["*.example.org"]
     allowed_emails  = ["alice@example.org\nother"]
-    secret_versions = { operator = 1, tls-cert = 1, tls-key = 1, login = 1, google-client-id = 1, google-client-secret = 1 }
+    secret_versions = { operator = 1, secret-key = 1, tls-cert = 1, tls-key = 1, login = 1, google-client-id = 1, google-client-secret = 1 }
   }
   expect_failures = [var.allowed_domains, var.allowed_emails]
 }
@@ -125,7 +125,7 @@ run "postgres_needs_pinned_proxy" {
     sign_in         = "google"
     allowed_domains = ["example.org"]
     storage         = "postgres"
-    secret_versions = { operator = 1, tls-cert = 1, tls-key = 1, login = 1, google-client-id = 1, google-client-secret = 1 }
+    secret_versions = { operator = 1, secret-key = 1, tls-cert = 1, tls-key = 1, login = 1, google-client-id = 1, google-client-secret = 1 }
   }
   expect_failures = [var.sql_proxy_image]
 }
