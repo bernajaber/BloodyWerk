@@ -1,0 +1,198 @@
+/// One command of the agent, from the decision to the result. run_command,
+/// sh() and background jobs all use this path.
+/// Adapted from Werk control/capabilities/tools/run-command.ts (Apache-2.0).
+namespace sandbox
+
+/// Kept in memory to save. Past it, only the start and the end remain.
+priv const KEPT_OUTPUT: u64 = 16777216
+priv const EDGE_OUTPUT: u64 = 32768
+
+priv const DENIED_HINT: str = "[The sandbox may have blocked this: commands can only write inside the workspace and temp folders. If the command needs to write elsewhere (a CLI writing its logs, config or sign-in under your home folder), run it again with outside_sandbox: true and a justification.]"
+priv const DETACH_HINT: str = "[Next time, avoid detaching with nohup or &: sh() automatically keeps long commands running as background jobs, streams their output to the user, and bg.wait(job) / bg.stop(job) manage them without sleep.]"
+
+/// The one decision for a command: the policy, the saved rules and whether
+/// it may leave the isolation. An approval never overrides a denial.
+pub fn agent_review(input: str, ctx: FileContext) -> ReviewPlan {
+    if std.os.windows() { return denied_plan("Shell commands are unavailable on Windows.") }
+    let escalate = if ctx.shell is .Some(shell) { shell.can_escalate() } else { false }
+    // Without isolation there is nothing to leave, so Werk ignores the request.
+    let asked = if ctx.shell.is_some() && !escalate && bw.raw(input, "outside_sandbox") == "true" {
+        bw.put(input, "outside_sandbox", "false")
+    } else { input.clone() }
+    command_review(asked, if ctx.review { "read-only" } else { ctx.policy }, ctx.rules, escalate)
+}
+
+priv struct AgentNote {
+    command: str = ""
+    outside: bool = false
+    isolated: bool = false
+    linux: bool = false
+    /// A single system utility of a private box, with stricter limits.
+    utility: bool = false
+}
+
+priv struct AgentRun {
+    cmd: std.sys.Command
+    note: AgentNote
+    timeout_ms: u64
+}
+
+priv fn within(dir: str, path: str) -> bool { path == dir || dir == "/" || path.starts_with("$dir/") }
+
+/// The folder to allow for a path outside the workspace: the Git repository
+/// it is in, else the folder that holds it. From Werk's local-sandbox.ts.
+priv fn folder_for(real: str, home: str) -> str needs { std.sys.Fs } {
+    let dir = real.clone()
+    loop {
+        let info = std.sys.Fs.stat(dir) catch { std.sys.IoError { .. } => { dir = std.path.parent(dir) ?? "/"; continue } }
+        if !(info.kind is .Dir) { dir = std.path.parent(dir) ?? "/" }
+        break
+    }
+    let at = dir.clone()
+    loop {
+        let up = std.path.parent(at) ?? at.clone()
+        if at == home || up == at || at == "/" { return dir }
+        if std.sys.Fs.exists("$at/.git") ?? false { return at }
+        at = up
+    }
+}
+
+// A link may point elsewhere, so compare the resolved folder.
+priv fn command_folder(base: str, path: str, shell: LocalShell) -> str needs { std.sys.Fs } fails { Refusal } {
+    let home = !shell.home.is_empty() && (path == "~" || path.starts_with("~/"))
+    let real = real_path(if home { "${shell.home}${path[1..]}" } else { joined(base, path) })
+    if left_folder(real, base, shell) is .Some(past) { fail refused(left_message(past, real)) }
+    let allowed = within(base, real)
+    for dir in shell.allowed { if within(dir, real) { allowed = true } }
+    if !allowed { fail refused("Path is outside the workspace: ${clip(path, 256)}") }
+    let info = std.sys.Fs.stat(real) catch { _ => fail refused("Workspace file or directory not found") }
+    if !(info.kind is .Dir) { fail refused("Workspace path contains a link or non-directory") }
+    real
+}
+
+priv fn agent_run(input: str, ctx: FileContext) -> AgentRun needs { std.sys.Fs } fails { std.json.Bad, Refusal } {
+    let plan = agent_review(input, ctx)
+    if plan.decision == "deny" { fail refused(plan.reason) }
+    if plan.decision != "allow" && !ctx.approved { fail refused("Approval required for this tool call") }
+    if ctx.folders.is_some() { fail refused("Only file tools are available in selected folders") }
+    let req = decode("run_command", input)?
+    if req.timeout_ms < 1000 { fail refused("timeout_ms must be at least 1000") }
+    let .Some(shell) = ctx.shell else { fail refused("Commands are unavailable in this session.") }
+    let base = std.sys.Fs.resolve(workspace(ctx.cwd)?) catch { _ => fail refused("Workspace file or directory not found") }
+    let cwd = command_folder(base, req.path, shell)?
+    let outside = bw.flag(plan.action, "outsideSandbox")
+    let cmd = agent_command(req.command, base, cwd, shell, outside)?
+    let isolated = !outside && shell.isolation != .Unisolated
+    AgentRun { cmd, timeout_ms: req.timeout_ms, note: AgentNote {
+        command: req.command.clone(), outside, isolated, linux: isolated && shell.isolation == .Bubblewrap
+    } }
+}
+
+/// Whether the decided command runs without isolation at its own request.
+pub fn leaves_isolation(input: str, ctx: FileContext) -> bool {
+    bw.flag((agent_review(input, ctx)).action, "outsideSandbox")
+}
+
+priv fn detaches(command: str) -> bool {
+    if contains_code(command, "nohup") || contains_code(command, "setsid") { return true }
+    for i in 0..command.len() {
+        if command.byte(i) != '&' { continue }
+        let end = i + 1
+        while end < command.len() && shell_space(command.byte(end)) && command.byte(end) != '\n' { end += 1 }
+        if end == command.len() || command.byte(end) == '\n' || command.byte(end) == ';' { return true }
+        if command[end..].starts_with("disown") { return true }
+    }
+    false
+}
+
+priv fn blocked(note: AgentNote, code: Option<i32>, signal: str, text: str) -> bool {
+    if !note.isolated { return false }
+    if is_sandbox_denied(code, signal, text) { return true }
+    if !note.linux || code == .Some(0) { return false }
+    let lower = std.text.ascii_lower_str(text)
+    lower.contains("permission denied") || lower.contains("eacces") || lower.contains("network is unreachable")
+}
+
+// Only the start and the end decide, as in the output Werk's sandbox keeps.
+priv fn edges(text: str) -> str {
+    if text.len() <= 2 * EDGE_OUTPUT { return text.clone() }
+    let head = text.floor_char_boundary(EDGE_OUTPUT)
+    let tail = text.floor_char_boundary(text.len() - EDGE_OUTPUT)
+    "${text[0..head]}\n${text[tail..text.len()]}"
+}
+
+priv struct AgentResult {
+    text: str
+    code: Option<i32> = .None
+    hints: str = ""
+}
+
+priv fn agent_result(note: AgentNote, move text: str, status: std.sys.Exit, jobs: bool) -> AgentResult {
+    let code: Option<i32> = match status { .Code(value) => .Some(value.to_i32()), _ => .None }
+    let signal = match status {
+        .Signal(number) => if number == 5 { "SIGTRAP" } else if number == 6 { "SIGABRT" } else { "" },
+        _ => "",
+    }
+    let hints = ""
+    if note.linux && code != .Some(0) && text.starts_with("bwrap:") { text = "$LINUX_HELP\n$text" }
+    if blocked(note, code, signal, edges(text)) { hints.push("\n$DENIED_HINT") }
+    if jobs && detaches(note.command) { hints.push("\n$DETACH_HINT") }
+    AgentResult { text: move text, code, hints }
+}
+
+priv fn agent_summary(note: AgentNote, status: str) -> str {
+    let place = if note.outside { " (outside the sandbox)" } else { "" }
+    "`${note.command}`$place → $status"
+}
+
+/// The model's reply to run_command. The exit code of the command is part
+/// of the result, so a failed test run is still a successful call.
+priv fn direct_result(note: AgentNote, move text: str, status: std.sys.Exit, dropped: bool, elapsed_ms: u64,
+    capture_command: bool, jobs: bool) -> str {
+    let result = agent_result(note, move text, status, jobs)
+    let code = if result.code is .Some(value) { "$value" } else { "null" }
+    let ended = "exit code $code"
+    let truncated = dropped || (!capture_command && result.text.len() > MAX_PAGE)
+    let body = if result.text.is_empty() { "(no output)" } else { command_output(result.text, false, capture_command) }
+    let meta = "{\"exitCode\":$code,\"truncated\":$truncated,\"elapsedMs\":$elapsed_ms}"
+    bw.ok(response("$body\n\n[$ended]${result.hints}", agent_summary(note, ended), meta))
+}
+
+/// Clean output for a script, with the exit code as its own field.
+priv fn script_result(note: AgentNote, move text: str, status: std.sys.Exit, dropped: bool, jobs: bool) -> str {
+    let result = agent_result(note, move text, status, jobs)
+    let body = if result.text.is_empty() && !result.hints.is_empty() { "(no output)" } else { result.text.clone() }
+    let (output, clipped) = bounded_script_text("$body${result.hints}")
+    let code = if result.code is .Some(value) { "$value" } else { "null" }
+    let extra = if dropped || clipped { ",\"truncated\":true" } else { "" }
+    bw.ok("{\"ok\":${result.code == .Some(0)},\"exitCode\":$code,\"output\":${bw.q(output)}$extra}")
+}
+
+priv fn stopped_result(note: AgentNote, text: str, status: str, capture_command: bool) -> str {
+    let body = if text.is_empty() { "(no output)" } else { command_output(text, false, capture_command) }
+    bw.ok(response("$body\n\n[$status]", agent_summary(note, status), "{\"ok\":false,\"timedOut\":${status == "timed out"}}"))
+}
+
+/// Run one command to its end for a caller without background jobs.
+priv fn run_agent_command(input: str, ctx: FileContext) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let plan = agent_review(input, ctx)
+    if plan.decision == "deny" { return bw.put(bw.err(plan.reason), "denied", "true") }
+    if plan.decision != "allow" && !ctx.approved {
+        return bw.put(bw.err("Approval required for this tool call"), "denied", "true")
+    }
+    try {
+        let run = agent_run(input, ctx)?
+        let began = std.sys.Clock.now()
+        let process = launch_agent(run, began.saturating_add(run.timeout_ms * 1_000_000))?
+        defer process.close()
+        loop {
+            if std.tasks.scope_cancelled() { return stopped_result(run.note, process.output().0, "stopped", ctx.capture_command) }
+            let elapsed = (std.sys.Clock.now().saturating_sub(began)) / 1_000_000
+            if process.advance(50_000_000, true, elapsed, ctx.capture_command, false) is .Some(reply) { return reply.clone() }
+        }
+    } catch {
+        Refusal { message } => bw.err(message),
+        std.json.Bad { .. } => bw.err("Invalid JSON object or tool argument type"),
+    }
+}
