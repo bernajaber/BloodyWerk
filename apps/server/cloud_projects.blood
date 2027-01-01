@@ -14,33 +14,108 @@ priv fn unknown_machine() -> cloudproject.Error {
     project_failure(403, "CLOUD_DENIED", "Cloud access denied.")
 }
 
-/// Save the allocation before starting or cloning. An interruption leaves a
-/// recoverable owned machine. Never replace a stopped or unreachable box just
-/// because a provider call failed. Backing storage uses its normal CAS check.
-priv fn reserve(mut store: Store, project: str, size: str, sources: Vec<cloudproject.Source>) -> cloudproject.Machine
+/// Publish now, in the middle of an operation. Backing storage uses its
+/// normal CAS check.
+priv fn save_now(mut store: Store) needs { Projects } fails { Problem } {
+    store.revision = publish_store(store)?
+    store.dirty = false
+}
+
+/// Save the intent and its private label before the provider hears of it. An
+/// interruption at any point leaves a record that counts toward the limit and
+/// finds the machine again. Never replace a stopped or unreachable box just
+/// because a provider call failed.
+priv fn reserve(mut store: Store, project: str, size: str, sources: Vec<cloudproject.Source>, bank: ListingBank) -> cloudproject.Machine
     needs { Projects } fails { Problem, cloudproject.Error }
 {
     if store.db.machines.len() >= cloudproject.MAX_MACHINES {
         fail project_failure(429, "CLOUD_LIMIT", "Reset or delete an unused cloud machine before creating another.")
     }
-    let lease = cloudproject.allocate(store.owner, project, size)?
+    let lease = cloudproject.claim(store.owner, project)?
     if store.db.machines.contains(lease.handle) { fail server_error() }
     let machine = cloudproject.Machine { lease, sources: sources.clone() }
+    if !cloudproject.valid_machine(machine, store.owner, machine.lease.handle) { fail bad_request() }
     store.db.machines.insert(machine.lease.handle.clone(), machine.clone())
     machine_changed(mut store, project)?
-    let revision = publish_store(store) catch {
+    save_now(mut store)?
+    remember_use(bank, machine.lease)
+    ask_provider(mut store, mut machine, size)?
+    keep_lease(mut store, machine, bank)?
+    machine
+}
+
+/// The provider can still finish a request for this long after it got no
+/// answer. Until then an empty lookup does not prove that it made nothing.
+priv const ASK_WAIT_MS: u64 = 90000
+
+priv fn unsettled(machine: cloudproject.Machine) -> bool needs { std.sys.Clock } {
+    let now = bw.now()
+    !cloudproject.placed(machine.lease) && machine.asked != 0 && now < machine.asked.saturating_add(ASK_WAIT_MS)
+}
+
+priv fn still_asking() -> cloudproject.Error {
+    project_failure(409, "CLOUD_WAIT", "The last request for a machine got no answer. Wait two minutes, then try again.")
+}
+
+/// Save the time before and after the request, so that an interruption at any
+/// point still makes the next one wait.
+priv fn ask_provider(mut store: Store, mut machine: cloudproject.Machine, size: str) needs { Projects } fails { Problem, cloudproject.Error } {
+    note_asked(mut store, mut machine, bw.now())?
+    machine.lease = cloudproject.allocate(machine.lease, size) catch {
         err => {
-            // This operation alone created the machine. Recheck its private
-            // label before best-effort cleanup on a failed initial publication.
-            cloudproject.destroy(machine.lease) catch {
-                cloudproject.Error { .. } => fail problem(503, "Could not record or remove a new machine. Ask the operator to check the provider before retrying.")
-            }
+            // Any other code means that the provider refused or never heard it.
+            note_asked(mut store, mut machine, if err.code == "CLOUD_PROVIDER" { bw.now() } else { 0 }) ?? ()
             fail err
         }
     }
-    store.revision = revision
-    store.dirty = false
-    machine
+    machine.asked = 0
+}
+
+priv fn note_asked(mut store: Store, mut machine: cloudproject.Machine, at: u64) needs { Projects } fails { Problem } {
+    machine.asked = at
+    store.db.machines.insert(machine.lease.handle.clone(), machine.clone())
+    store.dirty = true
+    save_now(mut store)?
+}
+
+/// Delete a machine and everything under its label. The record of a request
+/// that can still make one stays, so that it is found later.
+priv fn delete_machine(machine: cloudproject.Machine) needs { cloudproject.Lifecycle } fails { cloudproject.Error } {
+    cloudproject.destroy(machine.lease)?
+    if unsettled(machine) { fail still_asking() }
+}
+
+priv fn keep_lease(mut store: Store, machine: cloudproject.Machine, bank: ListingBank) needs { Projects } fails { Problem } {
+    remember_use(bank, machine.lease)
+    store.db.machines.insert(machine.lease.handle.clone(), machine.clone())
+    machine_changed(mut store, machine.lease.project)?
+    save_now(mut store)?
+}
+
+/// A request that got no usable answer can still have made a machine. Look for
+/// its label first and ask for a new one only when the provider has none.
+priv fn settle_lease(mut store: Store, mut machine: cloudproject.Machine, size: str, bank: ListingBank)
+    needs { Projects } fails { Problem, cloudproject.Error }
+{
+    if cloudproject.placed(machine.lease) { return }
+    remember_use(bank, machine.lease)
+    if cloudproject.recover(machine.lease)? is .Some(found) { machine.lease = found }
+    else if unsettled(machine) { fail still_asking() }
+    else { ask_provider(mut store, mut machine, size)? }
+    keep_lease(mut store, machine, bank)?
+}
+
+/// Nobody received the handle of a direct machine whose request failed, so
+/// remove what it left before another one is made.
+priv fn drop_unanswered(mut store: Store) needs { Projects } fails { Problem, cloudproject.Error } {
+    for key in store.db.machines.keys_view().to_vec() {
+        let .Some(machine) = store.db.machines.lookup(key) else { fail corrupt_store() }
+        if machine.lease.project != "" || cloudproject.placed(machine.lease) { continue }
+        delete_machine(machine)?
+        let _ = store.db.machines.remove(key)
+        machine_changed(mut store, "")?
+        save_now(mut store)?
+    }
 }
 
 priv fn mark_ready(mut store: Store, mut machine: cloudproject.Machine) fails { Problem } {
@@ -56,7 +131,8 @@ priv fn direct_call(mut store: Store, job: CloudJob, allow_exec: bool, bank: Lis
 {
     if job.method == "create" {
         let size = cloudproject.create_size(job.args)?
-        let machine = reserve(mut store, "", size, [])?
+        drop_unanswered(mut store)?
+        let machine = reserve(mut store, "", size, [], bank)?
         cloudproject.prepare(machine)?
         mark_ready(mut store, mut machine)?
         return bw.q(machine.lease.handle)
@@ -66,14 +142,28 @@ priv fn direct_call(mut store: Store, job: CloudJob, allow_exec: bool, bank: Lis
         let items: Vec<str> = []
         for key in store.db.machines.keys_view() {
             let .Some(machine) = store.db.machines.get_view(key) else { fail corrupt_store() }
-            if machine.lease.project == "" { items.push(key.clone()) }
+            if (machine.lease.project == "" && cloudproject.placed(machine.lease)) || left_over(store.db, machine) { items.push(key.clone()) }
         }
         return std.json.encode(items)
     }
     let handle = bw.unquote(bw.at(job.args, 0))
     if !cloudproject.valid_handle(handle) { fail unknown_machine() }
     let .Some(machine) = store.db.machines.lookup(handle) else { fail unknown_machine() }
-    if !cloudproject.valid_machine(machine, job.account, handle) || machine.lease.project != "" { fail unknown_machine() }
+    if !cloudproject.valid_machine(machine, job.account, handle) { fail unknown_machine() }
+    if machine.lease.project != "" {
+        if !left_over(store.db, machine) || bw.items(job.args).len() != 1 { fail unknown_machine() }
+        match job.method {
+            "stop" => cloudproject.stop(machine.lease)?
+            "delete" => {
+                delete_machine(machine)?
+                let _ = store.db.machines.remove(handle)
+                machine_changed(mut store, "")?
+            }
+            _ => fail unknown_machine()
+        }
+        forget_use(bank, machine.lease)
+        return "null"
+    }
     if job.method == "openTerminal" {
         if !allow_exec { fail unknown_machine() }
         return open_shell(bank, machine.lease, job.args)?
@@ -90,54 +180,124 @@ priv fn direct_call(mut store: Store, job: CloudJob, allow_exec: bool, bank: Lis
     value
 }
 
-priv fn setup_project(mut store: Store, job: CloudJob, project: str, handle: str, bank: ListingBank)
+priv fn setup_project(mut store: Store, project: str, binding: str, handle: str, bank: ListingBank)
     needs { Projects } fails { Problem, cloudproject.Error }
 {
-    let id = bw.unquote(bw.at(job.args, 0))
-    let binding = job.extra
+    let id = bw.text(project, "id")
+    let size = if bw.raw(project, "machineSize") == "null" { "medium" } else { bw.text(project, "machineSize") }
+    if !cloudproject.size_name(size) { fail bad_request() }
     let machine = if handle != "" {
         let .Some(known) = store.db.machines.lookup(handle) else { fail corrupt_store() }
-        if binding != "null" {
-            let desired = cloudproject.sources(project, binding)?
-            if std.json.encode(desired) != std.json.encode(known.sources) { fail reset_first() }
+        if binding != "null" || !same_sources(known, project) {
+            let desired = wanted_sources(project, binding)?
+            if std.json.encode(desired) != std.json.encode(known.sources) && !cloudproject.replace_sources(mut known, desired) { fail reset_first() }
         }
         known
-    } else {
-        let source = cloudproject.sources(project, binding)?
-        let size = if bw.raw(project, "machineSize") == "null" { "medium" } else { bw.text(project, "machineSize") }
-        reserve(mut store, id, size, source)?
-    }
+    } else { reserve(mut store, id, size, wanted_sources(project, binding)?, bank)? }
+    settle_lease(mut store, mut machine, size, bank)?
     remember_use(bank, machine.lease)
     cloudproject.prepare(machine)?
     mark_ready(mut store, mut machine)?
 }
 
-priv fn managed_call(mut store: Store, job: CloudJob, bank: ListingBank) -> str needs { Projects } fails { Problem, cloudproject.Error } {
-    let id = bw.unquote(bw.at(job.args, 0))
-    if !cloudproject.identifier(id) { fail bad_request() }
+priv fn wanted_sources(project: str, binding: str) -> Vec<cloudproject.Source> fails { cloudproject.Error } {
+    if binding == "null" { cloudproject.default_sources(project)? } else { cloudproject.sources(project, binding)? }
+}
+
+/// The repositories that the project's machine has, or will have.
+priv fn coming_sources(store: Store, project: str) -> Vec<cloudproject.Source> fails { cloudproject.Error } {
+    if store.db.machines.lookup(project_handle(store.db, bw.text(project, "id"))) is .Some(machine) && same_sources(machine, project) {
+        return machine.sources.clone()
+    }
+    cloudproject.default_sources(project)?
+}
+
+/// The operations that make or wake a project's machine on first use. Reads
+/// that Werk answers without one, and edits of a checkout that can only exist
+/// on a machine, never create it.
+priv fn starts_machine(job: CloudJob) -> bool {
+    match job.method {
+        "cloudPreviewUrl" | "listBranches" | "listLocalBranches" | "checkoutLocal" | "createWorktree" | "getWorktreeStatus" |
+        "checkDefaultBranch" | "fetchBranches" | "pullCurrent" | "syncCurrent" | "mergeCurrent" => true
+        _ => false
+    }
+}
+
+priv fn known_project(store: Store, id: str) -> str fails { cloudproject.Error } {
     let .Some(project) = cloud_project(store.db, id) else {
         fail project_failure(404, "CLOUD_PROJECT", "Project not found. Upload the workspace before setting up cloud.")
     }
+    project
+}
+
+/// Make the project's machine, or finish one left half prepared. Callers have
+/// already checked the operator's account list and the account's own switch.
+priv fn ensure_machine(mut store: Store, id: str, bank: ListingBank) needs { Projects } fails { Problem, cloudproject.Error } {
+    let project = known_project(store, id)?
     let handle = project_handle(store.db, id)
-    if job.method == "getWorktreeStatus" && handle == "" && (try cloudproject.scratch_sources(project)).is_ok() &&
-        (bw.at(job.args, 1) == "null" || bw.unquote(bw.at(job.args, 1)) == "cloud") {
-        return cloudproject.scratch_status()
+    if store.db.machines.get_view(handle) is .Some(machine) && machine.ready && same_sources(machine, project) { return }
+    setup_project(mut store, project, "null", handle, bank)?
+}
+
+/// Answer a checkout request, making the project's own checkout on first use.
+/// Check the named thread first, so a wrong request cannot create a machine.
+priv fn checkout_call(mut store: Store, target: CheckoutTarget, job: CloudJob, bank: ListingBank) -> str
+    needs { Projects } fails { Problem, cloudproject.Error }
+{
+    check_thread_target(store, target, job.method)?
+    // Werk warms its file index only for folders on its own computer.
+    if job.method == "warmFileSearch" { return "null" }
+    if target.tree == "" {
+        let known = store.db.machines.lookup(project_handle(store.db, target.project))
+        if known.is_none() || !(known is .Some(machine) && machine.ready) {
+            let project = known_project(store, target.project)?
+            if known.is_none() && job.method == "listDir" && bw.unquote(bw.at(job.args, 0)) == "" {
+                return cloudproject.planned_folders(project)?
+            }
+            let sources = coming_sources(store, project)?
+            if cloudproject.planned_git(sources, job.method) is .Some(answer) { return answer }
+            cloudproject.check_checkout_call(sources, job.method, job.args)?
+        }
+        ensure_machine(mut store, target.project, bank)?
+    }
+    managed_checkout(store, target, job, bank)?
+}
+
+priv fn managed_call(mut store: Store, job: CloudJob, bank: ListingBank) -> str needs { Projects } fails { Problem, cloudproject.Error } {
+    let id = bw.unquote(bw.at(job.args, 0))
+    if !cloudproject.identifier(id) { fail bad_request() }
+    let handle = project_handle(store.db, id)
+    // The machine of a removed project can still be deleted.
+    let project = if job.method == "resetCloud" && handle != "" { "null" } else { known_project(store, id)? }
+    if handle == "" && (bw.at(job.args, 1) == "null" || bw.unquote(bw.at(job.args, 1)) == "cloud") {
+        if job.method == "getWorktreeStatus" { return cloudproject.planned_status(project) }
+        if job.method == "checkDefaultBranch" { return "{\"fetched\":false,\"pulled\":false}" }
     }
     if job.method == "setupCloud" {
-        setup_project(mut store, job, project, handle, bank)?
+        setup_project(mut store, project, job.extra, handle, bank)?
         return "null"
     }
     if job.method == "resetCloud" {
         if handle == "" { return "null" }
         let .Some(machine) = store.db.machines.lookup(handle) else { fail corrupt_store() }
-        cloudproject.destroy(machine.lease)?
+        delete_machine(machine)?
         forget_use(bank, machine.lease)
         let _ = store.db.machines.remove(handle)
         machine_changed(mut store, id)?
         return "null"
     }
+    if starts_machine(job) {
+        cloudproject.check_project_call(coming_sources(store, project)?, job.method, job.args)?
+        ensure_machine(mut store, id, bank)?
+        handle = project_handle(store.db, id)
+    }
     let .Some(machine) = store.db.machines.lookup(handle) else { fail no_machine() }
     if !machine.ready { fail no_machine() }
+    // Record the use before the first provider call. One that fails can still
+    // have woken the machine. These three never contact it.
+    if job.method != "renameWorktree" && job.method != "reorderWorktrees" && job.method != "setCloudSecretFiles" {
+        remember_use(bank, machine.lease)
+    }
     match job.method {
         // Nonempty lists are rejected before queuing. Server hosts exclusively
         // support clearing the selection and never open a client's file path.
@@ -151,9 +311,6 @@ priv fn managed_call(mut store: Store, job: CloudJob, bank: ListingBank) -> str 
     let value = if job.method == "sendWorktreeToCloud" {
         cloudproject.send_worktree(mut machine, job.extra)?
     } else { cloudproject.worktree_call(mut machine, job.method, job.args)? }
-    if job.method != "renameWorktree" && job.method != "reorderWorktrees" && !cloudproject.scratch(machine) {
-        remember_use(bank, machine.lease)
-    }
     if before != std.json.encode(machine.trees) {
         store.db.machines.insert(handle, machine)
         machine_changed(mut store, id)?
@@ -162,6 +319,19 @@ priv fn managed_call(mut store: Store, job: CloudJob, bank: ListingBank) -> str 
         store.dirty = true
     }
     value
+}
+
+priv fn run_call(mut store: Store, config: Config, job: CloudJob, bank: ListingBank) -> str needs { Projects } fails { Problem, cloudproject.Error } {
+    if job.target is .Some(target) { return checkout_call(mut store, target, job, bank)? }
+    if job.direct { return direct_call(mut store, job, config.cloud_exec, bank)? }
+    managed_call(mut store, job, bank)?
+}
+
+/// The machine can exist although the operation failed. Tell the other
+/// clients about what was saved.
+priv fn after_failure(move reply: Response, job: CloudJob, store: Store) -> Response {
+    sync_push(mut reply, job.account, job.origin, store)
+    reply
 }
 
 priv fn project_request(config: Config, job: CloudJob, bank: ListingBank) -> Response needs { Projects } fails { Problem, cloudproject.Error } {
@@ -175,14 +345,14 @@ priv fn project_request(config: Config, job: CloudJob, bank: ListingBank) -> Res
         if !bw.flag(bw.raw(bw.at(job.args, 0), "featureFlags"), "cloud") { retire_shells(bank, job.account) }
         return update_project_access(mut store, job)?
     }
-    if store.db.cloud_paused && ((!job.direct && job.method != "resetCloud") ||
+    if cloud_off(store.db) && ((!job.direct && job.method != "resetCloud") ||
         (job.direct && job.method != "stop" && job.method != "delete" && job.method != "listMachines")) {
-        return cloud_error("CLOUD_PAUSED", "Cloud is off. Enable it in Settings to use this checkout.", 403)
+        return cloud_error("CLOUD_PAUSED", CLOUD_OFF, 403)
     }
-    let value = if job.target is .Some(target) {
-        managed_checkout(store, target, job, bank)?
-    } else if job.direct { direct_call(mut store, job, config.cloud_exec, bank)? }
-    else { managed_call(mut store, job, bank)? }
+    let value = run_call(mut store, config, job, bank) catch {
+        cloudproject.Error { status, code, message } => return after_failure(cloud_error(code, message, status), job, store)
+        Problem { status, message, .. } => return after_failure(answer_error(problem(status, message)), job, store)
+    }
     commit_store(store)?
     let response = json(200, bw.ok(value))
     sync_push(mut response, job.account, job.origin, store)
