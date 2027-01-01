@@ -16,7 +16,7 @@ Setup needs access to the official Blood distribution and locked packages, the p
 
 ## What runs
 
-The current selection has **1407 scenarios in 199 Werk files**. These counts describe the plan. Measurements require a Windows verdict and fresh reference observations.
+The current selection has **1391 scenarios in 198 Werk files**. These counts describe the plan. Measurements require a Windows verdict and fresh reference observations.
 
 | Upstream area | Cases | Checks |
 | --- | ---: | --- |
@@ -24,7 +24,7 @@ The current selection has **1407 scenarios in 199 Werk files**. These counts des
 | Desktop | 142 | Git controls, diff scheduling, guide ordering, navigation, pane layout, tab marks, drafts, quick open, approvals, transcript state and model lists |
 | Host | 34 | Git parsing, thread placement, attention, event projection, simulated prompt suggestions, project membership and GitHub write policy |
 | Telemetry | 6 | Scrubbing synthetic strings and properties |
-| Shared packages | 1146 | The exact cases in [parity/windows.tsv](../parity/windows.tsv), from 156 files of the core, MCP, host and telemetry tests |
+| Shared packages | 1130 | The exact cases in [parity/windows.tsv](../parity/windows.tsv), from 155 files of the core, MCP, host and telemetry tests |
 
 Each row of `parity/windows.tsv` names a Werk test file, its Blood test file and exact Werk lines. Add a case only after it ran and passed on both sides on Windows. A few Werk tests need an earlier test of the same file, so list those together. PairWerk refuses a case without a reviewed pair, a changed Blood file, a stale line, and a Blood test whose own body can return or skip early because of the system. It does not follow helper functions, so check those by hand. These tests use files in their own temporary profile and servers on loopback. Cases that need a child process, a worker, a symbolic link or PostgreSQL cannot run under the permission model and stay out.
 
