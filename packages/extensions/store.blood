@@ -6,7 +6,8 @@ namespace extensions
 @std.Json(rename_all: "camelCase", deny_unknown_fields: true)
 priv struct Record {
     enabled: bool = false,
-    approved: bool = false,
+    // Without a value, a personal mod is approved and a project mod is not.
+    approved: Option<bool> = .None,
     approved_path: str = "",
     approved_hash: str = "",
     review_hash: str = "",
@@ -69,14 +70,19 @@ priv struct Store {
     mods: Map<str, Record> = Map.new(),
     prompts: Vec<Pending> = [],
     imports: Vec<Held> = [],
+    // Mod ID to the secret names that were moved, set, cleared or removed. An
+    // older value for one of them is never used again.
+    @std.Json(omit_empty: true) settled: Map<str, Vec<str>> = Map.new(),
     // The contents of mod-secrets.json: mod ID, then secret name.
     @std.Json(omit_empty: true) secrets: Map<str, Map<str, str>> = Map.new(),
 }
 
 priv const STATE_LIMIT: u64 = 16777216
+// A removed mod settles every name. A secret name cannot have this form.
+priv const ALL_SECRETS: str = "*"
 
 /// The text of mods.json, without the secrets of mod-secrets.json.
-priv fn state_text(store: Store) -> str fails { Problem } {
+priv fn state_text(store: Store) -> str {
     let plain = store.clone()
     plain.secrets = Map.new()
     plain.mods = Map.new()
@@ -86,9 +92,7 @@ priv fn state_text(store: Store) -> str fails { Problem } {
         rec.secrets = Map.new()
         plain.mods.insert(key.clone(), move rec)
     }
-    let raw = std.json.encode(plain)
-    require(raw.len() <= STATE_LIMIT && valid_document(raw), "The extension state exceeds its size or nesting limit.")?
-    raw
+    std.json.encode(plain)
 }
 
 /// The text of mod-secrets.json.
@@ -102,36 +106,34 @@ priv fn secrets_text(store: Store) -> str {
 }
 
 /// Replace a file that only the user can read, as Werk's durable-file.ts.
-priv fn write_private(path: str, text: str, durable: bool) needs { std.sys.Fs } fails { Problem } {
+priv fn write_private(path: str, data: [u8]) needs { std.sys.Fs } fails { Problem } {
     require(!exists(path) || regular(path), "Refusing to replace an unsafe file.")?
     let file = std.sys.AtomicFile.create(path, 0o600) catch { _ => fail Problem { message: "Could not save extension state." } }
-    file.write_all(text) catch {
+    file.write_all(data) catch {
         _ => {
             std.sys.AtomicFile.abort(move file)
             fail Problem { message: "Could not save extension state." }
         }
     }
-    if durable {
-        std.sys.AtomicFile.commit_durable(move file, .Stable) catch { _ => fail Problem { message: "Could not save extension state." } }
-    } else {
-        std.sys.AtomicFile.commit(move file) catch { _ => fail Problem { message: "Could not save extension state." } }
-    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable) catch { _ => fail Problem { message: "Could not save extension state." } }
 }
 
 /// Save both files. The secrets come first, so a secret from an earlier
 /// version is in its new file before mods.json loses it. The caller holds the lock.
 priv fn save_state(dir: str, store: Store) needs { std.sys.Fs } fails { Problem } {
-    let state = state_text(store)?
-    let secrets = secrets_text(store)
+    let state = state_text(store)
+    require(state.len() <= STATE_LIMIT, "The extension state exceeds its size limit.")?
+    let secrets = std.bytes.of_str(secrets_text(store))
     let file = "$dir/mod-secrets.json"
     let present = exists(file)
-    let old = if present { read_text(file, STATE_LIMIT)? } else { "{}" }
+    // The old file can contain bytes that are not text. Keep them for a rollback.
+    let old = if present { read_bytes(file, STATE_LIMIT)? } else { std.bytes.of_str("{}") }
     let changed = old != secrets
-    if changed { write_private(file, secrets, true)? }
-    write_private("$dir/mods.json", state, false) catch {
+    if changed { write_private(file, secrets)? }
+    write_private("$dir/mods.json", std.bytes.of_str(state)) catch {
         err => {
             if changed {
-                if present { let _ = try write_private(file, old, true) }
+                if present { let _ = try write_private(file, old) }
                 else { let _ = try std.sys.Fs.remove(file) }
             }
             fail err
@@ -158,32 +160,64 @@ priv fn mod_secrets(store: Store, item: Mod) -> Map<str, str> {
     store.secrets.get(item.manifest.id) ?? Map.new()
 }
 
+priv fn settled_secret(store: Store, id: str, name: str) -> bool {
+    let .Some(names) = store.settled.get_view(id) else { return false }
+    names.contains(name) || names.contains(ALL_SECRETS)
+}
+
+priv fn settle_secret(mut store: Store, id: str, name: str) {
+    if settled_secret(store, id, name) { return }
+    let names = store.settled.get(id) ?? []
+    names.push(name.clone())
+    store.settled.insert(id.clone(), move names)
+}
+
 /// Move the secrets that an earlier version kept for this installation to its
 /// mod ID. A scan finds a personal mod before a project mod with the same ID,
-/// so its values come first, as in Werk. A later value for a name that is
-/// already there stays in mods.json and is not used.
+/// so its values come first, as in Werk. A later value for a settled name
+/// stays in mods.json and is not used.
 priv fn adopt_secrets(mut store: Store, item: Mod, mut rec: Record) {
     let names: Vec<str> = []
     for name in rec.sealed.keys_view() { names.push(name.clone()) }
     if names.is_empty() { return }
+    let id = item.manifest.id.clone()
     let bucket = mod_secrets(store, item)
     for name in names {
         let .Some(value) = rec.sealed.remove(name) else { continue }
-        if value.starts_with(UNUSED_TAG) { rec.sealed.insert(name.clone(), move value) }
-        else if bucket.contains(name) { rec.sealed.insert(name.clone(), "$UNUSED_TAG$value") }
+        if value.starts_with(UNUSED_TAG) {
+            rec.sealed.insert(name.clone(), move value)
+            continue
+        }
+        if bucket.contains(name) || settled_secret(store, id, name) { rec.sealed.insert(name.clone(), "$UNUSED_TAG$value") }
         else { bucket.insert(name.clone(), "$OLDER_TAG${item.identity}:$value") }
+        settle_secret(mut store, id, name)
     }
-    store.secrets.insert(item.manifest.id.clone(), move bucket)
+    store.secrets.insert(move id, move bucket)
 }
 
-/// Read both files without a change on disk. A damaged file is an error.
+/// The state in this text. None means that Werk sets the file aside.
+priv fn read_state(raw: str) -> Option<Store> fails { Problem } {
+    if raw.is_empty() { return .Some(Store { groups: default_groups() }) }
+    if !bw.valid(raw) || raw.trim() == "null" { return .None }
+    require(bw.num(raw, "version") <= 1, "A later version wrote the extension state.")?
+    let store = parse_store(raw) ?? repaired_store(raw)
+    drop_unsafe_keys(mut store)
+    .Some(move store)
+}
+
+/// Read both files without a change on disk. A file that is not JSON is an error.
 priv fn load_store(dir: str) -> Store needs { std.sys.Fs } fails { Problem } {
     let path = "$dir/mods.json"
     let file = "$dir/mod-secrets.json"
-    let store = if exists(path) { parse_store(read_text(path, STATE_LIMIT)?)? } else { Store { groups: default_groups() } }
+    let store = Store { groups: default_groups() }
+    if exists(path) {
+        let .Some(saved) = read_state(std.text.from_utf8_lossy(read_bytes(path, STATE_LIMIT)?))?
+            else { fail Problem { message: "Extension state is unreadable." } }
+        store = move saved
+    }
     if exists(file) {
-        let raw = read_text(file, STATE_LIMIT)?
-        require(bw.valid(raw), "The mod secrets are unreadable. Refusing to overwrite them.")?
+        let raw = std.text.from_utf8_lossy(read_bytes(file, STATE_LIMIT)?)
+        require(raw.is_empty() || bw.valid(raw), "The mod secrets are unreadable.")?
         store.secrets = parse_secrets(raw)
     }
     store
@@ -232,7 +266,7 @@ priv fn repaired_record(raw: str) -> Record {
     let clean = "{}"
     for key in bw.keys(raw) {
         let value = bw.raw(raw, key)
-        if key == "enabled" || key == "approved" { value = std.json.encode(truthy(value)) }
+        if key == "enabled" || (key == "approved" && value != "null") { value = std.json.encode(truthy(value)) }
         else if key == "enabledWorkspaces" { value = repaired_workspaces(value) }
         else if key == "workspaceSettings" || key == "workspaceStorage" { value = repaired_buckets(value) }
         else if key == "sealed" { value = std.json.encode(text_map(value)) }
@@ -262,6 +296,11 @@ priv fn repaired_store(raw: str) -> Store {
     for key in bw.keys(mods) {
         let entry = bw.raw(mods, key)
         if entry.starts_with("{") { store.mods.insert(key.clone(), repaired_record(entry)) }
+    }
+    let settled = bw.raw(raw, "settled")
+    for id in bw.keys(settled) {
+        let names = std.json.decode<Vec<str>>(bw.raw(settled, id)) catch { _ => continue }
+        store.settled.insert(id.clone(), move names)
     }
     for row in bw.items(bw.raw(raw, "prompts")) {
         let pending = std.json.decode<Pending>(row) catch { _ => continue }
@@ -304,20 +343,14 @@ priv fn open_state(dir: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails 
     let file = "$dir/mod-secrets.json"
     let store = Store { groups: default_groups() }
     if exists(path) {
-        let raw = std.text.from_utf8_lossy(read_bytes(path, STATE_LIMIT)?)
-        if !raw.is_empty() {
-            if bw.valid(raw) && raw.trim() != "null" {
-                require(bw.num(raw, "version") <= 1, "A later version wrote the extension state.")?
-                store = parse_store(raw) ?? repaired_store(raw)
-            } else { set_aside(path)? }
-        }
+        if read_state(std.text.from_utf8_lossy(read_bytes(path, STATE_LIMIT)?))? is .Some(saved) { store = move saved }
+        else { set_aside(path)? }
     }
     if exists(file) {
         let raw = std.text.from_utf8_lossy(read_bytes(file, STATE_LIMIT)?)
         if bw.valid(raw) { store.secrets = parse_secrets(raw) }
         else if !raw.is_empty() { set_aside(file)? }
     }
-    drop_unsafe_keys(mut store)
     store
 }
 
@@ -328,14 +361,15 @@ priv fn record_for(store: Store, item: Mod) -> Record {
 }
 
 priv fn approve(mut rec: Record, item: Mod) {
-    rec.approved = true
+    rec.approved = .Some(true)
     rec.approved_hash = item.review.clone()
     rec.approved_path = item.folder.clone()
 }
 
 priv fn approved(rec: Record, item: Mod) -> bool {
-    rec.approved && item.error.is_empty() && rec.approved_path == item.folder &&
-        (!item.workspace || (rec.approved_hash != "" && rec.approved_hash == item.review))
+    if !item.error.is_empty() { return false }
+    if !item.workspace { return rec.approved ?? true }
+    (rec.approved ?? false) && rec.approved_path == item.folder && rec.approved_hash != "" && rec.approved_hash == item.review
 }
 
 priv fn register(mut store: Store, catalog: Catalog) fails { Problem } {
@@ -351,6 +385,10 @@ priv fn register(mut store: Store, catalog: Catalog) fails { Problem } {
     }
     for item in catalog.mods {
         let .Some(rec) = store.mods.remove(item.identity) else { continue }
+        // An earlier version registered a personal mod with code as off. A
+        // choice of the person changes the version of the record.
+        if !item.workspace && item.error.is_empty() && !item.manifest.host.is_empty() && rec.version == 1 &&
+            rec.stopped.is_none() { rec.enabled = true }
         adopt_secrets(mut store, item, mut rec)
         rec.secrets = mod_secrets(store, item)
         store.mods.insert(item.identity.clone(), move rec)
