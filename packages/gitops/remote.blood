@@ -18,11 +18,11 @@ priv fn push(r: Repo) needs { Disk } fails { Problem } {
         fail problem("Refusing to push through a mirror remote.")
     }
     // A branch tracking the default must be published under its own name, regardless of push.default.
-    let _ = git(r, ["push", "-q", "--no-follow-tags", "-u", remote, "refs/heads/$name:refs/heads/$name"])?
+    let _ = git(with_hooks(r), ["push", "-q", "--no-follow-tags", "-u", remote, "refs/heads/$name:refs/heads/$name"])?
 }
 
 priv fn abort_operation(r: Repo, op: str) needs { GitIO } fails { Problem } {
-    if op == "rebase" || op == "merge" { let _ = git(r, [op.clone(), "--abort"])? }
+    if op == "rebase" || op == "merge" { let _ = git(with_hooks(r), [op.clone(), "--abort"])? }
 }
 
 priv fn pull(r: Repo) needs { Disk, std.sys.Clock } fails { Problem } {
@@ -54,10 +54,17 @@ priv fn pull_current(r: Repo) -> str needs { Disk, std.sys.Clock } fails { Probl
     idle(r)?
     if upstream(r) == "" { fail problem("Local's branch doesn't track a remote branch, so there's nothing to pull.") }
     let old = tip(r, "HEAD")
-    let ok = refs_updated(r, ["pull", "--rebase", "--autostash"])
+    let why = match try update_refs(r, ["pull", "--rebase", "--autostash"]) {
+        .Ok(_) => "",
+        .Err(Problem { message }) => message,
+    }
     let conflicts = conflict_paths(r, r.dir)?
     if !conflicts.is_empty() { return reported("The pull hit conflicts. Resolve them in Local.", "null", [], conflicts, "") }
-    if !ok { return reported("Nothing was pulled.", "null", ["Git pull failed. Check the remote and local changes."], [], "") }
+    if why != "" {
+        // Git's general words say less than these. The words of a hook say more.
+        let note = if why.starts_with("Git pull failed.") { "Git pull failed. Check the remote and local changes." } else { "${leaf(r.dir)}: $why" }
+        return reported(if old == tip(r, "HEAD") { "Nothing was pulled." } else { "Pulled the latest changes." }, "null", [note], [], "")
+    }
     if old == tip(r, "HEAD") { return done("Already up to date.") }
     done("Pulled the latest changes.")
 }
@@ -67,28 +74,61 @@ priv fn fetch_all(r: Repo) -> str needs { GitIO, std.sys.Clock } {
     if refs_updated(r, ["fetch", "-q", "--all", "--prune"]) { "true" } else { "false" }
 }
 
-priv fn check_default(r: Repo, state: str, project: str, force: bool, can_pull: bool, window: FetchWindow) -> str
+/// Fetch the default branch beside other Git work. Only other fetches of the
+/// same repository wait, so a slow remote cannot stop a turn or a commit.
+priv fn fetch_default(r: Repo, state: str, project: str, force: bool, window: FetchWindow) -> bool
     needs { Disk, std.sys.Clock } fails { Problem } {
-    let skipped = "{\"fetched\":false,\"pulled\":false}"
     let def = default_branch(r)
-    if def == "" || !optional(r, ["remote"]).lines().contains("origin") { return skipped }
+    if def == "" || !optional(r, ["remote"]).lines().contains("origin") { return false }
     let key = digest("$project\0${r.dir}")
     let stamp = "$state/fetch/$key.json"
     let last = bw.num(bw.load(stamp, "{}"), "at")
     let now = bw.now()
-    if !force && now >= last && now - last < 300_000 { return skipped }
-    if !refresh_origin(r, window, def) { return skipped }
-    if !bw.save(stamp, "{\"at\":$now}") { fail problem("Fetched the default branch but could not save its refresh time.") }
-    let config = bw.load("$state/options.json", "{}")
-    let pulled = false
-    if can_pull && bw.flag(config, "autoPullDefaultBranch") && branch(r) == def && status(r)?.is_empty() && operation(r)? == "" {
-        let before = tip(r, "HEAD")
-        let remote = tip(r, "refs/remotes/origin/$def")
-        if remote != "" && before != remote && succeeds(r, ["merge", "--ff-only", "--no-overwrite-ignore", remote]) {
-            pulled = before != tip(r, "HEAD")
+    if !force && now >= last && now - last < 300_000 { return false }
+    // Save the time first. A remote that fails must wait as long as one that answers.
+    if !bw.save(stamp, "{\"at\":$now}") { fail problem("Could not save the time of the default branch check.") }
+    let path = "${repo_lock(r, state)?}.fetch"
+    let lock = std.sys.Fs.lock_path(path) catch { std.sys.IoError { .. } => fail problem("Could not lock the repository.") }
+    defer std.sys.Fs.Lock.release(move lock)
+    refresh_origin(r, window, def, true)
+}
+
+/// Fast-forward a clean and idle Local when automatic pulls are on.
+priv fn pull_default(r: Repo, here: Repo, state: str) -> bool needs { Disk, std.sys.Clock } fails { Problem } {
+    if !bw.flag(bw.load("$state/options.json", "{}"), "autoPullDefaultBranch") { return false }
+    let lock = lock_repo(r, state)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if busy(state, here)? != 0 { return false }
+    for job in jobs(state, here)? { if touches_local(job) { return false } }
+    let def = default_branch(r)
+    if def == "" || branch(r) != def || !status(r)?.is_empty() || operation(r)? != "" { return false }
+    let before = tip(r, "HEAD")
+    let remote = tip(r, "refs/remotes/origin/$def")
+    if remote == "" || before == remote || !succeeds(with_hooks(r), ["merge", "--ff-only", "--no-overwrite-ignore", remote]) { return false }
+    before != tip(r, "HEAD")
+}
+
+pub enum DefaultStep { Fetch, Pull }
+
+/// The host runs the two steps of a default branch check apart, because only
+/// the pull may hold the lock that turns and commits wait for.
+pub fn host_check_default(step: DefaultStep, args: str, location: Location) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let done = try {
+        let state = state_folder(location.root)?
+        let here = repo(canonical(location.cwd)?)
+        let slot = request_slot(state, here, "checkDefaultBranch", false)?
+        defer release_slot(move slot)
+        let top = repo_top(here)
+        if top == "" { false }
+        else if step is .Pull { pull_default(repo(top), here, state)? }
+        else {
+            let a = bw.items(args)
+            let main = repo(top)
+            fetch_default(main, state, id(arg(a, 0))?, arg(a, 2) == "true", fetch_window(main, state)?)?
         }
-    }
-    "{\"fetched\":true,\"pulled\":$pulled}"
+    } catch { Problem { message } => return bw.err(message) }
+    bw.ok("$done")
 }
 
 priv fn conflict_paths(r: Repo, primary: str) -> Vec<str> needs { GitIO } fails { Problem } {

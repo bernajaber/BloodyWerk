@@ -120,10 +120,10 @@ try {
                        'saveFile', 'saveFileAsset', 'createEntry', 'searchFiles', 'watchFiles',
                        'listUserEdits', 'attachmentText', 'attachmentImage', 'listProjectArtifacts',
                        'stagePendingPage', 'stagePendingFile', 'readPreview', 'clearPendingPreviews',
-                       'listComments', 'editComments') {
+                       'listComments', 'editComments', 'commitChanges', 'createWorktree', 'listBranches') {
         if ($name -cnotin $methods) { throw "Missing Windows method $name." }
     }
-    foreach ($name in 'deletePath', 'renamePath', 'openTerminalTab', 'terminalWrite', 'commitChanges', 'addCredential') {
+    foreach ($name in 'deletePath', 'renamePath', 'openTerminalTab', 'terminalWrite', 'setGitThreads', 'addCredential') {
         if ($name -cin $methods) { throw "Unexpected Windows method $name." }
     }
     $null = Invoke-WerkRpc updateSettings @(@{ policy = 'ask' })

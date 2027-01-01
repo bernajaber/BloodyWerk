@@ -27,8 +27,8 @@ priv fn commit_all(r: Repo, name: str, project: Repo) needs { GitIO } fails { Pr
         if !succeeds(repo("$top/${change.path}"), ["rev-parse", "--resolve-git-dir", ".git"]) { continue }
         if !git(repo(top), ["ls-files", "--stage", "-z", "--", change.path.clone()])?.starts_with("160000 ") { fail separate_repository(change.path) }
     }
-    let _ = git(r, ["add", "--all"])?
-    commit(r, "Work in progress on $name")?
+    let _ = git(with_hooks(r), ["add", "--all"])?
+    commit_whole(r, "Work in progress on $name")?
 }
 
 // Stashes are shared across linked checkouts. Identify our own entry by commit ID, not a remembered position.
@@ -38,27 +38,46 @@ priv fn save_changes(r: Repo, label: str = "") -> str needs { GitIO, std.sys.Ran
     let before = tip(r, "refs/stash")
     let marker = "gitops-${fresh_id()?}"
     if !label.is_empty() { marker = "$label $marker" }
-    let _ = git(r, ["stash", "push", "--quiet", "--include-untracked", "-m", marker.clone()])?
+    let pushed = try git(with_hooks(r), ["stash", "push", "--quiet", "--include-untracked", "-m", marker.clone()])
     let saved = tip(r, "refs/stash")
-    if saved == "" || saved == before || !optional(r, ["log", "-1", "--format=%s", saved.clone()]).ends_with(marker) {
-        fail problem("Git could not identify the saved changes. Check git stash list before continuing.")
+    let ours = saved != "" && saved != before && optional(r, ["log", "-1", "--format=%s", saved.clone()]).ends_with(marker)
+    if pushed is .Err(Problem { message }) {
+        if saved == before { fail problem(message) }
+        if !ours { fail problem("$message Check git stash list for $marker before continuing.") }
+        fail stopped_stash(r, cache, message, saved)
     }
-    if change_counts(r, cache)?.changed != 0 {
+    if !ours { fail problem("Git could not identify the saved changes. Check git stash list for $marker before continuing.") }
+    let left = change_counts(r, cache) catch { Problem { message } => fail problem("$message ${stashed_note(saved)}") }
+    if left.changed != 0 {
         fail problem("The checkout is still dirty. The saved changes are in git stash list at $saved.")
     }
     saved
 }
 
+// Git can be stopped after it wrote the stash and cleaned the checkout. The
+// work is then only in the stash, so put it back or say where it is. A checkout
+// that is not clean can have part of it, and applying the rest is not safe.
+priv fn stopped_stash(r: Repo, cache: bool, message: str, saved: str) -> Problem needs { GitIO } {
+    let left = change_counts(r, cache) catch { Problem { .. } => return problem("$message ${stashed_note(saved)}") }
+    if left.changed != 0 { return problem("$message ${stashed_note(saved)}") }
+    let notes = restore_changes(r, saved)
+    if notes.is_empty() { problem("$message The uncommitted work was put back.") } else { problem("$message ${notes[0]}") }
+}
+
+priv fn stashed_note(saved: str) -> str {
+    if saved == "" { "" } else { "The uncommitted work is in git stash list at $saved. Check the checkout before you apply it." }
+}
+
 priv fn restore_changes(r: Repo, sha: str) -> Vec<str> needs { GitIO } {
     if sha == "" { return [] }
-    if !succeeds(r, ["stash", "apply", "--index", sha.clone()]) {
+    if !succeeds(with_hooks(r), ["stash", "apply", "--index", sha.clone()]) {
         return ["The changes did not apply cleanly. Git kept them in the stash list at $sha."]
     }
     let entries = optional(r, ["stash", "list", "--format=%H"]).lines()
     for i in 0..entries.len() {
         if entries[i] != sha { continue }
         let item = "stash@{$i}"
-        if tip(r, item) == sha && succeeds(r, ["stash", "drop", "-q", item]) { return [] }
+        if tip(r, item) == sha && succeeds(with_hooks(r), ["stash", "drop", "-q", item]) { return [] }
         return ["The changes were restored. Git also kept the stash at $sha."]
     }
     []
@@ -69,7 +88,7 @@ priv fn integrate(r: Repo, sha: str, strategy: str) -> Vec<str> needs { Disk } f
     let args: Vec<str> = if strategy == "rebase" {
         ["rebase", "--no-autostash", sha.clone()]
     } else { ["merge", "--no-autostash", "--no-edit", "--no-overwrite-ignore", sha.clone()] }
-    let _ = git(r, args) catch {
+    let _ = git(with_hooks(r), args) catch {
         e => {
             let files = unresolved(r)?
             if !files.is_empty() { return files }
@@ -198,13 +217,14 @@ priv fn sync_worktree(here: Repo, state: str, job: Job) -> SyncReport needs { Ac
     let saved = if dirty && !commit_first { save_changes(r)? } else { "" }
     let files = integrate(r, base_sha, strategy) catch {
         e => {
+            if arrived(r, head, base_sha) { e = problem("$name has the changes of $base, but Git did not finish. ${e.message}") }
             let warnings = restore_changes(r, saved)
             if !warnings.is_empty() { fail problem("${e.message} ${warnings[0]}") }
             fail e
         }
     }
     if !files.is_empty() && saved != "" {
-        abort_operation(r, strategy)?
+        abort_operation(r, strategy) catch { e => fail problem("${e.message} ${stashed_note(saved)}") }
         let warnings = restore_changes(r, saved)
         if !warnings.is_empty() { fail problem(warnings[0]) }
         let paths = std.text.join(files, ", ")
@@ -277,6 +297,12 @@ priv fn merge_branch(here: Repo, state: str, job: Job, hosted: bool) -> str need
             integrate(main, incoming, "merge")?
         } catch {
             e => {
+                if branch(main) == target && arrived(main, target_tip, incoming) {
+                    let notes: Vec<str> = [e.message.clone()]
+                    for note in restore_changes(main, saved) { notes.push(note.clone()) }
+                    let kept = if worktree { " The worktree was left open." } else { "" }
+                    return reported("Merged $name into $target, but Git did not finish.$kept", "null", notes, conflict_paths(main, main.dir)?, "")
+                }
                 let backup = MergeBackup { previous: was, head, target, incoming, saved, label }
                 fail recover_merge(main, backup, e)
             }
@@ -330,23 +356,26 @@ priv fn swap(here: Repo, state: str, project: str, uid: str) -> str needs { Acce
     let wt_save = save_changes(wt) catch {
         e => {
             let issue = restore_changes(main, local_save)
-            if !issue.is_empty() { fail problem(issue[0]) }
+            if !issue.is_empty() { fail problem("${e.message} ${issue[0]}") }
             fail e
         }
     }
     try {
-        let _ = git(wt, ["switch", "-q", "--detach"])?
+        let _ = git(with_hooks(wt), ["switch", "-q", "--detach"])?
         switch_branch(main, incoming)?
         switch_branch(wt, outgoing)?
     } catch {
         e => {
-            if branch(wt) == outgoing { let _ = succeeds(wt, ["switch", "-q", "--detach"]) }
+            if branch(wt) == outgoing { let _ = succeeds(with_hooks(wt), ["switch", "-q", "--detach"]) }
             if !back_to(main, outgoing, "") || !back_to(wt, incoming, "") {
-                fail problem("Could not restore both branches. Check the checkouts and git stash list before continuing.")
+                let kept: Vec<str> = []
+                for sha in [local_save, wt_save] { if sha != "" { kept.push(stashed_note(sha)) } }
+                fail problem("Could not restore both branches. Check the checkouts before continuing. ${std.text.join(kept, " ")}".trim())
             }
             let a = restore_changes(main, local_save)
             let b = restore_changes(wt, wt_save)
-            if !a.is_empty() || !b.is_empty() { fail problem("The swap failed. Check both checkouts and git stash list.") }
+            for note in b { a.push(note.clone()) }
+            if !a.is_empty() { fail problem("The swap failed. ${e.message} ${std.text.join(a, " ")}") }
             fail e
         }
     }

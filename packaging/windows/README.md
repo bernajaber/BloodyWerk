@@ -55,8 +55,12 @@ and makes no permanent PATH changes.
   the same folder. A failed check leaves the file untouched. File saves
   require NTFS support for handle-relative replacement on Windows 10 1709
   or newer. Use an external editor for files with special metadata.
-- Rename, deletion, shell commands, terminal tabs, port management, Git
-  worktrees and commits, forge integration, local MCP command transports,
+- Git state, diffs, staging, commits, branches and worktrees work when
+  [Git for Windows](https://gitforwindows.org) is in a folder of `PATH` or
+  in a standard install folder. The preview never runs a `git.exe` from a
+  checkout.
+- Rename, deletion, shell commands, terminal tabs, port management, forge
+  integration, local MCP command transports,
   imports, session bundle export, and Unix platform helpers are unavailable.
   Approval cannot enable an unsupported command.
 - Use local drive paths and ordinary filenames. UNC and device paths, NTFS
