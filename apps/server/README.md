@@ -27,7 +27,7 @@ The package declares `ffi: Ffi {}` and grants its `host` and `files` dependencie
 
 ## Start on loopback
 
-Use a new private service directory and a high-entropy bearer. The example creates the token once and avoids printing it or passing it on a command line. Run the server in the foreground.
+Use a new private service directory and a high-entropy bearer. Always set `BLOODYWERK_DATA_DIR`. Without it the server uses the folder of an original Werk server. The example creates the token once and avoids printing it or passing it on a command line. Run the server in the foreground.
 
 ```sh
 umask 077

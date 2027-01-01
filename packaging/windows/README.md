@@ -25,9 +25,13 @@ $name = 'BloodyWerk-windows-x86_64'
 $expected = ((Get-Content "$name.zip.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash "$name.zip" -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
 Expand-Archive -LiteralPath "$name.zip" -DestinationPath .
+$env:BLOODYWERK_HOME = Join-Path ([IO.Path]::GetTempPath()) "bloodywerk-$([guid]::NewGuid())"
 & ".\$name\bin\werk.exe" rpc methods
 & ".\$name\bin\BloodyWerk.exe"
 ```
+
+`BLOODYWERK_HOME` gives this session a temporary data folder. Remove the
+variable to use `.bloodywerk` in your user folder.
 
 Open a folder on a local NTFS drive, or pass `--project 'C:\Work\Example'`.
 If the graphics driver is unavailable, set `$env:BLOOD_UI_FORCE_WARP = '1'`
