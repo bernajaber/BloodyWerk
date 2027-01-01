@@ -206,9 +206,20 @@ try {
     }
     $page = Invoke-WerkRpc stagePendingPage @('<p>Résumé</p>')
     $snapshot = Invoke-WerkRpc readPreview @($page)
-    if ($snapshot.status -ne 200 -or !$snapshot.headers['content-security-policy'].Contains('sandbox') -or
-        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($snapshot.body['$bytes'])) -cne '<p>Résumé</p>') {
-        throw 'Staged HTML lost its content or sandbox policy.'
+    if ($snapshot.status -ne 200 -or !$snapshot.headers['content-security-policy'].Contains('sandbox')) {
+        throw 'Staged HTML lost its sandbox policy.'
+    }
+    # A served page starts with the preview script. The header gives its byte
+    # range, end exclusive. Every other byte must be the page's own.
+    $bytes = [Convert]::FromBase64String($snapshot.body['$bytes'])
+    if ($snapshot.headers['x-preview-added'] -cnotmatch '^0-([1-9]\d{0,6})$' -or [int]$Matches[1] -gt $bytes.Length) {
+        throw 'Staged HTML has no valid range for the preview script.'
+    }
+    $added = [int]$Matches[1]
+    $script = [Text.Encoding]::UTF8.GetString($bytes, 0, $added)
+    if (!$script.StartsWith('<script>', 'Ordinal') -or !$script.EndsWith('</script>', 'Ordinal') -or
+        [Text.Encoding]::UTF8.GetString($bytes, $added, $bytes.Length - $added) -cne '<p>Résumé</p>') {
+        throw 'Staged HTML lost its content.'
     }
     $null = Invoke-WerkRpc clearPendingPreviews
     if ((Invoke-WerkRpc readPreview @($page)).status -ne 404) { throw 'An expired preview was still readable.' }

@@ -39,6 +39,8 @@ The reviewed host database tests create their own PostgreSQL cluster from the pi
 
 The archive deletion fixture checks asynchronous cleanup after a fixed 100 ms. A late cleanup is a failed reference run. Keep that result out of the cache and investigate the timing separately.
 
+Werk removes the Git refs of squashed turns in the background. `packages/host/test/thread-snapshots.test.ts` lists these refs immediately, so the removal and the list can race. For this file only, the launcher makes the list wait for the removals that already started. The test and its assertions do not change. If a removal fails, the test fails.
+
 ## Runner interface
 
 These are internal commands for the trusted parity launcher. Use a new, private, canonical scratch directory (mode `0700`) for each run. Write the plan and runtime metadata before executing either test engine. Raw TAP, exit files and native verdicts that predate selection cannot establish a new measurement.
