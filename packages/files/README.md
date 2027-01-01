@@ -66,6 +66,7 @@ The desktop confirms single-pin status, delete and sent operations with an optio
 
 The host owns the event loop. These additional methods use the same envelope and positional arrays as the upstream invokes.
 
+- `folder_observer()` keeps folders open for a long-lived host. `observe_folders` accepts several roots and skips a missing one. `observer_changes` collects changed folders for 100 milliseconds and spaces checkout changes as Werk does. A released folder stays open for ten seconds. `host.live_watch` drives two observers for the desktop's `werk --desktop-watch` child.
 - `pollFiles([])` compares the watched checkout with its last snapshot. Forward `{dirs:[...]}` or `{failed:true}` as `filesChanged`. A null result means no notification. Polling coalesces changes, skips known build outputs and cannot report a transient change that leaves identical state between polls. A missing watch root or changed checkout disables that watch.
 - `pollFind([])` drains up to 128 queued `{name,value}` pairs. Forward `findShow`, `findResult` and `findEditor` to the renderer. Route `findPage` to the active document or browser named by `target`. It carries a request `id` and one of `{type:"search",query,matchCase}`, `{type:"step",forward}` or `{type:"close",keepSelection}`. The document or editor performs the actual search, highlighting and focus management.
 - `findPageResult([id,active,matches])` reports a document result. Replies from superseded requests are ignored. Editor results use the upstream `findEditorResult`.

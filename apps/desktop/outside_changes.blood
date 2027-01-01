@@ -1,0 +1,270 @@
+/// Changes that a terminal, an editor or another copy of the app makes. The
+/// host watches the folders for this window and pushes what changed, as in
+/// Werk. See outside_watch.blood for the worker. Without that watch the window
+/// looks at the listed folder itself, like Werk's project tree.
+namespace desktop
+
+priv const OUTSIDE_LOOK: u64 = 1_000
+priv const OUTSIDE_PULSE: u64 = 200
+// Werk reads an unwatched tree every 4 seconds. It also asks Git once a
+// minute for anything that the checkout watch missed.
+priv const FOLDER_POLL: u64 = 4_000
+priv const CHECKOUT_SAFETY: u64 = 60_000
+
+priv struct FolderLook {
+    key: str
+    stamp: str
+}
+
+priv struct OutsideChanges {
+    look_at: u64 = 0
+    shown: bool = false
+    settings: Option<str> = .None
+    // The watcher of this window, and the JSON lines that it must still get.
+    enabled: bool = false
+    live: bool = false
+    retry_at: u64 = 0
+    idle_at: u64 = 0
+    calls: Vec<str> = []
+    serial: u64 = 0
+    // The watched project folder. An event names the call that it belongs to.
+    tree: str = ""
+    tree_call: u64 = 0
+    tree_ready: bool = false
+    tree_check: bool = false
+    dirs: Vec<str> = []
+    folders: Vec<FolderLook> = []
+    poll_at: u64 = 0
+    // The watched checkout.
+    checkout: str = ""
+    checkout_call: u64 = 0
+    moved: bool = false
+    refresh_at: u64 = 0
+    returned: bool = false
+}
+
+/// The listing shows only names and kinds. Each change to one of them also
+/// changes the folder's own times.
+priv fn folder_look(path: str) -> str needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return "missing"
+    if !(info.kind is .Dir) { return "missing" }
+    "${info.dev}/${info.inode}/${info.inode_hi}/${info.modified.ns}/${info.changed.ns}"
+}
+
+priv fn listed_folder(body: State) -> str {
+    if body.page != .Files || body.cwd.is_empty() || body.directory.is_empty() || !body.path.is_empty() ||
+        !body.artifact_group.is_empty() || !body.panes.comparison.key.is_empty() { return "" }
+    let root = root_directory(body)
+    if body.directory == root { return body.cwd.clone() }
+    let below = std.text.strip_prefix(body.directory, "$root/") ?? return ""
+    if below.split("/").contains("..") { return "" }
+    std.path.join(body.cwd, below)
+}
+
+priv fn listed_changes(body: State) -> bool {
+    body.page == .Changes && body.git.page == .Files && !body.cwd.is_empty()
+}
+
+/// A model turn has its own worker. It must not stop these reads, because the
+/// agent is often what changes the checkout.
+priv fn outside_idle(s: State) -> bool {
+    let turn: u64 = if s.running { 1 } else { 0 }
+    !s.loading && !s.busy && !s.resolving && s.dialog == .Closed && s.queue.is_empty() && s.pending <= turn
+}
+
+/// The reply goes to the pane that asked, also when another one has focus.
+priv fn outside_queue(mut s: State, token: u64, purpose: Purpose, method: str, args: str, context: str = "") {
+    s.queue.push(Request {
+        purpose, method: method.clone(), args: args.clone(), cwd: s.cwd.clone(), context: context.clone()
+        revision: s.revision, run: s.run_number, optional: true, pane: token
+    })
+}
+
+/// The folders that this window lists now, with the pane of each.
+priv fn listed_folders(s: State) -> Vec<(u64, str, str)> {
+    let wanted: Vec<(u64, str, str)> = []
+    let path = listed_folder(s)
+    if !path.is_empty() { wanted.push((s.panes.token, path, s.directory.clone())) }
+    for body in s.pane_views {
+        let path = listed_folder(body)
+        if !path.is_empty() && body.cwd == s.cwd && body.revision == s.revision {
+            wanted.push((body.panes.token, path, body.directory.clone()))
+        }
+    }
+    wanted
+}
+
+priv fn folders_tick(mut s: State) -> bool needs { std.sys.Fs } {
+    let looks: Vec<FolderLook> = []
+    let changed = false
+    let ready = outside_idle(s)
+    for (token, path, directory) in listed_folders(s) {
+        let key = "$token:$path"
+        let now = folder_look(path)
+        let prior = for look in s.outside.folders { if look.key == key { break look.stamp.clone() } } else { now.clone() }
+        if prior != now {
+            // A change waits behind an open dialog or a running request.
+            if ready {
+                outside_queue(mut s, token, .Directory, "listDir", "[${bw.q(directory)}]", directory)
+                changed = true
+            } else { now = prior }
+        }
+        looks.push(FolderLook { key, stamp: now })
+    }
+    s.outside.folders = looks
+    changed
+}
+
+priv fn outside_call(mut s: State, method: str, args: str) -> u64 {
+    s.outside.serial += 1
+    let id = s.outside.serial
+    s.outside.calls.push("{\"id\":$id,\"cwd\":${bw.q(s.cwd)},\"method\":${bw.q(method)},\"args\":$args}")
+    id
+}
+
+priv fn page_open(s: State, page: Page) -> bool {
+    if s.page == page && !s.cwd.is_empty() { return true }
+    for body in s.pane_views { if body.page == page && !body.cwd.is_empty() && body.cwd == s.cwd { return true } }
+    false
+}
+
+/// Werk watches the project while its tree is loaded, also in a hidden
+/// window. Only the folders that are listed are read again.
+priv fn tree_tick(mut s: State, shown: bool) -> bool needs { std.sys.Fs } {
+    let open = page_open(s, .Files)
+    let root = root_directory(s)
+    let key = if open && s.outside.live && !root.is_empty() { s.cwd.clone() } else { "" }
+    if s.outside.tree != key {
+        s.outside.tree = key.clone()
+        s.outside.tree_ready = false
+        s.outside.dirs.clear()
+        if key.is_empty() {
+            if s.outside.live { let _ = outside_call(mut s, "unwatchFiles", "[]") }
+            s.outside.tree_call = 0
+        } else {
+            let id = outside_call(mut s, "watchFiles", "[${bw.q(root)}]")
+            s.outside.tree_call = id
+        }
+    }
+    if !open {
+        s.outside.folders.clear()
+        s.outside.poll_at = 0
+        s.outside.tree_check = false
+        return false
+    }
+    if s.outside.tree_check && outside_idle(s) {
+        // Catch a change from before the watch was ready.
+        s.outside.tree_check = false
+        if folders_tick(mut s) { s.outside.dirs.clear(); return true }
+    }
+    if !s.outside.tree_ready {
+        // Stamps stay as they were while hidden, so that a return sees a change.
+        if !shown || s.now < s.outside.poll_at { return false }
+        s.outside.poll_at = s.now + FOLDER_POLL
+        return folders_tick(mut s)
+    }
+    if s.outside.dirs.is_empty() || !outside_idle(s) { return false }
+    let changed = false
+    for (token, _, directory) in listed_folders(s) {
+        if !s.outside.dirs.contains(directory) { continue }
+        outside_queue(mut s, token, .Directory, "listDir", "[${bw.q(directory)}]", directory)
+        changed = true
+    }
+    s.outside.dirs.clear()
+    changed
+}
+
+priv fn checkout_refresh(mut s: State) -> bool {
+    let tokens: Vec<u64> = []
+    if listed_changes(s) { tokens.push(s.panes.token) }
+    for body in s.pane_views {
+        if listed_changes(body) && body.cwd == s.cwd && body.revision == s.revision { tokens.push(body.panes.token) }
+    }
+    let args = "[${place(s)},[]]"
+    for token in tokens {
+        outside_queue(mut s, token, .Git, "getUnstagedChanges", args)
+        outside_queue(mut s, token, .Git, "getStagedChanges", args)
+    }
+    s.outside.refresh_at = s.now + CHECKOUT_SAFETY
+    !tokens.is_empty()
+}
+
+/// The checkout is watched only while the window shows its changes. A return
+/// starts the watch again and reads everything that it missed.
+priv fn checkout_tick(mut s: State) -> bool {
+    let wanted = listed_changes(s)
+    for body in s.pane_views { if listed_changes(body) && body.cwd == s.cwd { wanted = true } }
+    if !s.outside.shown || !wanted {
+        if s.outside.checkout_call != 0 { let _ = outside_call(mut s, "unwatchCheckout", "[]") }
+        s.outside.checkout = ""
+        s.outside.checkout_call = 0
+        s.outside.moved = false
+        s.outside.returned = s.outside.returned && wanted
+        return false
+    }
+    let args = "[${place(s)}]"
+    let key = "${s.cwd}:$args"
+    if s.outside.checkout != key {
+        s.outside.checkout = key
+        let id = if s.outside.live { outside_call(mut s, "watchCheckout", args) } else { 0u64 }
+        s.outside.checkout_call = id
+        // With a watch, its first answer causes the same read.
+        let returned = std.mem.replace<bool>(mut s.outside.returned, false)
+        s.outside.moved = returned && !s.outside.live
+        s.outside.refresh_at = s.now + CHECKOUT_SAFETY
+    }
+    if !outside_idle(s) || (!s.outside.moved && s.now < s.outside.refresh_at) { return false }
+    s.outside.moved = false
+    checkout_refresh(mut s)
+}
+
+/// Another copy of the app saves the same settings file. The existing notice
+/// path reads it again, behind an open dialog, a running turn and an edit.
+priv fn settings_tick(mut s: State) -> bool needs { std.sys.Fs } {
+    let now = account_stamp("${s.data_root}/settings", "settings.json")
+    if s.outside.settings is .Some(seen) && seen != now && !now.is_empty() { s.account_watch.settings = true }
+    if !now.is_empty() || s.outside.settings.is_none() { s.outside.settings = .Some(now) }
+    s.account_watch.settings && apply_account_invalidation(mut s)
+}
+
+priv fn outside_tick(mut s: State, shown: bool) -> bool needs { std.sys.Fs } {
+    if !view_watching(s) { return false }
+    if shown && !s.outside.shown && s.outside.look_at != 0 { s.outside.returned = true }
+    let look = s.now >= s.outside.look_at || shown != s.outside.shown
+    if !look && !s.outside.moved && !s.outside.tree_check && s.outside.dirs.is_empty() { return false }
+    s.outside.shown = shown
+    let changed = false
+    if look {
+        s.outside.look_at = s.now + OUTSIDE_LOOK
+        changed = settings_tick(mut s)
+    }
+    if tree_tick(mut s, shown) { changed = true }
+    if checkout_tick(mut s) { changed = true }
+    changed
+}
+
+priv fn outside_watching(s: State) -> bool {
+    view_watching(s) && (page_open(s, .Files) || page_open(s, .Changes))
+}
+
+/// How often a window with a watch collects its events.
+priv fn outside_pulse(s: State) -> u64 { if s.outside.live && s.outside.shown { OUTSIDE_PULSE } else { OUTSIDE_LOOK } }
+
+/// Chromium hides a document when its window is covered or minimized. AppKit
+/// has the same answer. Elsewhere Blood reports only the focus.
+priv fn window_shown(focused: bool) -> bool needs { AccessDisplay, PlacementDisplay } {
+    if std.os.target() is .MacOs {
+        if focused { return true }
+        let .Some(cls) = AccessDisplay.lookup(std.ffi.cstr_static("NSApplication")) else { return focused }
+        let .Some(app) = AccessDisplay.shared(cls, AccessDisplay.selector(std.ffi.cstr_static("sharedApplication"))) else { return focused }
+        let .Some(all) = AccessDisplay.shared(app, AccessDisplay.selector(std.ffi.cstr_static("windows"))) else { return focused }
+        let count = PlacementDisplay.number(all, AccessDisplay.selector(std.ffi.cstr_static("count")))
+        for i in 0..std.num.min(count, 64u64) {
+            let .Some(win) = PlacementDisplay.screen(all, AccessDisplay.selector(std.ffi.cstr_static("objectAtIndex:")), i) else { continue }
+            // NSWindowOcclusionStateVisible is the second bit.
+            if (PlacementDisplay.number(win, AccessDisplay.selector(std.ffi.cstr_static("occlusionState"))) & 2) != 0 { return true }
+        }
+        return false
+    }
+    focused
+}
