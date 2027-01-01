@@ -31,7 +31,7 @@ On macOS, [voice input](../../docs/voice.md) requires activation in Settings and
 | `--snapshot FILE.png` | Run the smoke check and save the window image. Linux uses an offscreen surface for this option. |
 | `--offscreen-snapshot FILE.png` | Run the same startup check in a headless window and save the result. |
 
-The app opens once for each data folder. A second launch with the same `BLOODYWERK_HOME` says that the app is already open and quits. macOS shows an alert, and the other systems print the message. An MCP install link goes to the open window instead. Copies with different folders run side by side, and `werk` in a terminal keeps working. Smoke and snapshot modes don't take the folder.
+The app opens once for each data folder. A second launch with the same `BLOODYWERK_HOME` says that the app is already open and quits. macOS shows an alert, and the other systems print the message. An MCP install link goes to the open window instead. Copies with different folders run side by side, and `werk` in a terminal keeps working. If the app cannot lock the folder, it prints the reason and quits. Smoke and snapshot modes don't take the folder.
 
 ## Guided setup
 
