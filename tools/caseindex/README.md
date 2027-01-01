@@ -66,6 +66,13 @@ The scanner also accepts one direct test inside a top-level function with a stri
 
 The scratchpad suite uses a typed `BACKENDS` array followed immediately by a loop with two tests. The scanner checks the memory, file and PostgreSQL open methods, the literal names in order, each `${backend.name}` title, one open per test and the matching close in a `finally` block. Changes to either registration can disqualify both. Each group needs all three observations, including a real database run.
 
+Two host suites register their cases in a `describe` with an interpolated title. Their fixtures must have exactly the tokens in [suite_loops.blood](suite_loops.blood), and each case must be a direct registration with a constant title:
+
+* `storage-contract.test.ts` loops over a typed `backends` array. The reference run gives files, memory and PostgreSQL. The fourth entry needs `LOOP_TEST_PG_URL`, which that run does not set.
+* `pg-multi-host.test.ts` calls one factory for the embedded server. It calls the factory again, and registers two more suites, when `LOOP_TEST_PG_URL` is set. `scripts/parity.sh` starts a disposable server with Werk's own code and sets the variable for this file. Each factory case has two children. Each of the two server suites has a constant title and one child.
+
+A child title of a suite is `suite > case`, as the runner reports it. Only a registration with a constant title can have a single child.
+
 ~~~sh
 build/bin/caseindex expansions .local/werk > build/expansion-candidates.tsv
 ~~~
