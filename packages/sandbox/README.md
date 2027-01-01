@@ -293,11 +293,11 @@ the same answer in both programs. The decision uses only the text. As in Werk:
 | --- | --- |
 | macOS | `/usr/bin/sandbox-exec`. Writes are limited to the workspace, allowed folders, temporary folders and tool caches in the home. A command can read the other files of the person. |
 | Linux desktop | `/usr/bin/bwrap` is required. The home and the temporary folder are private. Only the workspace and allowed folders are writable. Without Bubblewrap the command is refused. |
+| Any, turned off in Settings | None. An `outside_sandbox` request then changes nothing. |
 | Linux server and `werk` | None, as in Werk. Commands run with the permissions of the user. `werk` prints one warning line. |
 | Windows | Commands are unavailable. |
 
-* **Network:** off by default. The person can choose Git ports or the full network
-  in the settings. Linux cannot filter ports, so its Git choice stays off. Without
+* **Network:** the thread or the settings choose full (the default), Git ports or off. Linux cannot filter ports, so its Git choice stays off. Without
   isolation this setting has no effect.
 * **Git:** `.git` belongs to the workspace, so `git add` and `git commit` work, and
   hooks of the project run. A linked worktree keeps its Git folder elsewhere. On
