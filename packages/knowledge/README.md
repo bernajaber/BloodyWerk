@@ -218,7 +218,7 @@ The default scheduler starts observing at 20 percent of the window and waits for
 
 ### Memory and skill tools
 
-`input` is a JSON object encoded as a string. `approved` and `policy` are separate, trusted host arguments. The package rejects attempts to set them in the input. Unknown policies fail closed. `read-only` exposes the whole memory tool and only the `history` of skills, and requires host approval for every change to memory. `ask` requires host approval for every mutation. `auto` asks before memory updates, user-scope writes, removals, learned file writes, skill updates and restores. `yolo` bypasses those interactive approval checks. Independent review gates can still create a pending proposal, for example for unapproved knowledge from a web or MCP source. The host should show that outcome as pending.
+`input` is a JSON object encoded as a string. `approved` and `policy` are separate, trusted host arguments. The package rejects attempts to set them in the input. Unknown policies fail closed. `read-only` exposes the whole memory tool and only the `history` of skills, and `memory` requires host approval for every change to it. A host that asks the person itself calls `memory_outcome`, as the app does. `ask` requires host approval for every mutation. `auto` asks before memory updates, user-scope writes, removals, learned file writes, skill updates and restores. `yolo` bypasses those interactive approval checks. Independent review gates can still create a pending proposal, for example for unapproved knowledge from a web or MCP source. The host should show that outcome as pending.
 
 | Tool | Actions and example inputs |
 | --- | --- |
