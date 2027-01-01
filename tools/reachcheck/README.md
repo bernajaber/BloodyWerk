@@ -6,6 +6,7 @@
 
 - **Unreached does not prove that behavior is missing.** A program can have the same behavior through other code.
 - **Reached does not prove parity.** It only shows that a program can call the function. The program can call it in another way or never in practice.
+- **Uncertain means that the tool cannot decide.** Such a row can hide a real gap. The gate does not check it.
 - A row that is not reported can still be wrong. A test that starts a program, or that calls no product function, is never reported.
 
 ## Run
@@ -20,8 +21,9 @@ build/reachcheck gate
 
 | Command | Output |
 | --- | --- |
-| `rows` | TSV of the reported rows, sorted by Werk file and line: Werk `file:line`, area, key, native file, test, unreached functions, and whether the test also calls a function that a program reaches |
-| `summary` | Counts for each area |
+| `rows` | TSV of the flagged rows, sorted by Werk file and line: Werk `file:line`, area, key, native file, test, every unreached function that the test calls, and the functions that cause the report |
+| `uncertain` | The same for the uncertain rows, with the reason |
+| `summary` | Counts of flagged and uncertain rows for each package of Werk |
 | `gate` | New rows and stale entries compared with [known.tsv](known.tsv) and [parity-unreached.tsv](../../docs/parity-unreached.tsv) |
 | `renew` | `known.tsv` without stale or repeated entries and with current details. It never adds a row |
 | `path FUNCTION` | One chain of calls from the function back to a program |
@@ -37,11 +39,12 @@ Exit 1 indicates invalid input. Exit 2 indicates that the gate found a new row, 
 
 Two lists hold the rows that existed when the gate was added. [parity-unreached.tsv](../../docs/parity-unreached.tsv) has the rows that were examined one by one. [Its statuses](../parityreport/README.md#rows-that-no-program-reaches) explain them. The gate accepts these rows. If it does not report one of them, it prints a note and does not fail, because such a row can have another gap.
 
-`known.tsv` has all the others. A row cannot be in both lists. **An entry is not an approval of the claim.** The gate refuses a reported row that is not in the list and an entry that is no longer reported, so the list can only shrink. An entry covers the Werk line with its native test. If its functions change, the gate prints a note and does not fail.
+`known.tsv` has all the others. A row cannot be in both lists. **An entry is not an approval of the claim.** The gate refuses a flagged row that is not in the list and an entry that is no longer flagged, also if the row is now uncertain, so the list can only shrink. An entry covers the Werk line with its native test. If its functions change, the gate prints a note and does not fail.
 
 | Reason | Meaning |
 | --- | --- |
 | `done-elsewhere` | A reviewer found a program that has the behavior through other code, which the row's test does not run |
+| `not-in-werk` | The programs of Werk do not use the function of this row either. Only its test does |
 | `unreached` | A reviewer found no program with the behavior |
 | `unchecked` | Nobody has compared the program with the row |
 
@@ -59,10 +62,16 @@ For a new row, do the same. Do not add it to the list.
 2. Link each declaration to the names that it uses. Blood has no imports, so the namespace identifies a function exactly. Local names are not functions.
 3. Follow the links from the programs. Test files never supply a link. A layer needs a name in reached code. An `impl` follows its type. A function with `@c_fn` follows its namespace.
 4. For each row, collect the product functions that the test calls, directly or through its helpers.
-5. Report the row if such a function is unreached and substantial: 13 lines or more, with the unreached functions that it calls. A smaller function counts only if neither it nor the test calls anything that a program reaches.
+5. Look for a cause: an unreached function that is substantial, which is 13 lines or more with the unreached functions that it calls. A smaller function is a cause only if neither it nor the test calls anything that a program reaches. Without a cause, there is no report.
+6. Call the row uncertain in two cases. In all other cases, flag it.
+   - The test also calls a substantial function that a program reaches. Then the unreached function can be an instrument: a decoder, a client or a reader that only drives the test or checks the result. A smaller reached function does not count here, because it usually only reads or prepares a value.
+   - Each cause is only inside an `if`, `else` or `match` of a test helper. Another test can be the one that needs that branch.
 
 ## Limits
 
+- A test that prepares its data with reached code and then checks an unreached function is uncertain, not flagged. The gate does not see a new row of this kind. Read the `uncertain` list for it.
+- The tool does not know which function is the subject. It shows the cause, and a person decides.
+- A helper that returns early, or that receives a callback, still counts as if all its code outside branches ran.
 - The receiver of a method often has no visible type. Then the method counts as reached if any reached code calls that method name and its type is reached. This can hide a row.
 - A function counts as reached even if its branch cannot run or only one operating system compiles it. This can hide a row.
 - A name that only exists at run time has no link. Native code that calls a function without `@c_fn` is an example. This can report a row by mistake. Check it with `git grep`.
