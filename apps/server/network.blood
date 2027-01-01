@@ -8,6 +8,8 @@ priv const BUFFER_LIMIT: u64 = 128 * MIB
 priv const STREAM_LIMIT: u64 = 4 * MIB
 priv const HEARTBEAT_MS: u64 = 25000
 priv const TIMEOUT_MS: u64 = 30000
+/// 127.0.0.1, as `accept_peers` names it.
+priv const LOCAL_PEER: str = "peer 2130706433"
 
 priv struct Peer {
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -21,6 +23,7 @@ priv struct Peer {
     guard_output: bool = false
     blocked: bool = false
     turn_ticket: str = ""
+    address: str = ""
     closing: bool = false
 }
 
@@ -43,12 +46,10 @@ priv fn read_frame(config: Config, mut state: State, mut peer: Peer, now: u64) -
             return .None
         }
         peer.frame = request_head(raw[0..end])?
-        if config.storage != "local" && !health_path(peer.frame.request.path) && !peer.frame.request.bearer_hash.is_empty() {
-            if state.checked_registry != now || state.registry.revision == "" { refresh_registry(config, mut state, now)? }
-        }
-        if !health_path(peer.frame.request.path) && !login_access(config, peer.frame.request) && usable(config, state.registry, peer.frame.request.bearer_hash).is_none() {
-            fail problem(401, "A valid bearer token is required.")
-        }
+        peer.frame.request.peer = peer.address.clone()
+        if peer.frame.request.path.starts_with(PREVIEW_PATH) { preview_session(mut state.tickets, mut peer.frame.request, now) }
+        if reads_registry(config, peer.frame.request) { sync_registry(config, mut state, peer.frame.request, now)? }
+        admit(config, state, mut peer.frame.request)?
     }
     if !complete_frame(mut peer.frame, raw)? {
         if peer.frame.expect_continue {
@@ -80,10 +81,10 @@ priv fn response_ready(mut peer: Peer, move reply: Response, now: u64, mut pushe
     serialize(mut peer.tx, peer.frame.request, move reply)
 }
 
-/// Count only unexpected route failures. No error strings, request data,
-/// paths or account identifiers are retained, logged or exported.
-priv fn http_failure(mut state: State, err: Problem) -> Response {
-    if err.status == 500 && state.http_failures < MAX_SAFE_INTEGER { state.http_failures += 1 }
+/// Only unexpected route failures are reported. No request data, paths or
+/// account identifiers go with them.
+priv fn http_failure(mut state: State, err: Problem, method: str = "") -> Response {
+    note_failure(mut state, err, method)
     answer_error(err)
 }
 
@@ -98,7 +99,7 @@ priv fn receive(config: Config, mut state: State, fd: std.os.Fd, mut peer: Peer,
         }
     }
     if n == 0 || peer.stream || peer.turn_ticket != "" { peer.closing = true; return }
-    let answer = read_frame(config, mut state, mut peer, now) catch { e => .Some(http_failure(mut state, e)) }
+    let answer = read_frame(config, mut state, mut peer, now) catch { e => .Some(http_failure(mut state, e, peer.frame.request.method)) }
     if move answer is .Some(reply) { response_ready(mut peer, move reply, now, mut pushes) }
 }
 
@@ -160,7 +161,7 @@ priv fn drop_peer(index: u64, mut sockets: Vec<Option<std.os.Fd>>, mut peers: Ve
 }
 
 priv fn accept_peers(listener: std.os.Fd, mut sockets: Vec<Option<std.os.Fd>>, mut peers: Vec<Peer>, mut poller: std.sys.Poller, now: u64)
-    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
 {
     for _ in 0..16 {
         let fd: std.os.Fd = match (try std.sys.Net.accept_nonblocking(listener)) {
@@ -174,6 +175,7 @@ priv fn accept_peers(listener: std.os.Fd, mut sockets: Vec<Option<std.os.Fd>>, m
         for i in 0..sockets.len_linear() {
             if sockets[i] is .None { slot = i; break }
         }
+        let address = if (try std.os.peer_addr(fd)) is .Ok(ip) { "peer $ip" } else { "" }
         if slot >= MAX_PEERS { std.sys.Net.close_quiet(move fd); continue }
         let interest = std.sys.Interest.of(.Readable)
         std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, interest) catch {
@@ -181,11 +183,11 @@ priv fn accept_peers(listener: std.os.Fd, mut sockets: Vec<Option<std.os.Fd>>, m
         }
         if slot == sockets.len_linear() {
             sockets.push_linear(.Some(move fd))
-            peers.push(Peer { deadline: now + TIMEOUT_MS })
+            peers.push(Peer { deadline: now + TIMEOUT_MS, address })
         } else {
             let old = std.mem.replace<Option<std.os.Fd>>(mut sockets[slot], .Some(move fd))
             if move old is .Some(previous) { std.sys.Net.close_quiet(move previous) }
-            peers[slot] = Peer { deadline: now + TIMEOUT_MS }
+            peers[slot] = Peer { deadline: now + TIMEOUT_MS, address }
         }
     }
 }
@@ -278,10 +280,10 @@ priv fn register_listener(listener: std.os.Fd, mut poller: std.sys.Poller)
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
 }
 
-priv fn serve(config: Config, mut state: State)
+priv fn serve(config: Config, mut state: State, welcome: str)
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, DataIO, std.sys.Random, std.os.Libc,
-        std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, Dispatch, OAuthTransport, TurnRunner, cloudproject.Wire
+        std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, Dispatch, OAuthTransport, TurnRunner, cloudproject.Wire, ledger.TelemetryObservers, std.sys.Env
     } fails { std.sys.IoError }
 {
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -299,6 +301,7 @@ priv fn serve(config: Config, mut state: State)
     let peers: Vec<Peer> = []
     let port = std.sys.Net.local_port(listener)?
     std.sys.Stdio.write_out("Bloodywerk listening on ${config.bind}:$port\n")?
+    if welcome != "" { std.sys.Stdio.write_out(welcome)? }
     if !config.cloud_exec {
         return serve_requests(config, mut state, listener, mut poller, mut sockets, mut peers, signals, listings)?
     }
@@ -319,13 +322,14 @@ priv fn serve_requests(
     mut sockets: Vec<Option<std.os.Fd>>, mut peers: Vec<Peer>, signals: std.sys.SignalWatcher, listings: ListingBank
 ) needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, DataIO, std.sys.Random, std.os.Libc,
-    std.sys.Signals, std.tasks.Tasks, Dispatch, OAuthTransport, TurnRunner, cloudproject.Wire
+    std.sys.Signals, std.tasks.Tasks, Dispatch, OAuthTransport, TurnRunner, cloudproject.Wire, ledger.TelemetryObservers, std.sys.Env
 } fails { std.sys.IoError }
 {
     while std.sys.Signals.try_recv(signals)?.is_none() {
         let timeout: u64 = if !state.notices.is_empty() || state.active.cloud.is_some() { 0 }
             else if !state.terminals.is_empty() { 15000000 } else { 250000000 }
-        poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, timeout)?
+        poll_once(config, mut state, listener, mut poller, mut sockets, mut peers, timeout) catch { e => { report_failures(config, mut state); fail e } }
+        report_failures(config, mut state)
         exchange_terminals(config, mut state, mut peers, listings)
         if state.active.cloud.is_some() {
             if run_queued_cloud(config, mut state, listener, mut poller, mut sockets, mut peers, signals, listings)? { return }
@@ -333,4 +337,6 @@ priv fn serve_requests(
             if run_queued_turn(config, mut state, listener, mut poller, mut sockets, mut peers, signals, listings)? { return }
         }
     }
+    // A job cancelled before its start can leave a failure as the server stops.
+    report_failures(config, mut state)
 }
