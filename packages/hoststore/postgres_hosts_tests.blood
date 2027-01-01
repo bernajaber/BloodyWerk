@@ -1,0 +1,213 @@
+/// The scenarios of pg-multi-host.test.ts for a PostgreSQL 17 server that
+/// the host does not own. pg_ctl starts it in the background, or it is the
+/// server of the Docker fixture. The clients know only the connection
+/// details. postgres_supervised_tests runs the same checks on a server that
+/// the host starts and supervises.
+namespace hoststore
+
+priv fn outside_control(f: Fixture, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let given: Vec<str> = ["-D","${f.root}/data","-w","-t","15"]
+    for arg in args { given.push(arg.clone()) }
+    let result = std.sys.Process.run_status(fixture_process(f.root,"${f.bin}/pg_ctl",given)) catch { std.sys.IoError { .. } => return false }
+    result.status is .Code(0)
+}
+
+/// Start the prepared cluster without the host's launcher. Nothing in this
+/// process holds a handle on that server, and the launcher refuses it.
+priv fn outside_start(f: Fixture) needs { std.sys.Host, std.r#test.Asserts } fails { Failure, std.sys.IoError, std.Malformed } {
+    if f.bin.is_empty() { return }
+    let file = "${f.root}/data/postgresql.conf"
+    let settings = """
+listen_addresses = '127.0.0.1'
+port = ${f.db.port}
+unix_socket_directories = ''
+ssl = on
+ssl_key_file = '${f.root}/server.key'
+ssl_cert_file = '${f.db.ca}'
+max_connections = 16
+shared_buffers = 8MB
+"""
+    assert bw.save(file,"${std.sys.Fs.read_text(file)?}\n$settings\n")
+    let started = outside_control(f,["-l","${f.root}/outside.log","start"])
+    if !started { let _ = outside_control(f,["-m","immediate","stop"]) }
+    std.r#test.assert_msg(started,"pg_ctl could not start the separate PostgreSQL server.")
+    errdefer outside_stop(f)
+    let owned = try {
+        let server = launch_embedded(f.root,"${f.bin}/postgres",f.db.ca,"${f.root}/server.key",f.db)?
+        let _ = server.stop()
+    }
+    if !(owned is .Err(denied) && denied.code == "Busy") { fail problem("The host took over a server that it does not own.") }
+}
+
+priv fn outside_stop(f: Fixture) needs { std.sys.Process, std.r#test.Asserts } {
+    if f.bin.is_empty() { return }
+    std.r#test.assert_msg(outside_control(f,["-m","fast","stop"]),"The separate PostgreSQL server did not exit cleanly.")
+}
+
+priv struct PgHosts {
+    first: Storage,
+    second: Storage,
+}
+
+/// Two independent clients of one new account, from connection details.
+priv fn pg_hosts(f: Fixture) -> PgHosts needs { std.sys.Random, std.sys.Process } fails { Failure } {
+    let account = "hostfixture_${fresh_hex(16)?}"
+    let db = loopback(f.db.client,f.db.port,f.db.name,f.db.role,f.db.password,f.db.ca,account)?
+    PgHosts { first:postgres_store(db)?, second:postgres_store(db)? }
+}
+
+priv fn hosts_fresh(h: PgHosts) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let a = open_records(h.first)?
+    let b = open_records(h.second)?
+    assert b.ensure_fresh()?.is_empty()
+    a.commit([RecordChange { kind:"threads", upsert:[r#"{"id":"t1","title":"from A"}"#] }])?
+    let changes = b.ensure_fresh()?
+    assert changes.len() == 1 && changes[0].id == "t1"
+    assert bw.text(b.rows("threads")[0],"title") == "from A"
+    let rows = b.store.counts().written_rows
+    let reads = b.store.counts().reads
+    assert b.ensure_fresh()?.is_empty()
+    // The quiet check reads the version of the records, not their rows.
+    assert b.store.counts().reads == reads + 1 && b.store.counts().written_rows == rows
+}
+
+priv fn hosts_conflict(h: PgHosts) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let a = open_records(h.first)?
+    a.commit([RecordChange { kind:"threads", upsert:[r#"{"id":"t1","title":"v1"}"#] }])?
+    let b = open_records(h.second)?
+    assert bw.num(b.rows("threads")[0],"rev") == 1
+    a.commit([RecordChange { kind:"threads", upsert:[r#"{"id":"t1","title":"v2 from A"}"#] }])?
+    let stale = try b.commit([RecordChange { kind:"threads", upsert:[r#"{"id":"t1","title":"stale from B"}"#] }])
+    assert stale is .Err(error) && error.code == "RevConflict"
+    assert bw.text(b.rows("threads")[0],"title") == "v2 from A" && bw.num(b.rows("threads")[0],"rev") == 2
+    b.commit([RecordChange { kind:"threads", upsert:[r#"{"id":"t1","title":"v3 from B"}"#] }])?
+    assert bw.num(b.rows("threads")[0],"rev") == 3
+}
+
+priv fn hosts_epochs(h: PgHosts) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let a = open_records(h.first)?
+    let b = open_records(h.first)?
+    let c = open_records(h.second)?
+    assert a.epoch() != b.epoch() && b.epoch() > a.epoch() && c.epoch() > b.epoch()
+}
+
+test "An external PostgreSQL server sees the writes of another host once and stays quiet when nothing changed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pg-hosts-8")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        outside_start(f)?
+        defer outside_stop(f)
+        let h = pg_hosts(f)?
+        hosts_fresh(h)?
+    }
+}
+
+test "An external PostgreSQL server refuses a stale strict write reloads the winner and accepts the retry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pg-hosts-9")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        outside_start(f)?
+        defer outside_stop(f)
+        let h = pg_hosts(f)?
+        hosts_conflict(h)?
+    }
+}
+
+test "An external PostgreSQL server keeps the selection of each device apart" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pg-hosts-10")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        outside_start(f)?
+        defer outside_stop(f)
+        let h = pg_hosts(f)?
+        check_account_selections(h.first,h.second,f.root)?
+    }
+}
+
+test "An external PostgreSQL server gives each opened client a higher epoch from the database sequence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pg-hosts-11")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        outside_start(f)?
+        defer outside_stop(f)
+        let h = pg_hosts(f)?
+        hosts_epochs(h)?
+    }
+}
+
+test "An external PostgreSQL server enforces expiring thread leases until expiry or release" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pg-hosts-12")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        outside_start(f)?
+        defer outside_stop(f)
+        let h = pg_hosts(f)?
+        check_expiry(h.first)?
+    }
+}
+
+test "An external PostgreSQL server shows the document and thread writes of another client at once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pg-hosts-13")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        outside_start(f)?
+        defer outside_stop(f)
+        let h = pg_hosts(f)?
+        check_shared_views(h.first)?
+    }
+}
+
+test "An external PostgreSQL server reclaims the leases of an owner and defers recovery while one is active" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pg-hosts-14")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        outside_start(f)?
+        defer outside_stop(f)
+        let h = pg_hosts(f)?
+        check_deferred(h.first)?
+    }
+}
+
+priv fn visible_accounts(mut sql: std.sys.PipeChild) -> str needs { std.sys.Process } fails { Failure } {
+    let table = relation("records")?
+    pg_query(mut sql,"SELECT account_id,body->>'id' FROM $table")?
+}
+
+/// Raw queries without an account condition still return only the rows of
+/// the account that the transaction selected, and none without one.
+priv fn raw_isolation(db: Database, peer: Database) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let sql = pg_begin(db,true)?
+    defer pg_close(move sql)
+    assert visible_accounts(mut sql)? == "${db.account}|t1\n"
+    pg_commit(mut sql)?
+    pg_check(mut sql,peer,true)?
+    assert visible_accounts(mut sql)? == "${peer.account}|t1\n"
+    pg_commit(mut sql)?
+    let _ = pg_query(mut sql,"BEGIN READ ONLY")?
+    assert visible_accounts(mut sql)?.is_empty()
+    pg_commit(mut sql)?
+}
+
+test "Two PostgreSQL accounts in the same tables stay isolated while both write the same identifiers" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("pg-hosts-accounts")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        outside_start(f)?
+        defer outside_stop(f)
+        let peer = f.db.clone()
+        peer.account = "hostfixture_${fresh_hex(16)?}"
+        let alpha = postgres_store(f.db)?
+        let beta = postgres_store(peer)?
+        write_both_accounts(alpha,beta)
+        raw_isolation(f.db,peer)?
+        check_accounts(alpha,beta)?
+    }
+}
