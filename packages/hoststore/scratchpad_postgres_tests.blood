@@ -150,3 +150,142 @@ test "PostgreSQL scratchpads apply TTL overrides and recreate expired keys befor
         pg_pad_expiry(f.db)?
     }
 }
+
+/// Two writers race for each expected version, then a restored page larger
+/// than the read limit checks that filters run before the limit.
+priv fn check_pad_serial(store: Storage) needs { std.sys.Host, std.tasks.Tasks, std.r#test.Asserts } fails { Failure } {
+    for expected in 0..2 {
+        let replies = std.tasks.for_n_bounded<str>(2,2, |i: u64| -> str {
+            let writer = store.clone()
+            let content = if i == 0 { "first" } else { "second" }
+            let input = "[{\"padId\":\"concurrent\",\"key\":\"shared\",\"expectedVersion\":$expected,\"content\":\"$content\"}]"
+            writer.scratchpad("upsertScratchpadEntry",input) catch { e => return bw.err(e.code) }
+        })
+        assert replies.len() == 2 && bw.flag(replies[0],"ok") != bw.flag(replies[1],"ok")
+        let loser = if bw.flag(replies[0],"ok") { replies[1] } else { replies[0] }
+        assert bw.text(loser,"code") == "SCRATCHPAD_VERSION_CONFLICT" && bw.raw(loser,"actual") == "${expected+1}"
+    }
+    let own = store.clone()
+    let query = r#"[{"padId":"concurrent"}]"#
+    let now = bw.now()
+    let entry = bw.at(pad_result(mut own,"readScratchpadEntries",query,now)?,0)
+    assert bw.num(entry,"version") == 2
+    let rows: Vec<str> = []
+    for i in 0..101 {
+        let row = bw.put(bw.put(entry,"id",bw.q("id-$i")),"key",bw.q("key-$i"))
+        row = bw.put(row,"content",if i == 0 { bw.q("100%_exact") } else { bw.q("newer") })
+        rows.push(bw.put(row,"updatedAt","${bw.num(entry,"updatedAt")+i}"))
+    }
+    let pads = pad_result(mut own,"listScratchpadPads","[]",now)?
+    let restored = tasks.scratchpad_document("{\"pads\":$pads,\"entries\":[${std.text.join(rows,",")}]}")
+    assert bw.flag(restored,"ok")
+    own.write_document("scratchpad.json",bw.raw(restored,"value"))?
+    let reader = store.clone()
+    assert bw.items(pad_result(mut reader,"readScratchpadEntries",query,now)?).len() == 100
+    let search = r#"[{"padId":"concurrent","search":"%_EXACT","limit":1}]"#
+    let matches = bw.items(pad_result(mut reader,"readScratchpadEntries",search,now)?)
+    assert matches.len() == 1 && bw.text(matches[0],"key") == "key-0"
+}
+
+test "PostgreSQL scratchpads serialize concurrent writes and filter before the read limit" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("host-pg-pad-serial")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        let started = fixture_start(f)?
+        defer fixture_stop(move started)
+        check_pad_serial(postgres_store(f.db)?)?
+    }
+}
+
+priv fn check_pad_copy(from: Storage, middle: Storage, to: Storage) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let (a,pg,b) = (from.clone(),middle.clone(),to.clone())
+    let now = bw.now()-10_000
+    let day: u64 = 86_400_000
+    let id = r#"["status-ledger"]"#
+    let query = r#"[{"padId":"status-ledger"}]"#
+    let _ = pad_result(mut a,"upsertScratchpadPad",r#"[{"id":"status-ledger","ttlMs":86400000}]"#,now)?
+    let data = r#"{"team":"platform","shipped":["PR #9"]}"#
+    let note = r#"{"padId":"status-ledger","key":"2026-11-28:platform","content":"All green","actor":"Director"}"#
+    let _ = pad_result(mut a,"upsertScratchpadEntry","[${bw.put(note,"data",data)}]",now)?
+    let _ = copy_storage(a,pg,bw.now())?
+    assert bw.num(pad_result(mut pg,"getScratchpadPad",id,bw.now())?,"ttlMs") == day
+    let held = bw.items(pad_result(mut pg,"readScratchpadEntries",query,bw.now())?)
+    assert held.len() == 1 && bw.text(held[0],"key") == "2026-11-28:platform"
+    assert bw.text(held[0],"updatedBy") == "Director" && bw.num(held[0],"expiresAt") == now+day
+    let _ = copy_storage(pg,b,bw.now())?
+    assert bw.num(pad_result(mut b,"getScratchpadPad",id,bw.now())?,"ttlMs") == day
+    let copied = bw.items(pad_result(mut b,"readScratchpadEntries",query,bw.now())?)
+    assert copied.len() == 1 && bw.raw(copied[0],"data") == data && bw.num(copied[0],"expiresAt") == now+day
+    assert pad_result(mut pg,"deleteScratchpadPad",id,bw.now())? == "true"
+    let _ = copy_storage(pg,b,bw.now())?
+    assert pad_result(mut b,"listScratchpadPads","[]",bw.now())? == "[]"
+}
+
+test "PostgreSQL scratchpads copy from files and back with their expiry and deletions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("host-pg-pad-copy")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        let started = fixture_start(f)?
+        defer fixture_stop(move started)
+        let (one,two) = pad_folders(tmp.path())?
+        check_pad_copy(file_store(one,f.db.account)?,postgres_store(f.db)?,file_store(two,f.db.account)?)?
+    }
+}
+
+priv fn pad_folders(path: str) -> (str,str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(path)?
+    std.sys.Fs.make_dir_all("$root/one")?
+    std.sys.Fs.make_dir_all("$root/two")?
+    ("$root/one","$root/two")
+}
+
+priv fn check_pad_import(store: Storage, folder: str) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let now = bw.now()-5_000
+    let old = now-10_000
+    let week: u64 = 604_800_000
+    let data = r#"{"team":"eng","shipped":["port"]}"#
+    let pad = "{\"id\":\"status-ledger\",\"title\":\"Status Ledger\",\"description\":\"Daily updates\",\"kind\":\"status-ledger\",\"createdAt\":$old,\"updatedAt\":$now}"
+    let entry = "{\"id\":\"sp_legacy_1\",\"padId\":\"status-ledger\",\"key\":\"2026-12-15:eng\",\"content\":\"Legacy\\u0000entry content\",\"data\":$data,\"version\":2,\"createdBy\":\"Dev\",\"updatedBy\":\"EM\",\"createdAt\":$old,\"updatedAt\":$now}"
+    let orphan = "{\"id\":\"sp_legacy_orphan\",\"padId\":\"trace-audit\",\"key\":\"2026-12-15:audit\",\"content\":\"Audit clean\",\"data\":null,\"version\":1,\"createdBy\":\"Inquisitor\",\"updatedBy\":\"Inquisitor\",\"createdAt\":$now,\"updatedAt\":$now,\"expiresAt\":${now+week}}"
+    let raw = "{\"v\":1,\"pads\":[$pad],\"entries\":[$entry,$orphan]}\n"
+    let source = "$folder/scratchpad.json"
+    assert bw.save(source,raw)
+    let first = store.clone()
+    assert first.import_scratchpad(folder)? == .Some((2u64,2u64))
+    assert bw.items(pad_result(mut first,"listScratchpadPads","[]",bw.now())?).len() == 2
+    let ledger = pad_result(mut first,"getScratchpadPad",r#"["status-ledger"]"#,bw.now())?
+    assert bw.num(ledger,"ttlMs") == week && bw.num(ledger,"entryCount") == 1
+    let rows = bw.items(pad_result(mut first,"readScratchpadEntries",r#"[{"padId":"status-ledger"}]"#,bw.now())?)
+    assert rows.len() == 1 && bw.text(rows[0],"id") == "sp_legacy_1" && bw.num(rows[0],"version") == 2
+    assert bw.text(rows[0],"content") == "Legacy�entry content" && bw.raw(rows[0],"data") == data
+    assert bw.num(rows[0],"expiresAt") == now+week
+    let audit = bw.items(pad_result(mut first,"readScratchpadEntries",r#"[{"padId":"trace-audit"}]"#,bw.now())?)
+    assert audit.len() == 1 && bw.text(audit[0],"id") == "sp_legacy_orphan"
+    assert bw.load(source,"") == raw
+    assert first.import_scratchpad(folder)?.is_none()
+    for id in ["status-ledger","trace-audit"] {
+        assert pad_result(mut first,"deleteScratchpadPad","[${bw.q(id)}]",bw.now())? == "true"
+    }
+}
+
+/// A reopened account must not bring deleted pads back.
+priv fn check_pad_reopened(store: Storage, folder: str) needs { std.sys.Host, std.r#test.Asserts } fails { Failure } {
+    let next = store.clone()
+    assert next.import_scratchpad(folder)?.is_none()
+    assert pad_result(mut next,"listScratchpadPads","[]",bw.now())? == "[]"
+}
+
+test "PostgreSQL scratchpads import a legacy file once and keep deleted pads deleted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("host-pg-pad-legacy")?
+        defer tmp.close_quiet()
+        let f = pg_fixture(tmp.path())?
+        let started = fixture_start(f)?
+        defer fixture_stop(move started)
+        let (folder,_) = pad_folders(tmp.path())?
+        check_pad_import(postgres_store(f.db)?,folder)?
+        check_pad_reopened(postgres_store(f.db)?,folder)?
+    }
+}

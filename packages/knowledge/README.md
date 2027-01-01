@@ -442,7 +442,7 @@ Review, discovery and filing use local rules plus optional host-provided inferen
 
 The [knowledge parity table](../../parity/pairs/knowledge.tsv) pairs individual upstream declarations with native tests. The partial rows identify remaining differences in database execution, desktop session creation, workspace deletion and the script runtime. The generated one-shot outcome cases run together in the native session suite and have no static mapping.
 
-The three optional PostgreSQL tests require the [marked disposable Linux fixture](POSTGRES.md). With no fixture configured, they report a skip. See the same guide for bound memory searches, proposal review, edits and history restoration. The archive tests that exercise local persistence, queries and access controls run independently.
+The eleven optional PostgreSQL tests require the [marked disposable Linux fixture](POSTGRES.md). With no fixture configured, they report a skip. See the same guide for bound memory searches, proposal review, edits and history restoration. The archive tests that exercise local persistence, queries and access controls run independently.
 
 The native Core Experience baseline uses the pinned 24 labeled queries, 15 memories and 358 synthetic conversations. It checks expected memories, top-five thread recall, decision order, visibility, and the original messages at turns 187 and 164. The test generates the noisy tool output locally and never executes a command from the corpus. It exercises the local index with visibility filtering enabled.
 

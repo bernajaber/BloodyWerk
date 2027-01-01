@@ -22,6 +22,11 @@ state rewrites one document. Large or contended pads share that cost.
 Unchanged reads, invalid requests and stale entry versions leave its revision
 alone. The desktop keeps its current profile and scratchpad routing.
 
+`store.import_scratchpad(folder)?` imports the `scratchpad.json` of an older
+profile folder once. It returns the pad and entry counts, or `None` if the
+account has ever saved a scratchpad. The file stays unchanged. No app calls
+it yet.
+
 ## Verification
 
 The upstream declarations at `packages/host/test/scratchpad-storage.test.ts`
@@ -30,7 +35,8 @@ and file cases are in [tasks](../tasks/scratchpad_backend_tests.blood).
 The [PostgreSQL cases](scratchpad_postgres_tests.blood) use the existing
 marked PostgreSQL fixture. The [writer tests](scratchpad_race_tests.blood)
 also check competing creates, unguarded appends, a second account and
-retention of an invalid previous revision.
+retention of an invalid previous revision. The same
+checks for upstream lines 381, 432 and 495 run on PostgreSQL and on local files.
 
 For a local disposable cluster set `BLOODYWERK_HOSTSTORE_EMBEDDED_BIN`
 to an absolute PostgreSQL 17 binary directory containing `initdb` and

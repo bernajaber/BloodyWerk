@@ -1,20 +1,20 @@
 # PostgreSQL knowledge checks
 
-The three optional tests in `postgres_fixture_tests.blood` use the disposable, local PostgreSQL 17 service provisioned by `packages/cloudstore/scripts/test-postgres.sh`. They need the fixture's temporary CA, port, generated password and absolute psql executable. They never read production storage settings. Without the fixture they are explicitly skipped, and none is a parity mapping.
+The eleven optional tests in `postgres_fixture_tests.blood` use the disposable, local PostgreSQL 17 service provisioned by `packages/cloudstore/scripts/test-postgres.sh`. They need the fixture's temporary CA, port, generated password and absolute psql executable. They never read production storage settings. Without the fixture they are explicitly skipped, and no parity row counts one as evidence until it has run.
 
 ## Linux gate
 
 The Linux storage job runs these tests after cloudstore tests and before the fixture is removed. Run the same job locally with `./packages/cloudstore/scripts/test-postgres.sh` after provisioning the documented dependencies.
 
-The existing launcher sets `BLOOD_NO_VERDICT_CACHE=1` and exports the four `BLOODYWERK_CLOUDSTORE_TEST_` variables ending in `PSQL`, `PORT`, `CA` and `PASSWORD`. Require three executed and passed tests with no skips. No application account or existing database is needed.
+The existing launcher sets `BLOOD_NO_VERDICT_CACHE=1` and exports the four `BLOODYWERK_CLOUDSTORE_TEST_` variables ending in `PSQL`, `PORT`, `CA` and `PASSWORD`. Require eleven executed and passed tests with no skips. No application account or existing database is needed.
 
 Each connection uses certificate verification to reach `127.0.0.1` as `werk_fixture` in `werk_cloudstore_fixture`. Its transaction checks TLS, UTF-8, the fixture marker, and that the current role has neither superuser nor row-policy bypass privileges. All DDL and rows are rolled back in the same connection. The tests exercise tenant isolation with forced policies enabled, thread-count migration, repaired event JSON and checksums, project filtering, strict and fallback full-text queries, visibility, chronology and timestamp bounds.
 
-The second test uses a separate transaction to index a conversation with a 12,000-character tool result. The search hit points to turn two. The native history reader receives SQL summaries and a single turn, then checks compact and expanded output without a full-history load. The test also checks incomplete legacy turn numbers, out-of-range reads and isolation by visibility and account.
+One test indexes a conversation with a 12,000-character tool result. The search hit points to turn two. The native history reader receives SQL summaries and a single turn, then checks compact and expanded output without a full-history load. The test also checks incomplete legacy turn numbers, out-of-range reads and isolation by visibility and account.
 
 The indexed-history fixture also runs prepared thread searches. It checks an exact connector and subnet, context removal, an OR fallback, exclusions, an empty allowlist, two NUL-separated filenames, per-thread deduplication, turn selection and the result limit. Backfill attempts with the wrong original text or a hidden thread leave the row unchanged. A valid backfill updates the missing text once and restores the full-text match.
 
-The third test also runs a second transaction with the same fixture checks. It rolls back a legacy upgrade to a savepoint, retries it twice, checks the original document, writer, proposal and search index, then repeats the upgrade in a second tenant. It deletes one named project's entries, cards and history twice and checks that a sibling project, an unrelated log stream and the other tenant survive.
+Two tests cover memory. One deletes a named project's memory and keeps its sibling. The other upgrades, searches, approves, edits and undoes. A shared check rolls back a legacy upgrade to a savepoint, retries it twice, checks the original document, writer, proposal and search index, then repeats the upgrade in a second tenant. It deletes one named project's entries, cards and history twice and checks that a sibling project, an unrelated log stream and the other tenant survive.
 
 ## Host statements
 
