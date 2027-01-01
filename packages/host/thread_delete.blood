@@ -11,6 +11,9 @@ namespace host
 
 priv const DELETED_TURN_WAIT_MS: u64 = 2000
 priv const DELETED_WORKER_WAIT_MS: u64 = 30_000
+/// A review worker that did not take its lease by then does not run.
+priv const REVIEW_START_MS: u64 = 15_000
+priv const TURN_FILES: [str; 5] = ["cancel","active","restart","dispatch","recovery"]
 
 @derive(std.Json)
 priv struct DeletedPlace {
@@ -26,14 +29,23 @@ priv struct DeletedPage {
     id: str
 }
 
-/// `data` says that the request did not get as far as the pages, the follows
-/// and the tasks. `folders` are the project folders at the time of the deletion.
+/// A review that ran at the time of the deletion. Its worker can still start
+/// until `until`, a time of day. Zero if it already had its lease.
+@derive(std.Json)
+priv struct DeletedReview {
+    id: str
+    until: u64
+}
+
+/// `data` says that the request did not remove all pages, reviews, follows and
+/// tasks. `folders` are the project folders at the time of the deletion.
 @derive(std.Json)
 priv struct DeletionNote {
     threads: Vec<str> = []
     data: bool = false
     pages: Vec<DeletedPage> = []
     folders: Vec<str> = []
+    reviews: Vec<DeletedReview> = []
     place: Option<DeletedPlace> = .None
 }
 
@@ -81,36 +93,72 @@ priv fn noted_place(home: Home, saved: DeletedPlace) -> Option<GitPlace> {
     })
 }
 
+/// True when no process holds this lock.
+priv fn lease_free(path: str) -> bool needs { Services } {
+    if !(std.sys.Fs.exists(path) ?? true) { return true }
+    let .Some(lock) = std.sys.Fs.try_lock_path(path) catch { std.sys.IoError { .. } => return false } else { return false }
+    std.sys.Fs.Lock.release(move lock)
+    true
+}
+
+/// A turn that just started holds its lock and has no files yet.
+priv fn turn_left(home: Home, id: str) -> bool needs { Services } {
+    for suffix in TURN_FILES { if std.sys.Fs.exists(turn_path(home.root,id,suffix)) ?? false { return true } }
+    !lease_free(turn_path(home.root,id,"run"))
+}
+
 /// Save the stop. The owner of the turn sees it, ends its commands and
 /// removes its own files.
-priv fn signal_deleted_turn(home: Home, id: str) -> bool needs { Services } {
+priv fn signal_deleted_turn(home: Home, id: str) needs { Services } {
     let token = bw.load(turn_path(home.root,id,"active"),"")
-    if token.is_empty() { return false }
-    let _ = bw.save(turn_path(home.root,id,"cancel"),token)
-    true
+    let cancel = turn_path(home.root,id,"cancel")
+    if !token.is_empty() && bw.load(cancel,"") != token { let _ = bw.save(cancel,token) }
 }
 
 /// True when no turn of the conversation is left. An owner that had already
-/// ended, or that was killed, leaves files that are removed here.
+/// ended, or that was killed, leaves files that are removed here. So does a
+/// stop that was saved just after the owner ended.
 priv fn end_deleted_turn(home: Home, id: str, deadline: u64) -> bool needs { Services } {
     if noted_for_restart(home.root,id) { let _ = try drop_from_restart(home,id) }
-    if !signal_deleted_turn(home,id) { return true }
-    let now = std.sys.Clock.now()
-    let left = if deadline > now { (deadline - now) / 1_000_000 } else { 0 }
-    let lock = std.sys.Fs.lock_path_within(turn_path(home.root,id,"run"),std.time.millis(left.to_i64())) catch {
-        std.sys.IoError { .. } => return false
+    while turn_left(home,id) {
+        signal_deleted_turn(home,id)
+        let .Some(lock) = std.sys.Fs.try_lock_path(turn_path(home.root,id,"run")) catch { std.sys.IoError { .. } => return false } else {
+            if std.sys.Clock.now() >= deadline { return false }
+            std.sys.Clock.sleep(std.time.millis(20))
+            continue
+        }
+        for suffix in TURN_FILES { discard_file(turn_path(home.root,id,suffix)) }
+        std.sys.Fs.Lock.release(move lock)
+        return true
     }
-    defer std.sys.Fs.Lock.release(move lock)
-    for suffix in ["cancel","active","restart","dispatch","recovery"] { discard_file(turn_path(home.root,id,suffix)) }
     true
 }
 
-priv fn stop_deleted_review(home: Home, id: str) needs { Services } {
-    if !(std.sys.Fs.exists(std.path.join(home.root,"review")) ?? false) { return }
-    let args = "[${bw.q(id)}]"
-    let saved = bw.raw(review.call("getReview",args,home.root,home.cwd),"value")
-    if bw.text(bw.raw(saved,"agent_review"),"status") != "running" { return }
-    let _ = review.call("stopAgentReview",args,home.root,home.cwd)
+/// The review of a conversation if it runs, and until when its worker can start.
+priv fn running_review(home: Home, id: str) -> Option<DeletedReview> needs { Services } {
+    let folder = std.path.join(home.root,"review/${std.enc.hex_32(std.crypto.sha256(id))}")
+    if !(std.sys.Fs.exists(folder) ?? false) { return .None }
+    let saved = bw.raw(review.call("getReview","[${bw.q(id)}]",home.root,home.cwd),"value")
+    let run = bw.raw(saved,"agentReview")
+    if bw.text(run,"status") != "running" { return .None }
+    let waiting = lease_free(review_lock_path(home,id))
+    .Some(DeletedReview { id: id.clone(), until: if waiting { bw.num(run,"startedAt") + REVIEW_START_MS } else { 0 } })
+}
+
+/// True if a review ran.
+priv fn stop_deleted_review(home: Home, id: str) -> bool needs { Services } {
+    if running_review(home,id).is_none() { return false }
+    let _ = review.call("stopAgentReview","[${bw.q(id)}]",home.root,home.cwd)
+    true
+}
+
+/// A review worker writes in its folder until it gives its lease back.
+priv fn review_ended(home: Home, id: str, until: u64, deadline: u64) -> bool needs { Services } {
+    loop {
+        if bw.now() >= until && lease_free(review_lock_path(home,id)) { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
 }
 
 /// The conversation can be the last one that a Git job waits for. True when
@@ -128,35 +176,36 @@ priv fn release_deleted_checkout(where: GitPlace, deadline: u64) -> bool needs {
     }
 }
 
-/// What the request had still to remove when its program ended.
-priv fn finish_deleted_data(home: Home, note: DeletionNote) -> bool needs { Runtime } {
-    let ids: Vec<str> = []
-    let done = true
-    for id in note.threads {
-        ids.push(bw.q(id))
-        stop_deleted_review(home,id)
-        if !connectors.remove_follows(home.root,id) { done = false }
-    }
-    if !std.os.windows() {
-        let marks = workspace.index_marks(home.root) ?? return false
-        for folder in note.folders { marks.folders.push(folder.clone()) }
-        for page in note.pages { marks.pages.push(workspace.ArchivePage { folder: page.folder.clone(), id: page.id.clone() }) }
-        if !files.remove_thread_pages(marks,note.threads) { done = false }
-    }
-    task_removed(home,core.array(ids))
-    done
+/// The pages with the checks of the cleanup. A turn can write them to its end.
+priv fn remove_noted_pages(home: Home, note: DeletionNote) -> bool needs { Services } {
+    if std.os.windows() || note.pages.is_empty() { return true }
+    let marks = workspace.index_marks(home.root) ?? return false
+    for folder in note.folders { marks.folders.push(folder.clone()) }
+    for page in note.pages { marks.pages.push(workspace.ArchivePage { folder: page.folder.clone(), id: page.id.clone() }) }
+    files.remove_thread_pages(marks,note.threads)
 }
 
 /// Every step can run twice, so two workers with the same note do no harm.
 priv fn clean_deletion(home: Home, note: DeletionNote, deadline: u64) -> bool needs { Runtime } {
-    let done = !note.data || finish_deleted_data(home,note)
+    let done = true
+    let ids: Vec<str> = []
+    for id in note.threads {
+        ids.push(bw.q(id))
+        let _ = stop_deleted_review(home,id)
+    }
+    if note.data { task_removed(home,core.array(ids)) }
     for id in note.threads {
         if std.sys.Fs.exists(aside_path(home.root,id)) ?? false {
             if (try cancel_aside(home,id)).is_err() { done = false }
         }
         if !end_deleted_turn(home,id,deadline) { done = false }
+        let until: u64 = 0
+        for run in note.reviews { if run.id == id { until = run.until } }
+        if !review_ended(home,id,until,deadline) { done = false }
+        if !connectors.remove_follows(home.root,id) { done = false }
     }
-    // A review that was still running can write its folder once more.
+    // Now nobody writes them again. If somebody still does, the note stays.
+    if !remove_noted_pages(home,note) { done = false }
     if !std.os.windows() && !files.remove_thread_reviews(home.root,note.threads) { done = false }
     if note.place is .Some(saved) && noted_place(home,saved) is .Some(where) && !release_deleted_checkout(where,deadline) { done = false }
     done
@@ -189,7 +238,7 @@ priv fn finish_deletions(home: Home, wait_ms: u64) -> bool needs { Runtime } {
     let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
     let done = true
     // All turns hear of the stop before the first wait.
-    for (_path,note) in notes { for id in note.threads { let _ = signal_deleted_turn(home,id) } }
+    for (_path,note) in notes { for id in note.threads { signal_deleted_turn(home,id) } }
     for (path,note) in notes {
         if clean_deletion(home,note,deadline) { discard_file(path) } else { done = false }
     }
@@ -225,6 +274,12 @@ priv fn save_deletion(path: str, note: DeletionNote) needs { Services } fails { 
 /// Everything that a deletion has to remove, for a program that ends early.
 priv fn deletion_note(home: Home, name: str, args: str, pages: Option<workspace.ArchiveMarks>) -> DeletionNote needs { Services } {
     let note = DeletionNote { threads: deletion_candidates(home,name,args), data: true, place: deletion_place(home,name,args) }
+    let running: Vec<DeletedReview> = []
+    for id in note.threads {
+        let .Some(run) = running_review(home,id) else { continue }
+        running.push(move run)
+    }
+    note.reviews = move running
     if pages is .Some(marks) {
         note.folders = marks.folders.clone()
         for page in marks.pages { note.pages.push(DeletedPage { folder: page.folder.clone(), id: page.id.clone() }) }
@@ -232,8 +287,8 @@ priv fn deletion_note(home: Home, name: str, args: str, pages: Option<workspace.
     note
 }
 
-/// The note, the commit and the stop of each turn. Returns what was deleted
-/// and whether the turns or the Git queue need some work after the answer.
+/// The note, the commit and the stop of each turn. Returns what was deleted and
+/// whether a turn, a review or the Git queue needs some work after the answer.
 priv fn commit_deletion(home: Home, name: str, args: str, path: str, note: DeletionNote) -> (str,bool)
     needs { Services } fails { Problem } {
     let lock = deletion_lock(home.root)?
@@ -248,15 +303,16 @@ priv fn commit_deletion(home: Home, name: str, args: str, path: str, note: Delet
     let left = note.place.is_some() && !ids.is_empty()
     for raw in ids {
         let id = bw.unquote(raw)
-        stop_deleted_review(home,id)
-        if signal_deleted_turn(home,id) || (std.sys.Fs.exists(aside_path(home.root,id)) ?? false) ||
+        signal_deleted_turn(home,id)
+        if stop_deleted_review(home,id) || turn_left(home,id) || (std.sys.Fs.exists(aside_path(home.root,id)) ?? false) ||
             noted_for_restart(home.root,id) { left = true }
     }
     (removed,left)
 }
 
 /// The one way in which a request deletes conversations. The note goes away,
-/// or keeps only the work for after the answer, when all data is removed.
+/// or keeps the work for after the answer. It keeps the pages too, because a
+/// turn that still runs can write them again.
 priv fn delete_conversations(home: Home, name: str, args: str) needs { Runtime } fails { Problem } {
     if name == "deleteThread" { refuse_bot_deletion(home,bw.unquote(bw.at(args,0)))? }
     let path = std.path.join(deletion_folder(home.root),"${bw.id()}.json")
@@ -264,20 +320,19 @@ priv fn delete_conversations(home: Home, name: str, args: str) needs { Runtime }
     let note = deletion_note(home,name,args,pages)
     let stored = std.sys.Fs.exists(std.path.join(home.root,"workspace/index.json")) ?? false
     let (removed,left) = if stored { commit_deletion(home,name,args,path,note)? } else { (delete_with_snapshots(home,name,args)?,false) }
-    drop_thread_data(home,name,removed,pages)
+    let clean = drop_thread_data(home,name,removed,pages)
     task_removed(home,removed)
     let followed = if name == "deleteThread" { [bw.at(args,0)] } else { bw.items(removed) }
-    for id in followed { let _ = connectors.remove_follows(home.root,bw.unquote(id)) }
-    if !left {
-        if stored { discard_file(path) }
+    for id in followed { if !connectors.remove_follows(home.root,bw.unquote(id)) { clean = false } }
+    if !stored { return }
+    if removed == "[]" || (clean && !left) {
+        discard_file(path)
         return
     }
     // A conversation that began after the first note is in this one.
     note.threads = []
     for id in bw.items(removed) { note.threads.push(bw.unquote(id)) }
-    note.data = false
-    note.pages = []
-    note.folders = []
+    note.data = !clean
     let _ = bw.save(path,std.json.encode(note))
     if deletion_worker_program() { resume_deletions(home.root) } else { let _ = finish_deletions(home,DELETED_TURN_WAIT_MS) }
 }
