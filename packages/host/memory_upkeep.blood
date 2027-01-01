@@ -1,0 +1,170 @@
+/// Memory work that the user starts: tidying saved memory and reviewing the
+/// threads of a named project. As in Werk, nothing here runs on a timer. Each
+/// run belongs to one request and ends with it, so no process stays behind.
+namespace host
+
+priv struct Upkeep {
+    home: Home
+    prefs: str
+    args: str
+    project: str
+    // The private connection, or "" when no connected model can be used.
+    conn: str = ""
+    secrets: Vec<str> = []
+}
+
+/// Saved keys must not reach a memory or a prompt. Reading a subscription can
+/// renew it, so only the one this request already uses adds its token.
+priv fn upkeep_secrets(home: Home, conn: str) -> Vec<str> needs { Services } {
+    let found = saved_secrets(home)
+    let token = bw.text(bw.raw(conn,"subscription"),"access")
+    if !token.is_empty() { found.push(token) }
+    found
+}
+
+/// The membership that memory rules need: no transcript and no queued text.
+priv fn upkeep_workspace(home: Home, prefs: str) -> str needs { Services } fails { Problem } {
+    let catalog = unwrap(workspace.task_catalog(home.root))?
+    let threads = bw.items(bw.raw(catalog,"threads")).map { row =>
+        if bw.flag(row,"fromBot") || bw.flag(row,"botProject") { bw.put(row,"bot","true") } else { row.clone() }
+    }
+    let flags = bw.raw(prefs,"featureFlags")
+    // As in Werk, a thread of a cloud computer is out of sight while Cloud is off.
+    let hidden: Vec<str> = []
+    if !bw.flag(flags,"cloud") && (std.sys.Env.var("BLOODYWERK_CLOUD_ONLY") ?? "") != "1" {
+        for row in threads { if bw.text(row,"placement") == "cloud" { hidden.push(bw.text(row,"id")) } }
+    }
+    let out = bw.put("{}","projectsOn",std.json.encode(bw.flag(flags,"projects")))
+    out = bw.put(out,"cloudHidden",std.json.encode(hidden))
+    bw.put(bw.put(out,"projects",bw.raw(catalog,"projects")),"threads",core.array(threads))
+}
+
+priv layer UpkeepHistory(job: Upkeep): knowledge.ProjectHistory needs { Runtime } {
+    fn workspace() -> str {
+        upkeep_workspace(job.home,job.prefs) catch { Problem { .. } => "{}" }
+    }
+    fn thread_events(id: str) -> str {
+        let page = workspace_value(job.home,"threadEventsSince","[${bw.q(id)},-1]") catch { Problem { .. } => return "[]" }
+        bw.raw(page,"events")
+    }
+    fn secret_values() -> Vec<str> { job.secrets.clone() }
+    fn review_available(_project: str) -> bool { !job.conn.is_empty() }
+    // The run being replaced can be in another process. It finds out from its
+    // generation marker, which UpkeepStop also reads during a model call.
+    fn abort_review(_token: str) {}
+    fn push(name: str, data: str) { local_push(name,data) }
+}
+
+priv layer UpkeepStop(job: Upkeep, token: str): models.Cancellation needs { Progress, std.sys.Fs } {
+    fn cancelled() -> bool {
+        Progress.cancelled() || (!token.is_empty() && knowledge.discovery_stopped(job.home.root,job.args,token))
+    }
+}
+
+/// The answer of a memory call is read whole. No part of it is shown before.
+priv layer UpkeepDeltas: models.Deltas {
+    fn text(_value: str) {}
+}
+
+/// One private request without tools, thread context or streaming.
+priv fn upkeep_request(conn: str, instruction: str) -> str {
+    let rows = core.array([core.role_message("system",bw.text(instruction,"system")),
+        core.role_message("user",bw.text(instruction,"prompt"))])
+    let limit = bw.num(instruction,"maxOutputTokens")
+    let ceiling = bw.num(models.memory_limits(conn),"maxOutput")
+    if ceiling > 0 { limit = std.num.min(limit,ceiling) }
+    let request = bw.put(bw.put(conn,"messages",rows),"maxTokens","$limit")
+    request = bw.put(request,"oneShot","true")
+    request = bw.put(request,"temperature",bw.raw(instruction,"temperature"))
+    request = bw.put(request,"timeoutMs",bw.raw(instruction,"timeoutMs"))
+    // Werk retries a thread review once. Its other memory calls keep the usual limit.
+    if bw.text(instruction,"kind") == "review" { request = bw.put(request,"maxRetries","1") }
+    let name = bw.text(instruction,"schema")
+    let schema = upkeep_schema(name)
+    if schema.is_empty() { return request }
+    bw.put(request,"responseFormat",
+        "{\"type\":\"json_schema\",\"json_schema\":{\"name\":${bw.q(name)},\"strict\":true,\"schema\":$schema}}")
+}
+
+/// The reason of a failed call stays readable. Only a saved key leaves it
+/// before it reaches the log or the user.
+priv fn upkeep_reply(conn: str, reply: str, secrets: Vec<str>) -> str {
+    let out = memory_generation(conn,reply)
+    let why = bw.text(reply,"error")
+    if bw.flag(reply,"ok") || why.is_empty() { out } else { bw.put(out,"error",bw.q(bw.without_known(why,secrets))) }
+}
+
+priv layer UpkeepModel(job: Upkeep): knowledge.MemoryModel needs { Runtime } {
+    fn cancelled() -> bool { Progress.cancelled() }
+
+    fn generate(request: str) -> str {
+        if job.conn.is_empty() || bw.raw(request,"tools") != "[]" {
+            return r#"{"error":"Memory generation unavailable."}"#
+        }
+        let kind = bw.text(request,"kind")
+        let token = if kind == "review" { bw.text(request,"runId") } else { "" }
+        let at = bw.now()
+        // As in Werk, a token that the plan rejects is renewed once and the call repeated.
+        let reply = provide { UpkeepStop(job,token), UpkeepDeltas, SavedPlan(job.home.root,bw.text(job.conn,"credentialId")) } {
+            models.complete_renewable(upkeep_request(job.conn,request))
+        }
+        let feature = if kind == "skills" { kind.clone() } else { "memory.$kind" }
+        // A failed usage write must not turn a paid answer into a retry.
+        let _ = try record_side_usage(job.home,bw.put("{}","projectId",bw.q(job.project)),job.conn,feature,reply,elapsed(at))
+        upkeep_reply(job.conn,reply,job.secrets)
+    }
+
+    // The knowledge package already keeps the call log.
+    fn on_call(_record: str) {}
+}
+
+priv fn upkeep_memory_on(job: Upkeep) -> bool needs { Services } {
+    let workspace = upkeep_workspace(job.home,job.prefs) catch { Problem { .. } => return false }
+    for row in bw.items(bw.raw(workspace,"projects")) {
+        if bw.text(row,"id") == job.project { return !bw.flag(row,"memoryOff") }
+    }
+    false
+}
+
+/// The skills a maintained project already has, so that the pass does not
+/// learn a copy of one. Its own learned skills are not in the list.
+priv fn upkeep_skills(job: Upkeep) -> Map<str, Vec<knowledge.SkillHint>> needs { Services } {
+    let hints: Vec<knowledge.SkillHint> = []
+    let scope = bw.put("{}","projectId",bw.q(job.project))
+    if (try skills_folder(job.home,job.project,"")) is .Ok(dir) {
+        let context = bw.raw(knowledge.session_context(job.home.root,dir,"","","",false,scope),"value")
+        for row in bw.items(bw.raw(context,"skills")) {
+            if bw.text(row,"scope") == "learned" { continue }
+            hints.push(knowledge.SkillHint { name: bw.text(row,"name"), description: bw.text(row,"description") })
+        }
+    }
+    let result: Map<str, Vec<knowledge.SkillHint>> = Map.new()
+    result.insert(knowledge.project_memory_key(job.project),hints)
+    result
+}
+
+priv fn upkeep_method(name: str) -> bool {
+    one_of(["memoryCleanup","discoverProjectMemory","cancelProjectDiscovery","saveDiscoveredMemory","dismissDiscoveredMemory"],name)
+}
+
+priv fn upkeep_rpc(home: Home, name: str, args: str) -> str needs { Runtime } fails { Problem } {
+    let prefs = unwrap(settings.call("getSettings","[]",home.root,home.cwd))?
+    let job = Upkeep { home: home.clone(), prefs: prefs.clone(), args: args.clone(), project: bw.unquote(bw.at(args,0)) }
+    if name != "cancelProjectDiscovery" {
+        // Report an unreadable workspace here, not as a missing project.
+        let _ = upkeep_workspace(home,prefs)?
+        if name == "memoryCleanup" || name == "discoverProjectMemory" { job.conn = memory_connection(home,prefs) }
+        job.secrets = upkeep_secrets(home,job.conn)
+    }
+    provide { UpkeepHistory(job), UpkeepModel(job) } {
+        if name == "memoryCleanup" {
+            let options = knowledge.DreamOptions { available: !job.conn.is_empty() }
+            // With the workspace's memory off, a tidy still covers the entries but not its skills.
+            let skills = options.available && bw.items(args).len() == 1 && upkeep_memory_on(job)
+            if skills { options.skills = upkeep_skills(job) }
+            knowledge.tidy_memory_parallel(home.root,args,options)
+        } else {
+            provide { knowledge.DiscoveryModel } { knowledge.project_discovery(home.root,name,args) }
+        }
+    }
+}
