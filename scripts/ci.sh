@@ -75,6 +75,8 @@ if [ "$phase" = all ] || [ "$phase" = build ]; then
         fi
         queued_blood build desktop.verify.main -o build/bin/verify-desktop
         queued_blood build checkwerk.main -o build/bin/checkwerk
+        # A paired test starts this converter. No package contains it.
+        queued_blood build claudeloop.main -o build/bin/claudeloop
     fi
     if [ "$phase" = build ]; then
         ./scripts/ci-artifact.sh save ${part:-cli app}
@@ -145,6 +147,7 @@ export BLOODYWERK_TEST_BIN="$bin/werk"
 export BLOODYWERK_SERVER_TEST_BIN="$bin/bloodywerk-server"
 export BLOODYWERK_WEB_TEST_BIN="$bin/bloodywerk-web"
 export BLOODYWERK_TERMINAL_WORKER="$bin/bloodywerk-terminal"
+export BLOODYWERK_CLAUDELOOP_BIN="$bin/claudeloop"
 
 if [ "$phase" = all ] || [ "$phase" = test ]; then
     run_tests
