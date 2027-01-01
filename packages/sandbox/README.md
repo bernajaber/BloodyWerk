@@ -270,7 +270,9 @@ relative to it and appear after options.
   process deadline. Directory tools can reveal names and sizes that native
   discovery filters omit.
 * `grep -r` and `grep -R` search a folder, or the working directory when none is
-  named, without approval in every mode, as in Werk. Options may follow the
+  named, without approval in every mode. In `ask` and `auto`, Werk still
+  asks when the text contains a dangerous command, such as `sudo`, `rm -rf` or
+  `git push`. Options may follow the
   operands. `--include=*.ts` and `--include=*.{ts,js}` need no quotes. Pattern
   files (`-f`, `--exclude-from`) are refused. The sandbox stops a search at the
   workspace boundary, also behind a link. **As in Werk, a search does not skip
