@@ -50,7 +50,6 @@ Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline commen
 | Trusted host variable | Behavior |
 | --- | --- |
 | `BLOODYWERK_GH` | Optional absolute path to trusted gh. Defaults to common Homebrew and system locations. |
-| `BLOODYWERK_GITHUB_WRITE` | Exact `owner/repo` allowed for GitHub mutations. Disabled when absent. The checkout repository and GitHub URL must match. |
 | `BLOODYWERK_GITHUB_CLONE=1` | Enables cloning credential-free GitHub.com HTTPS or SSH URLs. Clones default to `root/repos`. |
 | `BLOODYWERK_CLONE_PARENT` | Explicitly allows one additional absolute clone parent. |
 | `BLOODYWERK_LINEAR_KEY` | Optional personal Linear API key for read-only GraphQL over system TLS. This takes priority over MCP. |
@@ -62,7 +61,7 @@ Review events are `COMMENT`, `APPROVE` and `REQUEST_CHANGES`. Each inline commen
 
 Use an already authenticated GitHub CLI. Only gh receives `GH_TOKEN` or `GITHUB_TOKEN` in the child environment. Commands use structured arguments, bounded capture and timeouts. Checks use the same gh arguments as Werk, so the text of a comment or a pull request is a command line argument that other processes of this computer can read while gh runs. The Linear curl configuration travels on stdin. Clone URLs with embedded credentials are rejected. Command stderr is classified into fixed messages. Forge checks for configured GitHub and Linear credentials in command arguments, RPC inputs and returned text. The log viewer and PR draft input mask common credential markers and PEM blocks. Masking cannot identify every secret, so treat CI logs and committed changes as sensitive.
 
-The production command adapter targets Unix systems with `/usr/bin/git` and `/usr/bin/curl`. PR creation runs `gh pr create` and adds the n8n Werk attribution, unless the body already has a Werk or Loop footer. It does not push commits. Each comment action sends one gh call, and Forge does not read the comment first. GitHub decides if the account may edit or delete it, and the desktop offers these actions only for the comments of the viewer. A thread resolution first reads which repository the thread is in, because `BLOODYWERK_GITHUB_WRITE` allows only one.
+The production command adapter targets Unix systems with `/usr/bin/git` and `/usr/bin/curl`. PR creation runs `gh pr create` and adds the n8n Werk attribution, unless the body already has a Werk or Loop footer. It does not push commits. Each comment action sends one gh call, and Forge does not read the comment first. GitHub decides if the account may edit or delete it, and the desktop offers these actions only for the comments of the viewer. GitHub writes need the confirmation in the desktop and the gh sign-in of the user, as in Werk. No setting turns them on or limits them to one repository. The desktop sends them through `werk rpc`, which does not ask again. That gives a local program nothing more than `gh` itself does.
 
 Forge asks the `gh stack` extension for the stack when it is installed. Pull request addresses in a stack are the ones that gh returns.
 
