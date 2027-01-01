@@ -163,7 +163,7 @@ The [operator configuration](README.md#optional-managed-cloud-projects) controls
 
 ### Project calls
 
-Use `POST /api/call` and the version 2 header. The account worker handles these methods separately from generic host dispatch. It validates the public argument tuples and rejects unknown top-level fields. The first argument is always a project ID. A repository-backed project can start with `{"name":"setupCloud","args":["project-id",[]]}` after sync. For a folder, the opted-in desktop supplies a verified binding.
+Use `POST /api/call` and the version 2 header. The account worker handles these methods separately from generic host dispatch. It validates the public argument tuples and rejects unknown top-level fields. The first argument is always a project ID. A synced project's first checkout, preview, branch or worktree request makes its machine. `{"name":"setupCloud","args":["project-id",[]]}` makes it ahead of time. Before a machine exists, worktree status describes the planned checkout and listing the root gives the project's folders. For a folder, the opted-in desktop supplies a verified binding.
 
 | Method | Remaining arguments and behavior |
 | --- | --- |
@@ -181,15 +181,15 @@ Use `POST /api/call` and the version 2 header. The account worker handles these 
 
 A `cloudTransfer` object alongside `name` and `args` is allowed only for the three desktop-bound operations. Setup accepts `{sourceId,url,branch}` for an existing folder source. Uploads carry `{version:1,repository,branch,baseBranch,base,head,bundle,patch,skipped}`. Download requests carry `{version:1,repository,head}` with an empty head for a new link. The response is `{version:1,repository,branch,base,head,bundle,dirty}`. Bundle and patch are canonical standard base64, at most 4 MiB combined after decoding. The [desktop client](../../packages/remote/README.md#cloud-host-requirements) converts a download to a local `WorktreeResult`. No endpoint accepts a server folder for these operations.
 
-For a project containing only ordinary folder sources without Git metadata, start with empty guest folders by sending `{"name":"setupCloud","args":["p",[]],"cloudTransfer":{"scratch":true}}`. Each source needs a distinct safe name. The provider creates those folders without reading or copying desktop files. Repeating setup preserves the folders. Status reports `git:false` and branch, worktree and Git operations remain unavailable. The account scratchpad is separate.
+For a project containing only ordinary folder sources without Git metadata, the machine starts with empty guest folders. `{"name":"setupCloud","args":["p",[]],"cloudTransfer":{"scratch":true}}` asks for the same. Each source needs a distinct safe name. The provider creates those folders without reading or copying desktop files. Repeating setup preserves the folders. Status reports `git:false` and branch, worktree and Git operations remain unavailable. The account scratchpad is separate.
 
 `getWorkspace` and `getWorkspaceChanges` include managed machine state and cloud worktrees. The server issues a new full workspace cursor when this view changes. Subscribe to `/api/events` for account-scoped `cloudProjectProgress` events with `projectId`, `stage` and `message`. A final empty message clears progress. A project checkout does not enable cloud model execution.
 
 ### Managed conversations
 
-An account with `cloudThreads: true` can start a conversation in a prepared checkout. For example, `{"name":"newThread","args":["p",null,"cloud"]}` selects the project's main checkout. A linked worktree ID can replace null. An omitted placement defaults to the prepared checkout for that project. A subthread inherits the parent's placement. The server stores conversation history in the account workspace. The public thread, session and workspace views, sync rows and subsequent guest operations all use the chosen placement. The separate `serverTurns` capability still controls text-only model access.
+An account with `cloudThreads: true` can start a conversation in a project's checkout before its machine exists. For example, `{"name":"newThread","args":["p",null,"cloud"]}` selects the project's main checkout. A linked worktree ID can replace null. An omitted placement also selects the cloud. An explicit `"local"` placement is refused. A worktree that is on a desktop is replaced by the project's main cloud checkout. A subthread inherits the parent's placement. The server stores conversation history in the account workspace. The public thread, session and workspace views, sync rows and subsequent guest operations all use the chosen placement. The separate `serverTurns` capability still controls text-only model access.
 
-An ordinary `openThread` leaves placement unchanged. To move a conversation from a desktop checkout, explicitly select a prepared checkout in the same project.
+An ordinary `openThread` leaves placement unchanged. To move a conversation from a desktop checkout, explicitly select a checkout in the same project.
 
 ```json
 {"name":"openThread","args":["t"],"cloudCheckout":{"projectId":"p","worktreeId":null,"placement":"cloud"}}
