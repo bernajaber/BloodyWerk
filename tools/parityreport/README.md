@@ -80,16 +80,13 @@ Run `blood --frozen test tools/parityreport` for the isolated fixtures. They inc
 
 ### Rows that no program reaches
 
-A `full` row needs a program that has the behavior, not only a test of the code. A row without one is `partial`, and its detail says what the programs lack. [parity-unreached.tsv](../../docs/parity-unreached.tsv) lists the other rows of that review in the host area, by key, platforms and Werk test. It is a record. No tool reads it and it does not change the baseline.
+A `full` row needs a program that has the behavior, not only a test of the code. A row without one is `partial`, and its detail says what the programs lack. [parity-unreached.tsv](../../docs/parity-unreached.tsv) lists host rows that stay `full` although their evidence has a gap. Each line has the Werk file and line, a status and the technical reason. No tool reads it.
 
 | Status | Meaning |
 | --- | --- |
-| `being connected` | The row stays `full` for now, but no program has the behavior yet. Work to connect it is in progress. |
-| `unused in Werk` | The row stays `full`. The programs of Werk do not use the behavior either. The reason gives the proof in the Werk source. |
-| `unused in Werk, active here` | The row stays `full`. The programs of Werk do not use the behavior, but a program here still runs a part of it. |
-| `with the Windows work` | The row stays `full` until the Windows work decides it. |
-| `reachable` | The row stays `full`. A program has the behavior. The reason names what its tests do not check yet. |
-| `to check` | The row stays `full`. Nobody has shown yet whether a program has the same behavior. |
+| `not connected yet` | The code and its test exist, but no program has all of the behavior. |
+| `not used by Werk's programs` | The app, the CLI and the server of Werk do not use the behavior either. |
+| `reachable, test incomplete` | A program has the behavior, but no test checks all of it through the code that the program uses. |
 
 ### Reviewed baseline for Werk `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`
 
