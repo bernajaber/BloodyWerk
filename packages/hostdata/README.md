@@ -227,8 +227,9 @@ At upstream revision `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`,
 The blob contract has three separate Blood tests for the in-memory, file
 and prefixed stores. See `tools/caseguard/expansions.tsv` for their exact
 bindings. All three must pass for that one declaration to count.
-The eight storage contracts exercise the memory and file implementations
-here without original-pair rows. PostgreSQL is separate.
+Each of the eight storage contracts has one Blood test for files and one for
+memory here, without original-pair rows. The PostgreSQL tests of the three
+conversation contracts are in `packages/hoststore`.
 When reviewing originals, select all three shared
 workspace tests together because they share a module-level project. The
 blob suite starts its loopback server in a file-wide hook. The storage
