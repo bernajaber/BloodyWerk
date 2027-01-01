@@ -77,7 +77,7 @@ Only changes to the public workspace advance its revision. The last 200 deltas a
 | `threadEventsSince` | `[threadId,seq]` | `{resumed,events}`. Pass `-1` for all compacted events. A missing cursor returns the entire log with `resumed:false`. |
 | `getEarlierThreadEvents` | `[threadId,beforeSeq,limit?]` | `{events,hasMore,earliestSeq,totalCount,omittedFinishedTurns}` before the exclusive cursor. Default 500 rows, maximum requested 20,000, extended to the turn boundary. |
 | `getToolCallDetail` | `[threadId,detailSeqs]` | Full `input`, `output` and `scriptSteps` when present, or `null`. Supply one to ten sequences. |
-| `forkThread` | `[threadId,turns]` | Opens a new thread with the first N finished turns, settings and available UUID-named attachments. Returns a summary including `forkedFrom` and `inheritedTurns`. |
+| `forkThread` | `[threadId,turns]` | Opens a new thread with the first N finished turns, settings and a copy of every file in the thread folder. Browser screenshots, preview thumbnails, the turn patches of an import and links stay behind. Returns a summary including `forkedFrom` and `inheritedTurns`. |
 | `rewindThread` | `[threadId,turns,text]` | Keeps N finished turns in place and queues the edited next message with its original attachments. Returns the queued message. The host sends it. |
 | `getViewState`, `setViewState` | `[]`, `[key,value]` | Read the local view-state map or set one value. Passing `null` forgets the key. Repeating a value or deleting an absent key skips the write. View changes leave the workspace cursor unchanged. |
 | `getThreadLayout`, `setThreadLayout` | `[threadId]`, `[threadId,layout]` | Read or save the validated pane and tab layout. An unset layout returns `null`. |
