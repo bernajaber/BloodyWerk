@@ -1,0 +1,209 @@
+/// Commands of the agent in a real shell. The Bubblewrap cases are adapted
+/// from Werk packages/sandbox/test/bubblewrap.test.ts (Apache-2.0).
+namespace sandbox
+
+priv fn test_shell(network: str = "off", home: str = "/nonexistent") -> LocalShell {
+    LocalShell { isolation: if std.os.macos() { .Seatbelt } else { .Bubblewrap }, network: network.clone(), home: home.clone(),
+        env: ["PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "SHELL=/bin/sh", "HOME=$home", "LOOP_TEST_PRIVATE_TOKEN=host only",
+            "OPENAI_API_KEY=synthetic"] }
+}
+
+priv struct ShellReply { ok: bool, code: str, output: str, raw: str }
+
+priv fn shell_reply(command: str, ctx: FileContext, more: str = "") -> ShellReply
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, FileSession } {
+    let raw = execute_in_session("run_command", "{\"command\":${bw.q(command)},\"timeout_ms\":20000$more}", ctx)
+    let value = bw.raw(raw, "value")
+    ShellReply { ok: bw.flag(raw, "ok"), code: bw.raw(bw.raw(value, "meta"), "exitCode"),
+        output: if bw.flag(raw, "ok") { bw.text(value, "output") } else { bw.text(raw, "error") }, raw }
+}
+
+priv fn expect_shell(command: str, ctx: FileContext, output: str, code: u64 = 0)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, FileSession, std.r#test.Asserts } {
+    let reply = shell_reply(command, ctx)
+    std.r#test.assert_msg(reply.output == "$output\n\n[exit code $code]", "$command: ${reply.raw}")
+}
+
+test "A command chains, pipes, expands and redirects as in a shell and builds project code" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-shell")?
+        defer tmp.close_quiet()
+        let base = std.sys.Fs.resolve(tmp.path())?
+        if !kernel_ready(base)? { return }
+        let ctx = FileContext { cwd: base.clone(), policy: "auto", shell: .Some(test_shell()) }
+        expect_shell("mkdir -p src && cd src && echo one > a; echo two >> a; cat a | wc -l | tr -d ' '", ctx, "2\n")
+        expect_shell("for f in src/*; do echo \"$$f\"; done", ctx, "src/a\n")
+        expect_shell("false || echo rescued", ctx, "rescued\n")
+        expect_shell("cat <<'EOF'\nline $$HOME\nEOF", ctx, "line $$HOME\n")
+        expect_shell("true", ctx, "(no output)")
+        expect_shell("echo out; echo err >&2; exit 3", ctx, "out\nerr\n", 3)
+        expect_shell("printf '#!/bin/sh\\necho built \"$$1\"\\n' > run.sh; chmod +x run.sh; ./run.sh ok", ctx, "built ok\n")
+        let there = shell_reply("pwd", ctx, ",\"cwd\":\"src\"")
+        assert there.output == "$base/src\n\n\n[exit code 0]"
+        assert bw.text(bw.raw(there.raw, "value"), "summary") == "`pwd` → exit code 0"
+        for cwd in ["..", "/", "missing"] {
+            assert !shell_reply("touch escaped", ctx, ",\"cwd\":${bw.q(cwd)}").ok
+        }
+    }
+}
+
+test "The isolation limits writes to the project and keeps model keys out of the environment" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-limits")?
+        defer tmp.close_quiet()
+        let base = std.sys.Fs.resolve(tmp.path())?
+        if !kernel_ready(base)? { return }
+        std.sys.Fs.make_dir_all("$base/.git")?
+        let ctx = FileContext { cwd: base.clone(), policy: "auto", shell: .Some(test_shell()) }
+        // As in Werk, .git and hidden files belong to the project.
+        expect_shell("echo hook > .git/index && echo secret > .env && cat .git/index .env", ctx, "hook\nsecret\n")
+        expect_shell("test -z \"$$OPENAI_API_KEY\" && echo hidden", ctx, "hidden\n")
+        let deny = shell_reply("echo bad > /usr/loop-test-denied", ctx)
+        assert deny.ok && deny.code != "0" && deny.output.contains("[The sandbox may have blocked this:")
+        assert !std.sys.Fs.exists("/usr/loop-test-denied")?
+    }
+}
+
+test "A command leaves the isolation only after its own decision and says so" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-outside")?
+        defer tmp.close_quiet()
+        let base = std.sys.Fs.resolve(tmp.path())?
+        if std.os.windows() { return }
+        let ctx = FileContext { cwd: base.clone(), policy: "auto", shell: .Some(test_shell()) }
+        let input = ",\"outside_sandbox\":true,\"justification\":\"write a log\""
+        let refused = shell_reply("echo hi > there", ctx, input)
+        assert !refused.ok && refused.raw.contains("\"denied\":true") && !std.sys.Fs.exists("$base/there")?
+        let plan = agent_review("{\"command\":\"echo hi\"$input}", ctx)
+        assert plan.decision == "ask" && bw.flag(plan.action, "outsideSandbox") && bw.text(plan.action, "reason") == "write a log"
+        ctx.approved = true
+        let done = shell_reply("echo hi > there && cat there", ctx, input)
+        assert done.output == "hi\n\n\n[exit code 0]" && done.raw.contains("(outside the sandbox) → exit code 0")
+        // A saved denial wins over an approval, and read-only never writes.
+        ctx.rules = r#"[{"decision":"deny","match":{"kind":"exec","command":"rm *"}}]"#
+        assert !shell_reply("rm there", ctx).ok
+        ctx.rules = "[]"
+        ctx.policy = "read-only"
+        assert !shell_reply("rm there", ctx).ok && !shell_reply("ls", ctx, input).ok
+        assert std.sys.Fs.exists("$base/there")?
+        // Without isolation there is nothing to leave, as in Werk on Linux.
+        let plain = test_shell()
+        plain.isolation = .Unisolated
+        ctx = FileContext { cwd: base.clone(), policy: "auto", shell: .Some(plain) }
+        assert agent_review("{\"command\":\"echo hi\"$input}", ctx).decision == "allow"
+        expect_shell("echo plain-ok", ctx, "plain-ok\n")
+        // A caller that has no shell cannot start one.
+        assert !shell_reply("true", FileContext { cwd: base.clone(), policy: "yolo", approved: true }).ok
+    }
+}
+
+test "A timeout stops every child, a signal has no code and a long output keeps its ends" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-stop")?
+        defer tmp.close_quiet()
+        let base = std.sys.Fs.resolve(tmp.path())?
+        if !kernel_ready(base)? { return }
+        let ctx = FileContext { cwd: base.clone(), policy: "auto", shell: .Some(test_shell()) }
+        let start = std.sys.Clock.now()
+        let slow = execute_in_session("run_command", r#"{"command":"echo ready; (sleep 2; touch late) & wait","timeout_ms":1000}"#, ctx)
+        assert !execute_in_session("run_command", r#"{"command":"true","timeout_ms":999}"#, ctx).contains("\"ok\":true")
+        assert bw.text(bw.raw(slow, "value"), "output") == "ready\n\n\n[timed out]"
+        assert std.sys.Clock.now() - start < 1_900_000_000
+        std.sys.Clock.sleep(std.time.millis(1500))
+        assert !std.sys.Fs.exists("$base/late")?
+        let killed = shell_reply("kill -9 $$$$", ctx)
+        assert killed.ok && (killed.code == "null" || killed.code == "137")
+        let long = shell_reply("echo first; yes 0123456789 | head -c 20000000; echo last", ctx)
+        assert long.code == "0" && long.output.starts_with("first\n") && long.output.contains("last\n\n\n[exit code 0]")
+        assert long.output.contains("omitted") && long.output.len() < 100000
+    }
+}
+
+test "Only the full network reaches a listener on this computer" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-network")?
+        defer tmp.close_quiet()
+        let base = std.sys.Fs.resolve(tmp.path())?
+        if !kernel_ready(base)? { return }
+        let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.os.close_quiet(move server)
+        let port = std.sys.Net.local_port(server)?
+        let command = "/bin/bash -c 'echo test >/dev/tcp/127.0.0.1/$port'"
+        for network in ["off", "git", "full"] {
+            let ctx = FileContext { cwd: base.clone(), policy: "auto", shell: .Some(test_shell(network)) }
+            let reply = shell_reply(command, ctx)
+            std.r#test.assert_msg((reply.code == "0") == (network == "full"), "$network ${reply.raw}")
+        }
+    }
+}
+
+test "Bubblewrap hides the home and the host, and a stale or forged folder fails closed" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-bwrap")?
+        defer tmp.close_quiet()
+        let top = std.sys.Fs.resolve(tmp.path())?
+        let (base, other) = ("$top/project", "$top/other")
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.Fs.make_dir_all("$other/.local/share/pnpm")?
+        if !kernel_ready(base)? { return }
+        std.sys.write_text("$other/private", "host only")?
+        std.sys.write_text("$other/.local/share/pnpm/pnpm", "original")?
+        std.sys.Fs.symlink(other, "$base/outside")?
+        std.sys.write_text("$base/.git", "gitdir: $other")?
+        let shell = test_shell("off", other)
+        let ctx = FileContext { cwd: base.clone(), policy: "auto", shell: .Some(shell.clone()) }
+        let inside = shell_reply("set -e; echo ok > local; echo temp > /tmp/test; test ! -e outside/private; test ! -e \"$$HOME/private\"; test -z \"$$LOOP_TEST_PRIVATE_TOKEN\"; test \"$$(cat \"$$HOME/.local/share/pnpm/pnpm\")\" = original; ! echo bad > \"$$HOME/.local/share/pnpm/pnpm\"; grep NoNewPrivs /proc/self/status", ctx)
+        std.r#test.assert_msg(inside.code == "0" && inside.output.contains("NoNewPrivs:\t1"), inside.raw)
+        assert std.sys.Fs.read_text("$base/local")? == "ok\n"
+        assert shell_reply("test ! -e /tmp/test", ctx).code == "0"
+        assert std.sys.Fs.read_text("$other/.local/share/pnpm/pnpm")? == "original"
+        shell.allowed = [other.clone()]
+        ctx.shell = .Some(shell.clone())
+        let write = shell_reply("echo ok > approved", ctx, ",\"cwd\":${bw.q(other)}")
+        assert write.code == "0" && std.sys.Fs.read_text("$other/approved")? == "ok\n"
+        shell.allowed = ["$top/gone"]
+        ctx.shell = .Some(shell)
+        let gone = shell_reply("touch started", ctx)
+        assert !gone.ok && gone.output.contains("Restore") && !std.sys.Fs.exists("$base/started")?
+    }
+}
+
+test "Detached commands and blocked writes get Werk's hints" {
+    for command in ["nohup make", "setsid x", "make &", "make & ; ls", "make &\nls", "make & disown"] { assert detaches(command) }
+    for command in ["a && b", "a 2>&1", "a &> log", "echo '&' x"] { assert !detaches(command) }
+    let note = AgentNote { command: "make &", isolated: true }
+    let reply = bw.raw(script_result(note, "touch: x: Operation not permitted", .Code(1), false, true), "value")
+    assert !bw.flag(reply, "ok") && bw.text(reply, "output").contains("may have blocked") && bw.text(reply, "output").contains("bg.wait(job)")
+    assert !script_result(note, "x: Operation not permitted", .Code(0), false, false).contains("may have blocked")
+}
+
+test "A command commits in a regular checkout and in a linked worktree, as in Werk" {
+    provide { std.sys.Host, std.os.Libc, FileSystem } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-git")?
+        defer tmp.close_quiet()
+        let base = std.sys.Fs.resolve(tmp.path())?
+        if !kernel_ready(base)? { return }
+        // The commands write into /tmp too, so keep the other folders elsewhere.
+        let repo = "$base/repo"
+        let tree = "$base/tree"
+        std.sys.Fs.make_dir_all(repo)?
+        let id = "git -c user.name=Fixture -c user.email=fixture@example.test"
+        let ctx = FileContext { cwd: repo.clone(), policy: "auto", shell: .Some(test_shell()) }
+        expect_shell("git init -q && echo one > a && git add a && $id commit -q -m first && git log --format=%s", ctx, "first\n")
+        // The Git folder of the checkout needs no extra permission.
+        assert external_git(repo).is_empty()
+        let out = std.sys.Process.run(["git", "-C", repo, "worktree", "add", "-q", "-b", "side", tree])?
+        assert out.ok()
+        let linked = FileContext { cwd: tree.clone(), policy: "auto", shell: .Some(test_shell()) }
+        if std.os.macos() {
+            assert external_git(tree) == ["$repo/.git/worktrees/tree", "$repo/.git"]
+            expect_shell("echo two > b && git add b && $id commit -q -m second && git log --format=%s", linked, "second\nfirst\n")
+        } else {
+            // Werk shows the shared Git folder there, but only for reading.
+            assert external_git(tree).len() == 2 && worktree_metadata(tree) == "$repo/.git"
+            expect_shell("git log --format=%s", linked, "first\n")
+            assert shell_reply("echo two > b && git add b", linked).code != "0"
+        }
+    }
+}
