@@ -1,6 +1,6 @@
 # Git and worktrees
 
-BloodyWerk uses the local Git executable on macOS and Linux. Add a folder from the repository's primary checkout to the workspace and keep the application profile outside that checkout. Operations use the first attached folder. A subfolder keeps its relative position in a linked worktree. A project pointing directly at a linked checkout cannot use project-level operations to change the repository's primary checkout. Windows does not advertise these methods.
+BloodyWerk uses the local Git executable on macOS, Linux and Windows. Add a folder from the repository's primary checkout to the workspace and keep the application profile outside that checkout. Operations use the first attached folder. A subfolder keeps its relative position in a linked worktree. A project pointing directly at a linked checkout cannot use project-level operations to change the repository's primary checkout. On Windows, install Git for Windows in its standard folder.
 
 ## Choosing a checkout
 
