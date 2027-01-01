@@ -80,7 +80,7 @@ Run `blood --frozen test tools/parityreport` for the isolated fixtures. They inc
 
 ### Reviewed baseline for Werk `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`
 
-The regression gate protects 7,457 platform and scenario combinations. Of those, 3,607 run on Linux, 3,589 on macOS and 261 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
+The regression gate protects 7,455 platform and scenario combinations. Of those, 3,606 run on Linux, 3,588 on macOS and 261 on Windows. A scenario can be protected on more than one platform. There are still 4,123 upstream registrations per platform.
 
 | Evidence run | BloodyWerk revision | SHA-256 of the downloaded BloodyWerk-parity archive |
 | --- | --- | --- |
@@ -100,3 +100,5 @@ The two Linux and macOS runs shared 5,710 full, uncached matches with the same o
 The third review added 1,660 protections: 750 on Linux, 728 on macOS and 182 on Windows. Both workflows passed completely on `main`, with no lost pair, no validation error and no incomplete run. Each added pair was equivalent in both aggregate reports with the same comparison detail. Only the revision differs, and for two added pairs on Linux and the same two on macOS also the line of the native test. All 5,805 earlier protections stay.
 
 A later review of the source removed eight of these additions, four scenarios of `packages/host/test/auto-gate.test.ts` (118, 204, 247 and 298) on Linux and macOS. Their tests pass, but the running app does not use the automatic review, so the behavior is not equal yet. Their rows are `partial`.
+
+The scenario `packages/host/test/checks-gh.test.ts` 417 is no longer protected on Linux and macOS, by decision of the owner on 31 December 2026. The app adds "Made with BloodyWerk" to the pull requests that it creates, and Werk adds its own name and logo. The row is `divergent`.
