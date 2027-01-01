@@ -32,6 +32,7 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `recall(root, cwd, thread, request_json)` | `{text, entries, last}` | Fs, Clock |
 | `memory(root, cwd, thread, input, policy, approved)` | Tool result as a JSON string | Fs, Clock, Random |
 | `memory_scanned(root, cwd, thread, input, policy, approved, secrets)` | The same tool with host-supplied protected values | Fs, Clock, Random |
+| `memory_change_scope(root, input)` | Scope that an agent's call would change, or `null` for a read or an unknown entry | Fs, Clock |
 | `memory_changes(root, query)` | Newest revisions first with optional scopes, actor, since and limit | Fs, Clock |
 | `import_legacy_memory(root, legacy, remotes, secrets)` | Imported, moved and rejected counts or `null` when already imported or unavailable | Fs, Clock, Random |
 | `move_repo_memory(root, workspace)` | Counts of moved entries and placed remotes | Fs, Clock |
