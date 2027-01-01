@@ -10,7 +10,8 @@ test "Malformed legacy cookies cannot open a preview and login admission evicts 
         for i in 0..505 { keys.push(login_state(config,mut state.attempts, 1000+i)?) }
         assert state.attempts.pending.len() == 500 && state.attempts.pending[0].state == keys[5]
         let old = "state=${keys[0]}&email=a%40example.test"
-        assert (try local_login(config,mut state.attempts,old,2000)).is_err()
+        let .Err(gone) = (try local_login(config,mut state.attempts,old,2000)) else { fail server_error() }
+        assert gone.status == 400 && gone.message == "This sign-in expired. Start again."
         let last = "state=${keys[504]}&email=a%40example.test"
         let back = local_login(config,mut state.attempts,last,2000)?
         assert back.status == 302 && back.headers.contains("code=")
@@ -18,25 +19,93 @@ test "Malformed legacy cookies cannot open a preview and login admission evicts 
     }
 }
 
-test "Legacy cookies cannot authenticate, mutate, sign out or revive a revoked bearer" {
+priv fn browser_wire(method: str, path: str, cookie: str, headers: str, body: str) -> str {
+    "$method $path HTTP/1.1\r\nHost: localhost\r\nCookie: $cookie\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+test "The session cookie authenticates me and calls, blocks cross-site mutations and is cleared at sign-out" {
     provide { Offline, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, EchoDispatch, TestOAuth } {
         let config = test_config("pairing")
         let state = State { registry: open_registry(config)? }
-        let token = bw.text(test_device(config,mut state,"CookieClient")?,"token")
-        let cookie = "Host: localhost\r\nCookie: rokura_session=$token; rokura_preview=$token"
-        for (method,path,data) in [("GET","/api/me",""),("POST","/api/call",GET_WORKSPACE),("POST","/api/sign-out","")] {
-            let request = request_wire(method,path,"",data).replace("Host: localhost",cookie)
-            assert serve_fixture(config,mut state,request)?.status == 401
+        let issued = serve_fixture(config,mut state,request_wire("POST","/api/pairings",TEST_SECRET,"{}"))?
+        let paired = serve_fixture(config,mut state,request_wire("POST","/api/pair","",response_text(issued)))?
+        assert paired.status == 200
+        let token = bw.text(response_text(paired),"token")
+        let cookie = paired.headers.split("Set-Cookie: ")[1].split(";")[0].clone()
+        assert cookie == "rokura_session=$token"
+        let me = serve_fixture(config,mut state,browser_wire("GET","/api/me",cookie,"",""))?
+        assert me.status == 200 && me.headers.contains("Max-Age=34560000") && !response_text(me).contains(token)
+        let direct = serve_fixture(config,mut state,request_wire("GET","/api/me",token,""))?
+        assert direct.headers.contains("Set-Cookie: rokura_session=$token; Path=/; HttpOnly")
+        let secure = serve_fixture(config,mut state,browser_wire("GET","/api/me",cookie,"X-Forwarded-Proto: https\r\n",""))?
+        assert secure.headers.contains("; SameSite=Lax; Secure; Max-Age=")
+        // The operator's credential is never handed to a browser.
+        assert !serve_fixture(config,mut state,request_wire("GET","/api/me",TEST_SECRET,""))?.headers.contains("Set-Cookie")
+        let typed = "X-N8N-Loop-API: 2\r\nContent-Type: application/json\r\n"
+        assert serve_fixture(config,mut state,browser_wire("POST","/api/call",cookie,typed,GET_WORKSPACE))?.status == 200
+        // A bearer that does not match the cookie renews it on calls and streams.
+        for (path, data) in [("/api/call",GET_WORKSPACE),("/api/events","")] {
+            let method = if data == "" { "GET" } else { "POST" }
+            let peer = Peer {}
+            peer.rx.push_str(request_wire(method,path,token,data))
+            let .Some(reply) = read_frame(config,mut state,mut peer,1000)? else { fail server_error() }
+            let raw = std.bytes.Bytes.new()
+            serialize(mut raw,peer.frame.request,move reply)
+            assert raw.to_str()?.contains("\r\nSet-Cookie: rokura_session=$token; Path=/;")
         }
-        let simple = "POST /api/sign-out HTTP/1.1\r\n$cookie\r\nSec-Fetch-Site: cross-site\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n"
-        assert serve_fixture(config,mut state,simple)?.status == 401
-        let me = request_wire("GET","/api/me",token,"")
-        let signed = serve_fixture(config,mut state,me)?
-        assert signed.status == 200 && !signed.headers.contains("Set-Cookie") && !response_text(signed).contains(token)
-        assert bw.flag(test_call(config,mut state,token,"getWorkspace")?,"ok")
-        let out = serve_fixture(config,mut state,request_wire("POST","/api/sign-out",token,""))?
-        assert out.status == 200 && !out.headers.contains("Set-Cookie")
-        assert serve_fixture(config,mut state,me)?.status == 401
+        let same = Peer {}
+        same.rx.push_str(browser_wire("POST","/api/call",cookie,typed,GET_WORKSPACE))
+        assert read_frame(config,mut state,mut same,1000)?.is_some() && same.frame.request.renew_cookie == ""
+        for headers in ["Content-Type: text/plain\r\n","Content-Type: text/plain\r\nSec-Fetch-Site: cross-site\r\n","Sec-Fetch-Site: same-site\r\n"] {
+            let blocked = serve_fixture(config,mut state,browser_wire("POST","/api/sign-out",cookie,headers,""))?
+            assert blocked.status == 403 && response_text(blocked).contains("Cross-site request blocked.")
+        }
+        // A wrong bearer is refused and does not fall back to the cookie.
+        let mixed = browser_wire("GET","/api/me",cookie,"Authorization: Bearer invalid\r\n","")
+        assert serve_fixture(config,mut state,mixed)?.status == 401
+        assert serve_fixture(config,mut state,browser_wire("GET","/api/me","rokura_session=%E0%A4%A","",""))?.status == 401
+        let out = serve_fixture(config,mut state,browser_wire("POST","/api/sign-out",cookie,"Content-Type: application/json\r\n",""))?
+        assert out.status == 200
+        for name in ["rokura_session=; Path=/;","rokura_preview=; Path=/_preview;"] {
+            let line = for part in out.headers.split("\r\n") { if part.contains(name) { break part.clone() } } else { "" }
+            assert line.starts_with("Set-Cookie: ") && line.contains("Max-Age=0")
+        }
+        assert serve_fixture(config,mut state,browser_wire("GET","/api/me",cookie,"",""))?.status == 401
+    }
+}
+
+test "Preview tickets repeat for one session and host, expire, and drop the oldest at the limit" {
+    provide { std.sys.Random.Live } {
+        let tickets = Tickets {}
+        let id = issue_ticket(mut tickets,"tok-1","host-a",1000,5000)?
+        assert id.len() == 32 && url_token(id) && issue_ticket(mut tickets,"tok-1","host-a",1000,5000)? == id
+        assert tickets.held.len() == 1
+        assert ticket_session(tickets,id,"host-a",1000) == "tok-1" && ticket_session(tickets,id,"kit",1000) == "tok-1"
+        assert ticket_session(tickets,id,"host-b",1000) == "" && ticket_session(tickets,"nope","host-a",1000) == ""
+        assert ticket_session(tickets,id,"host-a",5999) == "tok-1" && ticket_session(tickets,id,"host-a",6000) == ""
+        let full = Tickets { secret: [1] }
+        for i in 0..TICKET_LIMIT { full.held.push(Ticket { id: "$i", session: "s", host: "h", expires: 9000 }) }
+        let last = issue_ticket(mut full,"tok-2","h",1000)?
+        assert full.held.len() == TICKET_LIMIT && full.held[0].id == "1" && ticket_session(full,last,"h",1000) == "tok-2"
+    }
+}
+
+test "A server without an operator prints one code, and wrong codes stop at a limit" {
+    provide { Offline, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, EchoDispatch, TestOAuth } {
+        let config = test_config("pairing")
+        let state = State { registry: open_registry(config)? }
+        assert pairing_notice(config,mut state,1000)? == "" && state.codes.is_empty()
+        config.operator_hash = ""
+        let line = pairing_notice(config,mut state,1000)?
+        assert line.starts_with("Pairing code: ") && line.ends_with(" (works once, for 10 minutes; 0 devices paired)\n")
+        let code = line["Pairing code: ".len()..][0..6].clone()
+        let good = "{\"code\":\"$code\"}"
+        let bad = request_wire("POST","/api/pair","",r#"{"code":"000000x"}"#)
+        for _ in 0..GUESS_LIMIT { assert serve_fixture(config,mut state,bad)?.status == 403 }
+        assert serve_fixture(config,mut state,request_wire("POST","/api/pair","",good))?.status == 429
+        state.codes[0].expires = 2000000
+        assert serve_fixture(config,mut state,request_wire("POST","/api/pair","",good),1000 + GUESS_WINDOW_MS)?.status == 200
+        assert state.guesses.count == 0
     }
 }
 
@@ -80,5 +149,53 @@ test "Local PKCE sign-ins share an account, separate devices and keep another te
                 assert serve_fixture(config,mut restarted,request_wire("GET","/api/snapshot",TEST_SECRET,""))?.status == 401
             }
         }
+    }
+}
+
+test "Strangers cannot start provider exchanges without end, and one account cannot fill the session registry" {
+    provide { Offline, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, EchoDispatch, TestOAuth } {
+        let config = test_config("google")
+        let state = State { registry: open_registry(config)? }
+        config.google_id = "client"
+        config.public_url = "https://host.invalid"
+        let statuses: Vec<u64> = []
+        for (peer, count) in [("peer 1",31u64), ("peer 2",1), (LOCAL_PEER,31)] {
+            for _ in 0..count {
+                // An invented state never reaches the provider, so it does not count.
+                let bogus = Request { path: "/auth/google/callback", query: "state=unknown&code=x", peer: peer.clone() }
+                let .Err(unknown) = (try route(config,mut state,bogus,"",1000)) else { fail server_error() }
+                assert unknown.status == 400
+                let _ = start_login(config,mut state.attempts,"challenge=${s256("v")}",1000)?
+                let real = Request { path: "/auth/google/callback", query: "state=${state.attempts.pending[0].state}&code=x", peer: peer.clone() }
+                let .Err(answer) = (try route(config,mut state,real,"",1000)) else { fail server_error() }
+                statuses.push(answer.status)
+            }
+        }
+        assert statuses[30] == 429
+        statuses.retain { status => status != 429 }
+        assert statuses.len() == 62
+
+        let attempts = SignIns {}
+        attempts.issued.push(Issued { hash: digest("real"), challenge: "", login: Login { issuer: issuer_for(config), subject: "a", email: "a@example.test", name: "A" }, device: "", expires: 2000 })
+        assert code_issued(attempts,r#"{"code":"real"}"#,1999) && !code_issued(attempts,r#"{"code":"real"}"#,2000)
+        assert !code_issued(attempts,r#"{"code":"made-up"}"#,1000)
+
+        let login = Login { issuer: issuer_for(config), subject: "a", email: "a@example.test", name: "A" }
+        let first = bw.text(response_text(sign_in(config,mut state.registry,login,"First",1000)?),"token")
+        let account = state.registry.accounts[0].account.id.clone()
+        for i in 1..ACCOUNT_SESSIONS { state.registry.credentials.push(make_credential(account,"Extra",1000+i,"extra-$i")?) }
+        assert usable(config,state.registry,digest(first)).is_some()
+        let latest = bw.text(response_text(sign_in(config,mut state.registry,login,"Latest",3000)?),"token")
+        assert state.registry.credentials.len() == ACCOUNT_SESSIONS
+        assert usable(config,state.registry,digest(first)).is_none() && usable(config,state.registry,digest(latest)).is_some()
+    }
+}
+
+test "Files and sign-in ignore a cookie, while the session routes and previews look it up" {
+    let config = test_config("local")
+    for (path, reads) in [("/",false), ("/assets/app.js",false), ("/_preview/kit/mermaid.js",false), ("/oauth/mcp/google/token",false),
+        ("/auth/start",false), ("/healthz",false), ("/api/me",true), ("/api/capabilities",true), ("/_preview/a.b/index.html",true)] {
+        assert reads_registry(config,Request { path: path.clone(), bearer_hash: digest("session") }) == reads
+        assert !reads_registry(config,Request { path: path.clone() })
     }
 }
