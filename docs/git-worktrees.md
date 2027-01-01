@@ -1,6 +1,6 @@
 # Git and worktrees
 
-BloodyWerk uses the local Git executable on macOS and Linux. Add a folder from the repository's primary checkout to the workspace and keep the application profile outside that checkout. Operations use the first attached folder. A subfolder keeps its relative position in a linked worktree. A project pointing directly at a linked checkout cannot use project-level operations to change the repository's primary checkout. Windows does not advertise these methods.
+BloodyWerk uses the local Git executable on macOS, Linux and Windows. Add a folder from the repository's primary checkout to the workspace and keep the application profile outside that checkout. Operations use the first attached folder. A subfolder keeps its relative position in a linked worktree. A project pointing directly at a linked checkout cannot use project-level operations to change the repository's primary checkout. On Windows, install Git for Windows in its standard folder.
 
 ## Choosing a checkout
 
@@ -68,4 +68,4 @@ A managed removal checks ownership, active turns, tracked, untracked and ignored
 
 Optional application hooks include `worktree:create` for new managed checkouts, `worktree:archive` before managed removal, `worktree:land` in Local after a successful merge, and `git:commit` after an explicit commit. Commit metadata is passed as `WERK_COMMIT_HASH`, `WERK_COMMIT_BRANCH`, `WERK_COMMIT_SUBJECT` and, when available, `WERK_THREAD_ID`. The corresponding `LOOP_` aliases are also available.
 
-The local path supports one repository per operation. It does not aggregate multi-root repositories, provision cloud worktrees, check out pull requests by number, copy ignored files into new worktrees, or generate commit subjects with a model. Independent Git clients can change files and refs outside the host's locks. The [Git provider reference](../packages/gitops/README.md) describes checkout diffs, staging, logs, conflict choices and path limits.
+The local path supports one repository per operation. It does not aggregate multi-root repositories, provision cloud worktrees, check out pull requests by number, or copy ignored files into new worktrees. Independent Git clients can change files and refs outside the host's locks. The [Git provider reference](../packages/gitops/README.md) describes checkout diffs, staging, logs, conflict choices and path limits.
