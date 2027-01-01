@@ -38,7 +38,7 @@ These are the argument arrays for the 43 local Git channels. A trailing `?` deno
 | `stageForAgent` | `[thread, paths, shared, others?]` | `{staged,otherStaged}` |
 | `commitChanges` | `[thread, paths, message, shared?]` | GitState |
 | `commitStaged` | `[checkout, message]` | null |
-| `suggestCommitMessage` | `[thread]` | Suggested subject from staged names |
+| `suggestCommitMessage` | `[thread]` | Refused here. The host writes the message with a model |
 | `discardChanges` | `[checkout, paths, "unstaged"?]` | Skipped paths |
 | `pushChanges`, `pullChanges` | `[checkout, paths]` | GitState |
 | `watchCheckout`, `unwatchCheckout` | `[checkout]`, `[]` | null |
@@ -53,7 +53,9 @@ When `commitAttribution` is enabled, the host adds the selected model and effort
 
 The host keeps the last processed helper event sequence and pending labels in a private per-thread workspace record. With attribution off, helper events advance the sequence without saving new labels. A repeated turn notification after enabling attribution cannot recover those helpers. A plain staged commit can clear damaged credit without first decoding it.
 
-For a local commit preview, pass authorized `CommitFolder` entries to `staged_diff`. The result contains the staged stat and patch plus up to fifteen recent commit subjects. The default limit is 60,000 UTF-16 units. A trailing notice counts omitted units. This helper reads only the requested folders and never sends patches to a model. The `suggestCommitMessage` RPC still returns a local subject based on file names.
+For a local commit preview, pass authorized `CommitFolder` entries to `staged_diff`. The result contains the staged stat and patch plus up to fifteen recent commit subjects. The default limit is 60,000 UTF-16 units. A trailing notice counts omitted units. This helper reads only the requested folders and never sends patches to a model.
+
+The host's `suggestCommitMessage` sends this preview to a model, only when the person asks for a suggestion. It uses the small model from Settings, or the small model of the thread's own connection, with the credential that the model is registered with. An account plan stays on that plan and never falls back to an API key. The call appears in the usage ledger of the thread. With nothing staged or no model, it returns an error and sends nothing.
 
 Thread diffs resolve successful tool edits by file and replay them against the same pinned Git blobs used to display each diff. Batches contain up to 32 paths. Each blob is read by byte length and checked for binary data before decoding. A missing HEAD entry stays distinct from a tracked empty file.
 

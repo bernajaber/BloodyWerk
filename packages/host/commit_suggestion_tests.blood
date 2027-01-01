@@ -1,0 +1,118 @@
+namespace host
+
+/// Commits after the request for a message arrived and before it is answered.
+priv fn reply_after_commit(listener: std.os.Fd, h: Home, thread: str) -> str needs { Services } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            },
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        if read_fixture(fd, deadline).is_empty() { return "no request" }
+        let done = call("commitStaged", "[$thread,\"feat: meanwhile\"]", h.root, h.cwd)
+        std.sys.Net.set_nonblocking(fd, false) catch { std.sys.IoError { .. } => return "no answer" }
+        std.sys.Net.send(fd, text_reply("feat: Late")) catch { std.sys.IoError { .. } => return "no answer" }
+        return bw.text(done, "error")
+    }
+    "timed out"
+}
+
+test "A commit message comes from the small model, which reads the staged diff and recent subjects" {
+    provide { GitTestHost } {
+        git_service { s =>
+            let h = s.home
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let (main, small, _) = app_fixture_models(h, std.sys.Net.local_port(listener)?)
+            let t = git_test_thread(h, s.project, "null")
+            let _ = git_test_call(h, "updateSettings", "[{\"defaultModelId\":${bw.q(main)}}]")
+            credit_stage(h, t, "one\nstaged line\n")
+            assert bw.save("${h.cwd}/a.txt", "one\nstaged line\nnot staged\n")
+            let index = fixture_git(h.cwd, ["ls-files", "--stage"])?
+
+            // Without a chosen small model, the thread's own connection writes it.
+            let (own, first) = naming_call(h, listener, "suggestCommitMessage", "[$t]", [text_reply("```\nfeat: Add a line\n\nFor the test.\n```")])
+            assert bw.unquote(own) == "feat: Add a line\n\nFor the test."
+            let body = request_body(first[0])
+            assert bw.text(body, "model") == "primary" && bw.text(body, "reasoning_effort") == "low"
+            assert bw.items(bw.raw(body, "tools")).is_empty()
+            let messages = bw.items(bw.raw(body, "messages"))
+            assert messages.len() == 2 && bw.text(messages[0], "role") == "system"
+            let prompt = bw.text(messages[1], "content")
+            assert prompt.contains("<recent_subjects>\ninit\n</recent_subjects>") && prompt.contains("a.txt | 1 +")
+            assert prompt.contains("+staged line") && !prompt.contains("not staged")
+
+            let _ = git_test_call(h, "updateSettings", "[{\"smallModelId\":${bw.q(small)}}]")
+            let (value, second) = naming_call(h, listener, "suggestCommitMessage", "[$t]", [text_reply("fix: Add it")])
+            assert bw.unquote(value) == "fix: Add it" && bw.text(request_body(second[0]), "model") == "worker"
+
+            let rows = bw.items(ledger.rows(h.root, bw.unquote(t)))
+            assert rows.len() == 2
+            for row in rows { assert bw.text(row, "feature") == "other" && bw.raw(row, "threadId") == t }
+            assert fixture_git(h.cwd, ["ls-files", "--stage"])? == index
+            assert fixture_git(h.cwd, ["log", "--format=%s"])? == "init"
+        }?
+    }
+}
+
+test "With nothing staged, no model or a provider error there is no invented message" {
+    provide { GitTestHost } {
+        git_service { s =>
+            let h = s.home
+            let t = git_test_thread(h, s.project, "null")
+            assert git_denied(h, "suggestCommitMessage", "[$t]") == "Nothing is staged."
+            credit_stage(h, t, "changed\n")
+            assert git_denied(h, "suggestCommitMessage", "[$t]") == "There is no model to use. Add one in Settings."
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let (main, _, _) = app_fixture_models(h, std.sys.Net.local_port(listener)?)
+            let _ = git_test_call(h, "updateSettings", "[{\"defaultModelId\":${bw.q(main)}}]")
+            scope {
+                let server = fork { serve(listener, [fixture_reply(400, r#"{"error":{"message":"synthetic"}}"#)]) }
+                assert git_denied(h, "suggestCommitMessage", "[$t]") != ""
+                assert server.join_ok().len() == 1
+            }
+            let rows = bw.items(ledger.rows(h.root, bw.unquote(t)))
+            assert rows.len() == 1 && bw.text(rows[0], "status") == "error"
+        }?
+    }
+}
+
+test "Git stays free while the model writes a commit message" {
+    provide { GitTestHost } {
+        git_service { s =>
+            let h = s.home
+            let listener = fixture_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let (main, _, _) = app_fixture_models(h, std.sys.Net.local_port(listener)?)
+            let _ = git_test_call(h, "updateSettings", "[{\"defaultModelId\":${bw.q(main)}}]")
+            let t = git_test_thread(h, s.project, "null")
+            credit_stage(h, t, "changed\n")
+            scope {
+                let provider = fork { reply_after_commit(listener, h, t) }
+                let message = git_test_call(h, "suggestCommitMessage", "[$t]")
+                assert provider.join_ok() == ""
+                assert bw.unquote(message) == "feat: Late"
+            }
+            assert fixture_git(h.cwd, ["log", "-1", "--format=%s"])? == "feat: meanwhile"
+        }?
+    }
+}
+
+test "A small model of a plan that this host cannot use gives way to the thread's model and its credential" {
+    let plan = r#"{"id":"plan/small","credentialId":"plan"}"#
+    let keyed = r#"{"id":"keyed/main","credentialId":"key"}"#
+    let prefs = "{\"smallModelId\":\"plan/small\",\"models\":[$plan,$keyed],\"credentials\":[{\"id\":\"plan\",\"authKind\":\"claude-subscription\",\"hasKey\":false},{\"id\":\"key\",\"hasKey\":true}]}"
+    let info = r#"{"modelId":"keyed/main"}"#
+    assert commit_choice(prefs, info) == (keyed.clone(), false)
+    let connected = prefs.replace("\"hasKey\":false", "\"hasKey\":true")
+    assert commit_choice(connected, info) == (plan.clone(), true)
+    // A key never stands in for a connected plan that the thread runs on.
+    let own = bw.put(connected, "smallModelId", "null")
+    assert commit_choice(own, r#"{"modelId":"plan/small"}"#) == (plan.clone(), false)
+    assert commit_choice(bw.put(connected, "smallModelId", "\"gone\""), info) == (keyed.clone(), false)
+    assert commit_choice("{}", info) == ("null", false)
+}
