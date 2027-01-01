@@ -1,0 +1,206 @@
+/// Startup recovery for the conversations of a shared account. A journal
+/// that outlives its writer belongs to a turn that was cut off. A live lease
+/// protects a turn on another host until it is released or expires.
+/// Adapted from Werk stores/workspace-store.ts and thread-files.ts (Apache-2.0).
+namespace hoststore
+
+@derive(Copy)
+priv enum JournalState {
+    Settled
+    Interrupted
+    Leased(u64)
+}
+
+/// A thread to check again once the lease on its journal should be over.
+priv struct JournalWatch {
+    id: str
+    due: u64
+    attempt: u64 = 0
+}
+
+@derive(Eq)
+pub struct JournalOutcome {
+    pub thread_id: str
+    /// False when the other host finished the turn normally.
+    pub interrupted: bool
+}
+
+pub struct AccountConversations {
+    pub account: AccountWorkspace
+    priv waiting: Vec<JournalWatch> = []
+}
+
+/// The turn is already part of the saved conversation. The writer stopped
+/// between saving it and removing the journal.
+priv fn folded_journal(events: Vec<str>, journal: Vec<str>) -> bool {
+    let finished = false
+    let last: u64 = 0
+    for event in events {
+        let kind = bw.text(event,"type")
+        if kind == "turn.started" { finished = false }
+        if kind == "turn.finished" { finished = true }
+        last = bw.num(event,"seq")
+    }
+    if !finished { return false }
+    for entry in journal {
+        for event in bw.items(bw.raw(entry,"events")) { if bw.num(event,"seq") > last { return false } }
+    }
+    true
+}
+
+priv fn cut_off(events: Vec<str>) -> bool {
+    let result = false
+    for event in events {
+        let kind = bw.text(event,"type")
+        if kind == "turn.started" { result = true }
+        if kind == "turn.finished" { result = bw.text(event,"status") == "interrupted" }
+    }
+    result
+}
+
+/// Clearing uses the revision that was inspected. A writer that starts in
+/// between keeps its journal and causes a conflict here.
+priv fn inspect_journal(mut log: ThreadLog, id: str, now: u64) -> JournalState
+    needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let row = read_thread(mut log,thread_key(id)?,false,true)?
+    if row.journal.is_empty() { return .Settled }
+    if !row.head.lease.is_empty() && row.head.expires > now { return .Leased(row.head.expires-now) }
+    if folded_journal(row.data.events,row.journal) {
+        let _ = publish_journal(mut log,row.head,[])?
+        return .Settled
+    }
+    .Interrupted
+}
+
+/// Set the sidebar flag without touching the owner or the conversation.
+priv fn flag_threads(mut account: AccountWorkspace, ids: Vec<str>, interrupted: bool)
+    needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    for _ in 0..8 {
+        let _ = account.records.ensure_fresh()?
+        let rows: Vec<str> = []
+        for row in account.records.rows("threads") {
+            if ids.contains(bw.text(row,"id")) && bw.flag(row,"interrupted") != interrupted {
+                rows.push(bw.put(row,"interrupted",if interrupted { "true" } else { "false" }))
+            }
+        }
+        if rows.is_empty() { return }
+        account.records.commit([RecordChange { kind:"threads",upsert:rows }],true) catch {
+            error => {
+                if error.code == "RevConflict" { continue }
+                fail error
+            }
+        }
+        return
+    }
+    fail conflict()
+}
+
+/// Open the account once when a host starts. On a host with a single writer,
+/// a lease under its own ID can only come from its previous process. Pass
+/// `shared_writer` when several processes use the same ID.
+pub fn AccountWorkspace.open_conversations(account: AccountWorkspace, shared_writer: bool = false) -> AccountConversations
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let opened = AccountConversations { account:account.clone() }
+    let log = thread_log(account.records.store,0,true)
+    if !shared_writer { let _ = log.release_owner_leases(account.host_id)? }
+    let _ = opened.account.records.ensure_fresh()?
+    let journaled = log.journal_ids()?
+    let interrupted: Vec<str> = []
+    let settled: Vec<str> = []
+    for row in opened.account.records.rows("threads") {
+        let id = bw.text(row,"id")
+        if journaled.contains(id) {
+            let now = bw.now()
+            match inspect_journal(mut log,id,now)? {
+                .Interrupted => { interrupted.push(id); continue }
+                .Leased(left) => { watch_journal(mut opened,id,now,left); continue }
+                .Settled => {}
+            }
+        }
+        // A finished turn can leave the flag behind. A real interruption
+        // keeps it until the thread is viewed.
+        if bw.flag(row,"interrupted") && !cut_off(log.read_events(id)?) { settled.push(id) }
+    }
+    flag_threads(mut opened.account,interrupted,true)?
+    flag_threads(mut opened.account,settled,false)?
+    opened
+}
+
+priv fn watch_journal(mut opened: AccountConversations, id: str, now: u64, left: u64) {
+    for item in opened.waiting { if item.id == id { return } }
+    opened.waiting.push(JournalWatch { id:id.clone(),due:now.saturating_add(std.num.max<u64>(50,left.saturating_add(50))) })
+}
+
+/// When the shell should next call `check_leases`, in Unix milliseconds.
+pub fn AccountConversations.next_check(opened: AccountConversations) -> Option<u64> {
+    let next: Option<u64> = .None
+    for item in opened.waiting {
+        if next is .Some(due) && due <= item.due { continue }
+        next = .Some(item.due)
+    }
+    next
+}
+
+priv fn settle_watch(mut opened: AccountConversations, id: str, now: u64) -> JournalState
+    needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let log = thread_log(opened.account.records.store,0,true)
+    let state = inspect_journal(mut log,id,now)?
+    match state {
+        .Interrupted => flag_threads(mut opened.account,[id.clone()],true)?
+        .Settled => if !cut_off(log.read_events(id)?) { flag_threads(mut opened.account,[id.clone()],false)? }
+        .Leased(_) => {}
+    }
+    state
+}
+
+/// Look again at the threads whose lease is over. The shell calls this from
+/// its own loop, so nothing runs after it drops this value.
+pub fn AccountConversations.check_leases(mut opened: AccountConversations) -> Vec<JournalOutcome>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = bw.now()
+    let waiting = std.mem.take(mut opened.waiting)
+    let outcomes: Vec<JournalOutcome> = []
+    for item in waiting {
+        if item.due > now { opened.waiting.push(item.clone()); continue }
+        let state = settle_watch(mut opened,item.id,now) catch {
+            Failure { .. } => {
+                let delay = std.num.min<u64>(2000 << item.attempt,60_000)
+                opened.waiting.push(JournalWatch { id:item.id.clone(),due:now+delay,attempt:std.num.min<u64>(item.attempt+1,6) })
+                continue
+            }
+        }
+        match state {
+            .Leased(left) => watch_journal(mut opened,item.id,now,std.num.max<u64>(500,left))
+            .Interrupted => outcomes.push(JournalOutcome { thread_id:item.id.clone(),interrupted:true })
+            .Settled => outcomes.push(JournalOutcome { thread_id:item.id.clone(),interrupted:false })
+        }
+    }
+    outcomes
+}
+
+/// The conversation as last saved. The owner first closes a turn that was
+/// cut off. Another host, or anyone during a live lease, reads what is saved.
+/// Nothing is cached, so a released lease is noticed on the next read.
+pub fn AccountConversations.load(mut opened: AccountConversations, id: str) -> Recovery
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let _ = control_metadata(opened.account,id)?
+    let log = thread_log(opened.account.records.store,0,true)
+    let now = bw.now()
+    if !opened.account.owns_thread(id) {
+        let row = read_thread(mut log,thread_key(id)?,true,false)?
+        return Recovery { data:row.data.clone(),version:row.head.version,size:row.head.size }
+    }
+    let result = log.recover(id,now)?
+    if result.deferred {
+        let left = if log.lease_info(id,now)? is .Some(lease) { lease.remaining_ms } else { 0u64 }
+        watch_journal(mut opened,id,now,left)
+    }
+    result
+}
+
+pub fn AccountConversations.event_tail(mut opened: AccountConversations, id: str, limit: u64) -> EventTail
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let _ = opened.load(id)?
+    let log = thread_log(opened.account.records.store,0,true)
+    log.tail(id,limit)?
+}
