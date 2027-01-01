@@ -149,12 +149,12 @@ priv fn receive_documents(mut e: Engine, mut local: LocalIndex, incoming: CloudM
     for (name, kind) in document_kinds() {
         let .Some(data) = incoming.docs.get_cloned(name) else { continue }
         let old = local.docs.get(name) ?? ""
-        if old == data {
-            e.data.documents.insert(name.clone(), fingerprint(old))
+        if document_base(name, old) == document_base(name, data) {
+            e.data.documents.insert(name.clone(), document_print(name, old))
             continue
         }
         let prior = e.data.documents.get(name) ?? ""
-        let dirty = !prior.is_empty() && prior != fingerprint(old)
+        let dirty = !prior.is_empty() && prior != document_print(name, old)
         let prefer = !dirty && (!prior.is_empty() || old.is_empty())
         checkpoint(e.client.marker)?
         let result = SyncDocuments.merge(e.root, kind, old, data, prefer) catch { _ => fail problem(CLOUD_DOCUMENT) }
@@ -174,8 +174,8 @@ priv fn receive_documents(mut e: Engine, mut local: LocalIndex, incoming: CloudM
         else {
             // On first contact a merge may contain additional local items.
             // Send the projection once without preferring it over the cloud.
-            if merged == data || (!dirty && !prior.is_empty() && merged != old) {
-                e.data.documents.insert(name.clone(), fingerprint(merged))
+            if document_base(name, merged) == document_base(name, data) || (!dirty && !prior.is_empty() && merged != old) {
+                e.data.documents.insert(name.clone(), document_print(name, merged))
             }
             local.docs.insert(name.clone(), merged)
         }
@@ -187,10 +187,51 @@ priv fn allowed_row(data: SyncCheckpoint, row: str) -> bool {
     !data.removed_projects.contains(bw.text(row, "projectId"))
 }
 
+priv const RETENTION: str = "archiveRetentionDays"
+
+/// The settings adapter counts the choices. This count never leaves the computer.
+priv const RETENTION_CHOICE: str = "archiveRetentionChoice"
+
+priv fn without_retention(document: str) -> str {
+    if bw.raw(document, RETENTION) == "null" && bw.raw(document, RETENTION_CHOICE) == "null" { return document.clone() }
+    let result = "{}"
+    for key in bw.keys(document) {
+        if key != RETENTION && key != RETENTION_CHOICE { result = bw.put(result, key, bw.raw(document, key)) }
+    }
+    result
+}
+
+/// The archive time has its own rule, so it takes no part in the comparison.
+priv fn document_base(name: str, text: str) -> str {
+    if name == "settings.json" { without_retention(text) } else { text.clone() }
+}
+
+priv fn document_print(name: str, text: str) -> str { fingerprint(document_base(name, text)) }
+
+/// Send the archive time only after a choice on this computer. Another setting
+/// must not bring back a time that the person has since changed elsewhere.
+priv fn unsent_time(data: SyncCheckpoint, name: str, text: str) -> str {
+    if name != "settings.json" { return "" }
+    let time = bw.raw(text, RETENTION)
+    if time == "null" || data.retention_choice == .Some(bw.num(text, RETENTION_CHOICE)) { "" } else { time }
+}
+
+/// The account can hold an archive time that this computer did not send.
+priv fn same_document(name: str, saved: str, source: str, prefer: bool) -> bool {
+    if name != "settings.json" { return saved == source }
+    let time = bw.raw(source, RETENTION)
+    let held = bw.raw(saved, RETENTION)
+    if time != "null" && (held == "null" || (prefer && held != time)) { return false }
+    let rest = without_retention(source)
+    rest == "{}" || without_retention(saved) == rest
+}
+
 priv struct MetaDelta {
     projects: Vec<str> = [],
     threads: Vec<str> = [],
     docs: Map<str, str> = Map.new(),
+    // A time that an earlier build saved. The account keeps its own if it has one.
+    old_time: str = "",
     project_bases: Map<str, RowBase> = Map.new(),
     thread_bases: Map<str, RowBase> = Map.new(),
 }
@@ -224,12 +265,19 @@ priv fn local_delta(data: SyncCheckpoint, local: LocalIndex, now: u64) -> MetaDe
     }
     for name in local.docs.keys_view() {
         let .Some(text) = local.docs.get_view(name) else { continue }
-        if (data.documents.get(name) ?? "") != fingerprint(text) { delta.docs.insert(name.clone(), text.to_owned()) }
+        let changed = (data.documents.get(name) ?? "") != document_print(name, text)
+        let body = if changed { document_base(name, text) } else { "{}" }
+        let time = unsent_time(data, name, text)
+        if !time.is_empty() {
+            if data.ready && bw.num(text, RETENTION_CHOICE) == 0 { delta.old_time = time }
+            else { body = bw.put(body, RETENTION, time) }
+        }
+        if changed || body != "{}" { delta.docs.insert(name.clone(), body) }
     }
     delta
 }
 
-priv fn verify_meta_receipt(c: Client, delta: MetaDelta)
+priv fn verify_meta_receipt(c: Client, delta: MetaDelta, prefer: bool)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Desktop, Http } fails { Error } {
     let remote = incoming_meta(c, fetch_json(c, "/api/sync/meta", "")?)?
     for row in delta.projects {
@@ -243,27 +291,38 @@ priv fn verify_meta_receipt(c: Client, delta: MetaDelta)
     for name in delta.docs.keys_view() {
         let .Some(saved) = remote.docs.get_view(name) else { fail problem(CHANGED) }
         let .Some(source) = delta.docs.get_view(name) else { fail problem(BAD_ACK) }
-        if saved != source { fail problem(CHANGED) }
+        if !same_document(name, saved, source, prefer) { fail problem(CHANGED) }
+    }
+}
+
+priv fn send_meta(e: Engine, delta: MetaDelta, prefer: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Desktop, Http } fails { Error } {
+    let collections = project_data(delta.projects, delta.threads)
+    // Documents are themselves JSON strings inside the metadata envelope.
+    for document in delta.docs.values_view() { guard_json(e.client, document)? }
+    let docs = std.json.encode(delta.docs)
+    let host = host_id(e.client.dir)?
+    let body = "{\"version\":1,\"mode\":\"merge\",\"preferIncoming\":$prefer,\"collections\":$collections,\"documents\":$docs,\"logs\":{},\"hostId\":${bw.q(host)}}"
+    let reply = checked_json(send_gzip(e.client, "/api/sync/meta", body)?)?
+    if simple_ack(reply) { verify_meta_receipt(e.client, delta, prefer)? }
+    else if acknowledge(reply, "records")? > delta.projects.len() + delta.threads.len() ||
+        acknowledge(reply, "documents")? > delta.docs.len() || acknowledge(reply, "logEntries")? != 0 {
+        fail problem(BAD_ACK)
     }
 }
 
 priv fn send_delta(mut e: Engine, local: LocalIndex, mut op: Operation)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Desktop, Http } fails { Error } {
     let delta = local_delta(e.data, local, bw.now())?
-    if delta.projects.is_empty() && delta.threads.is_empty() && delta.docs.is_empty() { return }
+    let quiet = delta.projects.is_empty() && delta.threads.is_empty() && delta.docs.is_empty()
+    if quiet && delta.old_time.is_empty() { return }
     set_progress(e.client, mut op, "meta", 0, 1, 0, 0)?
-    let collections = project_data(delta.projects, delta.threads)
-    // Documents are themselves JSON strings inside the metadata envelope.
-    for document in delta.docs.values_view() { guard_json(e.client, document)? }
-    let docs = std.json.encode(delta.docs)
-    let host = host_id(e.client.dir)?
-    let prefer = e.data.ready
-    let body = "{\"version\":1,\"mode\":\"merge\",\"preferIncoming\":$prefer,\"collections\":$collections,\"documents\":$docs,\"logs\":{},\"hostId\":${bw.q(host)}}"
-    let reply = checked_json(send_gzip(e.client, "/api/sync/meta", body)?)?
-    if simple_ack(reply) { verify_meta_receipt(e.client, delta)? }
-    else if acknowledge(reply, "records")? > delta.projects.len() + delta.threads.len() ||
-        acknowledge(reply, "documents")? > delta.docs.len() || acknowledge(reply, "logEntries")? != 0 {
-        fail problem(BAD_ACK)
+    if !quiet { send_meta(e, delta, e.data.ready)? }
+    if !delta.old_time.is_empty() {
+        let old = MetaDelta {}
+        old.docs.insert("settings.json", bw.put("{}", RETENTION, delta.old_time))
+        send_meta(e, old, false)?
+        e.data.retention_choice = .Some(0)
     }
     for id in delta.project_bases.keys_view() {
         if delta.project_bases.get_view(id) is .Some(base) { e.data.projects.insert(id.clone(), base.to_owned()) }
@@ -272,7 +331,12 @@ priv fn send_delta(mut e: Engine, local: LocalIndex, mut op: Operation)
         if delta.thread_bases.get_view(id) is .Some(base) { e.data.rows.insert(id.clone(), base.to_owned()) }
     }
     for name in delta.docs.keys_view() {
-        if delta.docs.get_view(name) is .Some(text) { e.data.documents.insert(name.clone(), fingerprint(text)) }
+        let .Some(text) = local.docs.get_view(name) else { continue }
+        e.data.documents.insert(name.clone(), document_print(name, text))
+        let .Some(sent) = delta.docs.get_view(name) else { continue }
+        if name == "settings.json" && bw.raw(sent, RETENTION) != "null" {
+            e.data.retention_choice = .Some(bw.num(text, RETENTION_CHOICE))
+        }
     }
     save_engine(e)?
     set_progress(e.client, mut op, "meta", 1, 1, 0, 0)?
