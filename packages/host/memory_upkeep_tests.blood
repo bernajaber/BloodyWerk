@@ -114,6 +114,56 @@ priv layer UpkeepInterrupt(flag: std.sync.Atomic<u32>): Progress {
     fn cancelled() -> bool { flag.load(.Acquire) != 0 }
 }
 
+/// A thread review with its stream events in `log`.
+priv fn upkeep_captured(f: UpkeepFixture, listener: std.os.Fd, args: str, log: std.sync.Mutex<Vec<str>>, answer: |str| -> str) -> (str,Vec<str>)
+    needs { Services } {
+    provide { CaptureStream(log) } { upkeep_call(f,listener,"discoverProjectMemory",args,answer) }
+}
+
+/// A tidy that is stopped as soon as its first model request arrives.
+priv fn upkeep_stopped_tidy(f: UpkeepFixture, listener: std.os.Fd, args: str, flag: std.sync.Atomic<u32>) -> (str,Vec<str>)
+    needs { Services } {
+    provide { UpkeepInterrupt(flag) } {
+        upkeep_call(f,listener,"memoryCleanup",args) { _ =>
+            flag.store(1,.Release)
+            ""
+        }
+    }
+}
+
+/// Keep the first request open and answer the later ones.
+priv fn upkeep_hold(listener: std.os.Fd, held: std.sync.Atomic<u32>, done: std.sync.Atomic<u32>, reply: str) -> u64
+    needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now()+30_000_000_000
+    let count: u64 = 0
+    while done.load(.Acquire) == 0 && std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        if read_fixture(fd,deadline).is_empty() { continue }
+        held.store(1,.Release)
+        count += 1 + upkeep_hold_rest(listener,done,reply,deadline)
+    }
+    count
+}
+
+priv fn upkeep_hold_rest(listener: std.os.Fd, done: std.sync.Atomic<u32>, reply: str, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Clock } {
+    let count: u64 = 0
+    while done.load(.Acquire) == 0 && std.sys.Clock.now() < deadline {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        if read_fixture(fd,deadline).is_empty() { continue }
+        count += 1
+        std.sys.Net.set_nonblocking(fd,false) catch { std.sys.IoError { .. } => continue }
+        std.sys.Net.send(fd,reply) catch { std.sys.IoError { .. } => continue }
+    }
+    count
+}
+
 test "A named project tidy asks the connected model once and keeps its merge for review" {
     provide { GitTestHost, Quiet } {
         let dir = std.r#test.TempDir.with_prefix("upkeep-tidy")?
@@ -248,7 +298,7 @@ test "A thread review reads the project's conversations, reports progress and ne
         let answer = r#"{"facts":[{"text":"We ship on Fridays.","thread":"t1","reversedBy":""},{"text":"Rollbacks need a second approver.","thread":"t2","reversedBy":""}],"reversed":[]}"#
         let log = std.sync.Mutex.new<Vec<str>>([])
         let blank = upkeep_file(f)
-        let (reply,sent) = provide { CaptureStream(log) } { upkeep_call(f,listener,"discoverProjectMemory",pair) { _ => text_reply(answer) } }
+        let (reply,sent) = upkeep_captured(f,listener,pair,log) { _ => text_reply(answer) }
         let found = verified(reply)
         let rows = bw.items(bw.raw(found,"candidates"))
         assert bw.num(found,"threads") == 2 && rows.len() == 2
@@ -282,16 +332,22 @@ test "Cancelling a review from another request stops its model call and a stoppe
         let pair = "[${bw.q(f.project)},\"alpha\"]"
         let saved = upkeep_file(f)
         let began = bw.now()
-        let (stopped,sent) = upkeep_call(f,listener,"discoverProjectMemory",pair) { _ =>
-            let _ = call("cancelProjectDiscovery",pair,f.h.root,f.h.cwd)
-            ""
+        let held = std.sync.Atomic.new<u32>(0)
+        let done = std.sync.Atomic.new<u32>(0)
+        let (stopped,count) = scope {
+            let model = fork { upkeep_hold(listener,held,done,"") }
+            let run = fork { call("discoverProjectMemory",pair,f.h.root,f.h.cwd) }
+            let limit = std.sys.Clock.now()+20_000_000_000
+            while held.load(.Acquire) == 0 && std.sys.Clock.now() < limit { std.sys.Clock.sleep(std.time.millis(2)) }
+            assert verified(call("cancelProjectDiscovery",pair,f.h.root,f.h.cwd)) == "null"
+            let reply = run.join_ok()
+            done.store(1,.Release)
+            (reply,model.join_ok())
         }
-        assert verified(stopped) == r#"{"candidates":[],"threads":0,"cancelled":true}"# && sent.len() == 1
+        assert verified(stopped) == r#"{"candidates":[],"threads":0,"cancelled":true}"# && count == 1
         assert elapsed(began) < 20000 && upkeep_file(f) == saved
         let flag = std.sync.Atomic.new<u32>(0)
-        let (ended,asked) = provide { UpkeepInterrupt(flag) } {
-            upkeep_call(f,listener,"memoryCleanup",pair) { _ => flag.store(1,.Release); "" }
-        }
+        let (ended,asked) = upkeep_stopped_tidy(f,listener,pair,flag)
         assert asked.len() == 1 && !bw.flag(ended,"ok") && upkeep_file(f) == saved
         // The stopped run released its claim, so the next one works.
         let (next,_) = upkeep_call(f,listener,"memoryCleanup",pair) { body => upkeep_merge(body) }
