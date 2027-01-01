@@ -1,0 +1,142 @@
+/// Werk packages/host/test/approval-recovery.test.ts and
+/// pg-thread-cache.test.ts (Apache-2.0), through the storage route of the
+/// server. Reopening the registry stands for a restart.
+namespace server
+
+priv const RULE_START: str = r#"{"type":"turn.started","sessionId":"s1","seq":1,"text":"run the migration"}"#
+
+priv fn rule_checkpoint(call: str, tool: str) -> str {
+    let part = "{\"type\":\"tool-call\",\"toolCallId\":${bw.q(call)},\"toolName\":${bw.q(tool)},\"input\":{\"command\":\"echo append >> data.log\"}}"
+    "{\"at\":0,\"messages\":[{\"role\":\"user\",\"content\":\"run the migration\"},{\"role\":\"assistant\",\"content\":[$part]}],\"pending\":[]}"
+}
+
+priv fn rule_request(seq: u64, request: str, call: str) -> str {
+    "{\"type\":\"approval.request\",\"sessionId\":\"s1\",\"seq\":$seq,\"requestId\":${bw.q(request)},\"callId\":${bw.q(call)},\"action\":{\"kind\":\"exec\",\"command\":\"echo append >> data.log\"}}"
+}
+
+priv fn rule_approved(seq: u64, request: str) -> str {
+    "{\"type\":\"approval.resolved\",\"sessionId\":\"s1\",\"seq\":$seq,\"requestId\":${bw.q(request)},\"approved\":true}"
+}
+
+/// Journal the entries, restart, recover, and return the text that answers
+/// the call. The saved thread must hold the same answer.
+priv fn rule_answer(call: str, entries: Vec<str>) -> str
+    needs { std.sys.Host, Durable, std.os.Libc, Dispatch, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("server-rules")?
+    defer temp.close_quiet()
+    let config = test_config("local")
+    config.data = temp.path()
+    let _ = open_registry(config)?
+    for entry in entries { let _ = value_test(config, "threadLog.appendJournal", "[\"s1\",$entry]")? }
+    let _ = open_registry(config)?
+    let value = value_test(config, "threadLog.recover", r#"["s1"]"#)?
+    assert bw.flag(value, "recovered")
+    assert value_test(config, "threadLog.readHistory", r#"["s1"]"#)? == bw.raw(value, "history")
+    for row in bw.items(bw.raw(value, "history")) {
+        if bw.text(row, "role") != "tool" { continue }
+        for part in bw.items(bw.raw(row, "content")) {
+            if bw.text(part, "type") == "tool-result" && bw.text(part, "toolCallId") == call {
+                return bw.text(bw.raw(part, "output"), "value")
+            }
+        }
+    }
+    ""
+}
+
+test "Server recovery reports a call not run before its approval and interrupted once the approval is journaled" {
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch } {
+        let call = "call-123"
+        let waiting = "{\"checkpoint\":${rule_checkpoint(call, "run_command")},\"events\":[$RULE_START,${rule_request(2, "req-1", call)}]}"
+        assert rule_answer(call, [waiting.clone()])?.starts_with("Not run:")
+        let approved = "{\"events\":[${rule_approved(3, "req-1")}]}"
+        assert rule_answer(call, [waiting, approved])?.starts_with("Interrupted:")
+    }
+}
+
+test "Server recovery reports a call interrupted when an earlier approval or output came before the open request" {
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch } {
+        let call = "script-call-1"
+        let checkpoint = rule_checkpoint(call, "run_script")
+        let steps = "{\"checkpoint\":$checkpoint,\"events\":[$RULE_START,${rule_request(2, "req-1", call)},${rule_approved(3, "req-1")},${rule_request(4, "req-2", call)}]}"
+        assert rule_answer(call, [steps])?.starts_with("Interrupted:")
+        let output = "{\"type\":\"tool.output\",\"sessionId\":\"s1\",\"seq\":2,\"callId\":${bw.q(call)},\"chunk\":\"wrote row 1\\n\"}"
+        let wrote = "{\"checkpoint\":$checkpoint,\"events\":[$RULE_START,$output,${rule_request(3, "req-3", call)}]}"
+        assert rule_answer(call, [wrote])?.starts_with("Interrupted:")
+    }
+}
+
+/// One serving process keeps its event cache between requests.
+priv fn rule_call(config: Config, mut cache: EventCache, op: str, args: str) -> str
+    needs { DataIO, std.sys.Clock, std.sys.Random, std.os.Libc, Dispatch } fails { Problem } {
+    let req = Request { method: "POST", path: "/api/storage", origin: "local-test" }
+    let raw = response_text(storage_route(config, Principal { account: ACCOUNT_A }, req, "{\"op\":${bw.q(op)},\"args\":$args}", 1000, mut cache)?)
+    if !bw.flag(raw, "ok") { fail problem(500, bw.text(raw, "error")) }
+    bw.raw(raw, "value")
+}
+
+/// Save a thread, read it, save the longer one over it, and return its events.
+/// The serving process and a restarted one must agree.
+priv fn rule_events(id: str, first: Vec<str>, next: Vec<str>) -> Vec<str>
+    needs { std.sys.Host, Durable, std.os.Libc, Dispatch, std.r#test.Asserts } fails { Problem, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("server-rules")?
+    defer temp.close_quiet()
+    let config = test_config("local")
+    config.data = temp.path()
+    let _ = open_registry(config)?
+    let cache = EventCache {}
+    let thread = "[${bw.q(id)}]"
+    for events in [first.clone(), next.clone()] {
+        let _ = rule_call(config, mut cache, "threadLog.write", "[${bw.q(id)},{\"history\":[],\"events\":${raw_rows(events)}}]")?
+        let _ = rule_call(config, mut cache, "threadLog.readEvents", thread)?
+    }
+    let held = rule_call(config, mut cache, "threadLog.readEvents", thread)?
+    let _ = open_registry(config)?
+    let fresh = value_test(config, "threadLog.read", thread)?
+    assert bw.raw(fresh, "history") == "[]" && bw.raw(fresh, "events") == held
+    bw.items(held)
+}
+
+test "Server rejoins assistant text across a saved thread after dropping superseded tool output" {
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch } {
+        let d1 = r#"{"type":"assistant.delta","seq":1,"text":"hello "}"#
+        let out = r#"{"type":"tool.output","seq":2,"callId":"c1","chunk":"partial"}"#
+        let d2 = r#"{"type":"assistant.delta","seq":3,"text":"world"}"#
+        let fin = r#"{"type":"tool.finished","seq":4,"callId":"c1","output":"full output"}"#
+        let events = rule_events("merge-delta", [d1.clone()], [d1, out, d2, fin.clone()])?
+        assert events.len() == 2 && events[1] == fin
+        assert bw.keys(events[0]).len() == 3 && bw.text(events[0], "type") == "assistant.delta"
+        assert bw.num(events[0], "seq") == 3 && bw.text(events[0], "text") == "hello world"
+    }
+}
+
+test "Server drops late output of a tool call that a saved thread already finished" {
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch } {
+        let fin = r#"{"type":"tool.finished","seq":1,"callId":"c1","output":"done"}"#
+        let late = r#"{"type":"tool.output","seq":2,"callId":"c1","chunk":"stale chunk"}"#
+        let after = r#"{"type":"assistant.delta","seq":3,"text":"all set"}"#
+        assert rule_events("late-output", [fin.clone()], [fin.clone(), late, after.clone()])? == [fin, after]
+    }
+}
+
+test "Batch saves and recovery store compacted events while a patch keeps its rows" {
+    provide { Offline, std.sys.Host, std.os.Libc, EchoDispatch } {
+        let temp = std.r#test.TempDir.with_prefix("server-rules")?
+        defer temp.close_quiet()
+        let config = test_config("local")
+        config.data = temp.path()
+        let _ = open_registry(config)?
+        let start = r#"{"type":"turn.started","sessionId":"s1","seq":1,"text":"run"}"#
+        let out = r#"{"type":"tool.output","sessionId":"s1","seq":2,"callId":"c1","chunk":"partial"}"#
+        let fin = r#"{"type":"tool.finished","sessionId":"s1","seq":3,"callId":"c1","output":"full"}"#
+        let rows = "[$start,$out,$fin]"
+        let _ = value_test(config, "threadLog.writeBatch", "[[{\"id\":\"batch\",\"data\":{\"history\":[],\"events\":$rows}}]]")?
+        assert value_test(config, "threadLog.readEvents", r#"["batch"]"#)? == "[$start,$fin]"
+        let _ = value_test(config, "threadLog.writePatch", "[\"patch\",{\"msgFrom\":0,\"evtFrom\":0,\"messages\":[],\"events\":$rows}]")?
+        assert value_test(config, "threadLog.readEvents", r#"["patch"]"#)? == rows
+        let _ = value_test(config, "threadLog.appendJournal", "[\"run\",{\"events\":$rows}]")?
+        let value = value_test(config, "threadLog.recover", r#"["run"]"#)?
+        let recovered = bw.items(bw.raw(value, "events"))
+        assert bw.flag(value, "recovered") && recovered.len() == 4 && recovered[1] == out
+        assert value_test(config, "threadLog.readEvents", r#"["run"]"#)? == "[$start,$fin,${recovered[3]}]"
+    }
+}
