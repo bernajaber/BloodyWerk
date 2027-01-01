@@ -1,0 +1,364 @@
+/// Git in a project with several folders, as Werk's `LocalThreadGit`. Each
+/// folder is in a repository of its own, or in none. An operation runs in one
+/// repository after the other. It stops at the first failure and never undoes
+/// what an earlier repository did.
+namespace host
+
+/// `said` has the paths of the project. `real` has the same folders with links
+/// resolved, which is how Git names them. Both are empty for a single folder.
+priv struct GitFolders {
+    said: Vec<files.Folder> = []
+    real: Vec<files.Folder> = []
+}
+
+priv struct FolderPaths {
+    index: u64
+    paths: Vec<str> = []
+    names: Map<str, str>
+}
+
+priv fn git_folders(home: Home) -> GitFolders needs { Services } {
+    let said = std.json.decode<Vec<files.Folder>>(workspace.folders_at(home.root, home.cwd)) ?? []
+    if said.len() < 2 { return GitFolders {} }
+    let real: Vec<files.Folder> = []
+    for folder in said {
+        real.push(files.Folder { name: folder.name.clone(), path: std.sys.Fs.resolve(folder.path) ?? folder.path.clone() })
+    }
+    GitFolders { said, real }
+}
+
+/// The folder and the full path of a file, as the agent or the person wrote it.
+priv fn folder_file(all: GitFolders, path: str) -> Option<(u64, str)> needs { Services } {
+    let place = files.place_in_folders(all.said, path)
+    if place.is_none() { place = files.place_in_folders(all.real, path) }
+    let .Some((index, rel)) = place else { return .None }
+    .Some((index, "${all.real[index].path}/$rel"))
+}
+
+/// A path outside the folders is not part of any repository here. Skip it.
+priv fn paths_by_folder(all: GitFolders, raw: str) -> Vec<FolderPaths> needs { Services } {
+    let out: Vec<FolderPaths> = []
+    for item in bw.items(raw) {
+        let name = bw.unquote(item)
+        let .Some((index, path)) = folder_file(all, name) else { continue }
+        let at = for i in 0..out.len() { if out[i].index == index { break i } } else { out.len() }
+        if at == out.len() { out.push(FolderPaths { index, names: Map.new() }) }
+        if out[at].names.contains(path) { continue }
+        out[at].paths.push(path.clone())
+        out[at].names.insert(path, name)
+    }
+    out
+}
+
+priv fn empty_paths(index: u64) -> FolderPaths { FolderPaths { index, names: Map.new() } }
+
+/// Every folder in order, also one with none of the paths.
+priv fn paths_in_all(all: GitFolders, raw: str) -> Vec<FolderPaths> needs { Services } {
+    let found = paths_by_folder(all, raw)
+    let out: Vec<FolderPaths> = []
+    for i in 0..all.real.len() {
+        let mine = for group in found { if group.index == i { break group.clone() } } else { empty_paths(i) }
+        out.push(move mine)
+    }
+    out
+}
+
+priv fn folder_name(all: GitFolders, group: FolderPaths, path: str) -> str {
+    group.names.lookup(path) ?? "${all.real[group.index].name}/$path"
+}
+
+priv fn in_repository(folder: files.Folder) -> bool needs { Services } { !gitops.folder_repository(folder.path).is_empty() }
+
+priv fn folder_value(home: Home, folder: files.Folder, name: str, args: str) -> str needs { Services } fails { Problem } {
+    git_value(at_home(home.root, folder.path), name, args)?
+}
+
+/// The saved place names the first folder. In another one, only a
+/// conversation still matters, to tell its edits apart.
+priv fn folder_ref(at: str) -> str {
+    if at.starts_with("\"") { at.clone() } else { place(bw.text(at, "projectId"), "") }
+}
+
+priv fn nothing_to_commit(message: str) -> bool {
+    message == "There is nothing to commit." || message == "Nothing is staged to commit."
+}
+
+priv fn folder_rows(home: Home, all: GitFolders, name: str, at: str, paths: str) -> str needs { Services } fails { Problem } {
+    let out: Vec<str> = []
+    for group in paths_in_all(all, paths) {
+        let folder = all.real[group.index]
+        if !in_repository(folder) || (name == "getSharedChanges" && group.paths.is_empty()) { continue }
+        for row in bw.items(folder_value(home, folder, name, "[$at,${std.json.encode(group.paths)}]")?) {
+            out.push(bw.put(row, "path", bw.q(folder_name(all, group, bw.text(row, "path")))))
+        }
+    }
+    core.array(out)
+}
+
+priv fn folder_state(home: Home, all: GitFolders, at: str, paths: str) -> str needs { Services } fails { Problem } {
+    let left: Set<str> = Set.new()
+    let uncommitted: u64 = 0
+    let unpushed: u64 = 0
+    let can_push = false
+    let has_remote = false
+    for group in paths_in_all(all, paths) {
+        let state = folder_value(home, all.real[group.index], "getGitState", "[$at,${std.json.encode(group.paths)}]")?
+        for path in bw.items(bw.raw(state, "uncommittedPaths")) { let _ = left.insert(folder_name(all, group, bw.unquote(path))) }
+        uncommitted += bw.num(state, "uncommitted")
+        unpushed += bw.num(state, "unpushed")
+        can_push = can_push || bw.flag(state, "canPush")
+        has_remote = has_remote || bw.flag(state, "hasRemote")
+    }
+    let listed = bw.items(paths).filter { path => left.contains(bw.unquote(path)) }
+    "{\"uncommitted\":$uncommitted,\"uncommittedPaths\":${core.array(listed)},\"unpushed\":$unpushed,\"canPush\":$can_push,\"hasRemote\":$has_remote}"
+}
+
+priv fn commit_folders(home: Home, all: GitFolders, at: str, args: str) needs { Services } fails { Problem } {
+    let committed = false
+    let choice = if bw.items(args).len() > 3 { ",${bw.at(args, 3)}" } else { "" }
+    for group in paths_by_folder(all, bw.at(args, 1)) {
+        let folder = all.real[group.index]
+        if !in_repository(folder) { continue }
+        let input = "[$at,${std.json.encode(group.paths)},${bw.at(args, 2)}$choice]"
+        let _ = folder_value(home, folder, "commitChanges", input) catch {
+            Problem { message } => { if !nothing_to_commit(message) { fail problem(message) }; continue }
+        }
+        committed = true
+    }
+    if !committed { fail problem("There is nothing to commit.") }
+}
+
+priv fn commit_staged_folders(home: Home, all: GitFolders, at: str, message: str) needs { Services } fails { Problem } {
+    let committed = false
+    for folder in all.real {
+        if !in_repository(folder) || folder_value(home, folder, "getStagedChanges", "[$at,[]]")? == "[]" { continue }
+        let _ = folder_value(home, folder, "commitStaged", "[$at,$message]")?
+        committed = true
+    }
+    if !committed { fail problem("Nothing is staged to commit.") }
+}
+
+priv fn stage_agent_folders(home: Home, all: GitFolders, at: str, args: str) -> str needs { Services } fails { Problem } {
+    let groups = paths_by_folder(all, bw.at(args, 1)).filter { group => in_repository(all.real[group.index]) }
+    let others = if bw.items(args).len() > 3 { ",${bw.at(args, 3)}" } else { "" }
+    // Ask before anything is staged, so going back leaves each index as it was.
+    if others.is_empty() {
+        let extra: Vec<str> = []
+        for group in groups {
+            let where = git_location(at_home(home.root, all.real[group.index].path))
+            for path in bw.items(unwrap(gitops.other_staged("[$at,${std.json.encode(group.paths)},${bw.at(args, 2)}]", where))?) {
+                if !extra.contains(path) { extra.push(path.clone()) }
+            }
+        }
+        if !extra.is_empty() { return "{\"staged\":[],\"otherStaged\":${core.array(extra)}}" }
+    }
+    let staged: Vec<str> = []
+    for group in groups {
+        let input = "[$at,${std.json.encode(group.paths)},${bw.at(args, 2)}$others]"
+        let value = folder_value(home, all.real[group.index], "stageForAgent", input) catch {
+            Problem { message } => { if !nothing_to_commit(message) { fail problem(message) }; continue }
+        }
+        for path in bw.items(bw.raw(value, "staged")) {
+            let name = bw.unquote(path)
+            // Werk names a file that was staged before by its repository path.
+            staged.push(bw.q(group.names.lookup(name) ?? name.clone()))
+        }
+    }
+    if staged.is_empty() { fail problem("There is nothing to commit.") }
+    "{\"staged\":${core.array(staged)},\"otherStaged\":[]}"
+}
+
+priv fn discard_folders(home: Home, all: GitFolders, at: str, args: str) -> str needs { Services } fails { Problem } {
+    let stage = if bw.items(args).len() > 2 { ",${bw.at(args, 2)}" } else { "" }
+    let skipped: Vec<str> = []
+    for group in paths_by_folder(all, bw.at(args, 1)) {
+        let value = folder_value(home, all.real[group.index], "discardChanges", "[$at,${std.json.encode(group.paths)}$stage]")?
+        for path in bw.items(value) { skipped.push(bw.q(folder_name(all, group, bw.unquote(path)))) }
+    }
+    core.array(skipped)
+}
+
+priv fn sync_folders(home: Home, all: GitFolders, name: str, at: str) needs { Services } fails { Problem } {
+    let first = true
+    for folder in all.real {
+        if !in_repository(folder) { continue }
+        // The panel shows the branch of the first repository, so that one is
+        // published even without new commits. Another needs commits to push.
+        let shown = first
+        first = false
+        if name == "pushChanges" && !shown {
+            let state = folder_value(home, folder, "getGitState", "[$at,[]]")?
+            if bw.num(state, "unpushed") == 0 { continue }
+            if !bw.flag(state, "hasRemote") { fail problem("${folder.name} has no remote to push to.") }
+        }
+        let _ = folder_value(home, folder, name, "[$at,[]]")?
+    }
+}
+
+priv fn folder_diffs(home: Home, all: GitFolders, at: str, args: str) -> str needs { Services } fails { Problem } {
+    let paths = bw.items(bw.at(args, 1))
+    let scope = if bw.items(args).len() > 2 { ",${bw.at(args, 2)}" } else { "" }
+    let found: Map<str, str> = Map.new()
+    for group in paths_by_folder(all, bw.at(args, 1)) {
+        let input = "[$at,${std.json.encode(group.paths)}$scope]"
+        let rows = try folder_value(home, all.real[group.index], "getFileDiffs", input)
+        let values = match rows {
+            .Ok(value) => bw.items(value)
+            .Err(Problem { message }) => [bw.err(message) for path in group.paths]
+        }
+        for i in 0..group.paths.len() {
+            let failed = "{\"error\":${bw.q(bw.text(values[i], "error"))}}"
+            found.insert(folder_name(all, group, group.paths[i]), if bw.text(values[i], "error").is_empty() { values[i].clone() } else { failed })
+        }
+    }
+    let out: Vec<str> = []
+    for path in paths {
+        let name = bw.unquote(path)
+        out.push(found.lookup(name) ?? "{\"error\":${bw.q("$name is outside the project's folders.")}}")
+    }
+    core.array(out)
+}
+
+priv struct FolderConflicts { folder: files.Folder, state: str }
+
+/// One entry for each repository, even when two folders share it.
+priv fn conflict_folders(home: Home, all: GitFolders, at: str) -> Vec<FolderConflicts> needs { Services } fails { Problem } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<FolderConflicts> = []
+    for folder in all.real {
+        let top = gitops.folder_repository(folder.path)
+        if top.is_empty() || !seen.insert(top) { continue }
+        let state = folder_value(home, folder, "getConflicts", "[$at]")?
+        for item in bw.items(bw.raw(state, "checkouts")) { out.push(FolderConflicts { folder: folder.clone(), state: item.clone() }) }
+    }
+    out
+}
+
+priv fn folder_conflicts(home: Home, all: GitFolders, name: str, at: str, args: str) -> str needs { Services } fails { Problem } {
+    if name != "getConflicts" {
+        let open = conflict_folders(home, all, at)?
+        if name == "finishConflicts" {
+            let left: u64 = 0
+            for item in open { left += bw.items(bw.raw(item.state, "files")).len() }
+            if left == 1 { fail problem("1 file still has conflicts to resolve first.") }
+            if left > 1 { fail problem("$left files still have conflicts to resolve first.") }
+        }
+        let wanted = bw.text(bw.at(args, 1), "checkout")
+        let done = false
+        for item in open {
+            if name == "resolveConflict" {
+                if bw.text(item.state, "id") != wanted { continue }
+                let _ = folder_value(home, item.folder, name, "[$at,${bw.at(args, 1)}]")?
+                done = true
+            } else if !bw.text(item.state, "operation").is_empty() {
+                let _ = folder_value(home, item.folder, name, "[$at]")?
+            }
+        }
+        if name == "resolveConflict" && !done { fail problem("That folder isn't part of this checkout.") }
+    }
+    let states = [item.state.clone() for item in conflict_folders(home, all, at)?]
+    "{\"checkouts\":[${std.text.join(states, ",")}]}"
+}
+
+priv fn folder_git(home: Home, all: GitFolders, name: str, args: str) -> str needs { Services } fails { Problem } {
+    let at = folder_ref(bw.at(args, 0))
+    match name {
+        "getStagedChanges" | "getUnstagedChanges" | "getSharedChanges" => folder_rows(home, all, name, at, bw.at(args, 1))?
+        "getGitState" => folder_state(home, all, at, bw.at(args, 1))?
+        "commitChanges" => {
+            commit_folders(home, all, at, args)?
+            folder_state(home, all, at, bw.at(args, 1))?
+        }
+        "commitStaged" => { commit_staged_folders(home, all, at, bw.at(args, 1))?; "null" }
+        "stageForAgent" => stage_agent_folders(home, all, at, args)?
+        "discardChanges" => discard_folders(home, all, at, args)?
+        "pushChanges" | "pullChanges" => {
+            sync_folders(home, all, name, at)?
+            folder_state(home, all, at, bw.at(args, 1))?
+        }
+        "stagePaths" | "unstagePaths" => {
+            for group in paths_by_folder(all, bw.at(args, 1)) {
+                let _ = folder_value(home, all.real[group.index], name, "[$at,${std.json.encode(group.paths)}]")?
+            }
+            "null"
+        }
+        "getFileDiff" => {
+            let path = bw.unquote(bw.at(args, 1))
+            let .Some((index, file)) = folder_file(all, path) else { fail problem("$path is outside the project's folders.") }
+            let rest = ""
+            for item in bw.items(args).slice(2, bw.items(args).len()) { rest.push(",$item") }
+            folder_value(home, all.real[index], name, "[$at,${bw.q(file)}$rest]")?
+        }
+        "getFileDiffs" => folder_diffs(home, all, at, args)?
+        "getBranchLog" => {
+            // Only the branch of the first repository is shown.
+            let rest = ""
+            for item in bw.items(args).slice(1, bw.items(args).len()) { rest.push(",$item") }
+            for folder in all.real {
+                if !in_repository(folder) { continue }
+                let log = folder_value(home, folder, name, "[$at$rest]")?
+                let rows: Vec<str> = []
+                for row in bw.items(bw.raw(log, "files")) { rows.push(bw.put(row, "path", bw.q("${folder.name}/${bw.text(row, "path")}"))) }
+                return bw.put(log, "files", core.array(rows))
+            }
+            "null"
+        }
+        "suggestCommitMessage" => {
+            for folder in all.real {
+                if in_repository(folder) && folder_value(home, folder, "getStagedChanges", "[$at,[]]")? != "[]" {
+                    return folder_value(home, folder, name, "[$at]")?
+                }
+            }
+            fail problem("Nothing is staged to commit.")
+        }
+        "getConflicts" | "resolveConflict" | "finishConflicts" | "abortConflicts" => folder_conflicts(home, all, name, at, args)?
+        _ => fail problem("Git operation unavailable.")
+    }
+}
+
+/// The ordinary path for a project with one folder.
+priv fn checkout_value(home: Home, name: str, args: str) -> str needs { Services } fails { Problem } {
+    let all = git_folders(home)
+    if all.real.is_empty() { git_value(home, name, args)? } else { folder_git(home, all, name, args)? }
+}
+
+priv fn folder_edit(all: GitFolders, index: u64, edit: str) -> Option<str> needs { Services } {
+    let .Some((found, path)) = folder_file(all, bw.text(edit, "path")) else { return .None }
+    if found == index { .Some(bw.put(edit, "path", bw.q(path))) } else { .None }
+}
+
+/// The edits of each conversation in one folder, by full path. A path starts
+/// with the name of its folder, which a repository does not know.
+priv fn folder_edits(all: GitFolders, index: u64, rows: Vec<str>) -> str needs { Services } {
+    let out: Vec<str> = []
+    for row in rows {
+        let events: Vec<str> = []
+        for event in bw.items(bw.raw(row, "events")) {
+            let input = bw.raw(event, "input")
+            let edits = bw.raw(event, "fileEdits")
+            if input != "null" {
+                if folder_edit(all, index, input) is .Some(value) { events.push(bw.put(event, "input", value)) }
+            } else if edits != "null" {
+                let mine: Vec<str> = []
+                for edit in bw.items(edits) { if folder_edit(all, index, edit) is .Some(value) { mine.push(value.clone()) } }
+                if !mine.is_empty() { events.push(bw.put(event, "fileEdits", core.array(mine))) }
+            } else { events.push(event.clone()) }
+        }
+        out.push(bw.put(row, "events", core.array(events)))
+    }
+    core.array(out)
+}
+
+priv fn set_folder_edits(home: Home, rows: Vec<str>) needs { Services } fails { Problem } {
+    let all = git_folders(home)
+    for i in 0..all.real.len() { let _ = folder_value(home, all.real[i], "setGitThreads", "[${folder_edits(all, i, rows)}]")? }
+}
+
+/// A change in any folder counts. A project with one keeps the usual path.
+priv fn watched_folders(home: Home, name: str, args: str) -> str needs { Services } {
+    let all = git_folders(home)
+    if all.real.is_empty() { return gitops.call(name, args, home.root, home.cwd) }
+    let others: Vec<str> = []
+    for i in 1..all.real.len() { others.push(all.real[i].path.clone()) }
+    gitops.watch_folders(name, args, home.root, home.cwd, others)
+}
