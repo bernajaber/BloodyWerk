@@ -1,0 +1,182 @@
+/// Deploy the tested commit to Cloud Run by digest. A retry verifies the
+/// existing revision and does not build or deploy a second one.
+namespace releasewerk
+
+pub service Health {
+    fn wait(url: str) fails { releasecheck.Problem }
+}
+
+pub struct CloudRun {
+    pub project: str
+    pub location: str
+    pub service_name: str
+    pub image: str
+    pub source: str
+    pub health: str
+    pub work: str
+    pub summary: str = ""
+    pub output: str = ""
+}
+
+priv const CLIENT_METADATA: str = "/oauth/mcp/client-metadata.json"
+
+priv fn origin(url: str) -> str fails { releasecheck.Problem } {
+    require(url.starts_with("https://"), "The health URL needs HTTPS.")?
+    let end = url.find_from("/", 8) catch { std.NotFound { .. } => return url.clone() }
+    url[0..end].clone()
+}
+
+/// The API checks the client version before it asks for a session. Status
+/// 426 means that the server would lock out a supported desktop version.
+priv fn verify_cloud(health: str) needs { Web } fails { releasecheck.Problem } {
+    let base = origin(health)?
+    let url = "$base$CLIENT_METADATA"
+    let metadata = Web.send(Request { url: url.clone(), follow: false, seconds: 15 })?
+    require(metadata.status == 200 && metadata.content_type.starts_with("application/json"), "Unexpected OAuth metadata response.")?
+    require(bw.text(metadata.body, "client_id") == url, "Unexpected OAuth client ID.")?
+    let versions: Vec<u64> = [protocol.MIN_CLIENT_API_VERSION]
+    if protocol.HOST_API_VERSION != protocol.MIN_CLIENT_API_VERSION { versions.push(protocol.HOST_API_VERSION) }
+    for version in versions {
+        let events = Web.send(Request {
+            url: "$base/api/events", headers: ["${protocol.API_VERSION_HEADER}: $version"], follow: false, seconds: 15
+        })?
+        require(events.status == 401, "Expected a sign-in challenge for client API $version.")?
+    }
+}
+
+priv fn record(config: CloudRun, message: str) needs { std.sys.Stdio, std.sys.Fs } fails { releasecheck.Problem } {
+    say(message)
+    if config.summary != "" { append_file(config.summary, "$message\n\n")? }
+}
+
+priv fn located_args(config: CloudRun, before: [str], after: [str]) -> Vec<str> {
+    let args: Vec<str> = []
+    for arg in before { args.push(arg.clone()) }
+    args.push("--project=${config.project}")
+    args.push("--region=${config.location}")
+    for arg in after { args.push(arg.clone()) }
+    args
+}
+
+priv fn candidate(config: CloudRun) -> str { "${config.service_name}-gh-${config.source}" }
+
+priv fn revision_digest(config: CloudRun, name: str) -> str needs { Commands } fails { releasecheck.Problem } {
+    let raw = Commands.capture("gcloud", located_args(config, ["run", "revisions", "describe", name.clone()],
+        ["--format=json(status.imageDigest,status.conditions)"]))?
+    let status = bw.raw(raw, "status")
+    let image = bw.text(status, "imageDigest")
+    let fields = image.split("@")
+    let digest = fields[fields.len() - 1].clone()
+    require(image_digest(digest), "Unexpected Cloud Run image digest.")?
+    if name == candidate(config) {
+        require(image == "${config.image}@$digest", "Unexpected Cloud Run image.")?
+        let ready = false
+        for entry in bw.items(bw.raw(status, "conditions")) {
+            if bw.text(entry, "type") == "Ready" && bw.text(entry, "status") == "True" { ready = true }
+        }
+        require(ready, "The candidate Cloud Run revision is not ready.")?
+    }
+    digest
+}
+
+priv fn percent(target: str) -> f64 {
+    let raw = bw.raw(target, "percent")
+    std.num.parse_f64(if raw.starts_with("\"") { bw.unquote(raw) } else { raw }) ?? 0.0
+}
+
+priv fn revision_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+    }
+    name != ""
+}
+
+priv fn serving(config: CloudRun) -> Cloud needs { Commands } fails { releasecheck.Problem } {
+    let raw = Commands.capture("gcloud", located_args(config, ["run", "services", "describe", config.service_name.clone()],
+        ["--format=json(status.traffic)"]))?
+    let active: Vec<str> = []
+    for target in bw.items(bw.raw(bw.raw(raw, "status"), "traffic")) { if percent(target) > 0.0 { active.push(target.clone()) } }
+    require(active.len() == 1 && percent(active[0]) == 100.0, "Expected one serving Cloud Run revision.")?
+    let name = bw.text(active[0], "revisionName")
+    require(revision_name(name), "Unexpected Cloud Run revision name.")?
+    let digest = revision_digest(config, name)?
+    Cloud { revision: name, digest }
+}
+
+priv fn build_image(config: CloudRun) -> str needs { Commands, std.sys.Fs } fails { releasecheck.Problem } {
+    Commands.run("gcloud", ["auth", "configure-docker", "${config.location}-docker.pkg.dev", "--quiet"])?
+    let meta = "${config.work}/image.json"
+    Commands.run("docker", ["buildx", "build", "--platform", "linux/amd64", "--provenance=false", "--sbom=false",
+        "-f", "apps/server/Dockerfile", "-t", "${config.image}:${config.source}", "--metadata-file", meta.clone(), "--push", "."])?
+    let digest = bw.text(small_file(meta)?, "containerimage.digest")
+    std.sys.Fs.remove(meta) catch { std.sys.IoError { .. } => fail problem("Could not remove the image metadata.") }
+    require(image_digest(digest), "Unexpected build digest.")?
+    Commands.run("gcloud", located_args(config, ["run", "deploy", config.service_name.clone()],
+        ["--image=${config.image}@$digest", "--revision-suffix=gh-${config.source}", "--no-traffic", "--quiet"]))?
+    digest
+}
+
+/// A rollback moves traffic away from a revision but keeps its name. Only a
+/// successful empty lookup permits a new one.
+priv fn has_candidate(config: CloudRun, previous: str) -> bool needs { Commands } fails { releasecheck.Problem } {
+    let revision = candidate(config)
+    if previous == revision { return true }
+    let marker = "-gh-"
+    if previous.len() >= 44 {
+        let live = previous[previous.len() - 40..].clone()
+        if previous[..previous.len() - 40].ends_with(marker) && releasecheck.valid_sha(live) {
+            Commands.run("git", ["merge-base", "--is-ancestor", live, config.source.clone()])?
+        }
+    }
+    let found = Commands.capture("gcloud", located_args(config, ["run", "revisions", "list"],
+        ["--service=${config.service_name}", "--filter=metadata.name=$revision", "--format=value(metadata.name)"]))?
+    require(found == "" || found == revision, "Unexpected Cloud Run revision lookup.")?
+    found == revision
+}
+
+pub fn deploy_cloud_run(config: CloudRun) needs { Commands, Health, Web, std.sys.Fs, std.sys.Stdio } fails { releasecheck.Problem } {
+    let source = config.source
+    require(releasecheck.valid_sha(source) && Commands.capture("git", ["rev-parse", "HEAD"])? == source,
+        "The cloud checkout must match the tested commit.")?
+    let revision = candidate(config)
+    let previous = serving(config)?
+    record(config, "Before deploy: ${previous.revision} at ${previous.digest}")?
+    let digest = if has_candidate(config, previous.revision)? {
+        let found = Commands.capture("gcloud", ["artifacts", "docker", "images", "describe", "${config.image}:$source",
+            "--project=${config.project}", "--format=value(image_summary.digest)"])?
+        require(image_digest(found), "Missing digest of the tested image.")?
+        found
+    } else { build_image(config)? }
+    if previous.revision != revision {
+        require(revision_digest(config, revision)? == digest, "Cloud Run revision does not match the build digest.")?
+        Commands.run("gcloud", located_args(config, ["run", "services", "update-traffic", config.service_name.clone()],
+            ["--to-revisions=$revision=100", "--quiet"]))?
+    }
+    require(serving(config)? == Cloud { revision: revision.clone(), digest: digest.clone() },
+        "Cloud Run is not serving the candidate digest.")?
+    Health.wait(config.health)?
+    verify_cloud(config.health)?
+    record(config, "Serving $revision at $digest. Health and OAuth metadata passed.")?
+    if config.output != "" { append_file(config.output, "revision=$revision\ndigest=$digest\n")? }
+}
+
+/// Poll for at most 90 seconds, as the original deploy does.
+pub layer Health.Poll: Health needs { Web, std.sys.Clock, std.sys.Stdio } {
+    fn wait(url: str) fails { releasecheck.Problem } {
+        say("Checking $url")
+        let end = std.sys.Clock.now() + 90_000_000_000
+        let last = "no response"
+        while std.sys.Clock.now() < end {
+            match (try Web.send(Request { url: url.clone(), seconds: 10 })) {
+                .Ok(reply) => {
+                    if reply.status == 200 && bw.raw(reply.body, "ok") == "true" { say("Health check passed."); return }
+                    last = "HTTP ${reply.status}"
+                }
+                .Err(e) => { last = e.message.clone() }
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 3_000_000_000 })
+        }
+        fail problem("Health check failed at $url: $last")
+    }
+}

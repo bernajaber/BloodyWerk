@@ -1,0 +1,191 @@
+namespace releasewerk
+
+priv const IMAGE: str = "test.pkg.dev/project/repo/server"
+priv const REVISION: str = "service-gh-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+priv fn built() -> str { "sha256:${"c".repeat(64)}" }
+priv fn earlier() -> str { "sha256:${"b".repeat(64)}" }
+
+priv struct Site {
+    serving: str = "service-old"
+    revisions: Map<str, str> = []
+    ready: bool = true
+    build: str = ""
+    commands: Vec<Vec<str>> = []
+    failure: str = ""
+}
+
+priv service SiteState {
+    fn site() -> Site
+    fn change(site: Site)
+}
+
+/// gcloud, docker, git and the deployed service in memory. An unexpected
+/// argument is an assertion and not a deployment error.
+priv layer FakeSite(): Commands, Health, Web, SiteState needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<Site>> = std.sync.Shared.new_mutex<Site>(Site {})
+    fn site() -> Site { std.sync.Shared.with_mutex<Site, Site>(state, { mut site: Site => site.clone() }) }
+    fn change(site: Site) { std.sync.Shared.with_mutex<Site, ()>(state, { mut held: Site => { held = site.clone() } }) }
+    fn run(program: str, args: [str]) fails { releasecheck.Problem } {
+        let site = std.sync.Shared.with_mutex<Site, Site>(state, { mut held: Site => held.clone() })
+        site_run(mut site, program, args)
+        std.sync.Shared.with_mutex<Site, ()>(state, { mut held: Site => { held = site.clone() } })
+    }
+    fn capture(program: str, args: [str]) -> str fails { releasecheck.Problem } {
+        let site = std.sync.Shared.with_mutex<Site, Site>(state, { mut held: Site => held.clone() })
+        site_capture(site, program, args)?
+    }
+    fn works(program: str, args: [str]) -> bool { false }
+    fn wait(url: str) fails { releasecheck.Problem } {
+        assert url == "https://service.invalid/api/health"
+        let failure = std.sync.Shared.with_mutex<Site, str>(state, { mut held: Site => held.failure.clone() })
+        require(failure != "health", "offline")?
+    }
+    fn send(request: Request) -> Reply fails { releasecheck.Problem } {
+        assert !request.follow
+        let failure = std.sync.Shared.with_mutex<Site, str>(state, { mut held: Site => held.failure.clone() })
+        if request.url == "https://service.invalid/api/events" {
+            assert header(request, "x-n8n-loop-api") != ""
+            return Reply { status: if failure == "client" { 426 } else { 401 } }
+        }
+        json("{\"client_id\":${bw.q(if failure == "oauth" { "wrong" } else { request.url })}}")
+    }
+}
+
+priv fn first_site(failure: str) -> Site {
+    let site = Site { build: built(), failure: failure.clone() }
+    site.revisions.insert("service-old", "$IMAGE@${earlier()}")
+    site
+}
+
+priv fn site_run(mut site: Site, program: str, args: [str]) needs { std.sys.Fs } {
+    let line: Vec<str> = [program.clone()]
+    for arg in args { line.push(arg.clone()) }
+    site.commands.push(line)
+    if program == "docker" {
+        assert one_of("--provenance=false", args) && one_of("--sbom=false", args) && one_of("$IMAGE:$SOURCE", args)
+        for i in 0..args.len() {
+            if args[i] == "--metadata-file" {
+                assert (try std.sys.write_text(args[i + 1], "{\"containerimage.digest\":\"${built()}\"}")).is_ok()
+            }
+        }
+    }
+    if args[1] == "deploy" {
+        assert !site.revisions.contains(REVISION)
+        assert one_of("--image=$IMAGE@${built()}", args) && one_of("--revision-suffix=gh-$SOURCE", args) && one_of("--no-traffic", args)
+        site.revisions.insert(REVISION.clone(), "$IMAGE@${built()}")
+    }
+    if args[2] == "update-traffic" {
+        assert args[3] == "service" && one_of("--to-revisions=$REVISION=100", args) && site.revisions.contains(REVISION)
+        site.serving = REVISION.clone()
+    }
+    if site.failure == "revision" { site.serving = "service-old" }
+}
+
+priv fn site_capture(site: Site, program: str, args: [str]) -> str fails { releasecheck.Problem } {
+    if program == "git" { return SOURCE.clone() }
+    assert program == "gcloud"
+    if args[0] == "artifacts" {
+        assert args[1] == "docker" && args[2] == "images" && args[3] == "describe" && args[4] == "$IMAGE:$SOURCE"
+        assert one_of("--format=value(image_summary.digest)", args)
+        return site.build.clone()
+    }
+    if args[1] == "services" {
+        return "{\"status\":{\"traffic\":[{\"percent\":100,\"revisionName\":${bw.q(site.serving)}}]}}"
+    }
+    assert args[1] == "revisions"
+    if args[2] == "list" {
+        require(site.failure != "lookup", "permission denied")?
+        assert one_of("--service=service", args) && one_of("--filter=metadata.name=$REVISION", args)
+        return if site.revisions.contains(REVISION) { REVISION.clone() } else { "" }
+    }
+    assert args[2] == "describe" && site.revisions.contains(args[3])
+    assert one_of("--format=json(status.imageDigest,status.conditions)", args)
+    "{\"status\":{\"imageDigest\":${bw.q(site.revisions.get(args[3]) ?? "")},\"conditions\":[{\"type\":\"Ready\",\"status\":\"${if site.ready { "True" } else { "False" }}\"}]}}"
+}
+
+priv fn site_config(root: str) -> CloudRun {
+    CloudRun {
+        source: SOURCE.clone(), image: IMAGE.clone(), project: "test", location: "europe", service_name: "service",
+        health: "https://service.invalid/api/health", summary: "$root/summary", output: "$root/output", work: root.clone()
+    }
+}
+
+priv fn expected_output() -> str { "revision=$REVISION\ndigest=${built()}\n" }
+
+test "Cloud Run pins the build digest, records both revisions and reuses a deployment that already serves" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("release-cloud")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let config = site_config(tmp.path())
+        provide { FakeSite(), std.sys.Stdio.Capture } {
+            SiteState.change(first_site(""))
+            deploy_cloud_run(config)?
+            assert SiteState.site().commands.len() == 4
+            let summary = std.sys.Fs.read_text(config.summary)?
+            assert summary.contains("service-old") && summary.contains("Serving $REVISION at ${built()}")
+            assert std.sys.Fs.read_text(config.output)? == expected_output()
+            deploy_cloud_run(config)?
+            assert SiteState.site().commands.len() == 4
+        }
+    }
+}
+
+test "A retry after a health failure and a rollback reuses the verified Cloud Run revision" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("release-cloud-retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let config = site_config(tmp.path())
+        provide { FakeSite(), std.sys.Stdio.Capture } {
+            SiteState.change(first_site("health"))
+            assert (try deploy_cloud_run(config)) is .Err(e) && e.message.contains("offline")
+            let site = SiteState.site()
+            assert site.serving == REVISION && !std.sys.Fs.exists(config.output)?
+            site.serving = "service-old"
+            site.commands = []
+            site.failure = ""
+            SiteState.change(site)
+            deploy_cloud_run(config)?
+            site = SiteState.site()
+            assert site.commands.len() == 1 && site.commands[0][3] == "update-traffic" && site.serving == REVISION
+            assert std.sys.Fs.read_text(config.output)? == expected_output()
+        }
+    }
+}
+
+test "A retry cannot route traffic after a failed lookup or to an unverified Cloud Run revision" {
+    provide { std.sys.Host } {
+        for failure in ["lookup", "tag", "digest", "image", "readiness"] {
+            let tmp = std.r#test.TempDir.with_prefix("release-cloud-unverified")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let config = site_config(tmp.path())
+            provide { FakeSite(), std.sys.Stdio.Capture } {
+                let site = first_site(failure)
+                site.revisions.insert(REVISION.clone(), if failure == "image" { "wrong/image@${built()}" } else { "$IMAGE@${built()}" })
+                if failure == "tag" { site.build = "" }
+                if failure == "digest" { site.build = earlier() }
+                if failure == "readiness" { site.ready = false }
+                SiteState.change(site)
+                assert (try deploy_cloud_run(config)).is_err()
+                site = SiteState.site()
+                assert site.commands.is_empty() && site.serving == "service-old"
+                assert !std.sys.Fs.exists(config.output)?
+            }
+        }
+    }
+}
+
+test "A failed serving, health, OAuth or client check cannot produce Cloud Run promotion outputs" {
+    provide { std.sys.Host } {
+        for failure in ["revision", "health", "oauth", "client"] {
+            let tmp = std.r#test.TempDir.with_prefix("release-cloud-checks")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let config = site_config(tmp.path())
+            provide { FakeSite(), std.sys.Stdio.Capture } {
+                SiteState.change(first_site(failure))
+                assert (try deploy_cloud_run(config)).is_err()
+                assert !std.sys.Fs.exists(config.output)?
+            }
+        }
+    }
+}
