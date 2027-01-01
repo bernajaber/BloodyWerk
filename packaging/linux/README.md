@@ -12,8 +12,11 @@ sha256sum --check "$name.tar.gz.sha256"
 tar -xzf "$name.tar.gz"
 cd "$name"
 ./bin/werk --version
-./bin/BloodyWerk
+BLOODYWERK_HOME="$(mktemp -d)" ./bin/BloodyWerk
 ```
+
+This first start uses a temporary data folder. Without `BLOODYWERK_HOME` the
+desktop uses `~/.bloodywerk`.
 
 The desktop looks for a newer release, checks it against the published
 SHA-256 and replaces this directory when you choose **Restart**. Keep your own
