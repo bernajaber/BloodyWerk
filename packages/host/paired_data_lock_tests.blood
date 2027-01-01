@@ -1,0 +1,134 @@
+/// Werk packages/host/test/data-lock.test.ts (Apache-2.0).
+namespace host
+
+priv fn held_by(dir: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DataLockError } {
+    match try_lock_data_dir(dir)? {
+        .Held(lock) => { lock.release(); .None }
+        .HeldBy(pid) => .Some(pid)
+    }
+}
+
+/// A process that lives until it is closed, with its pid on standard output.
+priv fn sleeper(dir: str, wait: str) -> u64 needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.cwd = dir.clone()
+    cmd.args = ["-c","sleep $wait >/dev/null 2>&1 & echo $$!"]
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    std.num.parse_u64(std.sys.Process.run(cmd)?.stdout.trim()) ?? 0
+}
+
+priv fn lock_row(pid: u64, boot: u64) -> str { "{\"pid\":$pid,\"boot\":$boot}" }
+
+test "A live holder keeps the data folder and a release leaves the lock of another holder alone" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-data-lock")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let file = "$dir/host.lock"
+        let other = sleeper(dir,"20")?
+        defer { let _ = try std.sys.Process.kill(other,9) }
+        let boot = boot_minute()?
+        {
+            let .Held(lock) = try_lock_data_dir(dir)? else { std.r#test.assert_msg(false,"Expected a free folder."); return }
+            defer lock.release()
+            assert bw.num(std.sys.Fs.read_text(file)?,"pid") == std.sys.Process.pid().to_u64()
+            // Another live process takes the file over.
+            std.sys.write_text(file,lock_row(other,boot))?
+            assert held_by(dir)? == .Some(other)
+        }
+        assert std.sys.Fs.exists(file)? && held_by(dir)? == .Some(other)
+    }
+}
+
+test "A lock of a dead process, of an earlier start of the computer or cut short is taken over" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-data-stale")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let file = "$dir/host.lock"
+        let dead = sleeper(dir,"0")?
+        while (try std.sys.Process.kill(dead,0)).is_ok() { std.sys.Clock.sleep(std.time.millis(5)) }
+        let live = sleeper(dir,"20")?
+        defer { let _ = try std.sys.Process.kill(live,9) }
+        let boot = boot_minute()?
+        for stale in [lock_row(dead,boot),lock_row(live,boot - 60),""] {
+            std.sys.write_text(file,stale)?
+            assert held_by(dir)?.is_none() && !std.sys.Fs.exists(file)?
+        }
+    }
+}
+
+test "A caller can wait for a holder that is on its way out" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-data-wait")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let child = sleeper(dir,"0.5")?
+        std.sys.write_text("$dir/host.lock",lock_row(child,boot_minute()?))?
+        let first = match lock_data_dir(dir)? { .HeldBy(pid) => pid, .Held(lock) => { lock.release(); 0 } }
+        assert first == child
+        let next = match lock_data_dir(dir,5000)? { .HeldBy(_) => false, .Held(lock) => { lock.release(); true } }
+        assert next && !std.sys.Fs.exists("$dir/host.lock")?
+    }
+}
+
+/// Try to take the folder at the same moment as the others. A winner keeps it
+/// until everyone has tried, so two winners cannot follow one another. Returns
+/// 1 for a winner and 100 when something else went wrong.
+priv fn race_for_folder(dir: str, ready: std.sync.Atomic<u32>, tried: std.sync.Atomic<u32>, racers: u32) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    let _ = ready.fetch_add(1,.AcqRel)
+    while ready.load(.Acquire) < racers { if std.sys.Clock.now() > deadline { return 100 } }
+    let result = try try_lock_data_dir(dir)
+    let _ = tried.fetch_add(1,.AcqRel)
+    match move result {
+        .Ok(.Held(lock)) => {
+            while tried.load(.Acquire) < racers && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+            lock.release()
+            if tried.load(.Acquire) < racers { 100 } else { 1 }
+        }
+        .Ok(.HeldBy(_)) => 0
+        .Err(_) => 100
+    }
+}
+
+test "One host takes the folder when several start together after an old lock" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-data-race")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let file = "$dir/host.lock"
+        let boot = boot_minute()?
+        for round in 0..100u64 {
+            // No process has this pid. Every other round finds half a file.
+            std.sys.write_text(file,if round % 2 == 0 { lock_row(2_147_483_000,boot) } else { "" })?
+            let ready = std.sync.Atomic.new<u32>(0)
+            let tried = std.sync.Atomic.new<u32>(0)
+            let winners = scope {
+                let a = fork { race_for_folder(dir,ready,tried,3) }
+                let b = fork { race_for_folder(dir,ready,tried,3) }
+                let c = race_for_folder(dir,ready,tried,3)
+                a.join_ok() + b.join_ok() + c
+            }
+            std.r#test.assert_msg(winners == 1,"Expected one host to take the folder in round $round, got $winners")
+            assert !std.sys.Fs.exists(file)?
+        }
+    }
+}
+
+test "A second host in the same process gets the pid of the first" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-data-own")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let .Held(lock) = try_lock_data_dir(dir)? else { std.r#test.assert_msg(false,"Expected a free folder."); return }
+        defer lock.release()
+        assert held_by(dir)? == .Some(std.sys.Process.pid().to_u64())
+    }
+}
