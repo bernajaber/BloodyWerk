@@ -1,12 +1,12 @@
 # Voice input on macOS
 
-Enable **Voice input** in Settings, then choose **On this Mac** or a configured voice provider. Open the microphone in chat and review the destination before starting each recording. Wait for **Listening** before speaking.
+Enable **Voice input** in Settings, then choose **On this Mac** or a configured voice provider. Review who receives the audio and choose **Allow**. BloodyWerk asks once for each provider and address, and asks again before it uses another one. Then open the microphone in chat. Wait for **Listening** before speaking.
 
 Choose **Manually** to end the recording with **Finish**. **After a pause** ends it after about one second of silence following speech. **Cancel** discards the pending draft. If you chose a cloud provider, audio already sent to it cannot be recalled.
 
 The transcript goes into the editor for review. Short commands such as “Send it”, “Cancel”, “New thread” or “Stop generating” can offer a button. Choose the button to confirm or **Use as text** to keep the words. The helper cannot run commands, send messages, change threads or call tools. It accepts one utterance per launch. There is no background listener or global microphone shortcut.
 
-In the foreground chat window, **Command+Shift+Space** opens the microphone review or finishes an active recording. The corresponding control binding is **Control+Shift+Space** on other platforms. Microphone capture currently requires macOS. In manual mode, Space is also available when the page has focus. Text fields, buttons, modal dialogs, menus and shortcut capture keep their normal keys.
+In the foreground chat window, **Command+Shift+Space** starts or finishes a recording. The corresponding control binding is **Control+Shift+Space** on other platforms. Microphone capture currently requires macOS. In manual mode, Space is also available when the page has focus. Text fields, buttons, modal dialogs, menus and shortcut capture keep their normal keys.
 
 ## Review local actions
 
@@ -31,20 +31,20 @@ A Blood interpreter parses the script locally. It supports simple values, object
 
 **On this Mac** uses Apple Speech with on-device recognition required. It asks macOS for Microphone and Speech Recognition permissions. If the locale, system language data or recognizer does not support on-device transcription, the request stops. There is no cloud fallback. Check **System Settings → Privacy & Security** for permissions and **Keyboard → Dictation** for language support.
 
-**Cloud models** use the selected provider’s realtime WebSocket service with system TLS. Each launch requires separate consent to share audio. The helper sends microphone audio, the selected model and voice configuration, and a short dictation instruction. It sends no project files, chat history, app snapshot or tool definitions. The selected provider’s retention terms and usage charges apply. Spoken replies are optional. Playback uses the received mono 24 kHz audio after capture stops. Only input transcription events can populate the editor.
+**Cloud models** use the selected provider’s realtime WebSocket service with system TLS. Sharing audio requires consent, once for each provider and address. Switching voice input off ends it in every window. The helper sends microphone audio, the selected model and voice configuration, and a short dictation instruction. It sends no project files, chat history, app snapshot or tool definitions. The selected provider’s retention terms and usage charges apply. Spoken replies are optional. Playback uses the received mono 24 kHz audio after capture stops. Only input transcription events can populate the editor.
 
-For **xAI** only, the microphone review can also show **Share thread title with xAI for this recording**. The option starts off for every recording. Select it only if you want the displayed title to help transcription. A changed title requires another review. During a recording that began with title sharing enabled, **Share this new title with xAI** sends the newly displayed value. No title follows navigation or edits automatically. Only the exact confirmed title is eligible. The local command panel’s context, editor selection, recent requests and draft stay out of the provider session.
+For **xAI**, the title of the conversation is sent together with the audio to help transcription, and again if it changes during a recording, as in Werk. The consent for xAI names the title and covers both. A consent that did not name the title does not cover it, so BloodyWerk asks once more. A title longer than 180 bytes or with control characters is not sent. The local command panel’s context, editor selection, recent requests and draft stay out of the provider session.
 
 | Destination | Models in Settings | Audio input | Authentication |
 | --- | --- | --- | --- |
 | Apple | On this Mac | Native device format | macOS permissions |
-| OpenAI | GPT Realtime 2.1, GPT Realtime 2.1 Mini | 24 kHz PCM16 | Bearer header to `api.openai.com` |
-| Google | Gemini Live 1, Gemini 4 Live | 16 kHz PCM16 | Single-use Gemini Live token for `generativelanguage.googleapis.com` |
-| xAI | Grok Voice 2.0 | 24 kHz PCM16 | Ephemeral client secret subprotocol for `api.x.ai` |
+| OpenAI | GPT Realtime 2.1, GPT Realtime 2.1 Mini | 24 kHz PCM16 | Bearer header to `api.openai.com` or the saved base URL |
+| Google | Gemini Live 1, Gemini 4 Live | 16 kHz PCM16 | Single-use Gemini Live token for `generativelanguage.googleapis.com` or the saved base URL |
+| xAI | Grok Voice 2.0 | 24 kHz PCM16 | Ephemeral client secret subprotocol for `api.x.ai` or the saved base URL |
 
-Availability depends on account, model and region. Add a key for the official API endpoint in Settings. Subscription and custom-endpoint credentials are ineligible. The existing environment-only provider resolver supports `BLOODYWERK_VOICE=1` with `OPENAI_API_KEY`, `GEMINI_API_KEY` or `XAI_API_KEY`. `BLOODYWERK_VOICE=0` blocks cloud signalling. The desktop still requires the voice preference and confirmation for each launch.
+Availability depends on account, model and region. Add a key in Settings. As in Werk, voice uses the first saved key of the provider together with the base URL of that connection, and a custom connection that uses the OpenAI or Google protocol also counts. The key, the short-lived session and the audio go only to that address, so a proxy or a gateway receives them. The consent names the address, with the port if it is not the default one, when it is not exactly the provider’s. The desktop sends the reviewed scheme, host and port to the helper. If the helper would connect to another address, it stops before any request and before the microphone opens. Settings accepts plain `http://` only for this computer and the local network, and then the WebSocket is not encrypted either. Subscriptions are ineligible. If a saved key is missing from `settings/auth.json` or cannot be read there, voice uses the next saved key of the provider, and after the last one the environment key, as in Werk. The consent then names the address of that key. An environment key goes only to the provider. As in Werk, voice does not read `OPENAI_BASE_URL`, `GOOGLE_GENERATIVE_AI_BASE_URL` or `XAI_BASE_URL`. Save a connection with a base URL to use another endpoint. With `BLOODYWERK_VOICE=1`, voice uses only `OPENAI_API_KEY`, `GEMINI_API_KEY` or `XAI_API_KEY`, ignores saved connections and always connects to the provider. `BLOODYWERK_VOICE=0` blocks cloud signalling. The desktop still requires the voice preference and the consent.
 
-The helper keeps audio in memory and writes no audio or transcript files. It sends status, level and transcript events over private process pipes. The editor and chat follow their ordinary draft and conversation persistence rules. Control messages never carry an API key, session URL or alternate endpoint.
+The helper keeps audio in memory and writes no audio or transcript files. It sends status, level and transcript events over private process pipes. The editor and chat follow their ordinary draft and conversation persistence rules. Control messages never carry an API key or a session URL. The `origin` in the start message can only stop a recording. It never selects where the audio goes.
 
 ## Packaging
 
@@ -54,19 +54,19 @@ The existing `--status` branch only reports AVFoundation authorization. The host
 
 ## Desktop process protocol
 
-Use a new helper for every utterance. After a user confirms, write one UTF-8 JSON object followed by a newline to stdin. Keep the pipe open through finalization. These are representative messages for local input and for a user who explicitly selected Google.
+Use a new helper for every utterance. After the user has agreed to the destination, write one UTF-8 JSON object followed by a newline to stdin. Keep the pipe open through finalization. These are representative messages for local input and for a user who explicitly selected Google.
 
 ```json
 {"op":"start","provider":"apple","mode":"ptt","consent":true}
 ```
 
 ```json
-{"op":"start","provider":"google","model":"google/gemini-live-1","voice":"Puck","root":"/absolute/app/data","mode":"vad","consent":true,"networkConsent":true,"spokenReplies":false}
+{"op":"start","provider":"google","model":"google/gemini-live-1","voice":"Puck","origin":"https://generativelanguage.googleapis.com","root":"/absolute/app/data","mode":"vad","consent":true,"networkConsent":true,"spokenReplies":false}
 ```
 
-- `provider` defaults to `apple`. A cloud provider must be explicit and requires `networkConsent:true`. `root` is the absolute application data directory for the saved settings resolver. Supply it for cloud input unless using the environment-only resolver.
+- `provider` defaults to `apple`. A cloud provider must be explicit and requires `networkConsent:true` and `origin`. `origin` is the address that the user reviewed, as a lowercase scheme and host with a port only if it is not the default one. `root` is the absolute application data directory for the saved settings resolver. Supply it for cloud input unless using the environment-only resolver.
 - `mode` is `ptt` for manual finish or `vad` for local voice detection. `locale` is an optional Apple locale identifier. Cloud `model` accepts the configured ID with or without its provider prefix. `voice` selects a supported speaker for that provider. `spokenReplies` defaults to false. For Apple, an explicit helper request for spoken feedback plays a fixed local acknowledgement.
-- For xAI, an approved title adds both `"titleConsent":true` and `"title":"Release notes"` to the start message. A separately reviewed replacement uses `{"op":"title","titleConsent":true,"title":"Updated release notes"}` on the same pipe. Titles must be nonempty, single-line text of at most 180 UTF-8 bytes. Replacements require initial title consent. While an xAI response is in progress, only the last approved replacement is retained. The helper waits for `response.done` before emitting the update and for `session.updated` before the next one. Cancellation clears queued titles.
+- For xAI, a title adds both `"titleConsent":true` and `"title":"Release notes"` to the start message. A changed title uses `{"op":"title","titleConsent":true,"title":"Updated release notes"}` on the same pipe. Titles must be nonempty, single-line text of at most 180 UTF-8 bytes. A replacement requires a title in the start message. While an xAI response is in progress, only the last replacement is retained. The helper waits for `response.done` before emitting the update and for `session.updated` before the next one. Cancellation clears queued titles.
 - Write `{"op":"finish"}` followed by a newline to end capture. A finish before listening cancels startup. Write `{"op":"cancel"}` or close stdin to discard. Closing stdin after a finish also cancels. A second start is invalid.
 - The helper emits newline-delimited JSON to stdout. Status values are `authorizing`, `connecting`, `listening`, `thinking` and `speaking`. Level values are numbers from 0 to 1. Partial transcripts replace the previous preview. Exactly one terminal event is expected while the output pipe remains open.
 
@@ -94,6 +94,6 @@ blood --frozen build platform.microphone.main -o build/bin/bloodywerk-mic --rele
 
 The tests use injected permission states, synthetic samples, provider events and temporary data. macOS tests also construct in-memory `AVAudioPCMBuffer` objects and WebSocket metadata and exercise a callback on a worker thread. They never start the audio engine, request permissions, play sound or open a provider connection. Live recognition quality, device behavior and account-specific service availability need a separate user-initiated check on an authorized Mac.
 
-The desktop tests exercise the native toolbar, review cards, editor selection, session changes and host request queue with synthetic replies. The [case register](../parity/pairs/voice.tsv) records the scope of corresponding upstream assertions. Provider tests retain the official endpoints. Most use an in-memory transport, and one sends the same requests to a stalled loopback server to check the real time limit. They never contact an external account.
+The desktop tests exercise the native toolbar, review cards, editor selection, session changes and host request queue with synthetic replies. The [case register](../parity/pairs/voice.tsv) records the scope of corresponding upstream assertions. Provider tests use an in-memory transport for the official endpoints. Others use a connection with a loopback base URL, and check the real requests, the WebSocket address and the time limit there. They never contact an external account.
 
 The source mapping follows Werk’s `features/voice/voice-models.ts`, `realtime-client.ts`, `ws-realtime-clients.ts`, `use-voice-control.ts`, `voice-actions.ts` and `voice-script-runner.ts`. See [the helper protocol](../packages/platform/voice_media.blood), [provider envelopes](../packages/platform/voice_media_wire.blood), [capture lifecycle](../packages/platform/voice_media_turn.blood) and [desktop integration](../apps/desktop/voice.blood). The [local Objective-C block support](../notices/objc/README.md) is adapted from the pinned Blood release.
