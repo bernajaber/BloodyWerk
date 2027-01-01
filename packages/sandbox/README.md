@@ -21,9 +21,9 @@ under every policy, including after an explicit approval.
 pub fn definitions(policy: str, review: bool) -> str
 pub fn requires_approval(name: str, input: str, policy: str) -> bool
 pub fn execute(name: str, input: str, cwd: str, policy: str, approved: bool, review: bool) -> str
-    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, sandbox.FileSystem }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, sandbox.FileSystem }
 pub fn execute_in_session(name: str, input: str, ctx: sandbox.FileContext) -> str
-    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, sandbox.FileSession }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, sandbox.FileSession }
 pub fn file_key(name: str, input: str, cwd: str) -> Option<str>
 
 pub fn match_lines(pattern: str, ignore_case: bool, lines: Vec<str>, limit: u64) -> str
@@ -58,8 +58,10 @@ let result = sandbox.execute("read_file", r#"{"path":"src/main.blood","offset":2
 | Folder outside the workspace | Ask | Ask | Ask | Allow |
 
 These are the decisions of Werk. A saved deny rule wins over every cell. A saved
-allow rule can answer an Ask. In `auto`, the host first lets a model review an Ask
-for a command or a connector. It passes the harmless ones without a card.
+allow rule can answer an Ask. In `auto`, a model first reviews each command that no
+saved rule settles and that does more than read, and each connector call that writes.
+It can pass an Ask without a card, and it can also ask about a command that the table
+allows. It never sees a denied command or one that leaves the isolation.
 
 An unknown policy advertises zero tools and denies all execution and raw reads.
 Review mode applies the read-only column to every policy, with at most 200 lines per
@@ -307,7 +309,11 @@ the same answer in both programs. The decision uses only the text. As in Werk:
   command without limits and gives a `justification`. Each one needs its own decision.
 * **Environment:** the command gets the environment of the host, without the
   variables whose name ends in `_API_KEY`, as in Werk. Other secrets there stay visible.
-* **Limits:** `timeout_ms` is 120,000 by default, from 1,000 through 600,000. At the
+* **Folder rules:** "Always" on a folder card saves a rule for this project only.
+  Subagents that wait for the same folder share one card. The rules of a bot come
+  before the user's own, and a refusal in either list wins.
+* **Limits:** a command has at most 16,384 bytes, which Werk does not limit.
+  A background job has no time limit, but ends with its turn. `timeout_ms` is 120,000 by default, from 1,000 through 600,000. At the
   deadline or on Stop the whole process group ends. The preview keeps the start and
   the end of a long output.
 

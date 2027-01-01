@@ -147,16 +147,17 @@ The host controls the workspace, approvals and process lifetime.
 Use `await sh(['cat', 'file name'], {cwd: 'sub', timeoutMs: 5000})` or
 `await sh('cat data')` in a local turn that offers both `run_script` and
 `run_command`. The result includes `ok`, `exitCode` and clean combined
-output. A nonzero exit returns a value with `ok: false`. The interpreter
-receives up to 1 MiB of captured bytes. Exceeding that cap stops the child
-and marks the result `truncated`. The trace keeps the command subject, exit
+output. A nonzero exit returns a value with `ok: false`. A long output does not
+stop the command. The host keeps up to 16 MiB of it, then only the start and the
+end, and marks the result `truncated`. The trace keeps the command subject, exit
 code and a bounded sample of the output.
 
 `sh` runs the command in the same shell and isolation as `run_command`, with the
 same decision. Pipes, Git and project tools work. See
 [the sandbox commands](../sandbox/README.md#commands). The host checks the live
-saved rules, the exact command and its folder just before the start. An Ask pauses
-the script, and a prior mutation prevents the replay after the answer. An array of
+saved rules, the exact command and its folder just before the start. A folder outside
+the workspace has its own card, and the command then still gets its own decision. An
+Ask pauses the script, and a prior mutation prevents the replay after the answer. An array of
 words is quoted as Werk does, so empty arguments, quotes, dollar signs and
 backticks stay literal.
 
