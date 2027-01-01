@@ -88,7 +88,7 @@ A `full` row needs a program that has the behavior, not only a test of the code.
 | `not used by Werk's programs` | The app, the CLI and the server of Werk do not use the behavior either. |
 | `reachable, test incomplete` | A program has the behavior, but no test checks all of it through the code that the program uses. |
 
-Some memory rows are `partial` although Werk's programs do not run the lowered behavior either, and their detail says so. They are `partial` because the same test also checks something that is used: code that Werk's programs run, such as the memory store or the saved rejections, or a rule that our programs apply in a different way, such as the duplicate check. A row stays `full` with the status `not used by Werk's programs` only when every assertion concerns code that no Werk program uses, and our programs either do the same or do not have it in use.
+Some memory rows are `partial` although Werk's programs do not run the lowered behavior either, and their detail says so. Most of them are `partial` because the same test also checks something that is used: code that Werk's programs run, such as the memory store or the saved rejections, or a rule that our programs apply in a different way, such as the duplicate check. A few check only behavior that neither side uses. They are `partial` too, because our programs do not have that behavior and the review was cautious. A row keeps `full` with the status `not used by Werk's programs` only after a check, line by line, that no assertion concerns code that a Werk program uses.
 
 ### Reviewed baseline for Werk `81ba23b4a2e256d3b30e9b628ad0676ee753e8ae`
 
