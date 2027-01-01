@@ -249,11 +249,13 @@ if [ "$mode" != --from-build ] && [ "$mode" != reference ]; then
     # The remote-storage burst case starts the actual server as well.
     ./scripts/build-queue.sh ./scripts/build.sh cli
     ./scripts/build-queue.sh ./scripts/build.sh server
+    ./scripts/build-queue.sh blood --frozen build claudeloop.main -o build/bin/claudeloop
 fi
 if [ "$mode" != reference ]; then
     test -x build/bin/werk
     test -x build/bin/bloodywerk-terminal
     test -x build/bin/bloodywerk-server
+    test -x build/bin/claudeloop
 fi
 # Do not propagate the local npm config, a CI token or the user's profile.
 install_reference() {
@@ -442,6 +444,7 @@ if [ "$mode" != reference ]; then
     export BLOODYWERK_TEST_WORKER="$BLOODYWERK_TEST_BIN"
     export BLOODYWERK_TERMINAL_WORKER="$root/build/bin/bloodywerk-terminal"
     export BLOODYWERK_SERVER_TEST_BIN="$root/build/bin/bloodywerk-server"
+    export BLOODYWERK_CLAUDELOOP_BIN="$root/build/bin/claudeloop"
 fi
 # Do not accept a connection to an existing cluster. The two scratchpad
 # groups require separate memory, file and real PostgreSQL observations.
