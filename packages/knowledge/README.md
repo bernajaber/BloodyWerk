@@ -49,6 +49,8 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 | `sync_memory_workspace(root, cwd, project, workspace)` | `null` after replacing membership metadata for one checkout | Fs, Clock |
 | `follow_named_projects(root, workspace)` | `null` after following the groups and the place of every known conversation, without changing its turns | Fs, Clock |
 | `changes_named_project(root, cwd, thread, input)` | Whether a tool call changes the memory of the named project, which has its own approval | Fs, Clock |
+| `involves_named_project(root, input)` | Whether the recorded named projects can matter to a memory tool call | Fs, Clock |
+| `suggests_named_project(root, id)` | Whether a suggestion is for a named project's memory | Fs, Clock |
 | `thread_memory_context(root, cwd, thread)` | Rendered index including the thread's current named group | Fs, Clock |
 | `named_memory(root, cwd, thread, input, policy, ask_first, secrets)` | Group write result with approval decision, output and optional card id | Fs, Clock, Random |
 | `memory_model(thread, choices)` | A one-shot model descriptor or `null` | None |
@@ -76,7 +78,7 @@ The host RPC functions have no `fails` clause. Except for the raw helpers in the
 
 ### Protected writes and optional telemetry
 
-The two scanned variants take a final `Vec<str>` of protected values for this request. The host supplies these separately from the user's input. The values are excluded from snapshots. They are checked when writing memory fields, approving pending proposals and restoring revisions. A value shorter than eight characters is not matched. `skill_scanned` checks the text that a learned skill, its files or its notes receive. `screens_saved_keys(name, input)` tells the host which tool calls need the values, so that it reads them only then. Use the regular calls when no additional values need screening.
+The two scanned variants take a final `Vec<str>` of protected values for this request. The host supplies these separately from the user's input. The values are excluded from snapshots. They are checked when writing memory fields, approving pending proposals and restoring revisions. `skill_scanned` checks the text that a learned skill, its files or its notes receive. `screens_saved_keys(name, input)` tells the host which tool calls need the values, so that it reads them only then. Use the regular calls when no additional values need screening.
 
 `memory_with_usage` and `call_with_usage` take the same parameters as their scanned counterparts and require the host service `MemoryTelemetry.track(record)`. The tool reports the operation, scope kind and search counts. The IPC wrapper reports success for manual changes, decisions and cleanup. No host telemetry service is used by the default calls.
 
