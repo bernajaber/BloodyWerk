@@ -114,6 +114,9 @@ the Git repository that holds the path, or else the folder of the file. The
 permission covers that folder and one thread and ends with the program. The desktop
 starts a worker for each answer, so its workers share `desktop-folders.json`, which
 only the same run of the app accepts. A link that leaves the workspace or an allowed folder needs its own card.
+After the thread moves to another checkout in the middle of a turn, a path into the
+checkout that it left is refused until the turn ends or the thread moves back. The
+host keeps these folders in `LocalShell.left`. No answer, rule or mode opens them.
 Protected names, such as `.git`, `.env` and private keys, stay refused for file
 tools in every folder. Windows does not offer outside folders.
 
@@ -155,8 +158,9 @@ calls without a handle, continue to use `execute_in_session`. Only
 `read_file` and `search` via `execute_with_outputs` may follow an exact
 registered path with the same workspace and folder selection. A directory
 descriptor anchors each lookup. The saved file's identity and metadata
-must still match. Listing, writing and command execution get no additional
-paths.
+must still match. Listing and writing get no additional paths. A command can
+read the saved files: Bubblewrap shows the folders in `LocalShell.outputs`
+read-only, and the other isolations do not hide them.
 
 `spill_large_output` keeps up to 40,000 UTF-16 units inline, minifying
 valid JSON objects and arrays when that saves space. Set `max_chars` for a
