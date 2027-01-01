@@ -108,7 +108,11 @@ find_test_node() {
 }
 # A skipped test looks green, so say how many of them really started Node.js.
 report_test_node() {
-    wanted=$(git grep -h -F 'let program = test_node()?' -- "$@" | wc -l | tr -d ' ')
+    if ! git grep -q -F 'test_node()?' -- '*_tests.blood'; then
+        echo 'No test that runs the code of mods was found. Correct report_test_node in scripts/ci.sh.' >&2
+        return 1
+    fi
+    wanted=$(git grep -h -F 'test_node()?' -- "$@" | wc -l | tr -d ' ')
     [ "$wanted" -gt 0 ] || return 0
     started=$(find "$BLOODYWERK_TEST_NODE_RUNS" -type f | wc -l | tr -d ' ')
     echo "Tests that run the code of mods with Node.js $version: $started of $wanted started it."
@@ -123,7 +127,7 @@ run_tests() {
     if [ -z "$shards" ]; then
         failed=0
         ./scripts/build-queue.sh ./scripts/test-native.sh --all-reaching --timeout 180 --slowest 10 || failed=1
-        report_test_node '*_tests.blood'
+        report_test_node '*_tests.blood' || failed=1
         return "$failed"
     fi
     : > "$tmp/all-files"
@@ -150,7 +154,7 @@ run_tests() {
         "$tmp/pairwerk" save-native "$platform" "$(git rev-parse HEAD)" "$tmp/verdict.json" "$tmp/files" \
             "build/evidence/$platform/native-$BW_TEST_RECORD-$count.json" || failed=1
     done
-    report_test_node $(cat "$tmp/all-files")
+    report_test_node $(cat "$tmp/all-files") || failed=1
     return "$failed"
 }
 if [ "$(uname -s)" = Darwin ]; then platform=macos; else platform=linux; fi
