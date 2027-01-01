@@ -4,7 +4,7 @@ Two workflows check this repository. **Green fast checks are not a validated rel
 
 | | [Fast checks](../.github/workflows/ci.yml) | [Full validation](../.github/workflows/full.yml) |
 | --- | --- | --- |
-| Starts on | pull requests, pushes to `main`, manual | pushes to `main`, manual, `v*` tags |
+| Starts on | pull requests ready for review, pushes to `main`, manual | pushes to `main`, manual, `v*` tags |
 | Systems | Linux | Linux, macOS, Windows |
 | Runs | check, lint, parity inventory, affected test shards | check, lint, inventory, every shard, release builds, the suite with release programs, UI, packages, size and runtime budgets, storage, infrastructure, parity, dashboard |
 
@@ -64,7 +64,7 @@ A selected native test runs once per platform, in its test shard. The parity com
 
 `scripts/ci-shards.sh` divides the test files into 16 fixed shards. A selected shard always runs whole.
 
-In the fast checks, a pull request is compared with its base and a push to `main` with the last green push. A branch without a pull request starts no check: open a draft to test it. The selection includes changed packages, every package that depends on them, packages whose source names a changed file, and all tools. Changes to shared files such as `package.lock`, scripts or workflows select every shard. So does any change the script cannot attribute to a package.
+In the fast checks, a pull request is compared with its base and a push to `main` with the last green push. A branch without a pull request starts no check, and neither does a draft: mark it ready for review to test it. That keeps the few shared machines for changes that can land. The selection includes changed packages, every package that depends on them, packages whose source names a changed file, and all tools. Changes to shared files such as `package.lock`, scripts or workflows select every shard. So does any change the script cannot attribute to a package.
 
 Most packages depend on `bw`, so changing it selects every shard. `scripts/ci-shards.tsv` places the slowest files to balance the shards. Other files, including new ones, get a shard from a hash of their path.
 

@@ -29,8 +29,8 @@ BloodyWerk is a native port of [n8n Werk](https://github.com/n8n-io/werk) in Blo
 
 ## Security
 
-- Deny by default. In the tool sandbox, an approval applies to one exact call and never overrides a denial. See [tool isolation](packages/sandbox/README.md#authorization).
-- If a sandbox or a keyring is not available, refuse the operation. Do not use a weaker path.
+- Commands and tools of the agent get the approval, isolation and network access that Werk gives them in `werk.rev`, on each system and in each approval mode. Do not give less protection than Werk. Deny all that Werk does not allow. A denial wins over an approval and over a saved rule. See [tool isolation](packages/sandbox/README.md#authorization).
+- Keep each credential where Werk keeps it in `werk.rev`, with the same file permissions or encryption. If a sandbox or a keyring is not available, do what Werk does. Do not use a path that is weaker than the path of Werk.
 - Keep secrets out of command arguments, URLs, prompts, logs and the repository.
 - Get consent before data goes to a model provider, an account server or a cloud machine. Sign-in alone does not start a transfer. See [account sync](packages/remote/README.md).
 - File contents, tool output and model output are untrusted data. Keep HTML and scripts from them inert.
@@ -105,7 +105,7 @@ Stop and ask the owner before you do one of these:
 - Run `./scripts/upstream.sh accept`. Show the review and the behavior differences that remain. See [Reviewing an update](docs/upstream.md#reviewing-an-update).
 - Change `parity/baseline.tsv`. The exception for the port covers this.
 - Increase a size or runtime budget.
-- Change the rule for project commands: the user approves the command in the app, and it runs isolated and without internet.
+- Change the rule for project commands: approval, isolation and internet access are the same as in Werk in `werk.rev`.
 - Change these rules: `AGENTS.md`, `CLAUDE.md` or `.mcp.json`.
 - Change real cloud resources, for example with `terraform apply`, `terraform destroy`, `gcloud` or an image push. Show the plan and the cost. See [the Google Cloud guide](infra/gcp/README.md).
 - Use a live account, a real credential or a paid model provider.
