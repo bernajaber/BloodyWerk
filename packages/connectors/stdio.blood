@@ -14,8 +14,10 @@ pub layer Uninterrupted: Cancellation {
 }
 
 priv fn checkpoint() needs { Cancellation } fails { Problem } {
-    if Cancellation.cancelled() { fail Problem { message: "MCP operation cancelled.", stop_stream: true } }
+    if Cancellation.cancelled() { fail cancelled_call() }
 }
+
+priv fn cancelled_call() -> Problem { Problem { message: "MCP operation cancelled.", stop_stream: true } }
 
 priv fn io_problem(kind: std.sys.IoKind) -> Problem {
     if kind is .TimedOut { timeout() } else { transport_error() }
@@ -140,7 +142,9 @@ priv fn converse(launch: Launch, mut child: std.sys.IoChild, mut pending: std.by
     while x.phase != .Done {
         if x.phase == .List && x.operation == .Probe { return "[]" }
         if x.phase == .Call { ToolCheck.before_call()? }
+        x.sending = true
         send(mut child, "${outbound(x)}\n", x.limit) catch { e => fail stdio_failure(x,e) }
+        x.sending = false
         if x.phase == .Notify {
             x.phase = .List
             continue
@@ -154,9 +158,15 @@ priv fn converse(launch: Launch, mut child: std.sys.IoChild, mut pending: std.by
             if has(msg, "method") {
                 if tools_notification(msg) { x.list_changed = true }
                 let answer = server_request(msg)?
-                if !answer.is_empty() { send(mut child, answer, x.limit)? }
+                if !answer.is_empty() {
+                    x.sending = true
+                    send(mut child, answer, x.limit)?
+                    x.sending = false
+                }
                 continue
             }
+            // The answer to a call that already timed out can still arrive.
+            if x.floor != 0 && (std.num.parse_u64(bw.raw(msg, "id")) ?? x.floor) < x.floor { continue }
             accept(mut x, launch.server, msg, secrets)?
             break
         }
@@ -177,6 +187,7 @@ priv fn kept_stdio(launch: Launch, server: str, mut x: Exchange, secrets: Vec<st
         checkpoint()?
         match RunConnections.lease(server) {
             .Unshared | .Session(_) => return stdio_exchange(launch,mut x,secrets)?
+            .Lost => fail unavailable_server()
             .Pipe(kept) => {
                 if !supports(x,kept.offered) {
                     RunConnections.settle(server,.Pipe(move kept))
@@ -187,8 +198,9 @@ priv fn kept_stdio(launch: Launch, server: str, mut x: Exchange, secrets: Vec<st
                 x.phase = .List
                 x.version = kept.version.clone()
                 x.id = kept.next_id
+                x.floor = kept.next_id
                 let started = x.id
-                let result = try on_pipe(launch,server,move kept,mut x,secrets)
+                let result = try on_pipe(launch,server,move kept,mut x,secrets,reopen)
                 if result is .Err(error) && retry && x.phase == .List && x.id == started &&
                     error.message == transport_error().message {
                     retry = false
@@ -200,7 +212,7 @@ priv fn kept_stdio(launch: Launch, server: str, mut x: Exchange, secrets: Vec<st
             .Vacant => {
                 let opened = try open_pipe(launch)
                 match move opened {
-                    .Ok(fresh) => return on_pipe(launch,server,move fresh,mut x,secrets)?
+                    .Ok(fresh) => return on_pipe(launch,server,move fresh,mut x,secrets,reopen)?
                     .Err(error) => { RunConnections.settle(server,.Gone); fail error }
                 }
             }
@@ -213,22 +225,34 @@ priv fn kept_stdio(launch: Launch, server: str, mut x: Exchange, secrets: Vec<st
 }
 
 /// Ids keep counting on the same pipe, and each call lists the tools again so
-/// a changed descriptor stops it. Only a completed reply leaves the pipe in a
-/// known state. After anything else the server is stopped.
-priv fn on_pipe(launch: Launch, server: str, move open: RunPipe, mut x: Exchange, secrets: Vec<str>) -> str
+/// a changed descriptor stops it. A completed reply leaves the pipe in a known
+/// state. A call that ran out of time is cancelled there and the server stays,
+/// as in Werk. After anything else the server is stopped, and one that a run
+/// had connected to isn't started again.
+priv fn on_pipe(launch: Launch, server: str, move open: RunPipe, mut x: Exchange, secrets: Vec<str>, reopen: bool) -> str
     needs { std.sys.Clock, std.sys.Process, Cancellation, ToolCheck, RunConnections } fails { Problem } {
     x.limit = deadline(launch.server.timeout_ms)
+    let connected = !open.version.is_empty()
     let result = try converse(launch,mut open.child,mut open.pending,mut x,secrets)
-    let known = match result { .Ok(_) => x.phase == .Done, .Err(error) => error.completed_call || refused_read(x,error) }
+    let known = match result { .Ok(_) => x.phase == .Done, .Err(error) => error.completed_call || refused_read(x,error) ||
+        (connected && !x.sending && (error.timed_out || error.message == cancelled_call().message) && drop_request(mut open.child,x.id)) }
     open.version = x.version.clone()
     open.offered = x.offered.clone()
     open.next_id = x.id+1
     if known { RunConnections.settle(server,.Pipe(move open)) }
     else {
         close_pipe(move open)
-        RunConnections.settle(server,.Gone)
+        RunConnections.settle(server,if connected && !reopen { .Lost } else { .Gone })
     }
     result?
+}
+
+/// Tell the server that nobody waits for this answer. It gets its own short
+/// time, because the time of the call is already over.
+priv fn drop_request(mut child: std.sys.IoChild, id: u64) -> bool needs { std.sys.Clock } {
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id,\"reason\":\"Request timed out\"}}\n"
+    let limit = std.sys.Clock.now()+200_000_000
+    provide { Uninterrupted } { (try send(mut child,note,limit)).is_ok() }
 }
 
 /// A refused resource or prompt is a complete reply too.
