@@ -12,6 +12,13 @@ On Windows, `files.methods()` includes browsing, text search and indexing, chang
 
 Use a private application directory outside the checkout, and supply the actual absolute checkout for every request. The host chooses the authorized local worktree. Each call sees one mount named for the basename of `cwd`. For `cwd = /work/app` the project paths `app/src/a.ts`, `src/a.ts` and `/work/app/src/a.ts` identify the same file. An empty scope selects the whole checkout. Paths cannot traverse parent entries, backslashes, symlinked folders, or repository metadata. A final symlink can be unlinked by `deletePath`. Do not use this package to resolve cloud placements or select projects.
 
+
+## Projects with several folders
+
+`folder_call(name, args, root, cwd, folders)` takes the folders of one place as `{name,path}`, in the order of the project. The host finds them by project and worktree, never by directory. A path starts with the name of its folder in the project, which can differ from its name on the disk. The root only holds the folders. A path without a folder name means the first folder that has it. Searches and `watchFiles` with an empty path cover every folder. With one folder, the call is the same as `call`.
+
+A file that the person saves in another folder than the first leaves no note for the agent, because the file tools of the agent work in the first folder only.
+
 ## Wire reference
 
 Square brackets in the arguments column represent the positional tuple. A trailing `?` means the element may be omitted. `bytes` is Werk's `{"$bytes":"<base64>"}` representation of a Uint8Array. Numeric byte arrays are also accepted. Returned paths and URLs are strings.
