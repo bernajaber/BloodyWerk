@@ -163,7 +163,7 @@ The [operator configuration](README.md#optional-managed-cloud-projects) controls
 
 ### Project calls
 
-Use `POST /api/call` and the version 2 header. The account worker handles these methods separately from generic host dispatch. It validates the public argument tuples and rejects unknown top-level fields. The first argument is always a project ID. A synced project's first checkout, preview, branch or worktree request makes its machine. `{"name":"setupCloud","args":["project-id",[]]}` makes it ahead of time. Before a machine exists, worktree status describes the planned checkout and listing the root gives the project's folders. For a folder, the opted-in desktop supplies a verified binding.
+Use `POST /api/call` and the version 2 header. The account worker handles these methods separately from generic host dispatch. It validates the public argument tuples and rejects unknown top-level fields. The first argument is always a project ID. Once the account turned Cloud on, a synced project's first checkout, preview, branch or worktree request makes its machine. Before that, every call here except `resetCloud` returns `CLOUD_PAUSED`, and its message names Settings. A request with a bad argument, an unknown folder or `"local"` placement makes none. `{"name":"setupCloud","args":["project-id",[]]}` makes it ahead of time. Before a machine exists, worktree status describes the planned checkout and listing the root gives the project's folders. For a folder, the opted-in desktop supplies a verified binding.
 
 | Method | Remaining arguments and behavior |
 | --- | --- |
@@ -214,7 +214,8 @@ The service resolves the authenticated owner's saved lease and rechecks the prov
 | `listDir`, `findFile`, `readFile` | The virtual root lists repository names. Paths use `repo/relative/path` or a relative name for a single repository. Reads accept regular files up to 1 MiB and return inert UTF-8 text, inline PNG, JPEG, GIF or WebP, or an unsupported-file result. |
 | `saveFile` | Send `[path,newText,expectedText]` using the exact last read or `null` for a new file. UTF-8 text is limited to 1 MiB. The server replies with `{"saved":true}` on success or `{"saved":false,"text":"..."}` when the current file differs. A missing original or a refused write returns an error. |
 | `saveFileAsset` | Send `[path,base64]` with a PNG, JPEG, GIF or WebP image up to 1 MiB. Use canonical standard base64 and a matching file extension. The guest creates missing parent folders and picks an unused name, adding a number on collision. The response contains `path` and `relative`. Existing files are never overwritten. |
-| `searchFiles`, `warmFileSearch` | Rank tracked and nonignored guest files. The account cache separates machine, commit, checkout, mount and directory. It refreshes after at most one minute or a managed mutation. |
+| `warmFileSearch` | Returns `null` without contacting the machine. Werk warms only folders on its own computer. |
+| `searchFiles` | Rank tracked and nonignored guest files. The account cache separates machine, commit, checkout, mount and directory. It refreshes after at most one minute or a managed mutation. |
 | `searchCode` | Literal search with case and whole-word options. A request returns up to 200 rows. In a scratch folder select a directory containing at most 24 files. Regex and include or exclude expressions are unavailable. |
 | `getGitState`, `getBranchLog` | Read the selected changes, pending commits, branch tips, comparison counts and up to 50 recent commits. This provider has no push credential. |
 | `getFileDiff`, `getFileDiffs` | Compare working, staged or branch content. Batch requests take up to 12 paths. A supplied review head must still be current. |

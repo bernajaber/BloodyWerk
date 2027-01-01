@@ -6,12 +6,21 @@ priv const PROVIDER_PROXY: str = "https://guest.example.invalid/proxy"
 priv const MANAGED_ORIGIN: str = "https://github.com/example-fixture/demo.git"
 priv const MANAGED_META: str = r#"{"version":1,"collections":{"projects":[{"id":"p","name":"Demo","updatedAt":10,"sources":[{"id":"s","kind":"repo","name":"demo","url":"https://github.com/example-fixture/demo.git","branch":"main"}]}]},"documents":{},"logs":{}}"#
 
+/// What happens to a request for a machine.
+@derive(Copy)
+priv enum LostCreate {
+    Answered
+    MadeUnanswered
+    NotMade
+}
+
 priv struct ProviderState {
     requests: Vec<cloudproject.Request> = []
     labels: str = ""
     status: str = ""
     cloned: bool = false
     refuse_clone: bool = false
+    lose_create: LostCreate = .Answered
     other_owner: bool = false
     changes: str = " M hello.txt\0"
     session_name: str = ""
@@ -75,8 +84,9 @@ priv fn shell_control(mut provider: ProviderState, request: cloudproject.Request
 
 priv service ProviderFixture {
     fn requests() -> Vec<cloudproject.Request>
-    fn owner_changed()
+    fn owner_changed(changed: bool)
     fn block_clone(active: bool)
+    fn lose_create(kind: LostCreate)
     fn edit(path: str)
     fn shells() -> Vec<GuestShellFixture>
     fn shell_says(index: u64, text: str)
@@ -109,9 +119,12 @@ priv fn fake_tool(mut provider: ProviderState, payload: str) -> cloudproject.Rep
         // Direct machines have one folder for shell tests. Others are missing.
         let code: u64 = if command.contains("/shell-here") { 0 } else { 1 }
         return provider_response(200, "{\"exitCode\":$code,\"result\":\"\"}")
+    } else if command.contains("rm -rf") && command.contains("/.setup-") {
+        response = ""
+    } else if command.contains("mv -T") && command.contains("/.setup-") {
+        provider.cloned = true
     } else if command.contains("clone") {
         if provider.refuse_clone { return provider_response(502, "fixture-provider-private-error") }
-        provider.cloned = true
     } else if command.contains("--show-toplevel") {
         response = "${cloudproject.WORKDIR}/demo\n"
     } else if command.contains("refs/heads/feat/cloud-wt") && command.contains("--verify") {
@@ -153,9 +166,15 @@ priv fn fake_tool(mut provider: ProviderState, payload: str) -> cloudproject.Rep
 priv fn fixture_wire(mut provider: ProviderState, request: cloudproject.Request) -> cloudproject.Reply {
     provider.requests.push(request.clone())
     if request.base == "https://app.daytona.io/api" {
+        if request.path.starts_with("/sandbox?labels=") && request.method == "GET" {
+            if provider.status == "deleted" || provider.status == "" { return provider_response(200, "[]") }
+            return provider_response(200, "[{\"id\":\"private-box\",\"state\":${bw.q(provider.status)},\"labels\":${provider.labels}}]")
+        }
         if request.path == "/sandbox" && request.method == "POST" {
+            if provider.lose_create is .NotMade { return provider_response(502, "{}") }
             provider.labels = bw.raw(request.body, "labels")
             provider.status = "started"
+            if provider.lose_create is .MadeUnanswered { return provider_response(502, "{}") }
             return provider_response(201, r#"{"id":"private-box"}"#)
         }
         if provider.status == "deleted" || provider.status == "" { return provider_response(404, "{}") }
@@ -207,6 +226,7 @@ priv fn fixture_wire(mut provider: ProviderState, request: cloudproject.Request)
             provider.upload = request.body[start + 4..end].clone()
             return provider_response(200, "{}")
         }
+        if request.path.contains("workspace%2Fsecond") { return provider_response(404, "{}") }
         if request.path.contains("/files/info?path=") { return provider_response(if provider.cloned { 200 } else { 404 }, "{}") }
     }
     provider_response(400, "fixture-provider-private-error")
@@ -235,8 +255,9 @@ priv layer TestProvider: cloudproject.Wire, ProviderFixture {
     fn shells() -> Vec<GuestShellFixture> { data.with { provider => provider.shells.clone() } }
     fn shell_says(index: u64, text: str) { data.with { provider => shell_frame(mut provider.shells[index], 2, text) } }
     fn requests() -> Vec<cloudproject.Request> { data.with { provider => provider.requests.clone() } }
-    fn owner_changed() { data.with { provider => provider.other_owner = true } }
+    fn owner_changed(changed: bool) { data.with { provider => provider.other_owner = changed } }
     fn block_clone(active: bool) { data.with { provider => provider.refuse_clone = active } }
+    fn lose_create(kind: LostCreate) { data.with { provider => provider.lose_create = kind } }
     fn edit(path: str) { data.with { provider => provider.changes.push(" M $path\0") } }
 }
 
@@ -255,6 +276,15 @@ priv fn fixture_account(config: Config, mut state: State, subject: str) -> (str,
     (id, req)
 }
 
+/// Record the answer that the account gives in Settings. The switch itself
+/// has its own tests.
+priv fn opt_in(config: Config, account: str) needs { ProjectTest } fails { Problem } {
+    let store = open_store(config, account, bw.now())?
+    store.db.cloud_consent = true
+    store.dirty = true
+    commit_store(store)?
+}
+
 /// Exercise real credential resolution, admission control, worker dispatch,
 /// progress and persistence. An unexpected immediate error stays observable.
 priv fn invoke_project(config: Config, mut state: State, req: Request, raw: str) -> str needs { ProjectTest } fails { Problem } {
@@ -268,7 +298,10 @@ priv fn invoke_cached(config: Config, mut state: State, req: Request, raw: str, 
 {
     state.notices.clear()
     let answer = route(config, mut state, req, raw, bw.now())?
-    if answer.deferred == "" { return response_text(answer) }
+    if answer.deferred == "" {
+        drain_retired(config, mut state, listings)
+        return response_text(answer)
+    }
     assert answer.wait_ms == CLOUD_TIMEOUT_MS && answer.deferred == state.active.ticket
     let .Some(job) = std.mem.replace<Option<CloudJob>>(mut state.active.cloud, .None) else { fail server_error() }
     let buffer = std.sync.Mutex.new<TurnBuffer>(TurnBuffer {})
@@ -280,12 +313,24 @@ priv fn invoke_cached(config: Config, mut state: State, req: Request, raw: str, 
     finish_cloud(config, mut state, mut peers, job, move response)
     let wire = peers[0].tx.to_str() ?? ""
     if wire.starts_with("HTTP/1.1 ") { body = reply_body(wire) }
+    drain_retired(config, mut state, listings)
     for notice in state.notices {
         assert notice.account == job.account && !notice.payload.contains("private-box")
         assert !notice.payload.contains("instance") && !notice.payload.contains("fixture-provider-private-error")
     }
     assert !body.contains("private-box") && !body.contains("fixture-provider-private-error")
     body
+}
+
+/// The main loop starts this job by itself when the worker is free.
+priv fn drain_retired(config: Config, mut state: State, listings: ListingBank) needs { ProjectTest } {
+    let .Some(job) = std.mem.replace<Option<CloudJob>>(mut state.active.cloud, .None) else { return }
+    assert job.method == RETIRE && state.active.account == ""
+    let buffer = std.sync.Mutex.new<TurnBuffer>(TurnBuffer {})
+    let response = run_cloud(config, job, buffer, listings)
+    let _ = buffer.into_inner()
+    let peers: Vec<Peer> = []
+    finish_cloud(config, mut state, mut peers, job, move response)
 }
 
 priv fn request_count(path: str, method: str) -> u64 needs { ProviderFixture } {

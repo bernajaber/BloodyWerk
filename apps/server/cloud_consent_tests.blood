@@ -1,0 +1,311 @@
+namespace server
+
+priv const TWO_PROJECTS: str = r#"{"version":1,"collections":{"projects":[{"id":"p","name":"Demo","updatedAt":10,"sources":[{"id":"s","kind":"repo","name":"demo","url":"https://github.com/example-fixture/demo.git","branch":"main"}]},{"id":"q","name":"Personal","updatedAt":10,"sources":[{"id":"f","name":"Personal","kind":"folder","path":"/desktop-only/location"}]}],"threads":[{"id":"t","projectId":"p","placement":"cloud","updatedAt":1}]}}"#
+priv const DROP_PROJECTS: str = r#"{"op":"workspace.write","args":[{"projects":{"put":[],"delete":["p","q"]}}]}"#
+priv const FAKE_TREE: str = "0123456789abcdef0123456789abcdef"
+
+priv fn sent(req: Request, path: str) -> Request { Request { path: path.clone(), ..req.clone() } }
+
+/// Every request that can make or wake a machine, each with valid arguments.
+priv fn starting_requests(req: Request) -> Vec<(Request, str)> {
+    let list: Vec<(Request, str)> = []
+    let files: Vec<(str, str)> = [("listDir", "[\"\"]"), ("listDir", "[\"demo\"]"), ("findFile", "[\"demo/hello.txt\"]"),
+        ("readFile", "[\"demo/hello.txt\"]"), ("saveFile", "[\"demo/new.txt\",\"text\",null]"),
+        ("saveFileAsset", "[\"demo/dot.png\",\"$MANAGED_PNG\"]"), ("searchCode", "[\"\",\"hello\"]"),
+        ("searchFiles", "[\"\",\"hello\"]"), ("warmFileSearch", "[\"\"]")]
+    for (name, args) in files {
+        list.push((req.clone(), guest_rpc(name, args)))
+        let scratch = args.replace("demo/", "Personal/").replace("\"demo\"", "\"Personal\"")
+        list.push((req.clone(), guest_rpc(name, scratch, MAIN_CHECKOUT.replace("\"p\"", "\"q\""))))
+    }
+    let git: Vec<(str, str)> = [("getBranchLog", "[\"t\"]"), ("getGitState", "[\"t\",[]]"), ("getStagedChanges", "[\"t\",[]]"),
+        ("getUnstagedChanges", "[\"t\",[]]"), ("getFileDiff", "[\"t\",\"hello.txt\"]"), ("getFileDiffs", "[\"t\",[\"hello.txt\"]]"),
+        ("stageForAgent", "[\"t\",[\"hello.txt\"],\"own\"]"), ("stagePaths", "[\"t\",[\"hello.txt\"]]"),
+        ("unstagePaths", "[\"t\",[\"hello.txt\"]]"), ("discardChanges", "[\"t\",[\"hello.txt\"]]"),
+        ("commitStaged", "[\"t\",\"Save\"]"), ("commitChanges", "[\"t\",[\"hello.txt\"],\"Save\"]")]
+    for (name, args) in git { list.push((req.clone(), guest_rpc(name, args))) }
+    for (name, args) in project_requests() { list.push((req.clone(), "{\"name\":\"$name\",\"args\":$args}")) }
+    let transfer = "{\"name\":\"sendWorktreeToCloud\",\"args\":[\"p\",\"tree\"],\"cloudTransfer\":{}}"
+    for (name, args) in tree_requests() { list.push((req.clone(), "{\"name\":\"$name\",\"args\":$args}")) }
+    list.push((req.clone(), transfer.clone()))
+    list.push((req.clone(), transfer.replace("sendWorktreeToCloud", "openCloudWorktreeLocally")))
+    let direct = sent(req, "/api/cloud-provider")
+    list.push((direct.clone(), NEW_MACHINE))
+    for op in ["start", "exec", "previewUrl", "readFile", "readBytes", "writeFile", "list", "stat", "mkdir"] {
+        list.push((direct.clone(), "{\"op\":\"$op\",\"args\":[\"$FAKE_TREE\",\"x\"]}"))
+    }
+    list.push((sent(req, "/api/cloud-provider/exec-stream"), "{\"id\":\"$FAKE_TREE\",\"command\":\"synthetic-only\"}"))
+    list.push((sent(req, "$PTY/open"), shell_body(FAKE_TREE)))
+    list
+}
+
+priv fn project_requests() -> Vec<(str, str)> {
+    [("setupCloud", "[\"p\",[]]"), ("setupCloud", "[\"q\",[]]"), ("cloudPreviewUrl", "[\"p\",8080]"),
+        ("listBranches", "[\"p\",\"\",\"cloud\"]"), ("listLocalBranches", "[\"p\",\"cloud\"]"), ("checkoutLocal", "[\"p\",\"main\",\"cloud\"]"),
+        ("createWorktree", "[\"p\",{\"branch\":\"feat/cloud-wt\",\"placement\":\"cloud\"}]"), ("getWorktreeStatus", "[\"p\",\"cloud\"]"),
+        ("checkDefaultBranch", "[\"p\",\"cloud\"]"), ("fetchBranches", "[\"p\",\"cloud\"]"), ("pullCurrent", "[\"p\",\"cloud\"]"),
+        ("syncCurrent", "[\"p\",{\"strategy\":\"merge\",\"commit\":false},\"cloud\"]"), ("mergeCurrent", "[\"p\",{\"commit\":false},\"cloud\"]")]
+}
+
+priv fn tree_requests() -> Vec<(str, str)> {
+    [("syncWorktree", "[\"p\",\"$FAKE_TREE\",{\"strategy\":\"merge\",\"commit\":false}]"),
+        ("mergeWorktree", "[\"p\",\"$FAKE_TREE\",{\"commit\":false,\"switchMain\":false}]"),
+        ("removeWorktree", "[\"p\",\"$FAKE_TREE\",{\"threads\":\"archive\",\"force\":false}]")]
+}
+
+priv fn attempt(config: Config, mut state: State, req: Request, wire: str) -> str needs { ProjectTest } {
+    state.cloud_hits.clear()
+    invoke_project(config, mut state, req, wire) catch { Problem { message, .. } => bw.err(message) }
+}
+
+priv fn refuses_all(config: Config, mut state: State, account: str, req: Request, leases: u64) needs { ProjectTest } fails { Problem } {
+    let calls = ProviderFixture.requests().len()
+    for (request, wire) in starting_requests(req) {
+        // A client that tries again after the refusal changes nothing.
+        for _ in 0..2 {
+            let answer = attempt(config, mut state, request, wire)
+            std.r#test.assert_msg(!bw.flag(answer, "ok") && bw.text(answer, "error") == CLOUD_OFF, "${request.path} $wire: $answer")
+            std.r#test.assert_msg(ProviderFixture.requests().len() == calls, wire)
+        }
+    }
+    state.cloud_hits.clear()
+    assert open_store(config, account, bw.now())?.db.machines.len() == leases
+}
+
+test "No request of a listed account reaches the provider before Cloud is turned on, and one first use then makes one machine" {
+    provide { Offline, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.os.Libc, TestProvider, TestOAuth, FixedWorkspace } {
+        let config = first_use_config()
+        config.cloud_exec = true
+        let state = State { registry: open_registry(config)? }
+        let (account, req) = fixture_account(config, mut state, "listed")?
+        config.cloud_accounts = [account.clone()]
+        let sync = sent(req, "/api/sync/meta")
+        let _ = invoke_project(config, mut state, sync, TWO_PROJECTS)?
+        assert !bw.flag(bw.raw(cloud_call(config, mut state, req, "getSettings")?, "featureFlags"), "cloud")
+        refuses_all(config, mut state, account, req, 0)?
+        // A synced settings document is not the account's answer.
+        let document = r#"{"version":1,"collections":{},"documents":{"settings.json":"{\"featureFlags\":{\"cloud\":true}}"}}"#
+        let _ = attempt(config, mut state, sync, document)
+        assert attempt(config, mut state, sent(req, "/api/storage"), r#"{"op":"documents.read","args":["settings.json"]}"#).contains("featureFlags")
+        assert bw.text(invoke_project(config, mut state, req, SETUP)?, "error") == CLOUD_OFF
+        // Deleting projects has nothing to delete and asks the provider nothing.
+        let _ = attempt(config, mut state, req, r#"{"name":"deleteProject","args":["p"]}"#)
+        std.r#test.assert_msg(attempt(config, mut state, req, RESET) == bw.ok("null"), "reset")
+        let dropped = attempt(config, mut state, sent(req, "/api/storage"), DROP_PROJECTS)
+        std.r#test.assert_msg(bw.flag(dropped, "ok"), dropped)
+        assert collection_size(open_store(config, account, bw.now())?.db, "projects") == 0
+        let again = attempt(config, mut state, sync, TWO_PROJECTS.replace("\"updatedAt\":10", "\"updatedAt\":${bw.now() + 1000}"))
+        std.r#test.assert_msg(collection_size(open_store(config, account, bw.now())?.db, "projects") == 2, again)
+        assert ProviderFixture.requests().is_empty() && open_store(config, account, bw.now())?.db.machines.is_empty()
+
+        assert bw.flag(invoke_project(config, mut state, req, GUEST_ON)?, "ok")
+        assert ProviderFixture.requests().is_empty()
+        let read = guest_rpc("readFile", "[\"demo/hello.txt\"]")
+        for _ in 0..2 {
+            let answer = invoke_project(config, mut state, req, read)?
+            std.r#test.assert_msg(bw.flag(answer, "ok"), answer)
+        }
+        assert request_count("/sandbox", "POST") == 1 && open_store(config, account, bw.now())?.db.machines.len() == 1
+
+        assert bw.flag(invoke_project(config, mut state, req, GUEST_OFF)?, "ok")
+        refuses_all(config, mut state, account, req, 1)?
+        assert request_count("/sandbox", "POST") == 1
+    }
+}
+
+test "Requests that Werk answers or refuses by themselves make no machine" {
+    provide { Offline, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.os.Libc, TestProvider, TestOAuth, FixedWorkspace } {
+        let config = first_use_config()
+        let state = State { registry: open_registry(config)? }
+        let (account, req) = managed_user(mut config, mut state)?
+        let _ = invoke_project(config, mut state, sent(req, "/api/sync/meta"), TWO_PROJECTS.replace("\"updatedAt\":10", "\"updatedAt\":20"))?
+        let personal = MAIN_CHECKOUT.replace("\"p\"", "\"q\"")
+        for wire in [guest_rpc("warmFileSearch", "[\"\"]"), guest_rpc("listDir", "[\"\"]"), guest_rpc("listDir", "[\"\"]", personal),
+            r#"{"name":"getWorktreeStatus","args":["p","cloud"]}"#, r#"{"name":"checkDefaultBranch","args":["p","cloud"]}"#,
+            "{\"name\":\"getStagedChanges\",\"args\":[$personal,[]]}"] {
+            let answer = invoke_project(config, mut state, req, wire)?
+            std.r#test.assert_msg(bw.flag(answer, "ok"), "$wire: $answer")
+        }
+        let bad: Vec<str> = []
+        for (name, args) in project_requests() {
+            if args.contains("\"cloud\"") { bad.push("{\"name\":\"$name\",\"args\":${args.replace("\"cloud\"", "\"local\"")}}") }
+        }
+        let projects: Vec<(str, str)> = [("cloudPreviewUrl", "[\"p\",0]"), ("listLocalBranches", "[\"p\",\"cloud\",\"other\"]"),
+            ("checkoutLocal", "[\"p\",\"bad..name\",\"cloud\"]"), ("checkoutLocal", "[\"p\",\"main\",\"cloud\",\"other\"]"),
+            ("createWorktree", "[\"p\",{\"branch\":\"bad..name\",\"placement\":\"cloud\"}]"), ("listBranches", "[\"q\",\"\",\"cloud\"]"),
+            ("createWorktree", "[\"q\",{\"branch\":\"fix\",\"placement\":\"cloud\"}]"), ("listBranches", "[\"missing\",\"\",\"cloud\"]")]
+        for (name, args) in projects { bad.push("{\"name\":\"$name\",\"args\":$args}") }
+        let checkouts: Vec<(str, str)> = [("readFile", "[\"demo/../../outside\"]"), ("readFile", "[\"demo/.env\"]"), ("findFile", "[\"/etc/passwd\"]"),
+            ("saveFile", "[\"demo/.ssh/key\",\"text\",null]"), ("listDir", "[\"other\"]"), ("searchFiles", "[\"other\",\"x\"]"),
+            ("searchCode", "[\"\",\"\"]"), ("searchCode", "[\"other\",\"x\"]"), ("getFileDiff", "[$MAIN_CHECKOUT,\"demo/.env\",\"staged\"]"),
+            ("getFileDiff", "[$MAIN_CHECKOUT,\"demo/hello.txt\"]"), ("getBranchLog", "[$MAIN_CHECKOUT,\"bad..name\"]"),
+            ("stagePaths", "[$MAIN_CHECKOUT,[]]"), ("stagePaths", "[$MAIN_CHECKOUT,[\"../outside\"]]"), ("commitStaged", "[$MAIN_CHECKOUT,\"  \"]")]
+        for (name, args) in checkouts { bad.push(guest_rpc(name, args)) }
+        bad.push("{\"name\":\"getBranchLog\",\"args\":[$personal]}")
+        for wire in bad {
+            let answer = attempt(config, mut state, req, wire)
+            std.r#test.assert_msg(!bw.flag(answer, "ok"), "$wire: $answer")
+            std.r#test.assert_msg(ProviderFixture.requests().is_empty(), wire)
+        }
+        assert open_store(config, account, bw.now())?.db.machines.is_empty()
+    }
+}
+
+test "A machine request without an answer is found by its label, counts toward the limit and is never made twice" {
+    provide { Offline, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.os.Libc, TestProvider, TestOAuth, FixedWorkspace } {
+        let config = first_use_config()
+        let state = State { registry: open_registry(config)? }
+        let (account, req) = managed_user(mut config, mut state)?
+        let read = guest_rpc("readFile", "[\"demo/hello.txt\"]")
+        // The provider has nothing under the label, so it is asked again.
+        ProviderFixture.lose_create(.NotMade)
+        assert !bw.flag(invoke_project(config, mut state, req, read)?, "ok")
+        let intent = open_store(config, account, bw.now())?
+        let handle = project_handle(intent.db, "p")
+        assert intent.db.machines.len() == 1 && !cloudproject.placed(intent.db.machines.get(handle)?.lease)
+        assert bw.raw(first_project(cloud_call(config, mut state, req, "getWorkspace")?), "cloud") == "null"
+        ProviderFixture.lose_create(.MadeUnanswered)
+        assert !bw.flag(invoke_project(config, mut state, req, read)?, "ok")
+        assert request_count("/sandbox", "POST") == 2 && open_store(config, account, bw.now())?.db.machines.len() == 1
+        // This time the label leads to the machine that was made.
+        assert bw.flag(invoke_project(config, mut state, req, read)?, "ok")
+        assert request_count("/sandbox", "POST") == 2
+        let saved = open_store(config, account, bw.now())?
+        assert saved.db.machines.len() == 1 && project_handle(saved.db, "p") == handle
+        assert cloudproject.placed(saved.db.machines.get(handle)?.lease) && saved.db.machines.get(handle)?.ready
+
+        let direct = sent(req, "/api/cloud-provider")
+        ProviderFixture.lose_create(.NotMade)
+        for _ in 0..3 { assert !bw.flag(invoke_project(config, mut state, direct, NEW_MACHINE)?, "ok") }
+        assert open_store(config, account, bw.now())?.db.machines.len() == 2
+        assert bw.raw(invoke_project(config, mut state, direct, r#"{"op":"listMachines","args":[]}"#)?, "value") == "[]"
+        let full = open_store(config, account, bw.now())?
+        for i in 2..cloudproject.MAX_MACHINES {
+            let lease = cloudproject.claim(account, "extra-$i") catch { cloudproject.Error { .. } => { assert false; return } }
+            full.db.machines.insert(lease.handle.clone(), cloudproject.Machine { lease, sources: saved.db.machines.get(handle)?.sources.clone() })
+        }
+        full.db.machines.retain { _, machine => machine.lease.project != "p" }
+        let spare = cloudproject.claim(account, "spare") catch { cloudproject.Error { .. } => { assert false; return } }
+        full.db.machines.insert(spare.handle.clone(), cloudproject.Machine { lease: spare, sources: saved.db.machines.get(handle)?.sources.clone() })
+        full.dirty = true
+        commit_store(full)?
+        let posts = request_count("/sandbox", "POST")
+        let limited = invoke_project(config, mut state, req, read)?
+        assert bw.text(limited, "code") == "CLOUD_LIMIT" && request_count("/sandbox", "POST") == posts
+    }
+}
+
+test "Deleting a project deletes only its own recorded machine, and a failed deletion is tried again" {
+    provide { Offline, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.os.Libc, TestProvider, TestOAuth, FixedWorkspace } {
+        let config = first_use_config()
+        let state = State { registry: open_registry(config)? }
+        let (account, req) = managed_user(mut config, mut state)?
+        let (other, stranger) = fixture_account(config, mut state, "other")?
+        config.cloud_accounts.push(other.clone())
+        opt_in(config, other)?
+        let _ = invoke_project(config, mut state, sent(stranger, "/api/sync/meta"), MANAGED_META)?
+        assert bw.flag(invoke_project(config, mut state, req, guest_rpc("readFile", "[\"demo/hello.txt\"]"))?, "ok")
+        // Another account deletes its project of the same name.
+        let storage = "/api/storage"
+        assert bw.flag(invoke_project(config, mut state, sent(stranger, storage), DROP_PROJECTS)?, "ok")
+        assert request_count("/sandbox/private-box", "DELETE") == 0
+        // The provider no longer confirms the owner, so nothing is deleted.
+        ProviderFixture.owner_changed(true)
+        assert bw.flag(invoke_project(config, mut state, sent(req, storage), DROP_PROJECTS)?, "ok")
+        assert request_count("/sandbox/private-box", "DELETE") == 0 && state.active.ticket == ""
+        assert orphaned(open_store(config, account, bw.now())?.db).len() == 1
+        ProviderFixture.owner_changed(false)
+        let note = r#"{"version":1,"collections":{"projects":[{"id":"n","name":"Next","updatedAt":10,"sources":[]}]}}"#
+        let _ = invoke_project(config, mut state, sent(req, "/api/sync/meta"), note)?
+        assert request_count("/sandbox/private-box", "DELETE") == 1 && state.active.ticket == ""
+        let after = open_store(config, account, bw.now())?
+        assert after.db.machines.is_empty() && collection_size(after.db, "projects") == 1
+    }
+}
+
+test "A project that gets another repository keeps its machine and clones on the next use" {
+    provide { Offline, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.os.Libc, TestProvider, TestOAuth, FixedWorkspace } {
+        let config = first_use_config()
+        let state = State { registry: open_registry(config)? }
+        let (account, req) = managed_user(mut config, mut state)?
+        assert bw.flag(invoke_project(config, mut state, req, guest_rpc("readFile", "[\"demo/hello.txt\"]"))?, "ok")
+        let handle = project_handle(open_store(config, account, bw.now())?.db, "p")
+        let row = "\"sources\":[{\"id\":\"s2\",\"kind\":\"repo\",\"name\":\"second\",\"url\":\"https://github.com/example-fixture/second.git\",\"branch\":\"main\"},"
+        let more = MANAGED_META.replace("\"updatedAt\":10", "\"updatedAt\":20").replace("\"sources\":[", row)
+        let _ = invoke_project(config, mut state, sent(req, "/api/sync/meta"), more)?
+        assert collection_size(open_store(config, account, bw.now())?.db, "projects") == 1
+        let clones = guest_calls("clone")
+        let _ = invoke_project(config, mut state, req, guest_rpc("listDir", "[\"second\"]"))?
+        assert guest_calls("clone") == clones + 1 && guest_calls("second.git") > 0
+        let kept = open_store(config, account, bw.now())?
+        assert request_count("/sandbox", "POST") == 1 && project_handle(kept.db, "p") == handle && kept.db.machines.len() == 1
+    }
+}
+
+test "A first use that fails after the machine was made refreshes the other clients" {
+    provide { Offline, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.os.Libc, TestProvider, TestOAuth, FixedWorkspace } {
+        let config = first_use_config()
+        let state = State { registry: open_registry(config)? }
+        let (account, req) = managed_user(mut config, mut state)?
+        ProviderFixture.block_clone(true)
+        assert !bw.flag(invoke_project(config, mut state, req, guest_rpc("readFile", "[\"demo/hello.txt\"]"))?, "ok")
+        let told = false
+        for event in state.notices {
+            assert event.account == account && !event.payload.contains("private-box")
+            if event.sync { told = true }
+        }
+        // The same notice makes the worker publish the new workspace. That
+        // part needs the full host and is tested in managed_thread_tests.blood.
+        assert told
+        // The unfinished clone stayed outside the project's folder.
+        assert guest_calls("mv -T") == 0 && !open_store(config, account, bw.now())?.db.machines.get(project_handle(open_store(config, account, bw.now())?.db, "p"))?.ready
+    }
+}
+
+priv struct Meeting {
+    labels: Map<str, str> = Map.new()
+    waiting: u64 = 0
+    together: bool = false
+}
+
+/// Answers a stop only after all three stops are under way.
+priv layer MeetingWire: cloudproject.Wire needs { std.sys.Clock } {
+    let room: std.sync.Mutex<Meeting> = std.sync.Mutex.new<Meeting>(Meeting {})
+    fn send(request: cloudproject.Request) -> cloudproject.Reply fails { cloudproject.Error } {
+        if request.path == "/sandbox" {
+            return room.with { data =>
+                let id = "box-${data.labels.len()}"
+                data.labels.insert(id.clone(), bw.raw(request.body, "labels"))
+                provider_response(201, "{\"id\":\"$id\"}")
+            }
+        }
+        let id = request.path.split("/")[2].clone()
+        if request.method == "GET" {
+            let labels = room.with { data => data.labels.lookup(id) ?? "{}" }
+            return provider_response(200, "{\"id\":\"$id\",\"state\":\"started\",\"labels\":$labels}")
+        }
+        room.with { data => data.waiting += 1; if data.waiting == 3 { data.together = true } }
+        for _ in 0..200 {
+            if room.with({ data => data.together }) { return provider_response(200, "{}") }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        provider_response(500, "{}")
+    }
+}
+
+test "Shutdown stops every used machine at the same time, so one that hangs cannot hold back the rest" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { MeetingWire, cloudproject.Quiet } {
+            let config = first_use_config()
+            config.cloud_accounts = [ACCOUNT_A.clone()]
+            config.cloud_stop_on_exit = true
+            let bank = open_listings(true)
+            defer close_listings(move bank)
+            for project in ["one", "two", "three"] {
+                let lease = cloudproject.allocate(cloudproject.claim(ACCOUNT_A, project)?, "medium")?
+                remember_use(bank, lease)
+            }
+            assert stop_used_projects(config, bank) == 0
+        }
+    }
+}
