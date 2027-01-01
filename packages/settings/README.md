@@ -114,7 +114,7 @@ Static provider definitions select environment keys, including `ANTHROPIC_API_KE
 
 ### Key for the server and `werk`
 
-As in Werk, `werk` and the server can encrypt what they save in `auth.json` and `mod-secrets.json`. `werk` takes the key from `WERK_SECRET_KEY`, then `LOOP_SECRET_KEY`. The server takes it from `N8N_WERK_SECRET_KEY` and its older prefixes. The key is the base64 of 32 random bytes, for example from `openssl rand -base64 32`. A value is then `k1:` with the base64 of the initialization vector, the tag and the AES-256-GCM ciphertext. Clear values still open, and a value of another key counts as missing. A key of another size stops the program. The app never uses a key, so it cannot read what `werk` encrypted in the same profile.
+As in Werk, `werk` and the server can encrypt what they save in `auth.json` and `mod-secrets.json`. `werk` takes the key from `WERK_SECRET_KEY`, then `LOOP_SECRET_KEY`. The server takes it from `BLOODYWERK_SECRET_KEY`, then `N8N_WERK_SECRET_KEY` and its older prefixes. The key is the base64 of 32 random bytes, for example from `openssl rand -base64 32`. A value is then `k1:` with the base64 of the initialization vector, the tag and the AES-256-GCM ciphertext. Clear values still open, and a value of another key counts as missing. A key of another size stops the program. The app never uses a key, so it cannot read what `werk` encrypted in the same profile.
 
 Werk's server does not start without a key. Here the key is optional, because existing installations have none. Without it the server saves clear text in the private folder of its profile.
 

@@ -217,7 +217,7 @@ Only explicitly granted global Streamable HTTP servers can deliver events. For t
 
 ## Authorization and lifecycle
 
-As in Werk, persistent secrets and sign-ins are in plain text in `settings/auth.json` of the profile (mode 0600, folder 0700): `mcpSecrets` by variable name and `mcpAuth` by server. Earlier builds kept them in macOS Keychain or Linux Secret Service. Those entries are neither read, copied nor removed, so the user enters each value and signs in once more. Replacing a client ID deletes its locally bound grants.
+As in Werk, persistent secrets and sign-ins are in `settings/auth.json` of the profile (mode 0600, folder 0700): `mcpSecrets` by variable name and `mcpAuth` by server. They are in plain text, or encrypted when `werk` or the server has [a key](../settings/README.md#key-for-the-server-and-werk). Earlier builds kept them in macOS Keychain or Linux Secret Service. Those entries are neither read, copied nor removed, so the user enters each value and signs in once more. Replacing a client ID deletes its locally bound grants.
 
 Interactive sign-in uses the host browser, a loopback redirect, a fresh random state and PKCE S256. The OS launcher receives only a local start URL. Generic authorization servers must support same-origin discovery and public dynamic registration or client ID metadata documents. Imported providers use pinned token endpoints and `http://127.0.0.1:33418/oauth/callback`. Dynamic registration uses an OS-selected port. The callback validates the host, state and any issuer parameter. When advertised, an issuer parameter is mandatory. Explicit authorization headers take precedence.
 
