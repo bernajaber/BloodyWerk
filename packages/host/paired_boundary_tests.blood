@@ -2,7 +2,7 @@
 /// port-server.test.ts (Apache-2.0), at the edges of the native host.
 namespace host
 
-test "A refused interview sign-up counts nothing and keeps the contact details out of the telemetry file" {
+test "A refused interview sign-up is not reported while another failed call is and keeps the contact details out of the telemetry file" {
     provide { GitTestHost, Quiet } {
         let tmp = std.r#test.TempDir.with_prefix("bw-interview-refused")?
         defer tmp.close_quiet()
@@ -10,76 +10,220 @@ test "A refused interview sign-up counts nothing and keeps the contact details o
         local_counts(h,true)
         let refused = call("requestInterview",r#"[{"name":"Ada","email":"not-an-email","submissionId":"x"}]"#,h.root,h.cwd)
         assert !bw.flag(refused,"ok") && ledger.telemetry_counts(h.root) == "{}"
-        assert !bw.flag(call("renameThread",r#"["t1",42]"#,h.root,h.cwd),"ok") && ledger.telemetry_counts(h.root) == "{}"
+        // The next failure of another call is reported, so the silence above is no accident.
+        assert !bw.flag(call("renameThread",r#"["t1",42]"#,h.root,h.cwd),"ok")
+        assert ledger.telemetry_counts(h.root) == r#"{"error.host_rpc":1}"#
         let saved = bw.load(counter_file(h),"")
         for hidden in ["Ada","not-an-email"] { assert !saved.contains(hidden) && !refused.contains(hidden) }
     }
 }
 
-/// Append the resolved approval to a second journal only once released, as a
-/// slow disk would. The caller polls it through the host's own wait.
-priv struct SlowJournal { begun: bool = false, release: bool = false, written: bool = false, returned: bool = false }
-
-priv layer WriteApproval(state: std.sync.Mutex<SlowJournal>, dir: str, row: str): ApprovalJournal, Progress
-    needs { std.sys.Fs, std.sys.Process } {
-    fn event(_row: str) {}
-    fn cancelled() -> bool { false }
-    fn begin(_request_id: str) -> bool fails { JournalError } {
-        state.with { mut s => s.begun = true }
-        false
-    }
-    fn settled(_request_id: str) -> bool fails { JournalError } {
-        if !(state.with { s => s.release }) { return false }
-        let store = hoststore.file_store(dir,"local") catch { _ => fail JournalError {} }
-        let log = hoststore.thread_log(store)
-        log.append_journal("t1","{\"events\":[$row]}") catch { _ => fail JournalError {} }
-        state.with { mut s => s.written = true }
-        true
-    }
-}
-
-/// Answer an approval while the disk is slow, and tell whether the answer waited.
-priv fn slow_approval(state: std.sync.Mutex<SlowJournal>, dir: str, row: str) -> (str,bool)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    provide { WriteApproval(state,dir,row) } {
-        scope {
-            let probe = fork {
-                let until = std.sys.Clock.now()+5_000_000_000
-                while !(state.with { s => s.begun }) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
-                std.sys.Clock.sleep(std.time.millis(25))
-                state.with { mut s =>
-                    let waiting = s.begun && !s.written && !s.returned
-                    s.release = true
-                    waiting
-                }
-            }
-            let answer = notify_approval("",row)
-            state.with { mut s => s.returned = true }
-            (answer,probe.join_ok())
+/// Werk packages/host/test/host.test.ts line 17.
+test "A keyed cipher round-trips its own values and gives nothing for another key or a foreign value" {
+    provide { std.sys.Host } {
+        let a = KeyCipher.new(std.sys.Random.bytes(32)?)?
+        let b = KeyCipher.new(std.sys.Random.bytes(32)?)?
+        let sealed = a.encrypt("sk-secret") ?? ""
+        assert sealed.starts_with("k1:") && !sealed.contains("sk-secret")
+        assert a.encrypt("sk-secret") is .Some(second) && second != sealed
+        assert a.decrypt(sealed) == .Some("sk-secret")
+        assert b.decrypt(sealed).is_none()
+        for foreign in ["not-ours","k1:","k1:!!!","k1:AAAA","k1:${std.enc.base64_str("not sealed with any key at all",.Standard)}"] {
+            assert a.decrypt(foreign).is_none()
+        }
+        assert (try KeyCipher.new(std.sys.Random.bytes(16)?)) is .Err(BadKey { message }) && message.contains("32 bytes")
+        assert (try KeyCipher.from_base64("c2hvcnQ=")).is_err()
+        // A value that Werk's KeyCipher wrote, with a key of the bytes 0 to 31.
+        let known = KeyCipher.from_base64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")?
+        assert known.decrypt("k1:ZGVmZ2hpamtsbW5vOkUSX7T35D43JgzL/l1aJztw8xUciiT7Sg==") == .Some("sk-secret")
+        provide { KeyedWerkCipher(known) } {
+            let kept = settings.WerkCipher.encrypt("sk-other") ?? ""
+            assert known.decrypt(kept) == .Some("sk-other") && settings.WerkCipher.decrypt(kept) == .Some("sk-other")
         }
     }
 }
 
+/// The slow disk of a real approved turn. The resolution reaches the durable
+/// journal only once released. `waiting` tells that nothing ran before that.
+priv struct SlowJournal {
+    resolved: str = ""
+    polled: bool = false
+    release: bool = false
+    written: bool = false
+    waiting: bool = false
+    crashed: Vec<str> = []
+}
+
+priv layer SlowDisk(state: std.sync.Mutex<SlowJournal>, dir: str, id: str): ApprovalJournal, Progress
+    needs { std.sys.Fs, std.sys.Process } {
+    fn event(row: str) {
+        if bw.text(row,"type") == "approval.resolved" { state.with { mut s => s.resolved = row.clone() } }
+    }
+    fn cancelled() -> bool { false }
+    fn begin(_request_id: str) -> bool fails { JournalError } { false }
+    fn settled(_request_id: str) -> bool fails { JournalError } {
+        let (ready,row) = state.with { mut s => s.polled = true; (s.release,s.resolved.clone()) }
+        if !ready { return false }
+        let store = hoststore.file_store(dir,"local") catch { _ => fail JournalError {} }
+        let log = hoststore.thread_log(store)
+        log.append_journal(id,"{\"events\":[$row]}") catch { _ => fail JournalError {} }
+        // What a crash right after the write would leave on the disk.
+        let rows = log.journal(id) catch { _ => fail JournalError {} }
+        state.with { mut s => s.crashed = rows.clone(); s.written = true }
+        true
+    }
+}
+
+/// Hold the write for a while and look for the command's effect meanwhile.
+priv fn hold_resolution(state: std.sync.Mutex<SlowJournal>, file: str) needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now()+10_000_000_000
+    while !(state.with { s => s.polled }) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+    std.sys.Clock.sleep(std.time.millis(25))
+    let idle = !(std.sys.Fs.exists(file) ?? true)
+    state.with { mut s =>
+        s.waiting = idle && s.polled && !s.written && !s.resolved.is_empty()
+        s.release = true
+    }
+}
+
+priv fn approve_slowly(h: Home, id: str, response: str, state: std.sync.Mutex<SlowJournal>) -> str needs { Services } {
+    provide { SlowDisk(state,"${h.root}/account",id), AwaitApprovalJournal(h.root) } {
+        stream_turn("[$response]",h.root,h.cwd)
+    }
+}
+
 test "An approved call waits for its journal entry and a crash after it recovers as interrupted" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bw-approval-journal")?
         defer tmp.close_quiet()
-        let dir = tmp.path()
-        let part = r#"{"type":"tool-call","toolCallId":"call-1","toolName":"run_command","input":{"command":"echo append >> data.log"}}"#
+        let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+        let file = std.path.join(h.cwd,"data.log")
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loop_prompt(std.sys.Net.local_port(listener)?,"run the migration")
+        let input = r#"{"command":"echo append >> data.log"}"#
+        let (start,_) = provide { Quiet } { model_fixture(h,listener,options,[tool_reply("run_command",input,"call-1")]) }
+        let paused = verified(start)
+        assert bw.text(paused,"status") == "awaiting-approval" && !std.sys.Fs.exists(file)?
+        let id = bw.text(paused,"threadId")
+        let part = "{\"type\":\"tool-call\",\"toolCallId\":\"call-1\",\"toolName\":\"run_command\",\"input\":$input}"
         let checkpoint = "{\"at\":0,\"messages\":[{\"role\":\"user\",\"content\":\"run the migration\"},{\"role\":\"assistant\",\"content\":[$part]}],\"pending\":[]}"
-        let opening = r#"{"type":"turn.started","sessionId":"t1","seq":1,"text":"run the migration"},{"type":"approval.request","sessionId":"t1","seq":2,"requestId":"req-42","callId":"call-1","action":{"kind":"exec","command":"echo append >> data.log"}}"#
-        let store = hoststore.file_store(dir,"local")?
-        let log = hoststore.thread_log(store)
-        log.append_journal("t1","{\"checkpoint\":$checkpoint,\"events\":[$opening]}")?
-        let row = r#"{"type":"approval.resolved","sessionId":"t1","seq":3,"requestId":"req-42","approved":true}"#
+        std.sys.Fs.make_dir_all("${h.root}/account")?
+        let log = hoststore.thread_log(hoststore.file_store("${h.root}/account","local")?)
+        log.append_journal(id,"{\"checkpoint\":$checkpoint,\"events\":${bw.raw(paused,"events")}}")?
+        // Without the answer, the same journal says the call never ran.
+        let unanswered = hoststore.thread_log(hoststore.file_store("${h.root}/account","local")?)
+        unanswered.append_journal("before",log.journal(id)?[0])?
+        assert core.array(unanswered.recover("before",100)?.data.history).contains("Not run:")
         let state = std.sync.Mutex.new<SlowJournal>(SlowJournal {})
-        let (answer,held) = slow_approval(state,dir,row)
+        let done = std.sync.Atomic.new<u32>(0)
+        let reply = scope {
+            let provider = fork { serve_steps(listener,[text_reply("Done.")],done) }
+            let probe = fork { hold_resolution(state,file) }
+            let result = approve_slowly(h,id,loop_answer(paused,"approve",""),state)
+            done.store(1,std.sync.Ordering.Release)
+            probe.join_ok()
+            let _ = provider.join_ok()
+            result
+        }
         let ended = state.into_inner()
-        assert held && bw.flag(answer,"approved") && ended.written
-        let restarted = hoststore.thread_log(hoststore.file_store(dir,"local")?)
-        let result = restarted.recover("t1",100)?
-        assert result.recovered && core.array(result.data.history).contains("Interrupted:")
-        assert !core.array(result.data.history).contains("Not run:")
+        assert ended.waiting && ended.written && bw.text(ended.resolved,"requestId") == bw.text(bw.raw(paused,"pending"),"requestId")
+        assert bw.text(verified(reply),"status") == "completed" && bw.load(file,"") == "append\n"
+        assert ended.crashed.len() == 2 && ended.crashed[1].contains("approval.resolved")
+        let restarted = hoststore.thread_log(hoststore.file_store("${h.root}/account","local")?)
+        assert restarted.journal(id)? == ended.crashed
+        let result = restarted.recover(id,100)?
+        let history = core.array(result.data.history)
+        assert result.recovered && history.contains("Interrupted:") && !history.contains("Not run:")
+    }
+}
+
+/// The write that saves the answer of a real turn. `waiting` tells that the
+/// command did nothing while the write was held, and `copied` that the profile
+/// was copied at the moment the write ended, as a crash would leave it.
+priv struct HeldAnswer {
+    started: bool = false
+    release: bool = false
+    written: bool = false
+    waiting: bool = false
+    copied: bool = false
+}
+
+priv layer HeldAnswerWrite(state: std.sync.Mutex<HeldAnswer>, root: str): std.sys.Fs
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let answer = to.starts_with("$root/workspace/events-") && bw.load(from,"").contains("approval.resolved")
+        if answer && !(state.with { s => s.started }) {
+            state.with { mut s => s.started = true }
+            let until = std.sys.Clock.now()+10_000_000_000
+            while !(state.with { s => s.release }) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        std.sys.Fs.rename(from,to)?
+        if to == "$root/workspace/index.json" && (state.with { s => s.started && !s.written }) {
+            let copy = try std.sys.Process.run_status(std.sys.argv_command(["/bin/cp","-Rp",root.clone(),"$root.crashed"]))
+            state.with { mut s => s.written = true; s.copied = if copy is .Ok(out) { out.status == .Code(0) } else { false } }
+        }
+    }
+    ..
+}
+
+/// Look for the effect of the command while its approval is still being saved.
+priv fn hold_answer(state: std.sync.Mutex<HeldAnswer>, file: str) needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now()+10_000_000_000
+    while !(state.with { s => s.started }) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+    std.sys.Clock.sleep(std.time.millis(25))
+    let idle = !(std.sys.Fs.exists(file) ?? true)
+    state.with { mut s => s.waiting = idle && s.started && !s.written; s.release = true }
+}
+
+priv fn answer_held(h: Home, answer: str, state: std.sync.Mutex<HeldAnswer>) -> str needs { Services } {
+    provide { HeldAnswerWrite(state,h.root) } { provide { Quiet } { stream_turn("[$answer]",h.root,h.cwd) } }
+}
+
+test "An approved command waits until the conversation saved the answer and a crash right after it reads as interrupted" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, FileSystem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-approval-saved")?
+        defer tmp.close_quiet()
+        let h = isolated_home(std.sys.Fs.resolve(tmp.path())?)?
+        let file = std.path.join(h.cwd,"data.log")
+        let listener = fixture_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let input = r#"{"command":"echo append >> data.log"}"#
+        let (start,_) = provide { Quiet } { model_fixture(h,listener,loop_prompt(port,"run the migration"),[tool_reply("run_command",input,"call-1")]) }
+        let paused = verified(start)
+        assert bw.text(paused,"status") == "awaiting-approval" && !std.sys.Fs.exists(file)?
+        let id = bw.text(paused,"threadId")
+        let state = std.sync.Mutex.new<HeldAnswer>(HeldAnswer {})
+        let done = std.sync.Atomic.new<u32>(0)
+        let reply = scope {
+            let provider = fork { serve_steps(listener,[text_reply("Done.")],done) }
+            let probe = fork { hold_answer(state,file) }
+            let result = answer_held(h,loop_answer(paused,"approve",""),state)
+            done.store(1,std.sync.Ordering.Release)
+            probe.join_ok()
+            let _ = provider.join_ok()
+            result
+        }
+        let ended = state.into_inner()
+        assert ended.waiting && ended.written && ended.copied
+        assert bw.text(verified(reply),"status") == "completed" && bw.load(file,"") == "append\n"
+        // Put the crashed copy in place and go on, as the next launch does.
+        std.sys.Fs.remove_tree(h.root)?
+        std.sys.Fs.rename("${h.root}.crashed",h.root)?
+        let crashed = selected_session(h,id)?
+        let rows = bw.items(bw.raw(crashed,"events"))
+        assert bw.text(rows[rows.len()-1],"type") == "approval.resolved" && bw.flag(rows[rows.len()-1],"approved")
+        let next = bw.put(loop_prompt(port,"go on"),"threadId",bw.q(id))
+        let (again,requests) = provide { Quiet } { model_fixture(h,listener,next,[text_reply("Checked.")]) }
+        assert bw.text(verified(again),"status") == "completed" && requests.len() == 1
+        let sent = for row in bw.items(bw.raw(request_body(requests[0]),"messages")) {
+            if bw.text(row,"role") == "tool" && bw.text(row,"tool_call_id") == "call-1" { break bw.text(row,"content") }
+        } else { "" }
+        std.r#test.assert_msg(sent.starts_with("Interrupted:"),sent)
+        assert bw.load(file,"") == "append\n"
     }
 }
 

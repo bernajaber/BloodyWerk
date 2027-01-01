@@ -1,0 +1,400 @@
+/// Werk's host-socket.ts (Apache-2.0): the socket on which the host of a data
+/// folder answers other local clients, so that they need not open a second
+/// host there. One JSON message per line, bytes in base64, the same calls and
+/// pushes as a window's port. The wire is Werk's own, first message included.
+namespace host
+
+priv const SOCKET_FRAME: u64 = 129 * 1024 * 1024
+/// Turns that run side by side.
+priv const SOCKET_CALLS: u64 = 8
+/// Workers that take no turn, so that a request to stop one or an approval is
+/// answered while every other worker is busy.
+priv const SOCKET_QUICK: u64 = 2
+priv const SOCKET_HELLO: str = "hostHello"
+
+@derive(Show)
+pub struct HostSocketError {
+    pub message: str
+    /// ENOENT or ECONNREFUSED when nothing serves the folder.
+    pub code: str = ""
+}
+
+priv fn socket_error(message: str) -> HostSocketError { HostSocketError { message: message.clone() } }
+
+priv fn socket_errno(action: str, error: std.os.Errno) -> HostSocketError {
+    HostSocketError { message: "$action: ${error.message()} (${error.name()}).", code: error.name() }
+}
+
+/// The listening socket of a folder. Close it with HostSocket.close.
+pub linear struct HostSocket {
+    priv listener: std.os.Fd
+    priv path: str
+}
+
+/// Serve the folder whose lock the caller holds, readable only by the user. A
+/// socket already there was left by a host that died, and is replaced.
+pub fn open_host_socket(lock: DataLock) -> HostSocket needs { std.sys.Fs, std.os.Libc } fails { HostSocketError } {
+    if std.os.windows() { fail socket_error("A host socket is not available on Windows.") }
+    let path = std.path.join(lock.dir,"host.sock")
+    if (try std.sys.Fs.lstat(path)) is .Ok(left) {
+        if left.kind is .Dir { fail socket_error("host.sock in the data folder is a folder.") }
+        std.sys.Fs.remove(path) catch { _ => fail socket_error("Could not replace the old host.sock.") }
+    }
+    let listener = std.os.unix_listen_with_mode(path,64,0o600) catch {
+        error => fail socket_errno("Could not open host.sock",error)
+    }
+    HostSocket { listener: move listener, path }
+}
+
+pub fn HostSocket.close(move socket: HostSocket) needs { std.sys.Fs, std.sys.Net } {
+    let HostSocket { listener, path } = move socket
+    std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv struct SocketCall { client: u64, id: u64, name: str, args: str }
+
+priv struct SocketPeer {
+    id: u64
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    /// How far rx was searched for the end of a line.
+    scanned: u64 = 0
+    closing: bool = false
+}
+
+priv struct SocketWork {
+    waiting: Vec<SocketCall> = []
+    session: str = ""
+    done: bool = false
+}
+
+priv fn answer_client(events: std.sync.Mutex<HostEvents>, client: u64, frame: str) {
+    events.with { mut hub =>
+        for i in 0..hub.feeds.len() {
+            if hub.feeds[i].id == client { hub.feeds[i].frames.push(frame.clone()) }
+        }
+    }
+}
+
+/// Run queued calls until the server stops. Several run side by side, so a
+/// long turn of one client does not hold back another call.
+priv fn socket_worker(home: Home, events: std.sync.Mutex<HostEvents>, work: std.sync.Mutex<SocketWork>, stop: std.sync.Atomic<u32>,
+    env: std.sys.EnvMap, quick: bool) needs { AgentServices } {
+    let own = env.clone()
+    provide { std.sys.Env.Fixed(move own) } { socket_calls(home,events,work,stop,quick) }
+}
+
+/// Calls that wait for a model, a script or an approval.
+priv fn runs_long(name: str) -> bool {
+    match name {
+        "send" | "sendMessage" | "runTurn" | "startThread" | "messageThread" | "sendToThread" | "startProjectTask" |
+        "askBtw" | "askReview" | "startAgentReview" | "createReviewThread" | "generateReviewGuide" |
+        "draftBot" | "runBotRoutine" | "runThreadRoutine" | "runScript" => true
+        _ => false
+    }
+}
+
+/// The oldest waiting call that this worker may take.
+priv fn next_call(work: std.sync.Mutex<SocketWork>, quick: bool) -> Option<SocketCall> {
+    work.with { mut w =>
+        let found: Option<SocketCall> = .None
+        for i in 0..w.waiting.len() {
+            if quick && runs_long(w.waiting[i].name) { continue }
+            found = Option.Some<SocketCall>(w.waiting.remove(i) ?? SocketCall { client: 0, id: 0, name: "", args: "[]" })
+            break
+        }
+        found
+    }
+}
+
+priv fn socket_calls(home: Home, events: std.sync.Mutex<HostEvents>, work: std.sync.Mutex<SocketWork>, stop: std.sync.Atomic<u32>,
+    quick: bool) needs { Services } {
+    loop {
+        let next = next_call(work,quick)
+        let .Some(call) = next else {
+            if work.with({ w => w.done }) { return }
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        let reply = serve_client_call(home,events,call.client,stop,call.name,call.args)
+        if call.name == "getSession" { work.with { mut w => w.session = reply.clone() } }
+        answer_client(events,call.client,portable_reply(protocol.RpcPeer.new(),call.id,reply))
+    }
+}
+
+/// Queue every complete line. A line that is not JSON ends the connection.
+priv fn socket_lines(mut peer: SocketPeer, work: std.sync.Mutex<SocketWork>) {
+    loop {
+        let size = peer.rx.len()
+        let end = std.bytes.find_byte(peer.rx.view_of(),peer.scanned,size,'\n')
+        if end == size { peer.scanned = size; break }
+        let line = std.bytes.to_str(peer.rx.view_of()[..end]) ?? "{"
+        peer.rx.consume(end + 1)
+        peer.scanned = 0
+        if line.is_empty() { continue }
+        if !bw.unique_json(line) { peer.closing = true; return }
+        let reader = protocol.RpcPeer.new()
+        if reader.receive(line) is .Request { id,name,args } {
+            work.with { mut w => w.waiting.push(SocketCall { client: peer.id, id, name: name.clone(), args: args.clone() }) }
+        }
+    }
+    if peer.rx.len() > SOCKET_FRAME { peer.closing = true }
+}
+
+/// What came before the end of the connection is still queued, as in Werk.
+priv fn socket_read(fd: std.os.Fd, mut peer: SocketPeer, work: std.sync.Mutex<SocketWork>) needs { std.sys.Net } {
+    for _ in 0..64u64 {
+        let size = std.sys.Net.recv_upto(fd,mut peer.rx,65_536) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => break
+            _ => 0
+        }
+        if size == 0 { peer.closing = true; break }
+    }
+    socket_lines(mut peer,work)
+}
+
+priv fn socket_write(fd: std.os.Fd, mut peer: SocketPeer) needs { std.sys.Net } {
+    while peer.sent < peer.tx.len() {
+        let size = std.sys.Net.send_from(fd,peer.tx,peer.sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            _ => { peer.closing = true; return }
+        }
+        peer.sent += size
+    }
+    peer.tx.clear()
+    peer.sent = 0
+}
+
+priv fn socket_accept(listener: std.os.Fd, mut sockets: Vec<Option<std.os.Fd>>, mut peers: Vec<SocketPeer>,
+    mut poller: std.sys.Poller, events: std.sync.Mutex<HostEvents>) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch { _ => return }
+        let slot = sockets.len_linear()
+        for i in 0..sockets.len_linear() { if sockets[i] is .None { slot = i; break } }
+        let peer = SocketPeer { id: join_feed(events), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+        let hello = "{\"version\":${protocol.HOST_API_VERSION},\"minClient\":${protocol.MIN_CLIENT_API_VERSION}}"
+        peer.tx.push_str("${protocol.RpcPeer.new().push(SOCKET_HELLO,hello)}\n")
+        // A failed registration only makes the next read wait for a tick.
+        let _ = try std.sys.Poll.register_fd(mut poller,fd.borrow(),std.sys.Token { raw: slot + 1 },std.sys.Interest.of(.Readable))
+        if slot == sockets.len_linear() {
+            sockets.push_linear(.Some(move fd))
+            peers.push(move peer)
+        } else {
+            let old = std.mem.replace<Option<std.os.Fd>>(mut sockets[slot],.Some(move fd))
+            if move old is .Some(left) { std.sys.Net.close_quiet(move left) }
+            peers[slot] = move peer
+        }
+    }
+}
+
+priv fn socket_drop(at: u64, mut sockets: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let held = std.mem.replace<Option<std.os.Fd>>(mut sockets[at],.None)
+    if move held is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller,fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn close_sockets(move sockets: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
+    Vec.drain_with<Option<std.os.Fd>>(move sockets) { move held =>
+        if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+}
+
+priv fn socket_loop(listener: std.os.Fd, mut server: PortableHost, events: std.sync.Mutex<HostEvents>,
+    work: std.sync.Mutex<SocketWork>, stop: std.sync.Atomic<u32>)
+    needs { Services, HostLifecycle } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Net.set_nonblocking(listener,true)?
+    std.sys.Poll.register_fd(mut poller,listener.borrow(),std.sys.Token { raw: 0 },std.sys.Interest.of(.Readable))?
+    let sockets = Vec.new_linear<Option<std.os.Fd>>()
+    defer close_sockets(move sockets)
+    let peers: Vec<SocketPeer> = []
+    let ready: Vec<std.sys.PollEvent> = []
+    while stop.load(.Acquire) == 0 {
+        let live = false
+        for i in 0..peers.len() { if sockets[i] is .Some(_) { live = true } }
+        ready.clear()
+        // Replies and pushes come from other threads, so look often while a client is there.
+        let _ = std.sys.Poll.wait(mut poller,mut ready,.Some(if live { 4_000_000 } else { 50_000_000 }))?
+        socket_accept(listener,mut sockets,mut peers,mut poller,events)
+        for i in 0..peers.len() {
+            if sockets[i] is .Some(fd) {
+                socket_read(fd,mut peers[i],work)
+                match take_frames(events,peers[i].id) {
+                    .None => { peers[i].closing = true }
+                    .Some(frames) => { for frame in frames { peers[i].tx.push_str("$frame\n") } }
+                }
+                if peers[i].tx.len() > SOCKET_FRAME * 2 { peers[i].closing = true }
+                if !peers[i].closing { socket_write(fd,mut peers[i]) }
+            } else { continue }
+            if peers[i].closing {
+                leave_feed(events,peers[i].id)
+                socket_drop(i,mut sockets,mut poller)
+            }
+        }
+        let session = work.with { mut w => std.mem.replace<str>(mut w.session,"") }
+        if !session.is_empty() { after_session(mut server,"getSession",session) }
+    }
+    for peer in peers { leave_feed(events,peer.id) }
+}
+
+/// Serve until stop is set. A turn that still runs is then cancelled, as when
+/// its host closes, and this returns once every call has ended.
+pub fn HostSocket.serve(socket: HostSocket, mut server: PortableHost, events: std.sync.Mutex<HostEvents>, stop: std.sync.Atomic<u32>)
+    needs { Services, HostLifecycle } fails { HostSocketError } {
+    look_open(events,server.home)
+    start_feed(events,server.home)
+    let work = std.sync.Mutex.new<SocketWork>(SocketWork {})
+    let home = at_home(server.home.root,server.home.cwd)
+    // Workers cannot share the caller's environment service, so each gets a copy.
+    let env = std.sys.Env.snapshot()
+    let result = scope {
+        let calls = fork {
+            let _ = std.tasks.for_n_bounded(SOCKET_CALLS + SOCKET_QUICK,SOCKET_CALLS + SOCKET_QUICK) { i =>
+                socket_worker(home,events,work,stop,env,i >= SOCKET_CALLS)
+                true
+            }
+        }
+        let served = try socket_loop(socket.listener,mut server,events,work,stop)
+        stop.store(1,.Release)
+        // A call that was received still runs. A turn among them ends at once.
+        work.with { mut w => w.done = true }
+        calls.join_ok()
+        served
+    }
+    let _ = std.sync.Mutex.into_inner(move work)
+    if result is .Err(_) { fail socket_error("The host socket stopped.") }
+}
+
+/// A client of the host on a data folder. Session events come batched and are
+/// handed to listeners one by one. Close it with HostSocketClient.close.
+pub linear struct HostSocketClient {
+    priv fd: std.os.Fd
+    priv rx: std.bytes.Bytes
+    priv scanned: u64
+    priv peer: protocol.RpcPeer
+    priv listeners: InMemoryClient
+    priv ended: bool
+}
+
+/// Name the side to update when the versions do not fit, or nothing.
+priv fn socket_mismatch(version: u64, minimum: u64) -> str {
+    let mine = protocol.HOST_API_VERSION
+    if mine < minimum { return "The host on this data folder needs host API $minimum or newer; this CLI uses $mine. Update werk." }
+    if version < mine { return "The host on this data folder speaks host API $version; this CLI needs $mine. Update the app or CLI using this folder." }
+    ""
+}
+
+/// The next whole line, or None at the deadline or the end of the connection.
+priv fn HostSocketClient.line(mut client: HostSocketClient, deadline: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let held = client.rx.len()
+        let end = std.bytes.find_byte(client.rx.view_of(),client.scanned,held,'\n')
+        if end < held {
+            let line = std.bytes.to_str(client.rx.view_of()[..end]) ?? "{"
+            client.rx.consume(end + 1)
+            client.scanned = 0
+            if line.is_empty() { continue }
+            if !bw.unique_json(line) {
+                // As in Werk, nothing after a broken line is used.
+                client.rx.clear()
+                client.ended = true
+                return .None
+            }
+            return .Some(line)
+        }
+        client.scanned = held
+        if client.ended || client.rx.len() > SOCKET_FRAME { client.ended = true; return .None }
+        let size = std.sys.Net.recv_upto(client.fd,mut client.rx,65_536) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if std.sys.Clock.now() >= deadline { return .None }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+            _ => 0
+        }
+        if size == 0 { client.ended = true }
+    }
+}
+
+pub fn connect_host_socket(data_dir: str, timeout_ms: u64 = 5000) -> HostSocketClient
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { HostSocketError } {
+    if std.os.windows() { fail socket_error("A host socket is not available on Windows.") }
+    let fd = std.os.unix_connect_nonblocking(std.path.join(data_dir,"host.sock")) catch {
+        error => fail socket_errno("Could not connect to the host on this data folder",error)
+    }
+    let client = HostSocketClient {
+        fd: move fd, rx: std.bytes.Bytes.new(), scanned: 0, peer: protocol.RpcPeer.new(), listeners: connect_in_memory(), ended: false,
+    }
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000))
+    let problem = "The host on this data folder did not answer."
+    if client.line(deadline) is .Some(line) {
+        if bw.text(line,"t") == "push" && bw.text(line,"name") == SOCKET_HELLO {
+            let hello = bw.raw(line,"payload")
+            problem = socket_mismatch(bw.num(hello,"version"),bw.num(hello,"minClient"))
+        }
+    }
+    if !problem.is_empty() {
+        HostSocketClient.close(move client)
+        fail socket_error(problem)
+    }
+    client
+}
+
+pub fn HostSocketClient.on(mut client: HostSocketClient, name: str) -> Option<u64> { client.listeners.on(name) }
+pub fn HostSocketClient.off(mut client: HostSocketClient, id: u64) { client.listeners.off(id) }
+
+priv fn HostSocketClient.hand_out(client: HostSocketClient, push: protocol.Push, deliver: (u64, protocol.Push) -> ()) {
+    let frames = protocol.RpcPeer.new()
+    if push.name != "event" {
+        client.listeners.push(frames.push(push.name,push.payload),deliver)
+        return
+    }
+    for event in bw.items(push.payload) { client.listeners.push(frames.push("event",event),deliver) }
+}
+
+/// Hand out what the host pushes for this long.
+pub fn HostSocketClient.listen(mut client: HostSocketClient, wait_ms: u64, deliver: (u64, protocol.Push) -> ())
+    needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now().saturating_add(wait_ms.saturating_mul(1_000_000))
+    while client.line(deadline) is .Some(line) {
+        if client.peer.receive(line) is .Pushed(push) { client.hand_out(push,deliver) }
+    }
+}
+
+/// Call the host and wait for its reply. Pushes that come first are handed out.
+pub fn HostSocketClient.invoke(mut client: HostSocketClient, name: str, args: str, deliver: (u64, protocol.Push) -> ())
+    -> Result<str, protocol.HostError> needs { std.sys.Net, std.sys.Clock } {
+    let gone = protocol.HostError { message: protocol.RPC_CLOSED }
+    if client.ended { return .Err(gone) }
+    let frame = match client.peer.begin(name,args) {
+        .Err(reason) => return .Err(protocol.HostError { message: reason })
+        .Ok(request) => request
+    }
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("$frame\n")
+    let sent: u64 = 0
+    while sent < tx.len() {
+        sent += std.sys.Net.send_from(client.fd,tx,sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(1)); 0 }
+            _ => { client.ended = true; return .Err(gone) }
+        }
+    }
+    while client.line(18_446_744_073_709_551_615) is .Some(line) {
+        match client.peer.receive(line) {
+            .Reply { result,.. } => return result
+            .Pushed(push) => client.hand_out(push,deliver)
+            _ => ()
+        }
+    }
+    .Err(gone)
+}
+
+pub fn HostSocketClient.close(move client: HostSocketClient) needs { std.sys.Net } {
+    let HostSocketClient { fd, .. } = move client
+    std.sys.Net.close_quiet(move fd)
+}

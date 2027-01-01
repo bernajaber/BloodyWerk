@@ -1,0 +1,240 @@
+/// Werk's events.ts, event-batcher.ts and port-server.ts (Apache-2.0). The
+/// pushes of one host go to each client that listens. Session events wait up
+/// to a frame and go out together as one array, for the thread the client
+/// shows or follows. Any thread may push while another one runs a call.
+namespace host
+
+priv const PORT_FRAME_NS: u64 = 16_000_000
+priv const PORT_WAITING: u64 = 64 * 1024 * 1024
+
+priv struct PortFeed {
+    id: u64
+    /// Threads the client works in besides the open one.
+    followed: Set<str>
+    rows: Vec<str> = []
+    since: u64 = 0
+    frames: Vec<str> = []
+    bytes: u64 = 0
+    /// The client reads too slowly, so its transport must close.
+    overrun: bool = false
+}
+
+/// The clients of one host. Share it between threads behind a Mutex.
+pub struct HostEvents {
+    priv next: u64 = 1
+    priv open: str = ""
+    priv feeds: Vec<PortFeed> = []
+    /// Where the last workspaceChanged push ended.
+    priv cursor: str = "null"
+}
+
+pub fn host_events() -> std.sync.Mutex<HostEvents> { std.sync.Mutex.new<HostEvents>(HostEvents {}) }
+
+pub fn close_events(move events: std.sync.Mutex<HostEvents>) { let _ = std.sync.Mutex.into_inner(move events) }
+
+priv fn PortFeed.send(mut feed: PortFeed, name: str, payload: str) {
+    let frame = protocol.RpcPeer.new().push(name,payload)
+    if feed.overrun || feed.bytes + frame.len() > PORT_WAITING { feed.overrun = true; return }
+    feed.bytes += frame.len()
+    feed.frames.push(frame)
+}
+
+priv fn PortFeed.flush(mut feed: PortFeed) {
+    if feed.rows.is_empty() { return }
+    let batch = "[${std.text.join(feed.rows,",")}]"
+    feed.rows.clear()
+    feed.send("event",batch)
+}
+
+priv fn PortFeed.accept(mut feed: PortFeed, name: str, payload: str, open: str, now: u64) {
+    if name != "event" {
+        // A shell's output has no order to keep with session events, so it
+        // does not cut their frame short.
+        if name != "terminalData" { feed.flush() }
+        feed.send(name,payload)
+        return
+    }
+    let kind = bw.text(payload,"type")
+    let thread = bw.text(payload,"sessionId")
+    let streamed = kind == "assistant.delta" || kind == "tool.output"
+    let shown = (!open.is_empty() && thread == open) || feed.followed.contains(thread)
+    if streamed && !shown { return }
+    if feed.rows.is_empty() { feed.since = now }
+    feed.rows.push(payload.clone())
+    if !streamed && shown { feed.flush() }
+}
+
+/// Send a push to every client. The caller supplies a payload of the push
+/// contract, never a prompt, a credential or a path of its own.
+pub fn push_event(events: std.sync.Mutex<HostEvents>, name: str, payload: str) needs { std.sys.Clock } {
+    if protocol.push_capability(name).is_empty() || !bw.valid(payload) { return }
+    let now = std.sys.Clock.now()
+    events.with { mut hub =>
+        let open = hub.open.clone()
+        for i in 0..hub.feeds.len() { hub.feeds[i].accept(name,payload,open,now) }
+    }
+}
+
+priv fn join_feed(events: std.sync.Mutex<HostEvents>) -> u64 {
+    events.with { mut hub =>
+        let id = hub.next
+        hub.next += 1
+        hub.feeds.push(PortFeed { id, followed: Set.new<str>() })
+        id
+    }
+}
+
+priv fn leave_feed(events: std.sync.Mutex<HostEvents>, id: u64) {
+    events.with { mut hub => hub.feeds.retain { feed => feed.id != id } }
+}
+
+priv fn follow_thread(events: std.sync.Mutex<HostEvents>, id: u64, thread: str) {
+    if thread.is_empty() { return }
+    events.with { mut hub =>
+        for i in 0..hub.feeds.len() {
+            if hub.feeds[i].id == id { let _ = hub.feeds[i].followed.insert(thread.clone()) }
+        }
+    }
+}
+
+/// The frames that are ready for a client, or None when it fell too far behind.
+priv fn take_frames(events: std.sync.Mutex<HostEvents>, id: u64) -> Option<Vec<str>> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    events.with { mut hub =>
+        let out: Option<Vec<str>> = .Some([])
+        for i in 0..hub.feeds.len() {
+            if hub.feeds[i].id != id { continue }
+            if now.saturating_sub(hub.feeds[i].since) >= PORT_FRAME_NS { hub.feeds[i].flush() }
+            out = if hub.feeds[i].overrun { .None } else { .Some(hub.feeds[i].frames.clone()) }
+            hub.feeds[i].frames.clear()
+            hub.feeds[i].bytes = 0
+        }
+        out
+    }
+}
+
+/// Read which thread the host has open. Another process can change it too.
+priv fn look_open(events: std.sync.Mutex<HostEvents>, home: Home) needs { Services } {
+    let catalog = workspace.task_catalog(home.root)
+    if !bw.flag(catalog,"ok") { return }
+    let open = bw.text(bw.raw(catalog,"value"),"activeThreadId")
+    events.with { mut hub => hub.open = open.clone() }
+}
+
+/// Only what changes from here on is news to the clients.
+priv fn start_feed(events: std.sync.Mutex<HostEvents>, home: Home) needs { Services } {
+    let cursor = workspace.feed_cursor(home.root)
+    events.with { mut hub => if hub.cursor == "null" { hub.cursor = cursor.clone() } }
+}
+
+/// Push what changed in the workspace since the last time, once and in order.
+priv fn push_workspace(events: std.sync.Mutex<HostEvents>, home: Home) needs { Services } {
+    for _ in 0..8u64 {
+        let from = events.with { hub => hub.cursor.clone() }
+        let reply = workspace.call("getWorkspaceChanges","[$from]",home.root,home.cwd)
+        if !bw.flag(reply,"ok") { return }
+        let changes = bw.items(bw.raw(reply,"value"))
+        if changes.is_empty() { return }
+        let now = std.sys.Clock.now()
+        // Another call may have pushed these while this one read them.
+        let sent = events.with { mut hub =>
+            if hub.cursor != from { false } else {
+                let open = hub.open.clone()
+                for change in changes {
+                    if bw.raw(change,"cursor") != "null" { hub.cursor = bw.raw(change,"cursor") }
+                    for i in 0..hub.feeds.len() { hub.feeds[i].accept("workspaceChanged",change,open,now) }
+                }
+                true
+            }
+        }
+        if sent { return }
+    }
+}
+
+/// Forward what a call reports while it runs.
+priv layer ServedProgress(events: std.sync.Mutex<HostEvents>, home: Home, stop: std.sync.Atomic<u32>): Progress needs { Services } {
+    fn event(json: str) {
+        if bw.text(json,"t") == "push" {
+            push_event(events,bw.text(json,"name"),bw.raw(json,"payload"))
+            return
+        }
+        let kind = bw.text(json,"type")
+        // A turn can open its thread only before it streams.
+        if kind != "assistant.delta" && kind != "tool.output" { look_open(events,home) }
+        push_event(events,"event",json)
+    }
+    fn cancelled() -> bool { stop.load(.Acquire) != 0 }
+}
+
+/// The thread a call works in. Its client then follows that thread, whatever
+/// thread the host has open.
+priv fn thread_of_call(name: str, args: str) -> str {
+    let first = bw.at(args,0)
+    match name {
+        "startThread" => bw.text(first,"id")
+        "messageThread" | "sendToThread" | "threadEventsSince" | "queuedMessage" =>
+            if first.starts_with("\"") { bw.unquote(first) } else { "" }
+        _ => ""
+    }
+}
+
+/// Run one call of the contract for a client and return its envelope. The
+/// arguments are parsed before the host runs, as for every other client.
+priv fn serve_client_call(home: Home, events: std.sync.Mutex<HostEvents>, client: u64, stop: std.sync.Atomic<u32>, name: str, raw: str) -> str
+    needs { Services } {
+    if protocol.invoke_capability(name).is_empty() { return bw.err("Unknown call: $name.") }
+    let args = match protocol.parse_args(name,raw) {
+        .Err(reason) => return bw.err(reason)
+        .Ok(parsed) => parsed
+    }
+    follow_thread(events,client,thread_of_call(name,args))
+    let reply = provide { ServedProgress(events,home,stop) } {
+        let result = call_with_progress(home,name,args,true)
+        if name == "sendMessage" && bw.flag(result,"ok") {
+            if (try selected_session(home,"")) is .Ok(current) { local_session_push(current) }
+        }
+        result
+    }
+    if name == "startThread" && bw.raw(reply,"value").starts_with("\"") { follow_thread(events,client,bw.text(reply,"value")) }
+    if bw.flag(reply,"ok") && !name.starts_with("get") {
+        look_open(events,home)
+        push_workspace(events,home)
+    }
+    reply
+}
+
+/// One client of the host over a message port that the embedding shell owns.
+pub struct HostPort {
+    priv id: u64
+    priv peer: protocol.RpcPeer
+}
+
+pub fn serve_port(home: PortableHost, events: std.sync.Mutex<HostEvents>) -> HostPort needs { Services } {
+    look_open(events,home.home)
+    start_feed(events,home.home)
+    HostPort { id: join_feed(events), peer: protocol.RpcPeer.new() }
+}
+
+/// Answer one message from the port. Pushes can be taken while it runs.
+pub fn HostPort.receive(port: HostPort, mut server: PortableHost, events: std.sync.Mutex<HostEvents>, frame: str) -> str
+    needs { Services, HostLifecycle } {
+    if port.peer.closed_port() || server.closed || frame.len() > 129 * 1024 * 1024 || !bw.unique_json(frame) { return "" }
+    let reader = protocol.RpcPeer.new()
+    let .Request { id,name,args } = reader.receive(frame) else { return "" }
+    let stop = std.sync.Atomic.new<u32>(0)
+    let reply = serve_client_call(server.home,events,port.id,stop,name,args)
+    after_session(mut server,name,reply)
+    portable_reply(reader,id,reply)
+}
+
+/// What the host pushed since the last time, each as a frame for the port.
+pub fn HostPort.pushes(port: HostPort, events: std.sync.Mutex<HostEvents>) -> Vec<str> needs { std.sys.Clock } {
+    if port.peer.closed_port() { return [] }
+    take_frames(events,port.id) ?? []
+}
+
+/// Stop pushing to the client. A message that arrives later is ignored.
+pub fn HostPort.close(mut port: HostPort, events: std.sync.Mutex<HostEvents>) {
+    leave_feed(events,port.id)
+    let _ = port.peer.close()
+}
