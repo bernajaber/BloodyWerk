@@ -116,7 +116,7 @@ Static provider definitions select environment keys, including `ANTHROPIC_API_KE
 
 As in Werk, `werk` and the server can encrypt what they save in `auth.json` and `mod-secrets.json`. `werk` takes the key from `WERK_SECRET_KEY`, then `LOOP_SECRET_KEY`. The server takes it from `N8N_WERK_SECRET_KEY`, its older prefixes `N8N_LOOP_` and `ROKURA_`, `BLOODYWERK_SECRET_KEY` and then `WERK_SECRET_KEY`. It does not start without one. The key is the base64 of 32 random bytes, for example from `openssl rand -base64 32`. A value is then `k1:` with the base64 of the initialization vector, the tag and the AES-256-GCM ciphertext. Clear values still open, and a value of another key counts as missing. A key of another size stops the program. The app never uses a key, so it cannot read what `werk` encrypted in the same profile.
 
-Werk's server does not start without a key. Here it starts, because existing installations have none, but it saves no secret. It sets `bw.REFUSE_CLEAR_SECRETS` for its whole process, including workers with their own environment, so a call that would save a key, a token or a sign-in fails. Reading and deleting still work, and a saved ChatGPT sign-in is used until it expires, without renewal. MCP sign-ins are not renewed either.
+The server sets `bw.REFUSE_CLEAR_SECRETS` for its whole process, including workers with their own environment, so a worker that lost the key fails a call that would save a key, a token or a sign-in. It never saves one as clear text.
 
 ## Provider sign-in
 

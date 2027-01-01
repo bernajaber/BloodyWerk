@@ -92,7 +92,7 @@ terraform -chdir=infra/gcp output -json secret_ids |
   done
 ```
 
-Record the numeric versions returned. Each configured secret must have exactly one pinned version in `secret_versions`. The guest reads them on boot into private tmpfs files. Only the app's files are mounted read-only into the container. The TLS private key stays on the host. Google and MCP client settings enter the runtime environment from those files inside the container. Restrict host, process-inspection and Docker access accordingly.
+Record the numeric versions returned. Each configured secret must have exactly one pinned version in `secret_versions`. The guest reads them on boot into private tmpfs files. Only the app's files are mounted read-only into the container. The TLS private key stays on the host. The key for saved secrets and the Google and MCP client settings enter the runtime environment from those files inside the container. Restrict host, process-inspection and Docker access accordingly.
 
 ### Build and publish
 
