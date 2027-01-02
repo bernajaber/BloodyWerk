@@ -136,6 +136,9 @@ when you need the Linux terminal helper or the API server. Keep the source,
 profile and checkout in the distribution's Linux filesystem under `$HOME`
 so Unix file modes work. From a Linux checkout, follow `packaging/linux/README.md`
 and run `sudo ./scripts/linux/install-deps.sh` followed by
-`./scripts/linux/package.sh`. The Linux desktop requires WSLg, fonts and a
+`./scripts/linux/package.sh`. Sandboxed Linux desktop commands require
+`/usr/bin/bwrap` `0.10+` with `--bind-fd` (prefer a packaged 0.10+ build, or
+pass `BLOODYWERK_INSTALL_BWRAP=1` explicitly to replace `/usr/bin/bwrap` with
+verified Bubblewrap `0.11.0`). The Linux desktop requires WSLg, fonts and a
 working Vulkan driver. Some WSL configurations restrict user namespaces
 used by the command sandbox. Leave the sandbox enabled.

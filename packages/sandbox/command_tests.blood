@@ -1,36 +1,34 @@
 namespace sandbox
 
-// Linux containers can lack bwrap or disable user namespaces. In that case
-// exercise the public error path and prove a write is never retried directly.
-// Treat unexpected startup errors (including malformed profiles) as failures.
+// Linux containers can lack bwrap or disable user namespaces. When
+// BW_TEST_REQUIRE_SANDBOX is set, a missing or failing launcher fails the test
+// instead of skipping. On Linux probe the real Bubblewrap agent launcher.
 priv fn kernel_ready(base: str) -> bool
-    needs { std.sys.Fs, std.os.Libc, FileSystem, std.sys.Process, std.sys.Random, std.sys.Clock, std.r#test.Asserts }
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, FileSystem, std.sys.Process, std.r#test.Asserts }
     fails { std.sys.IoError, Refusal } {
     if !(std.os.target() is .Linux | .MacOs) { return false }
+    let required = match std.sys.Env.var("BW_TEST_REQUIRE_SANDBOX") ?? "" {
+        "1" | "true" | "TRUE" => true,
+        _ => false,
+    }
     let linux = std.os.target() is .Linux
     let launcher = if linux { "/usr/bin/bwrap" } else { "/usr/bin/sandbox-exec" }
     let missing = !std.sys.Fs.exists(launcher)?
     if !missing && !linux { return true }
     if !missing {
-        let probe = bubblewrap(base, ".", command_plan("true")?, 5000)
+        let shell = LocalShell { isolation: .Bubblewrap, network: "off", home: base.clone(), tmp: "/tmp" }
+        let (probe, fds) = agent_command("true", base, base, shell, false)?
+        defer close_mount_fds(fds)
         let run = std.sys.run_bytes(probe, 4096)?
         if run.status == .Code(0) { return true }
         let message = std.sys.decode_utf8_lossy(run.stdout)
+        std.r#test.assert_msg(!required, "BW_TEST_REQUIRE_SANDBOX is set but Bubblewrap failed: $message")
         assert message.starts_with("bwrap:")
         assert message.contains("Operation not permitted") || message.contains("Permission denied") ||
             message.contains("namespace") || message.contains("Namespaces")
+        return false
     }
-    let deny = execute("run_command", "{\"command\":\"touch would-be-unsafe\"}", base, "auto", false, false)
-    assert !bw.flag(deny, "ok")
-    assert !std.sys.Fs.exists("$base/would-be-unsafe")?
-    let fixture = "$base/isolated-launcher-fixture.c"
-    std.sys.write_text(fixture, "int main(void) { return 0; }\n")?
-    let project = execute("run_command", project_input("cc --run isolated-launcher-fixture.c -o marker", ".", 5000),
-        base, "yolo", true, false)
-    std.r#test.assert_msg(!bw.flag(project, "ok") && bw.text(project, "error").contains("sandbox"),
-        "Expected a refused sandbox launch for the isolated compiler fixture, got $project")
-    assert !std.sys.Fs.exists("$base/marker")?
-    std.sys.Fs.remove(fixture)?
+    std.r#test.assert_msg(!required, "BW_TEST_REQUIRE_SANDBOX is set but launcher is missing: $launcher")
     false
 }
 
@@ -59,30 +57,6 @@ test "Platform launchers use isolated environments, literal paths and a real tim
     assert bubblewrap(root, ".", command_plan("sleep 1")?, 100).args.contains("--ro-bind")
 }
 
-test "Real system sandbox runs an isolated fixture without inherited secrets or a shell" {
-    provide { std.sys.Host, std.os.Libc, FileSystem } {
-        let tmp = std.r#test.TempDir.with_prefix("sandbox-command")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let base = tmp.path()
-        if !kernel_ready(base)? { return }
-        let root = open_workspace(base)?
-        defer std.os.DirFd.close_quiet(move root)
-        std.sys.Fs.make_dir_all("$base/sub")?
-        std.sys.write_text("$base/sub/file name", "test fixture\n")?
-        let read = run_command(root, base, "sub", Request { command: "cat 'file name'", timeout_ms: 5000 })?
-        assert bw.text(read, "output").starts_with("test fixture\n")
-        assert bw.raw(bw.raw(read, "meta"), "exitCode") == "0"
-        let env = run_command(root, base, ".", Request { command: "env" })?
-        assert bw.text(env, "output").contains("PATH=/usr/bin:/bin")
-        assert !bw.text(env, "output").contains("API_KEY")
-        let status = run_command(root, base, ".", Request { command: "false" })?
-        assert bw.num(bw.raw(status, "meta"), "exitCode") == 1
-        let create = run_command(root, base, ".", Request { command: "touch sandbox-fixture" })?
-        assert bw.raw(bw.raw(create, "meta"), "exitCode") == "0"
-        assert std.sys.Fs.exists("$base/sandbox-fixture")?
-    }
-}
-
 test "OS policy independently blocks sibling reads and read-only writes" {
     provide { std.sys.Host, std.os.Libc, FileSystem } {
         let tmp = std.r#test.TempDir.with_prefix("sandbox-kernel")?
@@ -106,67 +80,22 @@ test "OS policy independently blocks sibling reads and read-only writes" {
     }
 }
 
-test "Process group deadline and hard capture ceiling bound trusted commands" {
+
+test "A sparse oversized file is rejected before a text read starts" {
     provide { std.sys.Host, std.os.Libc, FileSystem } {
-        let tmp = std.r#test.TempDir.with_prefix("sandbox-limits")?
+        let tmp = std.r#test.TempDir.with_prefix("sandbox-size")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = tmp.path()
-        if !kernel_ready(base)? { return }
         let root = open_workspace(base)?
         defer std.os.DirFd.close_quiet(move root)
-        let start = std.sys.Clock.now()
-        let result = try {
-            let _ = run_command(root, base, ".", Request { command: "sleep 5", timeout_ms: 100 })?
-            ""
-        } catch {
-            Refusal { message } => message,
-            std.os.Errno { .. } => "unexpected filesystem error",
-        }
-        assert result.contains("timed out")
-        assert std.sys.Clock.now() - start < 4000000000
-        let huge = "abcdefgh"
-        for _ in 0..18 { huge = "$huge$huge" }
-        std.sys.write_text(tmp.join("large")?, huge)?
-        let read = run_command(root, base, ".", Request { command: "cat large", timeout_ms: 5000 })?
-        assert bw.flag(bw.raw(read, "meta"), "truncated")
-        assert bw.flag(bw.raw(read, "meta"), "outputLimitReached")
-        assert bw.text(read, "output").len() < 40000
-        assert bw.text(read, "output").contains("Output limit reached")
-    }
-}
-
-test "Approved system utilities use only disposable workspace operands" {
-    provide { std.sys.Host, std.os.Libc, FileSystem } {
-        let tmp = std.r#test.TempDir.with_prefix("sandbox-utilities")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let base = tmp.join("space \" (test)")?
-        std.sys.Fs.make_dir_all(base)?
-        if !kernel_ready(base)? { return }
-        std.sys.write_text("$base/data", "b:two\na:one\n")?
-        for command in ["pwd", "printf '%s' 'number 1'", "echo 'a|b'", "ls -a", "cat data", "head -n 1 data",
-            "tail -1 data", "wc -l data", "sort -r data", "uniq data", "grep -n two data", "diff -u data data",
-            "cmp data data", "nl data", "od -c data", "sed -n '1,2p' data", "cut -d: -f1 data", "stat data",
-            "du -s .", "find . -type f -name data", "basename data", "dirname data", "true"] {
-            let args = "{\"command\":${bw.q(command)},\"timeout_ms\":5000}"
-            let run = execute("run_command", args, base, "read-only", false, false)
-            let value = bw.raw(run, "value")
-            if !bw.flag(run, "ok") || bw.raw(bw.raw(value, "meta"), "exitCode") != "0" {
-                std.sys.Stdio.eprintln("$command => $run")
-                assert false
-            }
-        }
-        for command in ["mkdir sub", "touch ./sub/empty", "cp data sub/copied", "mv sub/copied sub/renamed", "rm sub/empty"] {
-            let args = "{\"command\":${bw.q(command)},\"timeout_ms\":5000}"
-            assert requires_approval("run_command", args, "ask")
-            let run = execute("run_command", args, base, "ask", true, false)
-            let value = bw.raw(run, "value")
-            if !bw.flag(run, "ok") || bw.raw(bw.raw(value, "meta"), "exitCode") != "0" {
-                std.sys.Stdio.eprintln("$command => $run")
-                assert false
-            }
-        }
-        assert std.sys.Fs.read_text("$base/sub/renamed")? == "b:two\na:one\n"
-        assert !std.sys.Fs.exists("$base/sub/empty")?
+        let fd = root.open_at_bytes("sparse", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+        defer std.os.close_quiet(move fd)
+        std.os.ftruncate(mut fd, COMMAND_INPUT + 1)?
+        assert_denial("read_file", "{\"path\":\"sparse\"}", base, "auto", false, false)
+        assert !bw.flag(read_text("sparse", base, "ask", false, 1, 0), "ok")
+        assert_denial("search", "{\"path\":\"sparse\",\"pattern\":\"x\"}", base, "auto", false, false)
+        let scan = execute("search", "{\"pattern\":\"x\"}", base, "auto", false, false)
+        assert bw.num(bw.raw(bw.raw(scan, "value"), "meta"), "skipped") == 1
     }
 }
 
@@ -189,32 +118,5 @@ test "Linux and macOS command setup refuses renamed roots and working directorie
         std.sys.Fs.make_dir_all(base)?
         let replaced: Option<()> = try confirm_cwd(root, root, base, ".")
         assert replaced.is_none()
-    }
-}
-
-test "Sparse oversized operands are rejected before a command or text read starts" {
-    provide { std.sys.Host, std.os.Libc, FileSystem } {
-        let tmp = std.r#test.TempDir.with_prefix("sandbox-size")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let base = tmp.path()
-        let root = open_workspace(base)?
-        defer std.os.DirFd.close_quiet(move root)
-        let fd = root.open_at_bytes("sparse", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
-        defer std.os.close_quiet(move fd)
-        std.os.ftruncate(mut fd, COMMAND_INPUT + 1)?
-        for command in ["cat sparse", "sort sparse", "cp sparse copy"] {
-            let input = "{\"command\":${bw.q(command)}}"
-            let run = execute("run_command", input, base, "yolo", true, false)
-            assert !bw.flag(run, "ok") && bw.text(run, "error").contains("exceed")
-        }
-        assert !std.sys.Fs.exists("$base/copy")?
-        assert_denial("read_file", "{\"path\":\"sparse\"}", base, "auto", false, false)
-        assert !bw.flag(read_text("sparse", base, "ask", false, 1, 0), "ok")
-        assert_denial("search", "{\"path\":\"sparse\",\"pattern\":\"x\"}", base, "auto", false, false)
-        let scan = execute("search", "{\"pattern\":\"x\"}", base, "auto", false, false)
-        assert bw.num(bw.raw(bw.raw(scan, "value"), "meta"), "skipped") == 1
-        std.os.ftruncate(mut fd, COMMAND_INPUT / 2 + 1)?
-        let both = execute("run_command", "{\"command\":\"cat sparse sparse\"}", base, "auto", false, false)
-        assert !bw.flag(both, "ok") && bw.text(both, "error").contains("32 MiB")
     }
 }

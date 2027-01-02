@@ -1,0 +1,383 @@
+/// Commands of the agent, run by a real shell as Werk runs them.
+/// Adapted from Werk packages/sandbox/src/local-sandbox.ts, seatbelt.ts and
+/// bubblewrap.ts (Apache-2.0). The policy decides before this file runs.
+namespace sandbox
+
+@derive(Copy, Eq)
+pub enum Isolation { Seatbelt, Bubblewrap, Unisolated }
+
+/// Each program states how its commands start. The model cannot see or
+/// change this, and a person can only turn the isolation off in Settings.
+pub shareable service AgentShell {
+    fn isolation() -> Isolation
+    /// KEY=VALUE entries for its commands, when this process hides them from
+    /// the work that starts one. Otherwise commands get its own environment.
+    fn environment() -> Option<Vec<str>> { .None }
+}
+
+/// The default, as in the desktop app. On Linux it refuses a command without
+/// Bubblewrap. A program started from a terminal provides its own.
+pub layer DesktopShell: AgentShell {
+    fn isolation() -> Isolation { if std.os.macos() { .Seatbelt } else { .Bubblewrap } }
+}
+
+/// Chosen by the trusted host. No field comes from the model or the project.
+pub struct LocalShell {
+    pub isolation: Isolation
+    /// off, git or full. It has no effect without isolation, as in Werk.
+    pub network: str = "off"
+    /// KEY=VALUE entries of the process that starts the command.
+    pub env: Vec<str> = []
+    pub home: str = ""
+    /// The resolved temporary folder of the user.
+    pub tmp: str = ""
+    /// Folders outside the workspace that the person allowed.
+    pub allowed: Vec<str> = []
+    /// Folders that the thread left in this turn. No permission opens them.
+    pub left: Vec<FormerMount> = []
+    /// Folders of skills that Bubblewrap shows read-only.
+    pub readable: Vec<str> = []
+    /// Saved outputs that Bubblewrap shows read-only.
+    pub outputs: Vec<str> = []
+}
+
+/// Only an isolated command can ask to run outside the isolation.
+pub fn LocalShell.can_escalate(shell: LocalShell) -> bool { shell.isolation != .Unisolated }
+
+/// What the model reads about its commands, as Werk words it.
+pub fn LocalShell.describe(shell: LocalShell) -> str {
+    let network = if shell.network == "full" { "allowed" } else if shell.network == "off" { "blocked" }
+        else if shell.isolation is .Seatbelt { "limited to SSH, HTTP(S) and git ports" }
+        else { "blocked (Git-only filtering unavailable)" }
+    match shell.isolation {
+        .Seatbelt => "macOS seatbelt: writes limited to workspace and temp dirs, network $network",
+        .Bubblewrap => "Linux Bubblewrap required: workspace and approved folders writable, private home and temp dirs, network $network",
+        .Unisolated => "no OS isolation: commands run with your user's full permissions",
+    }
+}
+
+priv const LINUX_HELP: str = "Linux sandbox could not start. Check Bash and libcap, or install system Bubblewrap (0.10+ with --bind-fd). Check that your system permits unprivileged user namespaces. The command was not retried outside the sandbox."
+
+// The command is a positional argument, never part of this fixed script.
+priv const CLOSE_INHERITED: str = "for file in /proc/self/fd/*; do\n  fd=$${file##*/}\n  if ((fd > 2)); then exec {fd}>&-; fi\ndone\nexec \"$$@\""
+
+priv const GIT_PORTS: [u64; 4] = [22, 80, 443, 9418]
+
+priv fn env_map(entries: Vec<str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for entry in entries {
+        let at = entry.find("=") ?? continue
+        if at > 0 { out.insert(entry[..at].clone(), entry[at + 1..].clone()) }
+    }
+    out
+}
+
+priv fn env_entries(env: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    env.for_each { key, value => out.push("$key=$value") }
+    out.sort()
+    out
+}
+
+priv fn user_shell(env: Map<str, str>) -> str needs { std.sys.Fs } {
+    let shell = env.get("SHELL") ?? ""
+    if !shell.is_empty() && (std.sys.Fs.exists(shell) ?? false) { shell.clone() } else { "/bin/sh" }
+}
+
+// A folder may not exist yet. Resolve links in the part that does.
+priv fn real_path(path: str) -> str needs { std.sys.Fs } {
+    let existing = std.path.normalize_in(.Posix, path)
+    let rest = ""
+    loop {
+        let real = std.sys.Fs.resolve(existing) ?? ""
+        if !real.is_empty() {
+            return if rest.is_empty() { real } else if real == "/" { "/$rest" } else { "$real/$rest" }
+        }
+        let parent = std.path.parent(existing) ?? return path.clone()
+        if parent == existing { return path.clone() }
+        let leaf = std.path.file_name(existing) ?? return path.clone()
+        rest = if rest.is_empty() { leaf.clone() } else { "$leaf/$rest" }
+        existing = parent.clone()
+    }
+}
+
+priv fn small_text(path: str, follow: bool = false) -> str needs { std.sys.Fs } {
+    let read = if follow { try std.sys.Fs.read_regular_bounded(path, 8192) } else { try std.sys.Fs.read_regular_bounded_nofollow(path, 8192) }
+    let .Ok(bytes) = read else { return "" }
+    std.bytes.to_str(bytes.view_of()) ?? ""
+}
+
+priv fn joined(base: str, path: str) -> str {
+    std.path.normalize_in(.Posix, if path.starts_with("/") { path.clone() } else { "$base/$path" })
+}
+
+/// The Git folders that a linked worktree keeps outside the workspace.
+/// A commit writes to both. A regular checkout returns nothing.
+priv fn external_git(mount: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for line in small_text("$mount/.git", true).split("\n") {
+        if !line.starts_with("gitdir:") { continue }
+        let target = line[7..].trim()
+        if target.is_empty() { continue }
+        let git = std.sys.Fs.resolve(joined(mount, target)) ?? return []
+        found.push(git.clone())
+        let common = small_text("$git/commondir", true).trim()
+        if !common.is_empty() { found.push(std.sys.Fs.resolve(joined(git, common)) ?? return []) }
+        break
+    }
+    found.retain { dir => dir != mount && !dir.starts_with("$mount/") }
+    found
+}
+
+priv fn network_rules(network: str) -> str {
+    if network == "full" { return "" }
+    let rules = "(deny network*)\n(allow network* (local unix-socket))\n(allow network* (remote unix-socket))\n"
+    if network == "git" {
+        rules.push("(allow network-outbound (remote udp \"*:53\"))\n")
+        for port in GIT_PORTS { rules.push("(allow network-outbound (remote tcp \"*:$port\"))\n") }
+    }
+    rules
+}
+
+priv fn add_folder(mut list: Vec<str>, dir: str) {
+    if !dir.is_empty() && !list.contains(dir) { list.push(dir.clone()) }
+}
+
+priv fn effective_allowed(base: str, shell: LocalShell) -> Vec<str> {
+    let out: Vec<str> = []
+    for dir in shell.allowed {
+        if left_folder(dir, base, shell).is_some() { continue }
+        if !out.contains(dir) { out.push(dir.clone()) }
+    }
+    out
+}
+
+priv fn close_mount_fds(fds: Vec<i32>) needs { std.os.Libc } {
+    for fd in fds {
+        if fd >= 0 { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(fd)) }
+    }
+}
+
+priv fn open_mountable_dir(path: str) -> Option<i32> needs { std.sys.Fs, std.os.Libc } {
+    if std.os.target() is .Linux | .MacOs {
+        let dir = std.os.DirFd.open_dir_nofollow(path) ?? return .None
+        errdefer std.os.DirFd.close_quiet(move dir)
+        if (std.sys.Fs.resolve(path) ?? "") != path {
+            std.os.DirFd.close_quiet(move dir)
+            return .None
+        }
+        let st = std.sys.Fs.lstat(path) ?? { std.os.DirFd.close_quiet(move dir); return .None }
+        let fst = std.sys.stat_meta(dir.borrow().fstat() ?? { std.os.DirFd.close_quiet(move dir); return .None })
+        if !(st.kind is .Dir) || st.file_id().is_none() || fst.file_id() != st.file_id() {
+            std.os.DirFd.close_quiet(move dir)
+            return .None
+        }
+        let raw = dir.raw_fd()
+        let _ = std.os.Libc.fcntl(raw, std.os.F_SETFD, 0) ?? { std.os.DirFd.close_quiet(move dir); return .None }
+        return .Some(dir.into_raw())
+    }
+    .None
+}
+
+priv fn open_mountable_file(path: str) -> Option<i32> needs { std.sys.Fs, std.os.Libc } {
+    if std.os.target() is .Linux | .MacOs {
+        let raw = std.os.Libc.open(path, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC | std.os.O_NONBLOCK, 0) ?? return .None
+        let fd = std.os.DirFd.from_raw(raw)
+        let fst = std.sys.stat_meta(fd.borrow().fstat() ?? { std.os.DirFd.close_quiet(move fd); return .None })
+        if !(fst.kind is .File) || fst.file_id().is_none() {
+            std.os.DirFd.close_quiet(move fd)
+            return .None
+        }
+        if (std.sys.Fs.resolve(path) ?? "") != path {
+            std.os.DirFd.close_quiet(move fd)
+            return .None
+        }
+        let st = std.sys.Fs.lstat(path) ?? { std.os.DirFd.close_quiet(move fd); return .None }
+        if !(st.kind is .File) || fst.file_id() != st.file_id() {
+            std.os.DirFd.close_quiet(move fd)
+            return .None
+        }
+        let _ = std.os.Libc.fcntl(raw, std.os.F_SETFD, 0) ?? { std.os.DirFd.close_quiet(move fd); return .None }
+        return .Some(fd.into_raw())
+    }
+    .None
+}
+
+// Paths reach sandbox-exec as parameters, never as profile source.
+priv fn seatbelt_args(program: str, command: str, base: str, shell: LocalShell) -> Vec<str> needs { std.sys.Fs } {
+    let writable: Vec<str> = []
+    let mounts: Vec<str> = [base.clone()]
+    for dir in effective_allowed(base, shell) { mounts.push(dir.clone()) }
+    for mount in mounts {
+        add_folder(mut writable, mount)
+        for git in external_git(mount) { add_folder(mut writable, git) }
+    }
+    for dir in [shell.tmp.clone(), "/private/tmp", "/private/var/folders"] { add_folder(mut writable, dir) }
+    if !shell.home.is_empty() {
+        for name in CACHE_FOLDERS { add_folder(mut writable, real_path("${shell.home}/$name")) }
+    }
+    let args: Vec<str> = []
+    let profile = "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*"
+    for i in 0..writable.len() {
+        args.push("-D")
+        args.push("WRITE$i=${writable[i]}")
+        profile.push(" (subpath (param \"WRITE$i\"))")
+    }
+    profile.push(")\n(allow file-write* (regex #\"^/dev/\"))\n${network_rules(shell.network)}")
+    args.push("-p")
+    args.push(move profile)
+    for word in [program.clone(), "-c", command.clone()] { args.push(word.clone()) }
+    args
+}
+
+// A gitdir pointer that the project controls must never grant write access.
+// Show the metadata of a linked worktree only when it points back, read-only.
+priv fn worktree_metadata(root: str) -> str needs { std.sys.Fs } {
+    let file = "$root/.git"
+    let line = small_text(file).trim()
+    if !line.starts_with("gitdir: ") || line.contains("\n") { return "" }
+    let dir = std.sys.Fs.resolve(joined(root, line[8..].clone())) ?? return ""
+    let trees = std.path.parent(dir) ?? return ""
+    let common = std.path.parent(trees) ?? return ""
+    if !common.ends_with("/.git") || !trees.ends_with("/worktrees") { return "" }
+    let back = small_text("$dir/gitdir").trim()
+    if !back.is_empty() && joined(dir, back) == file { common.clone() } else { "" }
+}
+
+priv struct BoundEntry {
+    path: str
+    fd: i32
+    writable: bool
+}
+
+priv fn bubblewrap_folders(mut args: Vec<str>, mut fds: Vec<i32>, base: str, shell: LocalShell)
+    needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
+    let writable: Vec<str> = [base.clone()]
+    for dir in effective_allowed(base, shell) { if !writable.contains(dir) { writable.push(dir.clone()) } }
+    let entries: Vec<BoundEntry> = []
+    let shown: Vec<str> = []
+    for dir in writable {
+        if dir == "/" { fail refused("Cannot expose the filesystem root as a sandbox workspace") }
+        let .Some(fd) = open_mountable_dir(dir) else {
+            fail refused("Sandbox folder missing or changed: $dir. Restore the folder on the host or remove the stale folder approval before retrying.")
+        }
+        fds.push(fd)
+        entries.push(BoundEntry { path: dir.clone(), fd, writable: true })
+        let git = worktree_metadata(dir)
+        if git.is_empty() || shown.contains(git) { continue }
+        let inside = false
+        for other in writable { if git == other || git.starts_with("$other/") { inside = true } }
+        if !inside { shown.push(git) }
+    }
+    for name in [".nvm/versions/node", ".local/bin", ".cargo/bin", ".rustup/toolchains", ".bun/bin", ".local/share/pnpm"] {
+        let dir = "${shell.home}/$name"
+        if !writable.contains(dir) && !shown.contains(dir) { shown.push(dir) }
+    }
+    // An AppImage runs from a mounted folder that the shell tools need.
+    for entry in shell.env {
+        if !entry.starts_with("APPDIR=/") { continue }
+        let dir = std.sys.Fs.resolve(entry["APPDIR=".len()..].clone()) ?? continue
+        if dir != "/" && !writable.contains(dir) && !shown.contains(dir) { shown.push(dir) }
+    }
+    for dir in shell.readable {
+        if dir == "/" { fail refused("Cannot expose the filesystem root as a sandbox workspace") }
+        if !writable.contains(dir) && !shown.contains(dir) { shown.push(dir.clone()) }
+    }
+    for dir in shown {
+        if open_mountable_dir(dir) is .Some(fd) {
+            fds.push(fd)
+            entries.push(BoundEntry { path: dir.clone(), fd, writable: false })
+        }
+    }
+    // A parent goes first, or it would cover the folder inside it.
+    entries.sort_by { a, b => a.path.len().cmp(b.path.len()) }
+    for item in entries {
+        mount_project(mut args, if item.writable { "--bind-fd" } else { "--ro-bind-fd" }, "${item.fd}", item.path)
+    }
+    let files: Vec<str> = ["${shell.home}/.rustup/settings.toml"]
+    for file in shell.outputs { files.push(file.clone()) }
+    for file in files {
+        if open_mountable_file(file) is .Some(fd) {
+            fds.push(fd)
+            mount_project(mut args, "--ro-bind-fd", "$fd", file)
+        }
+    }
+}
+
+// The home inside is empty and private. It only keeps the usual path.
+priv fn box_home(shell: LocalShell) -> str { if shell.home.starts_with("/") && shell.home != "/" { shell.home.clone() } else { "/tmp" } }
+
+priv fn bubblewrap_args(command: str, base: str, cwd: str, shell: LocalShell, mut fds: Vec<i32>) -> Vec<str>
+    needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
+    let args: Vec<str> = ["--die-with-parent", "--new-session", "--unshare-all", "--unshare-user",
+        "--disable-userns", "--cap-drop", "ALL"]
+    // A network namespace is all or nothing, so git means no network here.
+    if shell.network == "full" { args.push("--share-net") }
+    for dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/etc", "/nix"] {
+        mount_project(mut args, "--ro-bind-try", dir, dir)
+    }
+    for word in ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/run", "--dir", box_home(shell)] {
+        args.push(word.clone())
+    }
+    // A link to a file that is gone counts as no file.
+    if shell.network == "full" && (try std.sys.Fs.stat("/etc/resolv.conf")).is_ok() {
+        if resolv_conf_bind_target(std.sys.Fs.resolve("/etc/resolv.conf") ?? "") is .Some(dns) {
+            if open_mountable_file(dns) is .Some(fd) {
+                fds.push(fd)
+                mount_project(mut args, "--ro-bind-fd", "$fd", dns)
+            }
+        }
+    }
+    bubblewrap_folders(mut args, mut fds, base, shell)?
+    for word in ["--chdir", cwd.clone(), "--", "/bin/bash", "--noprofile", "--norc", "-epc", CLOSE_INHERITED,
+        "werk", "/bin/bash", "-c", command.clone()] { args.push(word.clone()) }
+    args
+}
+
+priv fn bubblewrap_env(shell: LocalShell) -> Vec<str> {
+    let extra = env_map(["TMPDIR=/tmp", "HOME=${box_home(shell)}", "SHELL=/bin/bash",
+        "PNPM_CONFIG_STORE_DIR=/tmp/pnpm-store", "PNPM_CONFIG_CACHE_DIR=/tmp/pnpm-cache",
+        "npm_config_store_dir=/tmp/pnpm-store", "npm_config_cache_dir=/tmp/pnpm-cache"])
+    env_entries(machine_env(env_map(shell.env), extra))
+}
+
+priv fn mount_project(mut args: Vec<str>, mode: str, src: str, dst: str) {
+    args.push(mode.clone())
+    args.push(src.clone())
+    args.push(dst.clone())
+}
+
+/// Build the launch for one command that the policy already allowed.
+/// `outside` needs the separate decision of `command_review`.
+priv fn agent_command(command: str, base: str, cwd: str, shell: LocalShell, outside: bool) -> (std.sys.Command, Vec<i32>)
+    needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
+    if std.os.windows() { fail refused("Shell commands are unavailable on Windows.") }
+    let env = env_map(shell.env)
+    let program = user_shell(env)
+    let isolation: Isolation = if outside { .Unisolated } else { shell.isolation }
+    let fds: Vec<i32> = []
+    errdefer close_mount_fds(fds)
+    let cmd = match isolation {
+        .Seatbelt => {
+            let run = std.sys.command("/usr/bin/sandbox-exec")
+            run.args = seatbelt_args(program, command, base, shell)
+            run
+        },
+        .Bubblewrap => {
+            if !(std.sys.Fs.exists("/usr/bin/bwrap") ?? false) || !(std.sys.Fs.exists("/bin/bash") ?? false) {
+                fail refused(LINUX_HELP)
+            }
+            let run = std.sys.command("/usr/bin/bwrap")
+            run.args = bubblewrap_args(command, base, cwd, shell, mut fds)?
+            run
+        },
+        .Unisolated => {
+            let run = std.sys.command(program)
+            run.args = ["-c", command.clone()]
+            run
+        },
+    }
+    cmd.cwd = if isolation is .Bubblewrap { "/" } else { cwd.clone() }
+    cmd.env = .Some(if isolation is .Bubblewrap { bubblewrap_env(shell) } else { env_entries(command_env(env)) })
+    (cmd, fds)
+}
