@@ -39,14 +39,17 @@ sudo apt-get install --no-install-recommends \
   libxcb-randr0 libxkbcommon0 libvulkan1 mesa-vulkan-drivers
 ```
 
-Optional features use system tools. These include `bubblewrap` for sandboxed
-commands, `libsecret-tools` with a running Secret Service for connector
+Optional features use system tools. These include `bubblewrap` (`0.10+` with
+`--bind-fd` / `--ro-bind-fd` at `/usr/bin/bwrap`) for sandboxed commands,
+`libsecret-tools` with a running Secret Service for connector
 secrets, `xdg-utils` for desktop links, `zenity` for supported platform
 dialogs, `libglib2.0-bin` for trash, `libgdk-pixbuf2.0-bin` for thumbnails,
-`lsof` for port discovery and `sqlite3` for setup databases. A restricted
-kernel or container may prevent Bubblewrap from creating namespaces. Keep
-the sandbox enabled. Blood's Linux `ui.desktop` backend lacks several native
-integrations, including file dialogs. Use the path entry where offered.
+`lsof` for port discovery and `sqlite3` for setup databases. Prefer a
+distribution-packaged Bubblewrap `0.10+`; Ubuntu 24.04 ships `0.9.0`, which
+lacks `--bind-fd`. A restricted kernel or container may prevent Bubblewrap
+from creating namespaces. Keep the sandbox enabled. Blood's Linux `ui.desktop`
+backend lacks several native integrations, including file dialogs. Use the
+path entry where offered.
 
 For an optional launcher, put the extracted `bin` directory on the desktop
 session's `PATH` and copy the supplied `share/applications/bloodywerk.desktop`
@@ -120,6 +123,12 @@ generated program and leaves the compiler's own CPU requirement unchanged.
 sudo ./scripts/linux/install-deps.sh
 ./scripts/linux/package.sh
 ```
+
+`install-deps.sh` leaves Ubuntu's packaged `/usr/bin/bwrap` untouched on local
+machines. To run Linux desktop sandboxed commands on Ubuntu 24.04, install a
+package-managed Bubblewrap `0.10+` with `--bind-fd`, or opt in explicitly with
+`sudo BLOODYWERK_INSTALL_BWRAP=1 ./scripts/linux/install-deps.sh` (which
+replaces `/usr/bin/bwrap` with a SHA-256-verified Bubblewrap `0.11.0` build).
 
 The package command installs the renderer locally, then calls
 `scripts/build.sh all`. The shared build uses `scripts/bootstrap.sh` for the
