@@ -41,15 +41,18 @@ sudo apt-get install --no-install-recommends \
 
 Optional features use system tools. These include `bubblewrap` (`0.10+` with
 `--bind-fd` / `--ro-bind-fd` at `/usr/bin/bwrap`) for sandboxed commands,
-`libsecret-tools` with a running Secret Service for connector
-secrets, `xdg-utils` for desktop links, `zenity` for supported platform
+`libsecret-tools` with a running Secret Service for remote account sign-in,
+`xdg-utils` for desktop links, `zenity` for supported platform
 dialogs, `libglib2.0-bin` for trash, `libgdk-pixbuf2.0-bin` for thumbnails,
-`lsof` for port discovery and `sqlite3` for setup databases. Prefer a
-distribution-packaged Bubblewrap `0.10+`; Ubuntu 24.04 ships `0.9.0`, which
-lacks `--bind-fd`. A restricted kernel or container may prevent Bubblewrap
-from creating namespaces. Keep the sandbox enabled. Blood's Linux `ui.desktop`
-backend lacks several native integrations, including file dialogs. Use the
-path entry where offered.
+`lsof` for port discovery and `sqlite3` for setup databases. Connector secrets
+and provider sign-ins are stored in the private profile rather than Secret
+Service; see [connector storage](../../packages/connectors/README.md#authorization-and-lifecycle)
+for profile storage, optional encryption keys and re-entering values from
+earlier builds. Prefer a distribution-packaged Bubblewrap `0.10+`; Ubuntu 24.04
+ships `0.9.0`, which lacks `--bind-fd`. A restricted kernel or container may
+prevent Bubblewrap from creating namespaces. Keep the sandbox enabled. Blood's
+Linux `ui.desktop` backend lacks several native integrations, including file
+dialogs. Use the path entry where offered.
 
 For an optional launcher, put the extracted `bin` directory on the desktop
 session's `PATH` and copy the supplied `share/applications/bloodywerk.desktop`
