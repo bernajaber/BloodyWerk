@@ -43,6 +43,7 @@ Each invocation prints a new directory under `build/ui-evidence/<run-id>/`. In C
 
 - `README.md` is a review index with a verdict, completed checks and ordered screenshots.
 - `report.json` records the platform, status, current or failed step, native event count and image measurements. A report still marked `running` is incomplete.
+- Snapshots `15a-library-access-light.png` through `15d-library-access-dark.png` cover the Skills and servers Access tab and secret-entry form in light and dark modes with synthetic data and read-only local RPCs (no secret is saved or sent over the network, and leaving secret entry verifies the private field clears).
 - PNGs labelled **Desktop executable** come from `BloodyWerk --offscreen-snapshot`, using the production startup loop. The first opens the project and the second reopens the saved thread without a light-mode override.
 - PNGs labelled **Native event runner** come from the verifier's own offscreen window. Each has a `.controls.json` file with the current dialog, buttons and fields, their logical bounds, keyboard focus and enabled state. The action is the view's declared click label. A blank semantic name stays blank. Clicks require an unambiguous enabled target and a matching hit test in the presented layout. Frames 24 and 27 each use a fresh window and fresh desktop state in this runner.
 - A handled failure records its step and attempts to save the last frame if the window is open. Use that frame for diagnosis only.

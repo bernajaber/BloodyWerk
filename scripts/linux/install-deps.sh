@@ -39,9 +39,16 @@ install_packages() {
 }
 
 # Ubuntu 24.04 ships Bubblewrap 0.9.0, which lacks --bind-fd / --ro-bind-fd.
-# Install pinned Bubblewrap 0.11.0 when the system binary lacks --bind-fd.
+# Replace /usr/bin/bwrap only on disposable GitHub-hosted runners or when
+# BLOODYWERK_INSTALL_BWRAP=1 is explicitly set; never silently overwrite
+# an Ubuntu-managed binary on developer or WSL machines.
 install_bubblewrap_fd() {
   if /usr/bin/bwrap --help 2>&1 | grep -Fq -- '--bind-fd'; then
+    return 0
+  fi
+  if [ "${BLOODYWERK_INSTALL_BWRAP:-0}" != 1 ] &&
+      { [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; }; then
+    echo 'Note: /usr/bin/bwrap lacks --bind-fd (Bubblewrap 0.10+ required for Linux desktop sandboxing). Install Bubblewrap 0.10+ or rerun with BLOODYWERK_INSTALL_BWRAP=1.' >&2
     return 0
   fi
   (
